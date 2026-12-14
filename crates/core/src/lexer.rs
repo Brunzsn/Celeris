@@ -50,6 +50,7 @@ pub enum TokenKind {
     Colon,
     Dot,
     Semi,
+    Newline,
     Eof,
 }
 
@@ -97,6 +98,7 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::AndKw => "'and'".to_string(),
         TokenKind::OrKw => "'or'".to_string(),
         TokenKind::NotKw => "'not'".to_string(),
+        TokenKind::Newline => "'newline'".to_string(),
         TokenKind::Eof => "end of input".to_string(),
         _ => format!("{:?}", kind),
     }
@@ -123,10 +125,17 @@ impl Lexer {
     }
     fn token(&self, kind: TokenKind, line: usize, col: usize) -> Token { Token { kind, line, col } }
 
-    fn skip_ws_and_comments(&mut self) -> Result<(), LexError> {
+    fn skip_ws_and_comments(&mut self, tokens: &mut Vec<Token>) -> Result<(), LexError> {
         loop {
             match self.peek() {
-                Some(c) if c.is_whitespace() => { self.bump(); }
+                Some(c) if c.is_whitespace() => {
+                    // A real newline is a significant token (SPEC 3.1). Newlines
+                    // inside block comments are consumed below without emitting one.
+                    if c == '\n' {
+                        tokens.push(self.token(TokenKind::Newline, self.line, self.col));
+                    }
+                    self.bump();
+                }
                 Some('/') if self.peek_next() == Some('/') => {
                     while let Some(c) = self.peek() { if c == '\n' { break; } self.bump(); }
                 }
@@ -201,7 +210,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
     let mut lx = Lexer { chars: source.chars().collect(), pos: 0, line: 1, col: 1 };
     let mut tokens = Vec::new();
     loop {
-        lx.skip_ws_and_comments()?;
+        lx.skip_ws_and_comments(&mut tokens)?;
         let line = lx.line; let col = lx.col;
         let Some(ch) = lx.peek() else {
             tokens.push(lx.token(TokenKind::Eof, line, col));
@@ -276,5 +285,79 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
             other => return Err(LexError { msg: format!("unexpected character '{}'", other), line, col, is_eof: false }),
         };
         tokens.push(lx.token(kind, line, col));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(source: &str) -> Vec<TokenKind> {
+        lex(source).expect("lex").into_iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn real_newlines_emit_newline_tokens() {
+        assert_eq!(
+            kinds("a\n\n\r\nb"),
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::Newline,
+                TokenKind::Newline,
+                TokenKind::Newline,
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn block_comment_newlines_emit_no_token() {
+        assert_eq!(
+            kinds("a /* outer /* inner\nstill */ comment\n*/ b"),
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn line_comment_newline_is_a_real_newline() {
+        assert_eq!(
+            kinds("a // comment\nb"),
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::Newline,
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn leading_dot_number_is_not_a_dot_token() {
+        assert_eq!(
+            kinds("a\n.5\nb.\nc"),
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::Newline,
+                TokenKind::Number(0.5),
+                TokenKind::Newline,
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Dot,
+                TokenKind::Newline,
+                TokenKind::Ident("c".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn unterminated_block_comment_is_eof() {
+        let err = lex("a /* comment\n").unwrap_err();
+        assert!(err.is_eof);
+        assert_eq!(err.msg, "unterminated block comment");
     }
 }
