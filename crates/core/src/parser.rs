@@ -23,6 +23,7 @@ type PResult<T> = Result<T, ParseError>;
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    allow_construct: bool,
     // Depth of contexts where real newlines are ignored whitespace:
     // inside parens, brackets, and expression brace map literals (SPEC 3.1).
     // Entering a statement block resets this to 0 (saved/restored), because
@@ -31,7 +32,7 @@ pub struct Parser {
 }
 
 pub fn parse(tokens: Vec<Token>) -> PResult<Vec<Stmt>> {
-    let mut parser = Parser { tokens, pos: 0, suppress_newlines: 0 };
+    let mut parser = Parser { tokens, pos: 0, allow_construct: true, suppress_newlines: 0 };
     parser.parse_program()
 }
 
@@ -90,19 +91,19 @@ impl Parser {
     }
 
     fn parse_program(&mut self) -> PResult<Vec<Stmt>> {
-        let stmts = self.parse_block(&[])?;
+        let stmts = self.parse_block(&[], true)?;
         self.expect(&TokenKind::Eof, "end of input")?;
         Ok(stmts)
     }
 
     /// Parse statements until EOF or any terminator discriminant in `terminators`.
-    fn parse_block(&mut self, terminators: &[TokenKind]) -> PResult<Vec<Stmt>> {
+    fn parse_block(&mut self, terminators: &[TokenKind], top_level: bool) -> PResult<Vec<Stmt>> {
         let mut stmts = Vec::new();
         loop {
             self.skip_semis();
             if self.check(&TokenKind::Eof) { break; }
             if terminators.iter().any(|t| self.check(t)) { break; }
-            stmts.push(self.parse_statement()?);
+            stmts.push(self.parse_statement(top_level)?);
         }
         Ok(stmts)
     }
@@ -111,12 +112,16 @@ impl Parser {
         // The opening brace may be on the line after the header.
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "'{'")?;
-        // Block bodies are statement contexts: newlines separate statements
-        // normally, even when this block sits inside an outer paren group.
-        let saved = std::mem::replace(&mut self.suppress_newlines, 0);
-        let body = self.parse_block(&[TokenKind::RBrace])?;
+        // Statements inside a braced block are not a block-header
+        // expression, and block bodies are statement contexts for
+        // newlines (SPEC 3.1): reset both disciplines for the body.
+        let saved = self.allow_construct;
+        self.allow_construct = true;
+        let saved_newlines = std::mem::replace(&mut self.suppress_newlines, 0);
+        let body = self.parse_block(&[TokenKind::RBrace], false)?;
+        self.allow_construct = saved;
         let result = self.expect(&TokenKind::RBrace, "'}'");
-        self.suppress_newlines = saved;
+        self.suppress_newlines = saved_newlines;
         result?;
         Ok(body)
     }
@@ -130,14 +135,14 @@ impl Parser {
         let line = self.peek().line;
         self.advance(); // 'if' or 'elif'
         self.skip_newlines();
-        let cond = self.parse_expr()?;
+        let cond = self.parse_block_header_expr()?;
         let then_body = self.parse_braced_block()?;
         let else_body = if self.probe_after_newlines(&TokenKind::Elif) {
             vec![self.parse_if_statement()?]
         } else if self.eat_else() {
             self.skip_newlines();
             if self.check(&TokenKind::If) {
-                vec![self.parse_statement()?]
+                vec![self.parse_statement(false)?]
             } else {
                 self.parse_braced_block()?
             }
@@ -147,7 +152,7 @@ impl Parser {
         Ok(Stmt { line, kind: StmtKind::If { cond, then_body, else_body } })
     }
 
-    fn parse_statement(&mut self) -> PResult<Stmt> {
+    fn parse_statement(&mut self, top_level: bool) -> PResult<Stmt> {
         let line = self.peek().line;
         match self.peek().kind.clone() {
             TokenKind::FunctionKw if self.is_named_function_start() => {
@@ -162,11 +167,18 @@ impl Parser {
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::FnDef { name, params, body } })
             }
+            TokenKind::RecordKw => {
+                if !top_level {
+                    let tok = self.peek().clone();
+                    return Err(ParseError { msg: "record declarations are only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                }
+                self.parse_record_decl(line)
+            }
             TokenKind::If => self.parse_if_statement(),
             TokenKind::While => {
                 self.advance();
-                self.skip_newlines();
-                let cond = self.parse_expr()?;
+        self.skip_newlines();
+        let cond = self.parse_block_header_expr()?;
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::While { cond, body } })
             }
@@ -190,7 +202,7 @@ impl Parser {
                 self.skip_newlines();
                 self.expect(&TokenKind::In, "'in'")?;
                 self.skip_newlines();
-                let iter = self.parse_expr()?;
+                let iter = self.parse_block_header_expr()?;
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::For { pattern, iter, body } })
             }
@@ -262,6 +274,122 @@ impl Parser {
         }
     }
 
+
+    /// Parse a block-header expression (if/while condition, for iterable,
+    /// if-expression condition): construction literals are not recognized
+    /// directly in the header, so a '{' after an identifier or dotted name
+    /// opens the block. Parenthesized or otherwise delimited literals
+    /// (in parens, calls, brackets or maps) are still recognized.
+    fn parse_block_header_expr(&mut self) -> PResult<Expr> {
+        let saved = self.allow_construct;
+        self.allow_construct = false;
+        let result = self.parse_expr();
+        self.allow_construct = saved;
+        result
+    }
+
+    fn parse_record_decl(&mut self, line: usize) -> PResult<Stmt> {
+        self.advance(); // 'record'
+        self.skip_newlines();
+        let name = match self.peek().kind.clone() {
+            TokenKind::Ident(name) => { self.advance(); name }
+            other => return Err(self.error(format!("expected record name after 'record', found {}", describe(&other)))),
+        };
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        self.suppress_newlines += 1;
+        self.skip_newlines();
+        let mut fields: Vec<String> = Vec::new();
+        if !self.check(&TokenKind::RBrace) {
+            loop {
+                self.skip_newlines();
+                let field_tok = self.peek().clone();
+                let field = match field_tok.kind.clone() {
+                    TokenKind::Ident(name) => { self.advance(); name }
+                    other => return Err(self.error(format!("expected field name in record {}, found {}", name, describe(&other)))),
+                };
+                if fields.contains(&field) {
+                    return Err(ParseError { msg: format!("duplicate field '{}' in record {}", field, name), line: field_tok.line, col: field_tok.col, is_eof: false });
+                }
+                fields.push(field);
+                if !self.eat(&TokenKind::Comma) { break; }
+                self.skip_newlines();
+                if self.check(&TokenKind::RBrace) { break; }
+            }
+        }
+        self.skip_newlines();
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        self.suppress_newlines -= 1;
+        Ok(Stmt { line, kind: StmtKind::RecordDecl { name, fields } })
+    }
+
+    fn is_construct_ahead(&self) -> bool {
+        let skip = |mut j: usize| {
+            if self.suppress_newlines > 0 {
+                while matches!(self.tokens.get(j).map(|t| &t.kind), Some(TokenKind::Newline)) { j += 1; }
+            }
+            j
+        };
+        let mut i = self.pos + 1;
+        loop {
+            i = skip(i);
+            if matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Dot)) {
+                let j = skip(i + 1);
+                if matches!(self.tokens.get(j).map(|t| &t.kind), Some(TokenKind::Ident(_))) {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        let i = skip(i);
+        matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::LBrace))
+    }
+
+    fn parse_construct(&mut self, line: usize, first_name: String) -> PResult<Expr> {
+        self.advance(); // head identifier
+        let mut head = Expr { line, kind: ExprKind::Var(first_name) };
+        loop {
+            self.skip_ignored_newlines();
+            if !self.check(&TokenKind::Dot) { break; }
+            let dot_line = self.advance().line;
+            self.skip_ignored_newlines();
+            match self.advance().kind {
+                TokenKind::Ident(seg) => {
+                    head = Expr { line: dot_line, kind: ExprKind::Get(Box::new(head), seg) };
+                }
+                other => return Err(self.error(format!("expected name after '.', found {}", describe(&other)))),
+            }
+        }
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let saved_construct = self.allow_construct;
+        self.allow_construct = true;
+        self.suppress_newlines += 1;
+        self.skip_newlines();
+        let mut fields: Vec<(String, Expr)> = Vec::new();
+        if !self.check(&TokenKind::RBrace) {
+            loop {
+                self.skip_newlines();
+                let field = match self.peek().kind.clone() {
+                    TokenKind::Ident(name) => { self.advance(); name }
+                    other => return Err(self.error(format!("expected field name in record literal, found {}", describe(&other)))),
+                };
+                self.expect(&TokenKind::Colon, "':'")?;
+                self.skip_newlines();
+                let value = self.parse_expr()?;
+                fields.push((field, value));
+                if !self.eat(&TokenKind::Comma) { break; }
+                self.skip_newlines();
+                if self.check(&TokenKind::RBrace) { break; }
+            }
+        }
+        self.skip_newlines();
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        self.suppress_newlines -= 1;
+        self.allow_construct = saved_construct;
+        Ok(Expr { line, kind: ExprKind::Construct { head: Box::new(head), fields } })
+    }
+
     fn is_named_function_start(&self) -> bool {
         let mut i = self.pos + 1;
         while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) { i += 1; }
@@ -271,6 +399,8 @@ impl Parser {
     fn parse_params(&mut self) -> PResult<Vec<Param>> {
         self.skip_newlines();
         self.expect(&TokenKind::LParen, "'('")?;
+        let saved_allow = self.allow_construct;
+        self.allow_construct = true;
         self.suppress_newlines += 1;
         self.skip_newlines();
         let mut params: Vec<Param> = Vec::new();
@@ -305,6 +435,7 @@ impl Parser {
         }
         self.expect(&TokenKind::RParen, "')'")?;
         self.suppress_newlines -= 1;
+        self.allow_construct = saved_allow;
         Ok(params)
     }
 
@@ -331,8 +462,11 @@ impl Parser {
 
     /// After `=>`: the body is a single expression, desugared to `return expr`.
     fn parse_arrow_function(&mut self, line: usize, params: Vec<Param>) -> PResult<Expr> {
+        let saved = self.allow_construct;
+        self.allow_construct = true;
         self.skip_newlines();
         let body_expr = self.parse_expr()?;
+        self.allow_construct = saved;
         let body = vec![Stmt { line, kind: StmtKind::Return(Some(body_expr)) }];
         Ok(Expr { line, kind: ExprKind::Function { name: None, params, body } })
     }
@@ -535,6 +669,8 @@ impl Parser {
             match self.peek().kind.clone() {
                 TokenKind::LParen => {
                     self.advance();
+                    let saved = self.allow_construct;
+                    self.allow_construct = true;
                     self.suppress_newlines += 1;
                     self.skip_newlines();
                     let mut args: Vec<CallArg> = Vec::new();
@@ -579,11 +715,14 @@ impl Parser {
                         }
                     }
                     self.expect(&TokenKind::RParen, "')'")?;
+                    self.allow_construct = saved;
                     self.suppress_newlines -= 1;
                     expr = Expr { line, kind: ExprKind::Call(Box::new(expr), args) };
                 }
                 TokenKind::LBracket => {
                     self.advance();
+                    let saved = self.allow_construct;
+                    self.allow_construct = true;
                     self.suppress_newlines += 1;
                     self.skip_newlines();
                     let start = if self.check(&TokenKind::Colon) { None } else { Some(Box::new(self.parse_expr()?)) };
@@ -595,10 +734,12 @@ impl Parser {
                             if self.check(&TokenKind::RBracket) { None } else { Some(Box::new(self.parse_expr()?)) }
                         } else { None };
                         self.expect(&TokenKind::RBracket, "']'")?;
+                        self.allow_construct = saved;
                         self.suppress_newlines -= 1;
                         expr = Expr { line, kind: ExprKind::Slice { object: Box::new(expr), start, stop, step } };
                     } else {
                         self.expect(&TokenKind::RBracket, "']'")?;
+                        self.allow_construct = saved;
                         self.suppress_newlines -= 1;
                         let index = start.expect("index checked above");
                         expr = Expr { line, kind: ExprKind::Index(Box::new(expr), index) };
@@ -625,15 +766,19 @@ impl Parser {
     fn parse_if_expr(&mut self, line: usize) -> PResult<Expr> {
         self.advance(); // 'if' or 'elif'
         self.skip_newlines();
-        let cond = self.parse_expr()?;
+        let cond = self.parse_block_header_expr()?;
+        let saved_allow = self.allow_construct;
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "'{'")?;
         // A branch holds exactly one expression: treat its braces like a
-        // block body for line sensitivity (restore any outer suppression).
+        // block body for line sensitivity (restore any outer suppression),
+        // and construction literals are recognized inside the branch.
         let saved = std::mem::replace(&mut self.suppress_newlines, 0);
+        self.allow_construct = true;
         self.skip_newlines();
         let then_expr = self.parse_expr()?;
         self.skip_newlines();
+        self.allow_construct = saved_allow;
         let then_end = self.expect(&TokenKind::RBrace, "'}'");
         self.suppress_newlines = saved;
         then_end?;
@@ -647,9 +792,11 @@ impl Parser {
                 self.skip_newlines();
                 self.expect(&TokenKind::LBrace, "'{'")?;
                 let saved = std::mem::replace(&mut self.suppress_newlines, 0);
+                self.allow_construct = true;
                 self.skip_newlines();
                 let expr = self.parse_expr()?;
                 self.skip_newlines();
+                self.allow_construct = saved_allow;
                 let else_end = self.expect(&TokenKind::RBrace, "'}'");
                 self.suppress_newlines = saved;
                 else_end?;
@@ -690,7 +837,7 @@ impl Parser {
                     }
                     let mut sub_tokens = tokens;
                     sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col });
-                    let mut sub = Parser { tokens: sub_tokens, pos: 0, suppress_newlines: 0 };
+                    let mut sub = Parser { tokens: sub_tokens, pos: 0, allow_construct: true, suppress_newlines: 0 };
                     let expr = sub.parse_expr()?;
                     sub.expect(&TokenKind::Eof, "end of input")?;
                     out.push(FormattedPart::Expr(expr));
@@ -701,6 +848,14 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> PResult<Expr> {
+        // In a block-header expression allow_construct is false for the
+        // whole header; delimited interiors (parens, calls, brackets,
+        // maps, blocks) re-enable construction literals for their contents.
+        let suppressed = !self.allow_construct;
+        self.parse_primary_inner(suppressed)
+    }
+
+    fn parse_primary_inner(&mut self, suppressed: bool) -> PResult<Expr> {
         let tok = self.peek().clone();
         let line = tok.line;
         match tok.kind {
@@ -717,6 +872,8 @@ impl Parser {
                     self.advance(); // parameter name
                     self.advance(); // =>
                     self.parse_arrow_function(line, vec![Param { name, default: None }])
+                } else if !suppressed && self.is_construct_ahead() {
+                    self.parse_construct(line, name)
                 } else {
                     self.advance();
                     Ok(Expr { line, kind: ExprKind::Var(name) })
@@ -729,15 +886,20 @@ impl Parser {
                     self.parse_arrow_function(line, params)
                 } else {
                     self.advance();
+                    let saved = self.allow_construct;
+                    self.allow_construct = true;
                     self.suppress_newlines += 1;
                     let inner = self.parse_expr()?;
                     self.expect(&TokenKind::RParen, "')'")?;
+                    self.allow_construct = saved;
                     self.suppress_newlines -= 1;
                     Ok(Expr { line, kind: ExprKind::Paren(Box::new(inner)) })
                 }
             }
             TokenKind::LBracket => {
                 self.advance();
+                let saved = self.allow_construct;
+                self.allow_construct = true;
                 self.suppress_newlines += 1;
                 self.skip_newlines();
                 let mut items = Vec::new();
@@ -750,11 +912,14 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::RBracket, "']'")?;
+                self.allow_construct = saved;
                 self.suppress_newlines -= 1;
                 Ok(Expr { line, kind: ExprKind::List(items) })
             }
             TokenKind::LBrace => {
                 self.advance();
+                let saved = self.allow_construct;
+                self.allow_construct = true;
                 self.suppress_newlines += 1;
                 self.skip_newlines();
                 let mut pairs = Vec::new();
@@ -771,6 +936,7 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::RBrace, "'}'")?;
+                self.allow_construct = saved;
                 self.suppress_newlines -= 1;
                 Ok(Expr { line, kind: ExprKind::Map(pairs) })
             }
