@@ -1,4 +1,10 @@
 #[derive(Debug, Clone)]
+pub enum FormattedPart {
+    Text(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
 pub struct Expr {
     pub line: usize,
     pub kind: ExprKind,
@@ -11,6 +17,7 @@ pub enum ExprKind {
     NumberLit(f64),
     StrLit(String),
     BytesLit(Vec<u8>),
+    FormattedString(Vec<FormattedPart>),
     Var(String),
     List(Vec<Expr>),
     Map(Vec<(Expr, Expr)>),

@@ -56,10 +56,19 @@ pub enum TokenKind {
     Colon,
     Dot,
     Semi,
+    FStr(Vec<FStrPart>),
     Eof,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum FStrPart {
+    Text(String),
+    Expr { tokens: Vec<Token>, line: usize, col: usize, end_line: usize, end_col: usize },
+    UnmatchedBrace { line: usize, col: usize },
+    Unterminated { line: usize, col: usize, is_eof: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Token {
     pub kind: TokenKind,
     pub line: usize,
@@ -87,6 +96,7 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Number(n) => format!("number '{}'", crate::value::format_number(*n)),
         TokenKind::Str(_) => "string".to_string(),
         TokenKind::Bytes(_) => "bytes".to_string(),
+        TokenKind::FStr(_) => "formatted string".to_string(),
         TokenKind::FunctionKw => "'function'".to_string(),
         TokenKind::If => "'if'".to_string(),
         TokenKind::Elif => "'elif'".to_string(),
@@ -112,6 +122,40 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Eof => "end of input".to_string(),
         _ => format!("{:?}", kind),
     }
+}
+
+enum InterpOutcome {
+    Closed { tokens: Vec<Token>, end_line: usize, end_col: usize },
+    UnterminatedQuote { tokens: Vec<Token> },
+    UnterminatedEof { tokens: Vec<Token> },
+}
+/// Find the innermost unterminated-interpolation marker inside already-lexed
+/// interpolation tokens (from nested formatted strings), if any. Used so an
+/// outer interpolation that hits EOF/quote reports the innermost `{`.
+fn find_unterminated_in_tokens(tokens: &[Token]) -> Option<(usize, usize, bool)> {
+    for tok in tokens {
+        if let TokenKind::FStr(parts) = &tok.kind {
+            if let Some(found) = find_unterminated_in_parts(parts) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_unterminated_in_parts(parts: &[FStrPart]) -> Option<(usize, usize, bool)> {
+    for part in parts {
+        match part {
+            FStrPart::Unterminated { line, col, is_eof } => return Some((*line, *col, *is_eof)),
+            FStrPart::Expr { tokens, .. } => {
+                if let Some(found) = find_unterminated_in_tokens(tokens) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 struct Lexer {
@@ -234,6 +278,227 @@ impl Lexer {
         }
     }
 
+    fn formatted_newline_error(&mut self) -> LexError {
+        self.bump(); // the newline
+        self.error("unterminated formatted string (newline in formatted string)")
+    }
+
+    fn formatted_eof_error(&self) -> LexError {
+        LexError { msg: "unterminated formatted string".to_string(), line: self.line, col: self.col, is_eof: true }
+    }
+
+    /// Whitespace/comment skipping inside an interpolation: a raw newline
+    /// anywhere in a formatted string is a lex error.
+    fn skip_ws_interp(&mut self) -> Result<(), LexError> {
+        loop {
+            match self.peek() {
+                Some('\n') => return Err(self.formatted_newline_error()),
+                Some(c) if c.is_whitespace() => { self.bump(); }
+                Some('/') if self.peek_next() == Some('/') => {
+                    while let Some(c) = self.peek() { if c == '\n' { break; } self.bump(); }
+                }
+                Some('/') if self.peek_next() == Some('*') => {
+                    let start_line = self.line; let start_col = self.col;
+                    self.bump(); self.bump();
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match self.peek() {
+                            None => return Err(LexError { msg: "unterminated block comment".to_string(), line: start_line, col: start_col, is_eof: true }),
+                            Some('\n') => return Err(self.formatted_newline_error()),
+                            Some('/') if self.peek_next() == Some('*') => { self.bump(); self.bump(); depth += 1; }
+                            Some('*') if self.peek_next() == Some('/') => { self.bump(); self.bump(); depth -= 1; }
+                            Some(_) => { self.bump(); }
+                        }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// Whether the quote at the current position starts an inner string
+    /// literal (rather than being the outer formatted string's closing
+    /// quote). True only if that string closes on this line and a matching
+    /// interpolation-closing `}` still follows it; otherwise the quote is
+    /// the outer closer reached before the interpolation's `}`.
+    fn quote_starts_inner_string(&self, quote: char) -> bool {
+        // Phase 1: find the candidate string's closing quote.
+        let mut i = self.pos + 1;
+        loop {
+            match self.chars.get(i).copied() {
+                None | Some('\n') => return false,
+                Some('\\') => { i += 2; }
+                Some(c) if c == quote => { i += 1; break; }
+                Some(_) => { i += 1; }
+            }
+        }
+        // Phase 2: scan the rest of the line (skipping nested strings and
+        // tracking brackets) for the interpolation's closing `}`.
+        let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
+        while let Some(c) = self.chars.get(i).copied() {
+            match c {
+                '\n' => return false,
+                '"' | '\'' => {
+                    // Skip a nested string literal.
+                    let q = c;
+                    i += 1;
+                    loop {
+                        match self.chars.get(i).copied() {
+                            None | Some('\n') => return false,
+                            Some('\\') => { i += 2; }
+                            Some(c2) if c2 == q => { i += 1; break; }
+                            Some(_) => { i += 1; }
+                        }
+                    }
+                }
+                '(' => { paren += 1; i += 1; }
+                ')' => { if paren > 0 { paren -= 1; } i += 1; }
+                '[' => { bracket += 1; i += 1; }
+                ']' => { if bracket > 0 { bracket -= 1; } i += 1; }
+                '{' => { brace += 1; i += 1; }
+                '}' => {
+                    if paren == 0 && bracket == 0 && brace == 0 { return true; }
+                    if brace > 0 { brace -= 1; }
+                    i += 1;
+                }
+                _ => { i += 1; }
+            }
+        }
+        false
+    }
+    /// Lex the tokens of one interpolation body (the text after `{`).
+    /// Stops at the matching top-level `}`, the closing outer quote, or EOF.
+    fn lex_interp_tokens(&mut self, outer_quote: char) -> Result<InterpOutcome, LexError> {
+        let mut tokens: Vec<Token> = Vec::new();
+        let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
+        let mut prev_operand_end = false;
+        loop {
+            self.skip_ws_interp()?;
+            let Some(ch) = self.peek() else {
+                return Ok(InterpOutcome::UnterminatedEof { tokens });
+            };
+            // A same-quote character where an operand just ended is the
+            // outer closing quote reached before the interpolation's `}`
+            // only when it does not start a (closed) inner string literal;
+            // an inner string is matched as a string so that e.g. adjacent
+            // string literals produce the normal expression parse error.
+            if ch == outer_quote && prev_operand_end && !self.quote_starts_inner_string(ch) {
+                self.bump();
+                return Ok(InterpOutcome::UnterminatedQuote { tokens });
+            }
+            if ch == '}' && paren == 0 && bracket == 0 && brace == 0 {
+                let (end_line, end_col) = (self.line, self.col);
+                self.bump();
+                return Ok(InterpOutcome::Closed { tokens, end_line, end_col });
+            }
+            let tok = match self.lex_one_token() {
+                Ok(tok) => tok,
+                Err(e) => {
+                    // A newline/EOF inside a nested plain string is still
+                    // inside the formatted string: report the formatted
+                    // string's own error (keeping the position).
+                    return Err(match e.msg.as_str() {
+                        "unterminated string (newline in string)" => LexError {
+                            msg: "unterminated formatted string (newline in formatted string)".to_string(),
+                            line: e.line, col: e.col, is_eof: false,
+                        },
+                        "unterminated string" => LexError {
+                            msg: "unterminated formatted string".to_string(),
+                            line: e.line, col: e.col, is_eof: true,
+                        },
+                        _ => e,
+                    });
+                }
+            };
+            match &tok.kind {
+                TokenKind::LParen => paren += 1,
+                TokenKind::RParen => { if paren > 0 { paren -= 1; } }
+                TokenKind::LBracket => bracket += 1,
+                TokenKind::RBracket => { if bracket > 0 { bracket -= 1; } }
+                TokenKind::LBrace => brace += 1,
+                TokenKind::RBrace => { if brace > 0 { brace -= 1; } }
+                _ => {}
+            }
+            prev_operand_end = matches!(
+                tok.kind,
+                TokenKind::Ident(_) | TokenKind::Number(_) | TokenKind::Str(_) | TokenKind::Bytes(_) | TokenKind::FStr(_)
+                    | TokenKind::TrueLit | TokenKind::FalseLit | TokenKind::NoneLit
+                    | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+            );
+            tokens.push(tok);
+        }
+    }
+
+    /// Lex a formatted string literal. The lexer is positioned on the `f`;
+    /// the next character is the opening quote.
+    fn lex_formatted_string(&mut self) -> Result<Vec<FStrPart>, LexError> {
+        self.bump(); // 'f'
+        let quote = self.bump().expect("opening quote checked by caller");
+        let mut parts: Vec<FStrPart> = Vec::new();
+        let mut literal = String::new();
+        loop {
+            match self.peek() {
+                None => return Err(self.formatted_eof_error()),
+                Some('\n') => return Err(self.formatted_newline_error()),
+                Some('\\') => {
+                    self.bump();
+                    match self.bump() {
+                        None => return Err(self.formatted_eof_error()),
+                        Some('n') => literal.push('\n'),
+                        Some('t') => literal.push('\t'),
+                        Some('r') => literal.push('\r'),
+                        Some('0') => literal.push('\0'),
+                        Some('\\') => literal.push('\\'),
+                        Some('"') => literal.push('"'),
+                        Some('\'') => literal.push('\''),
+                        Some(other) => return Err(self.error(format!("unknown escape sequence '\\{}'", other))),
+                    }
+                }
+                Some(c) if c == quote => {
+                    self.bump();
+                    if !literal.is_empty() { parts.push(FStrPart::Text(std::mem::take(&mut literal))); }
+                    return Ok(parts);
+                }
+                Some('{') if self.peek_next() == Some('{') => {
+                    self.bump(); self.bump();
+                    literal.push('{');
+                }
+                Some('{') => {
+                    let (line, col) = (self.line, self.col);
+                    self.bump();
+                    if !literal.is_empty() { parts.push(FStrPart::Text(std::mem::take(&mut literal))); }
+                    match self.lex_interp_tokens(quote)? {
+                        InterpOutcome::Closed { tokens, end_line, end_col } => {
+                            parts.push(FStrPart::Expr { tokens, line, col, end_line, end_col });
+                        }
+                        InterpOutcome::UnterminatedQuote { tokens } => {
+                            // Surface the innermost unterminated interpolation, if any.
+                            let (line, col, is_eof) = find_unterminated_in_tokens(&tokens).unwrap_or((line, col, false));
+                            parts.push(FStrPart::Unterminated { line, col, is_eof });
+                            return Ok(parts);
+                        }
+                        InterpOutcome::UnterminatedEof { tokens } => {
+                            let (line, col, is_eof) = find_unterminated_in_tokens(&tokens).unwrap_or((line, col, true));
+                            parts.push(FStrPart::Unterminated { line, col, is_eof });
+                            return Ok(parts);
+                        }
+                    }
+                }
+                Some('}') if self.peek_next() == Some('}') => {
+                    self.bump(); self.bump();
+                    literal.push('}');
+                }
+                Some('}') => {
+                    let (line, col) = (self.line, self.col);
+                    self.bump();
+                    if !literal.is_empty() { parts.push(FStrPart::Text(std::mem::take(&mut literal))); }
+                    parts.push(FStrPart::UnmatchedBrace { line, col });
+                }
+                Some(c) => { self.bump(); literal.push(c); }
+            }
+        }
+    }
+
     fn lex_number(&mut self) -> f64 {
         let mut text = String::new();
         while let Some(c) = self.peek() { if c.is_ascii_digit() { text.push(c); self.bump(); } else { break; } }
@@ -262,58 +527,67 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
     let mut tokens = Vec::new();
     loop {
         lx.skip_ws_and_comments()?;
-        let line = lx.line; let col = lx.col;
-        let Some(ch) = lx.peek() else {
-            tokens.push(lx.token(TokenKind::Eof, line, col));
-            return Ok(tokens);
+        let tok = lx.lex_one_token()?;
+        let is_eof = matches!(tok.kind, TokenKind::Eof);
+        tokens.push(tok);
+        if is_eof { return Ok(tokens); }
+    }
+}
+
+impl Lexer {
+    fn lex_one_token(&mut self) -> Result<Token, LexError> {
+        let line = self.line; let col = self.col;
+        let Some(ch) = self.peek() else {
+            return Ok(self.token(TokenKind::Eof, line, col));
         };
         let kind = match ch {
-            '(' => { lx.bump(); TokenKind::LParen }
-            ')' => { lx.bump(); TokenKind::RParen }
-            '[' => { lx.bump(); TokenKind::LBracket }
-            ']' => { lx.bump(); TokenKind::RBracket }
-            '{' => { lx.bump(); TokenKind::LBrace }
-            '}' => { lx.bump(); TokenKind::RBrace }
-            ',' => { lx.bump(); TokenKind::Comma }
-            ':' => { lx.bump(); TokenKind::Colon }
-            ';' => { lx.bump(); TokenKind::Semi }
-            '.' if lx.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false) => TokenKind::Number(lx.lex_number()),
-            '.' => { lx.bump(); TokenKind::Dot }
-            '+' => { lx.bump(); if lx.peek() == Some('=') { lx.bump(); TokenKind::PlusEq } else { TokenKind::Plus } }
-            '-' => { lx.bump(); if lx.peek() == Some('=') { lx.bump(); TokenKind::MinusEq } else { TokenKind::Minus } }
-            '%' => { lx.bump(); if lx.peek() == Some('=') { lx.bump(); TokenKind::PercentEq } else { TokenKind::Percent } }
+            '(' => { self.bump(); TokenKind::LParen }
+            ')' => { self.bump(); TokenKind::RParen }
+            '[' => { self.bump(); TokenKind::LBracket }
+            ']' => { self.bump(); TokenKind::RBracket }
+            '{' => { self.bump(); TokenKind::LBrace }
+            '}' => { self.bump(); TokenKind::RBrace }
+            ',' => { self.bump(); TokenKind::Comma }
+            ':' => { self.bump(); TokenKind::Colon }
+            ';' => { self.bump(); TokenKind::Semi }
+            '.' if self.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false) => TokenKind::Number(self.lex_number()),
+            '.' => { self.bump(); TokenKind::Dot }
+            '+' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::PlusEq } else { TokenKind::Plus } }
+            '-' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::MinusEq } else { TokenKind::Minus } }
+            '%' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::PercentEq } else { TokenKind::Percent } }
             '*' => {
-                lx.bump();
-                if lx.peek() == Some('*') {
-                    lx.bump();
-                    if lx.peek() == Some('=') { lx.bump(); TokenKind::StarStarEq } else { TokenKind::StarStar }
-                } else if lx.peek() == Some('=') { lx.bump(); TokenKind::StarEq } else { TokenKind::Star }
+                self.bump();
+                if self.peek() == Some('*') {
+                    self.bump();
+                    if self.peek() == Some('=') { self.bump(); TokenKind::StarStarEq } else { TokenKind::StarStar }
+                } else if self.peek() == Some('=') { self.bump(); TokenKind::StarEq } else { TokenKind::Star }
             }
             '/' => {
-                lx.bump();
-                if lx.peek() == Some('=') { lx.bump(); TokenKind::SlashEq } else { TokenKind::Slash }
+                self.bump();
+                if self.peek() == Some('=') { self.bump(); TokenKind::SlashEq } else { TokenKind::Slash }
             }
             '=' => {
-                lx.bump();
-                if lx.peek() == Some('=') { lx.bump(); TokenKind::EqEq }
-                else if lx.peek() == Some('>') { lx.bump(); TokenKind::Arrow }
+                self.bump();
+                if self.peek() == Some('=') { self.bump(); TokenKind::EqEq }
+                else if self.peek() == Some('>') { self.bump(); TokenKind::Arrow }
                 else { TokenKind::Assign }
             }
             '!' => {
-                if lx.peek_next() == Some('=') { lx.bump(); lx.bump(); TokenKind::NotEq }
+                if self.peek_next() == Some('=') { self.bump(); self.bump(); TokenKind::NotEq }
                 else { return Err(LexError { msg: "unexpected character '!' (use 'not' for negation, '!=' still works)".to_string(), line, col, is_eof: false }); }
             }
-            '<' => { lx.bump(); if lx.peek() == Some('=') { lx.bump(); TokenKind::LtEq } else { TokenKind::Lt } }
-            '>' => { lx.bump(); if lx.peek() == Some('=') { lx.bump(); TokenKind::GtEq } else { TokenKind::Gt } }
+            '<' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::LtEq } else { TokenKind::Lt } }
+            '>' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::GtEq } else { TokenKind::Gt } }
             '&' => return Err(LexError { msg: "unexpected character '&' (use the word 'and')".to_string(), line, col, is_eof: false }),
             '|' => return Err(LexError { msg: "unexpected character '|' (use the word 'or')".to_string(), line, col, is_eof: false }),
-            'b' if matches!(lx.peek_next(), Some('"') | Some('\'')) => TokenKind::Bytes(lx.lex_bytes()?),
-            '"' | '\'' => TokenKind::Str(lx.lex_string(ch)?),
-            c if c.is_ascii_digit() => TokenKind::Number(lx.lex_number()),
+            'b' if matches!(self.peek_next(), Some('"') | Some('\'')) => TokenKind::Bytes(self.lex_bytes()?),
+            'f' if matches!(self.peek_next(), Some('"') | Some('\'')) => TokenKind::FStr(self.lex_formatted_string()?),
+            '"' | '\'' => TokenKind::Str(self.lex_string(ch)?),
+            c if c.is_ascii_digit() => TokenKind::Number(self.lex_number()),
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let mut name = String::new();
-                while let Some(c) = lx.peek() {
-                    if c.is_ascii_alphanumeric() || c == '_' { name.push(c); lx.bump(); } else { break; }
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || c == '_' { name.push(c); self.bump(); } else { break; }
                 }
                 match name.as_str() {
                     "function" => TokenKind::FunctionKw,
@@ -341,7 +615,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
             }
             other => return Err(LexError { msg: format!("unexpected character '{}'", other), line, col, is_eof: false }),
         };
-        tokens.push(lx.token(kind, line, col));
+        Ok(self.token(kind, line, col))
     }
 }
 
