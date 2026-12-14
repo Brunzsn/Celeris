@@ -2,34 +2,223 @@
 
 Version: **0.1.0** (`celeris 0.1.0`)
 
-This document specifies the Celeris language as implemented by the reference
-interpreter in `src/` (`lexer.rs`, `parser.rs`, `ast.rs`, `value.rs`,
-`interpreter.rs`, `main.rs`). It covers lexical structure, grammar, evaluation
-semantics, the standard library, the CLI/REPL, and the exact error-message
-reference.
+Status: **Living specification.** This document is the design source of truth
+for Celeris and is kept ahead of the reference implementation: design decisions
+are recorded here first, then implemented accordingly. The 0.1.0 interpreter in
+`src/` implements a subset of this specification; §14.4 tracks implementation
+status and known lags.
+
+Celeris is a general-purpose, dynamically typed scripting language implemented
+in Rust. It is designed to be **welcoming to people coming from high-level
+languages** while staying **fast to start, small in memory, memory-safe, and
+predictable at runtime**. Because the interpreter is written in Rust, its
+standard library and third-party native modules can be backed by Rust code.
+
+### How to read this document
+
+The specification is organized by topic. Every section from §2 through §13 is
+**normative design** for Celeris, whether or not the 0.1.0 interpreter already
+implements it; there is no separate "core" versus "future" part. Current
+implementation status is tracked separately in §14.4.
+
+| Part | Sections | Meaning |
+|---|---|---|
+| I — Orientation | §1 | Identity, goals, stable principles, and the newcomer's guide to deliberate differences. |
+| II — Language | §§2–11 | Lexical structure, grammar, values and types, operators, statements and evaluation, methods, builtins, modules, standard library/native modules, and errors/diagnostics. |
+| III — Runtime and tooling | §§12–13 | CLI, REPL, checker, linter, test runner, formatter; performance, footprint, and the bytecode VM. |
+| IV — Status and policy | §§14–15 | Core commitments, under-consideration candidates, non-goals, 0.1.0 implementation status, and compatibility policy. |
+
+Terms used throughout:
+
+- **Specified / normative** — part of the Celeris design in this document,
+  regardless of whether 0.1.0 implements it yet.
+- **Implementation status** — what the 0.1.0 reference interpreter actually
+  implements and where it lags the specification; tracked in §14.4.
+- **Under consideration** — a candidate feature with no commitment (§14.2).
+- **Non-goal** — deliberately rejected for the core language (§14.3).
+- **Reference detail** — an implementation behavior recorded for completeness;
+  not a compatibility guarantee (for example, exact diagnostic wording).
+
+This specification is kept **ahead of the implementation**: design decisions are
+recorded here first and the interpreter follows. Where this document and the
+0.1.0 interpreter disagree, the specification is authoritative and the
+interpreter is to be updated (§14.4).
 
 ---
 
-## 1. Overview
+## 1. Identity, Goals, and Scope
 
-Celeris is a small, dynamically typed, interpreted scripting language.
+### 1.1 What Celeris is
 
-- **Values:** `none`, `bool`, `number`, `string`, `list`, `map`, `function`
-  (plus internal builtin function values).
-- **Numbers:** all numbers are IEEE-754 double-precision floats (`f64`). There is
-  no separate integer type; an "integer" is any number with no fractional part
-  within ±2^53.
-- **Value semantics with copy-on-write:** every value is immutable from the
-  outside. Assignment, parameter passing, returns, and closure capture copy a
-  shared reference; mutation through a binding path-copies before writing, so
-  aliases never observe each other's mutations.
-- **No garbage-collection cycles:** functions capture variables by value at
-  definition time; container mutation uses reference counting
-  (`Rc::make_mut`).
-- **No classes, exceptions, modules, or user-defined types.**
-- Statements are newline-insensitive; blocks use `{ ... }`; semicolons are
-  optional statement separators. `return` is the only line-sensitive
-  construct.
+Celeris is a scripting language in the Python/Lua family, built for automation,
+glue code, data wrangling, teaching, and embedding in Rust applications. It
+combines:
+
+- **A readable, low-ceremony surface.** `for ... in`, `if`/`else`,
+  `function`, brace-delimited blocks, indexing, slicing, Python-style bounds,
+  and word-form boolean operators (`and`, `or`, `not`).
+- **Value semantics by default.** Every value is immutable from the outside.
+  Assignment, parameter passing, returns, and closure capture copy a shared
+  handle; mutation path-copies before writing, so aliases never observe each
+  other's mutations. Explicit shared mutable state is opt-in through
+  `std.cell` boxes and native host handles (§10.4, §10.5).
+- **A lean, predictable runtime.** Deterministic reference counting without a
+  general tracing garbage collector, deterministic errors, and no hidden
+  global service required to run a script.
+- **Memory-safe and leak-free without a general GC.** The interpreter and
+  native modules are written in Rust, so memory safety is enforced by
+  ownership and the type system rather than by a tracing collector. Normal
+  Celeris values are acyclic reference-counted handles; the only cycles that
+  can form pass through `cell` and are reclaimed by a scoped cell/closure
+  collector with zero overhead for scripts that never create a cell (§10.5).
+  Leaks and dangling references are defects, not accepted costs of
+  convenience.
+- **A fast, small footprint.** Celeris targets the fastest cold start and the
+  lowest peak memory among mainstream dynamic scripting languages (§13).
+- **Rust-backed reach.** The standard library and native modules are written in
+  Rust and exposed through a uniform host interface (§10).
+- **One toolchain.** The `celeris` binary includes the runner, REPL, static
+  checker, linter, test runner, and formatter (§12).
+
+Celeris 0.1.0 is intentionally a minimal core. That minimalism is the
+foundation, not the finished identity: the language is expected to grow a
+standard library, native modules, recoverable error handling, explicit shared
+state, and first-class CLI tooling while preserving the properties in §1.3.
+
+### 1.2 Design goals
+
+1. **Approachable.** Syntax and defaults should feel natural to people coming
+   from Python, JavaScript, Ruby, or Lua. Deliberate differences are few,
+   motivated, and documented (§1.4). Diagnostics should teach rather than
+   scold.
+2. **Robust.** Real programs need modules, a standard library, recoverable
+   errors, static tooling (`check`, `lint`, `test`, `fmt`), and clear failure
+   modes. Convenience must never come from silent coercion or surprising
+   aliasing.
+3. **Memory-safe and leak-free without a general GC.** Memory safety is
+   upheld by Rust ownership and validated at native boundaries; unreachable
+   memory is reclaimed deterministically by reference counting. Cycles are
+   possible only through `cell` and are reclaimed by a scoped cell/closure
+   collector; scripts that never create a cell pay zero GC cost. Long-running
+   scripts and embedders must not leak runtime-managed memory or released host
+   resources.
+4. **Fast to start, small in memory.** Cold start and peak memory are
+   first-class product features, not incidental outcomes. They are measured
+   and regression-gated (§13).
+5. **Fast enough for real work.** The design in §§2–11 is the semantic
+   reference; the 0.1.0 tree-walking interpreter is an implementation that will
+   be replaced by a bytecode VM without sacrificing cold start, memory, safety,
+   or semantics (§13.4).
+6. **Rust-backed ecosystem.** Scripts get native functionality through
+   standard and embedder-registered native modules, with opaque host values
+   when a resource is not a plain Celeris value (§10).
+7. **All-in-one toolchain.** Checking, linting, testing, and formatting ship in
+   the `celeris` binary itself (§12).
+
+### 1.3 Stable principles (what evolution must preserve)
+
+- **Copy-on-write value semantics by default.** Aliases never observe each
+  other's mutations of Celeris containers. `std.cell` handles and native host
+  values are the explicit, documented exceptions because they represent shared
+  mutable boxes or external resources (§10.4, §10.5).
+- **Explicit shared state only.** Ordinary bindings, captures, and imports are
+  value snapshots or read-only views; shared mutation requires a `cell` or a
+  host value.
+- **Memory safety without a general tracing GC.** Safe Rust is the default in
+  the interpreter and standard library; `unsafe` code, if any, is isolated at
+  audited boundaries. Scripts cannot cause use-after-free, double-free,
+  dangling references, or out-of-bounds memory access, and native boundaries
+  validate opaque handles before use.
+- **No general garbage collector; zero GC cost for cell-free code.** Normal
+  copy-on-write lists, maps, strings, errors, and by-value closures form a
+  strict DAG and are freed deterministically by reference counting. Every
+  possible cycle must pass through at least one `cell`, so a scoped collector
+  traces only Cell-rooted cycles. Normal values carry zero GC header bytes and
+  scripts that never create a cell pay zero collector cost.
+- **Leak-freedom is part of correctness.** The scoped cell/closure collector
+  reclaims unreachable Cell-rooted cycles; cycles through host callbacks or
+  embedder registrations are prevented by ownership rules (§10.4). Memory
+  growth in long-running workloads is treated as a bug and gated by tests.
+- **Lexical scoping and static-friendly bindings.** Locals are determined per
+  function, closures capture by value, and captured or imported bindings are
+  read-only; caller frames are never visible.
+- **Explicit semantics.** No implicit numeric/string coercion, no silent
+  truthiness for `0`, `""`, `[]`, or `{}` (only `false` and `none` are falsy),
+  and errors are reported rather than ignored.
+- **No mandatory build step.** Scripts run directly from source and the runner
+  is a single self-contained binary.
+- **Didactic diagnostics.** Error messages explain the problem and, where
+  useful, the fix.
+- **Engine independence.** Moving from a tree-walking interpreter to a
+  bytecode VM must not change observable language semantics.
+
+### 1.4 Coming from Python, JavaScript, Ruby, or Lua
+
+These are the deliberate differences a high-level-language user is most likely
+to meet first. Each is a consequence of the principles above, not an accident:
+
+- **Truthiness is narrow.** Only `false` and `none` are falsy; `0`, `""`, `[]`,
+  and `{}` are all truthy.
+- **`and` / `or` return booleans, not operands.** They short-circuit, but
+  `a or b` cannot be used as a default-value operator (`none or 0` is `true`).
+- **Assignment in a function is function-wide local.** Any bare or compound
+  assignment to a name anywhere in a function makes that name local for the
+  whole function (Python-like). Reading it before assignment is an error, and
+  it never mutates an enclosing function's variable. Mutating a module global
+  container in place (`g.append(1)`) is allowed when `g` is not local.
+  Captured bindings, imported bindings, and module namespaces are read-only
+  (§6.4, §9.3).
+- **Closures capture by value at definition time.** Later reassignments in the
+  defining scope are not visible to the closure. Shared mutable state between
+  closures is explicit through `std.cell`: `from std.cell import cell`,
+  `c = cell(0)`, `c.get()`, `c.set(v)` (§10.5).
+- **There is no block scope.** `if`, `while`, and `for` bodies share the
+  enclosing function frame, and a loop variable remains bound after the loop.
+- **Newlines terminate statements.** A newline ends a statement after a
+  complete expression unless inside `()`, `[]`, or an expression `{}`, or
+  the line ends with a continuation token (operator, comma, `=`, `=>`, etc.).
+  Leading `.name` continues a fluent chain across lines, and `else` may start
+  a new line after `}`. A `(` or `[` on a new line does not continue the
+  previous expression: `a` then `(b)` is two statements (§3.1).
+- **One `number` type, with exact integers inside it.** `type(1) == "number"`
+  and `1 == 1.0`; integers are exact 64-bit values and floats are IEEE-754
+  doubles (Lua-style). `/` always produces a float; integer overflow is an
+  error; negative integer exponents produce floats; integral floats print
+  without `.0` (`4 / 2` prints `2`). See §4.1, §4.4, §5.2.
+- **Functions have exact arity.** No default, keyword, or variadic parameters
+  exist yet.
+- **Failures are catchable.** `try { ... } catch e { ... } finally { ... }`
+  and `throw` handle runtime errors as `error` values with `.message` and
+  `.kind`; parse/load errors and `exit()` are not catchable (§3.2, §6.2).
+- **Methods must be called directly.** `x.method()` works; extracting
+  `f = x.method` is an error. Read-only methods evaluate their receiver by
+  value, so they work on captured or imported values; mutating methods need a
+  mutable place (§7.1).
+- **Map dot-calls are method calls, not key lookups.** Maps remain pure
+  dictionaries: `handler.run(5)` on a map with key `"run"` fails with
+  `map has no method 'run'`; use `handler["run"](5)`. Keys named like map
+  methods (for example `"get"`) call the built-in method, and parentheses do
+  not bypass this. Record/struct types are the candidate dot-call data
+  abstraction under consideration (§14.2).
+- **Comparisons do not chain.** `1 < 2 < 3`, `a == b == c`, `a < b == c`, and
+  `x in ys in zs` are syntax errors; use parentheses (§3.3).
+- **NaN cannot be a map key.** A map key that is or contains NaN raises
+  `cannot use NaN as a map key` (§4.8).
+- **Containers compare structurally; functions compare by identity.** Maps
+  iterate in insertion order but compare equal without regard to order. Cells
+  and host values compare by identity.
+
+### 1.5 Specification and implementation status
+
+This document specifies the full Celeris design; the 0.1.0 reference
+interpreter is a single-file, tree-walking implementation that lags the
+specification in known ways. Modules and imports (§9), the Rust-backed
+standard library, cells, host values and the embedding API (§10), the bytecode
+VM (§13), and the checker, linter, test runner, and formatter (§12) are
+specified here and not yet implemented in 0.1.0. §14.4 lists the current
+implementation gaps and temporary 0.1.0 behaviors. Where this specification
+and the current interpreter disagree, the specification is authoritative and
+the interpreter is to be updated.
 
 ---
 
@@ -56,9 +245,16 @@ These identifiers are reserved and are always keywords:
 ```
 function  if      else    while   for     in      return   break
 continue  true    false   none    and     or      not
+try       catch   finally throw
 ```
 
 Everything else matching the identifier rule is a variable/name.
+
+Note: `import`, `from`, and `as` are **not** keywords in 0.1.0 (they are
+ordinary identifiers); they become reserved keywords when the module system
+(§9) is implemented. The 0.1.0 interpreter does not yet reserve `try`,
+`catch`, `finally`, or `throw`; they become keywords when error handling
+(§3.2) is implemented.
 
 ### 2.4 Identifiers
 
@@ -71,19 +267,28 @@ cannot appear in identifiers (they produce `unexpected character '…'`).
 
 ### 2.5 Number literals
 
-Numbers are decimal `f64` literals with no sign (sign is a unary operator):
+Number literals are decimal with no sign (sign is a unary operator).
+Celeris has one `number` type with exact 64-bit integer and IEEE-754 double
+representations (§4.1, §4.4, §5.2):
 
-- Digits `0-9` (no underscores, no hex/binary/octal).
-- Optional fractional part `.` **only when followed by a digit**.
-  `1.` lexes as number `1` followed by `.` (Dot).
-- A leading-dot literal is accepted when `.` is followed by a digit: `.5` is
-  `0.5`.
-- Optional exponent `e`/`E` with optional `+`/`-`, consumed **only when at
-  least one digit follows**. Thus `1e` lexes as number `1` then identifier `e`;
-  `1e+3` is `1000`; `1e-2` is `0.01`.
-- The text is parsed with Rust `str::parse::<f64>()`; an unlikely parse
+- **Integer literals** have digits `0-9` only (no decimal point, no exponent)
+  and are parsed as exact `i64` values. An integer literal outside the signed
+  64-bit range is a lex error: `integer literal out of range` (write a float
+  literal with `.0` or an exponent, or use `float()`, for larger values).
+- **Float literals** have a fractional part or exponent and are parsed as
+  `f64`:
+  - optional fractional part `.` **only when followed by a digit**. `1.`
+    lexes as integer `1` followed by `.` (Dot).
+  - a leading-dot literal is accepted when `.` is followed by a digit: `.5`
+    is float `0.5`.
+  - optional exponent `e`/`E` with optional `+`/`-`, consumed **only when
+    at least one digit follows**. Thus `1e` lexes as number `1` then identifier
+    `e`; `1e+3` is float `1000`; `1e-2` is float `0.01`; `1.0` is float.
+- Float text is parsed with Rust `str::parse::<f64>()`; an unlikely parse
   failure falls back to `0.0`. There is no literal syntax for `inf` or `nan`
   (they can still arise via arithmetic or conversion builtins).
+- No underscores or hex/binary/octal literals are supported (under
+  consideration, §14.2).
 
 ### 2.6 String literals
 
@@ -113,8 +318,9 @@ Supported escape sequences inside a string:
 
 ```
 =   +=  -=  *=  /=  %=  **=   =>      .   ,   :   ;
-+   -   *   **  /   %             ==  !=  <   <=  >   >=
++   -   *   **  /   %   &   |   ^   ~   <<  >>
 and or not                       (   )   [   ]   {   }
+==  !=  <   <=  >   >=
 ```
 
 Notes:
@@ -123,11 +329,12 @@ Notes:
 - `!` alone is **not** an operator: it is a lex error
   `unexpected character '!' (use 'not' for negation, '!=' still works)`.
   `!=` is a valid token.
-- `&` and `|` are not operators: lex errors
-  `unexpected character '&' (use the word 'and')` and
-  `unexpected character '|' (use the word 'or')`.
-- Any other unrecognized character (including `@`, `#`, `$`, `?`, `~`, `^`,
-  backtick, non-ASCII symbols) is `unexpected character 'X'`.
+- `&`, `|`, `^`, `~`, `<<`, and `>>` are bitwise operators on
+  integer numbers (§5.2); `and`, `or`, and `not` remain boolean operators.
+- Any other unrecognized character (including `@`, `#`, `$`, `?`, backtick,
+  non-ASCII symbols) is `unexpected character 'X'`.
+- *Reference detail:* the 0.1.0 lexer does not yet implement the bitwise
+  operators or integer literal typing (§14.4).
 - The lexer always appends a single `Eof` token at the end of input.
 
 ### 2.8 Lex error format
@@ -153,6 +360,8 @@ statement      := fn_def
                 | if_stmt
                 | while_stmt
                 | for_stmt
+                | try_stmt
+                | throw_stmt
                 | return_stmt
                 | 'break'
                 | 'continue'
@@ -165,7 +374,7 @@ fn_def         := 'function' IDENT '(' param_list? ')' block ;
 
 param_list     := IDENT ( ',' IDENT )* ','? ;
 
-if_stmt        := 'if' expr block ( 'else' 'if' statement | 'else' block )? ;
+if_stmt        := 'if' expr block ( 'else' if_stmt | 'else' block )? ;
 
 while_stmt     := 'while' expr block ;
 
@@ -175,6 +384,12 @@ for_pattern    := IDENT | list_literal ;   ;; list literal must contain only
 
 return_stmt    := 'return' ( expr )? ;     ;; value only if on the SAME line
                                            ;; as 'return' and can start an expr
+
+try_stmt       := 'try' block catch_clause? finally_clause? ;
+catch_clause   := 'catch' IDENT? block ;
+finally_clause := 'finally' block ;
+;; A try statement requires at least one of catch_clause or finally_clause.
+throw_stmt     := 'throw' expr ;
 
 assignment     := target assign_op expr ;
 assign_op      := '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '**=' ;
@@ -187,12 +402,17 @@ expr           := or_expr ;
 
 or_expr        := and_expr ( 'or' and_expr )* ;
 and_expr       := not_expr ( 'and' not_expr )* ;
-not_expr       := 'not' not_expr | equality ;
-equality       := comparison ( ( '==' | '!=' ) comparison )* ;
-comparison     := term ( ( '<' | '<=' | '>' | '>=' | 'in' ) term )* ;
+not_expr       := 'not' not_expr | comparison ;
+comparison     := bit_or ( ( '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' ) bit_or )? ;
+;; Non-associative: a second comparison/equality/membership operator without
+;; parentheses is a parse error (no chaining, unlike 0.1.0).
+bit_or         := bit_xor ( '|' bit_xor )* ;
+bit_xor        := bit_and ( '^' bit_and )* ;
+bit_and        := shift ( '&' shift )* ;
+shift          := term ( ( '<<' | '>>' ) term )* ;
 term           := factor ( ( '+' | '-' ) factor )* ;
 factor         := unary ( ( '*' | '/' | '%' ) unary )* ;
-unary          := '-' unary | power ;
+unary          := ( '-' | '~' ) unary | power ;
 power          := postfix ( '**' unary )? ;     ;; right-associative
 postfix        := primary postfix_op* ;
 postfix_op     := '(' arg_list? ')'
@@ -219,15 +439,52 @@ if_expr        := 'if' expr '{' expr '}' ( 'else' 'if' expr '{' expr '}' )*
 
 ### 3.1 Statement termination and line sensitivity
 
-- There is **no automatic statement termination beyond token grammar**. A
-  statement ends when the next token cannot continue its expression/assignment.
-  Semicolons are simply skipped.
-- Consequently, a newline does not necessarily separate statements. For
-  example:
-  - `a\n(b)` parses as a call `a(b)`.
-  - `a\n- b` parses as `a - b`.
-  - `[1]\n[0]` parses as indexing `[1][0]`.
-  - `x = 1\ny = 2` are two statements because a number cannot continue `1`.
+Celeris uses **newline-aware statement termination**.
+
+- A newline ends a statement once the preceding tokens form a complete
+  statement/expression.
+- **Ignored newlines:** newlines inside `(...)`, `[...]`, and expression `{...}`
+  (map literals) are whitespace and do not terminate statements. Newlines inside
+  block comments do not terminate statements. Newlines inside block `{...}`
+  bodies separate statements normally.
+- **Explicit continuation:** a statement continues onto the next line when the
+  current line ends with a token that requires a right operand or continuation:
+  - binary/bitwise operators: `+`, `-`, `*`, `/`, `%`, `**`, `==`, `!=`, `<`,
+    `<=`, `>`, `>=`, `in`, `&`, `|`, `^`, `<<`, `>>`, `and`, `or`;
+  - prefix operator `not` (and unary `-`/`~` cannot end a complete expression);
+  - assignment operators `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`;
+  - `,`, `.`, `=>`, and `:` inside a map literal;
+  - an opening delimiter `(`, `[`, or `{` whose closing delimiter has not yet
+    been reached (covered by the ignored-newlines rule).
+- **Fluent chains:** a `.name` or `.name(...)` beginning a new line continues
+  the previous expression:
+  ```celeris
+  s = raw
+      .strip()
+      .lower()
+  ```
+  This is unambiguous because a bare `.ident` cannot start a statement (`.5`
+  is a number literal).
+- **`else`, `catch`, and `finally`:** `else` / `else if` may begin a new line
+  after the closing `}` of an `if` statement; `catch` and `finally` may begin a
+  new line after the closing `}` of a `try`/`catch` block.
+- **Block opening:** a construct that expects a block may place its `{` on the
+  next line after the header (`if cond`, `while cond`, `for ...`, `function`
+  headers, `else`, `try`, `catch e`, `finally`).
+- **No implicit postfix continuation across lines:** a `(` or `[` starting a
+  new line does **not** continue the previous expression.
+  - `a` then `(b)` on the next line is two statements (an expression statement
+    `a`, then `(b)`), not a call `a(b)`.
+  - `x = y` then `[a] = pair` on the next line is two statements
+    (`x = y`, then destructuring assignment `[a] = pair`), not `x = y[a]`.
+  - `f()` then `[0]` on the next line is two statements, not indexing `f()[0]`.
+- **Leading operators do not continue a line:** putting a binary operator at
+  the start of the next line (`a` newline `+ b`, `a` newline `and b`) starts a
+  new statement; place the operator at the end of the previous line or wrap the
+  expression in parentheses. (`a` newline `- b` is two statements; the second
+  is unary negation `-b`.)
+- **Semicolons** remain optional statement separators on the same line and are
+  otherwise skipped.
 - **`return` value rule:** `return` takes a value only if the next token is on
   the *same line* as `return` and the token can start an expression
   (`can_start_expr`). A value may **not** start with `function`, `while`,
@@ -237,6 +494,9 @@ if_expr        := 'if' expr '{' expr '}' ( 'else' 'if' expr '{' expr '}' )*
 - `if`, `while`, `for`, `else`, and `function` **statements** always use braced
   blocks. There is no standalone block statement: `{ ... }` in expression
   position is a map literal.
+
+*Reference detail:* the 0.1.0 interpreter is still newline-insensitive; it will
+be updated to the rules above (§14.4).
 
 ### 3.2 Statement details
 
@@ -257,7 +517,25 @@ if_expr        := 'if' expr '{' expr '}' ( 'else' 'if' expr '{' expr '}' )*
   `invalid loop pattern (expected a name or [names])` (line = pattern token
   line, col 1 in the error object).
 - **`break` / `continue`:** allowed syntactically anywhere; runtime errors if
-  not inside a loop (see §7).
+  not inside a loop (see §6.2).
+- **`try` / `catch` / `finally`:** `try` must have at least one `catch` or
+  `finally` clause. The `catch` binding is optional: `catch e { ... }` binds
+  the caught error value to `e` in the current function frame; `catch { ... }`
+  discards it. `finally` always runs on every exit path (normal completion,
+  thrown/raised error, `return`, `break`, `continue`). Control flow executed
+  inside `finally` overrides any pending completion. Errors raised in a `catch`
+  body are not caught by the same `catch`; errors raised in `finally` replace
+  any pending error/control flow.
+- **`throw`:** `throw expr` raises an error. The operand must be an `error`
+  value (re-raised unchanged) or a string (wrapped into an `error` with kind
+  `"user"`); throwing any other value is a runtime error. `throw` is a
+  statement, not an expression.
+- **Error values:** runtime failures and `throw` produce error values:
+  `type(e) == "error"`, `string(e)` is the message, and `e.message` (string)
+  and `e.kind` (string category, e.g. `"type"`, `"index"`, `"key"`,
+  `"zero_division"`, `"undefined"`, `"arity"`, `"immutable"`, `"io"`,
+  `"host"`, `"user"`) are read-only. Error values are immutable and compare
+  structurally by `(kind, message)` (§4.4).
 - **Assignment statement:** an expression parsed first; if the following token
   is an assignment operator it becomes an assignment. Allowed targets:
   - a variable (`x`);
@@ -271,7 +549,7 @@ if_expr        := 'if' expr '{' expr '}' ( 'else' 'if' expr '{' expr '}' )*
   Assignment is a statement and does not produce a value.
 - **Expression statement:** evaluates an expression and discards its value
   (except in the REPL, where the final expression statement's value is
-  displayed; see §9.2).
+  displayed; see §12.3).
 
 ### 3.3 Expression details
 
@@ -280,21 +558,29 @@ if_expr        := 'if' expr '{' expr '}' ( 'else' 'if' expr '{' expr '}' )*
   2. `and` (left-associative, short-circuiting)
   3. `not` (prefix, right-recursive; binds **looser** than comparisons, so
      `not a == b` means `not (a == b)`)
-  4. `==`, `!=` (left-associative, may chain: `a == b == c` is
-     `(a == b) == c`)
-  5. `<`, `<=`, `>`, `>=`, `in` (left-associative, may chain)
-  6. `+`, `-` (left-associative)
-  7. `*`, `/`, `%` (left-associative)
-  8. Unary `-` (prefix, right-recursive; binds **tighter** than `**` on its
-     left, so `-2 ** 2` is `-(2 ** 2) = -4`, and `--x` is allowed)
-  9. `**` (right-associative: `2 ** 3 ** 2 = 2 ** (3 ** 2) = 512`; the
-     right operand is parsed as unary, so `2 ** -1` is valid)
-  10. Postfix: calls, indexing/slicing, `.name` attribute access (left-to-right
+  4. `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` (**non-associative**: all share
+     one precedence level, and chaining requires parentheses)
+  5. `|` (left-associative)
+  6. `^` (left-associative)
+  7. `&` (left-associative)
+  8. `<<`, `>>` (left-associative)
+  9. `+`, `-` (left-associative)
+  10. `*`, `/`, `%` (left-associative)
+  11. Unary `-` and `~` (prefix, right-recursive; bind **tighter** than `**`
+      on their left, so `-2 ** 2` is `-(2 ** 2) = -4`, and `--x` is allowed;
+      `~` is bitwise NOT and requires an integer)
+  12. `**` (right-associative: `2 ** 3 ** 2 = 2 ** (3 ** 2) = 512`; the
+      right operand is parsed as unary, so `2 ** -1` is valid)
+  13. Postfix: calls, indexing/slicing, `.name` attribute access (left-to-right
       chaining, e.g. `f(x)[0].name.y`)
-  11. Primary literals, grouping, lists, maps, functions/lambdas, if-expressions
+  14. Primary literals, grouping, lists, maps, functions/lambdas, if-expressions
 
   Note: there is **no unary plus** (`+5` is a parse error) and no ternary
   `?:` operator (use `if`-expression). `not` is the only word unary operator.
+  Comparison operators do not chain: `1 < 2 < 3`, `a == b == c`, `a < b == c`,
+  and `x in ys in zs` are syntax errors; write `(a < b) == c` or combine with
+  `and`. (0.1.0 reference detail: 0.1.0 chained equality/comparison
+  left-associatively; it will be updated to the non-associative rule.)
 - **`if` expression:** `if cond { expr } else if cond { expr } else { expr }`.
   Each branch contains exactly **one expression** (not a statement block; no
   semicolons). The `else` chain is optional; a missing `else` evaluates to
@@ -343,6 +629,18 @@ if_expr        := 'if' expr '{' expr '}' ( 'else' 'if' expr '{' expr '}' )*
   `"function"`. They print as `<builtin name>`; user functions print as
   `<fn name>` (named) or `<function>` (anonymous).
 
+Additional value types specified outside the 0.1.0 subset: `error` (type
+`"error"`, §3.2), `cell` (type `"cell"`, §10.5), `host` (type `"host"`,
+§10.3), and `module` (type `"module"`, §9.4).
+
+**Number subtypes (Lua-style, decided):** `number` unifies exact signed 64-bit
+integers (`i64`) and IEEE-754 doubles (`f64`). `type(1)` and `type(1.0)` both
+return `"number"`. Integer/float equality and ordering are exact and never
+convert an `i64` to `f64` for comparison (§4.4, §4.5); whole-number floats in
+the `i64` range hash identically to the equal integer in map keys (§4.8).
+`/` always produces a float (§5.2). The 0.1.0 interpreter still implements
+`f64`-only numbers (§14.4).
+
 ### 4.2 Truthiness
 
 Only two values are falsy:
@@ -351,7 +649,8 @@ Only two values are falsy:
 - `none`
 
 Everything else is truthy, including `0`, `0.0`, `""`, `[]`, `{}`, functions,
-and builtins (Lua-like truthiness).
+builtins, errors, cells, host values, and module namespaces (Lua-like
+truthiness).
 
 Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 `boolean()`.
@@ -375,7 +674,14 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 - `x.copy()` returns a handle clone (same value; later mutation through either
   variable copies due to sharing). There is no structural deep-copy operation
   needed or exposed; equality is structural.
-- Strings are completely immutable; there is no in-place string mutation.
+- Strings and error values are completely immutable; there is no in-place
+  string/error mutation.
+- **Explicit shared handles:** `cell` values and `host` values are shared
+  mutable handles, not copy-on-write containers. Assigning, passing, capturing,
+  or calling `copy()` on a cell copies the handle to the same cell; `c.set(v)`
+  mutates the cell's interior and is visible through every alias (§10.5). Host
+  values follow §10.4. Copying a list or map that contains a cell/host handle
+  copies only the container; the handle still points to the same cell/resource.
 
 ### 4.4 Equality (`==`, `!=`)
 
@@ -384,39 +690,60 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 
 - `none == none` is true.
 - `bool`: by value.
-- `number`: IEEE `f64` equality (`-0 == 0` true; `NaN != NaN`).
+- `number`: **exact mixed integer/float equality.** Integer vs integer compares
+  exact `i64` values; float vs float uses IEEE equality (`-0 == 0` true,
+  `NaN != NaN`). An integer `i` equals a float `f` if and only if `f` is
+  finite, integral (`f.fract() == 0.0`), lies in
+  `[-9223372036854775808.0, 9223372036854775808.0)` (i.e. `[-2^63, 2^63)`),
+  and `f as i64 == i`. Never compare by casting `i64` to `f64`: that would
+  make `9007199254740993 == 9007199254740992.0` true and break transitivity
+  and map keys.
 - `string`: by content.
 - `list`: same length and element-wise equal (recursively).
 - `map`: same number of pairs and every key of the left map has an equal key in
-  the right map with an equal value (**order-insensitive**). Lookup uses
-  `==`.
+  the right map with an equal value (**order-insensitive**). Keys that are or
+  contain NaN are rejected (§4.8), so key matching is reflexive and uses the
+  same numeric equality as above (so `1` and `1.0` are the same key).
+- `error`: structurally by `(kind, message)` (§3.2).
 - `function`: **reference identity** (`Rc::ptr_eq`). Only aliases/copies of the
   exact same function value are equal; two separately evaluated function
   expressions are not equal even with identical bodies. `copy()` returns the
   same reference, so `f == f.copy()` is true.
 - `builtin`: equal when the builtin names are equal (e.g. two lookups of
   `print` are equal).
+- `cell`: handle identity (`Rc::ptr_eq`); `c == c.copy()` is true and two
+  separately created cells are never equal, even with equal contents.
+- `host`: identity by default; immutable value-like host types may opt into
+  value equality consistently with map keys (§10.3).
+- `module`: namespace identity (§9.4).
 - `!= ` is the negation of `==`.
-- Map keys may be any value and are compared using this same equality.
+- Map keys may be any value except a value that is or contains NaN, and are
+  compared using this same equality.
 
 ### 4.5 Ordering (`<`, `<=`, `>`, `>=`, `min`, `max`, `sort`)
 
-- Only `number` vs `number` (via `partial_cmp`; comparing NaN raises
-  `cannot compare NaN`) and `string` vs `string` (lexicographic by Unicode
-  scalar order) are comparable.
-- Any other type combination raises
-  `cannot compare TYPE and TYPE`.
-- Chained comparisons are left-associative: `1 < 2 < 3` is
-  `(1 < 2) < 3` → `true < 3` → error (no chained-comparison semantics).
+- Only `number` vs `number` and `string` vs `string` (lexicographic by
+  Unicode scalar order) are comparable. Comparing any NaN raises
+  `cannot compare NaN`.
+- Mixed integer/float ordering is exact and does not convert `i64` to `f64`
+  (so huge integers order correctly against floats, consistent with §4.4).
+- Any other type combination raises `cannot compare TYPE and TYPE`.
+- Comparison, equality, and membership operators are **non-associative**
+  (§3.3): `1 < 2 < 3`, `a == b == c`, `a < b == c`, and `x in ys in zs` are
+  syntax errors requiring parentheses. There is no chained-comparison
+  semantics.
 
 ### 4.6 Number formatting
 
-`format_number(n)`:
+`format_number`:
 
-- `n == 0.0` (including `-0.0`) → `"0"`.
-- Finite, integral (`fract() == 0`), and `|n| <= 9_007_199_254_740_992` (2^53) →
-  formatted as a 64-bit integer with no decimal point.
-- Otherwise formatted with Rust's `Display` for `f64` (shortest round-trip
+- Exact integer values (the `i64` subtype) format as decimal integers with no
+  decimal point.
+- Float `0.0` (including `-0.0`) formats as `"0"`.
+- Finite floats with an integral value format without a trailing `.0`
+  (preserving 0.1.0 output compatibility: `4 / 2` is float `2.0` and prints
+  `2`; `string(1.0) == "1"`).
+- Other floats format with Rust's `Display` for `f64` (shortest round-trip
   decimal representation; `inf`, `-inf`, `NaN` as printed by Rust).
 
 ### 4.7 Display vs repr
@@ -445,6 +772,12 @@ top-level elements):
 - map: `{` + `key_repr: value_repr` joined by `", "` + `}` (insertion order);
 - all other types use Display.
 - Examples: `[1, "a", none]`, `{"k": [1, 2]}`, `[]`, `{}`.
+- `error`: Display is the message; Repr is a readable `error("KIND", "MESSAGE")`.
+- `cell`: Display and Repr are always the atomic `<cell>`; they never descend
+  into the cell's contents, so cycles such as `c.set([c]); print(c)` are safe.
+- `host`: Display is declared by the host type (default `<host TYPE>`); Repr
+  follows Display unless the type declares otherwise.
+- `module`: `<module DOTTED_NAME>` (§9.4).
 
 ### 4.8 Maps: insertion order
 
@@ -457,6 +790,15 @@ A map is an ordered list of `(key, value)` pairs.
 - Adding a new key appends it at the end.
 - Duplicate keys in a map literal are folded left-to-right: the first
   occurrence fixes position, later values replace the value.
+- **NaN keys are rejected.** A map key that is NaN, or is a list/map containing
+  NaN recursively, raises `cannot use NaN as a map key`. The check applies to
+  map literals, index lookup/assignment, place mutation, membership (`in`),
+  and every map method taking a key (`get`, `set`, `has`/`contains`,
+  `pop`/`remove`). It is a deep scan performed only on key operations.
+  Rejecting NaN keys keeps lookup deterministic and map equality reflexive.
+- **Exact number keys:** a whole-number float in the `i64` range compares and
+  hashes identically to its equal integer (§4.4), so `m[1]` and `m[1.0]` access
+  the same entry.
 
 ### 4.9 Strings: Unicode
 
@@ -481,30 +823,65 @@ A map is an ordered list of `(key, value)` pairs.
 `1 and 2` → `true`; `none or 0` → `true`; `0 or ""` → `true` (short-circuit
 because `0` is truthy); `"a" or sideEffect()` → `true` without calling.
 
-### 5.2 Arithmetic
+### 5.2 Arithmetic and bitwise operators
+
+A `number` is an exact `i64` integer or an IEEE-754 `f64` float under one
+`number` type (§4.1). The numeric model is Lua-5.3-like: integers stay exact,
+division produces floats, and overflow is an explicit error.
+
+**Numeric arithmetic**
+
+- Base operations `+`, `-`, `*`, `%` on two integer operands, and `**` with a
+  non-negative integer exponent, use checked `i64` arithmetic and return an
+  exact integer. Overflow raises `integer overflow` (never wrapping and never
+  silently promoting to float). Unary `-` on `i64::MIN` raises
+  `integer overflow`.
+- `/` **always produces a float**, even for two integers (`4 / 2` is float
+  `2.0`, which prints as `2`, §4.6). Divisor `0.0` (including `-0.0`) raises
+  `division by zero`.
+- `%`: integer `%` integer returns integer remainder with the sign of the
+  dividend; `i64::MIN % -1` returns integer `0` (not a Rust panic). Float `%`
+  follows `f64` remainder. Divisor zero raises `division by zero (in '%')`.
+- `**`: integer base with non-negative integer exponent uses checked
+  exponentiation (`integer overflow` on overflow). A negative integer exponent
+  produces a float `powf` result (`2 ** -1` is `0.5`). If either operand is a
+  float, the result is a float via `powf`.
+- If either operand of `+`, `-`, `*`, `/`, `%`, or `**` is a float, the other
+  is converted to `f64` and the result is float.
+- Type-error messages: `cannot add TYPE and TYPE` / `cannot multiply TYPE and
+  TYPE` for `+`/`*` on unsupported combinations; `left operand must be a
+  number, got TYPE` / `right operand must be a number, got TYPE` for the other
+  numeric operators; `operand of '-' must be a number, got TYPE` for unary `-`.
 
 | Op | Operand types | Result / notes |
 |---|---|---|
-| `-` (binary) | number, number | `x - y` |
-| `-` (unary) | number | `-x`; otherwise `operand of '-' must be a number, got TYPE` |
-| `+` | number + number | sum |
+| `-` (binary) | number, number | int/int exact checked, else float |
+| `-` (unary) | number | negation; `i64::MIN` → `integer overflow` |
+| `+` | number + number | int/int exact checked, else float |
 | `+` | string + string | concatenation (new string) |
 | `+` | list + list | new list concatenation (shallow handles) |
 | `+` | anything else | `cannot add TYPE and TYPE` |
-| `*` | number * number | product |
+| `*` | number * number | int/int exact checked, else float |
 | `*` | string * number, number * string | repetition by integer count |
 | `*` | list * number, number * list | repetition by integer count |
 | `*` | anything else | `cannot multiply TYPE and TYPE` |
-| `/` | number / number | float division; divisor `0.0` (incl. `-0.0`) → `division by zero` |
-| `%` | number % number | Rust `f64 %` remainder (sign of dividend); divisor 0 → `division by zero (in '%')` |
-| `**` | number ** number | `x.powf(y)` |
-| `-`/`/`/`%`/`**` | non-number | `left operand must be a number, got TYPE` (or `right operand must be a number, got TYPE`, checked left then right) |
+| `/` | number / number | always float division; divisor zero → `division by zero` |
+| `%` | number % number | int/int exact checked remainder (`i64::MIN % -1 == 0`), else `f64 %`; divisor zero → `division by zero (in '%')` |
+| `**` | number ** number | int ** non-negative int exact checked; negative int exponent or float operand → float `powf` |
+| `&`, `\|`, `^` | integer, integer | bitwise and/or/xor on 64-bit two's-complement integers; exact integer result |
+| `~` (unary) | integer | bitwise NOT (`~x == -x - 1`); exact integer result |
+| `<<`, `>>` | integer, integer | left shift / arithmetic right shift; shift count must be `0 <= n < 64` else `shift count out of range` |
+
+**Bitwise operators** require integer operands (exact integer numbers, or
+integral floats accepted by the integer rule in §5.7); non-integers raise
+`{operand} must be an integer` and non-numbers raise `bitwise operand must be a
+number, got TYPE`.
 
 Repetition rules (`repeat`):
 
-- The count uses `to_i64` (`repeat count`): must be a number, finite, integral
-  (`fract()==0`), and `|n| <= 2^53`, otherwise
-  `repeat count must be an integer` / `repeat count must be a number, got TYPE`.
+- The count uses the integer rule (§5.7, label `repeat count`): must be an
+  integer; otherwise `repeat count must be an integer` /
+  `repeat count must be a number, got TYPE`.
 - `count <= 0` returns empty string / empty list.
 - `count > 1_000_000` is an error: `repeat count is too large`.
 - Non-string/list repeats never reach this (error `cannot multiply ...`).
@@ -514,7 +891,9 @@ Repetition rules (`repeat`):
 `x in right`:
 
 - `right` is a **list**: true if any element `== x`.
-- `right` is a **map**: true if the map has a key `== x`.
+- `right` is a **map**: true if the map has a key equal to `x` under map
+  key equality; a key that is or contains NaN raises
+  `cannot use NaN as a map key` (§4.8).
 - `right` is a **string**: `x` must be a string (otherwise
   `left side of 'in' for a string must be a string, got TYPE`); returns
   substring test `right.contains(x)`.
@@ -529,8 +908,9 @@ Repetition rules (`repeat`):
   `index out of bounds: {i} (length {len})` (message shows the original
   possibly-negative `i`).
 - **String:** integer index by Unicode scalar; returns one-character string.
-- **Map:** key may be any value; uses `==`. Missing key:
-  `key not found: REPR`.
+- **Map:** key may be any value except one that is or contains NaN
+  (`cannot use NaN as a map key`, §4.8); matching uses exact number and
+  structural equality as in §4.4. Missing key: `key not found: REPR`.
 - **Other types:** `cannot index REPR (type TYPE)`.
 
 ### 5.5 Attribute access (`.name`)
@@ -541,6 +921,12 @@ Repetition rules (`repeat`):
 - On any **non-map**: reading `x.name` is an error even for types with methods:
   `TYPE has no attribute 'name' (methods must be called)`. To invoke a method
   you must call it (`x.name(...)`); extracting it as a value is not supported.
+  Host types may opt into property reads (§10.3).
+- **Maps stay pure dictionaries:** `m.name(args)` is always a method call, never
+  a lookup of a function stored under key `"name"`. Call function-valued map
+  entries with `m["name"](args)` (or assign to a variable first). Record/struct
+  types are the candidate dot-call data abstraction under consideration
+  (§14.2).
 
 ### 5.6 Slicing
 
@@ -548,9 +934,8 @@ Repetition rules (`repeat`):
 `cannot slice REPR (type TYPE)`.
 
 - `start`, `stop`, `step` are evaluated left-to-right when present and must be
-  integers via `to_i64`, with error labels `slice index` / `slice step`
-  (`must be an integer` / `must be a number, got TYPE`; non-finite,
-  fractional, or `|n| > 2^53` numbers are not integers).
+  integers under §5.7, with error labels `slice index` / `slice step`
+  (`must be an integer` / `must be a number, got TYPE`).
 - `step` defaults to `1`; `step == 0` → `slice step cannot be zero`.
 - Python-style bounds: explicit negative bounds add `len` (once).
 - Positive step: `start` defaults 0 and `stop` defaults `len`; both are
@@ -566,16 +951,23 @@ Repetition rules (`repeat`):
 ### 5.7 Integer requirement (`to_i64`)
 
 Operations needing an integer index/repeat count/range bound/slice bound/exit
-code accept only a `number` that is:
+code accept a `number` under the integer rule:
 
-- finite (`is_finite()`),
-- integral (`fract() == 0.0`),
-- `|n| <= 9_007_199_254_740_992` (2^53).
+- an exact integer is accepted over the full `i64` range (subject to any
+  smaller limit of the specific operation, such as range/repeat limits or the
+  `i32` exit code);
+- a float is accepted only if it is finite, integral (`fract() == 0.0`), and
+  lies in `[-2^63, 2^63)`; it is converted to the exact integer it represents
+  (the same range and rule used for integer/float equality, §4.4). Non-finite,
+  fractional, or out-of-range floats fail.
 
 If it is a number but fails: `{what} must be an integer`.
 If it is not a number: `{what} must be a number, got TYPE`.
 (`what` is e.g. `index`, `insert index`, `repeat count`, `slice index`,
-`slice step`, `range() argument`, `exit() argument`.)
+`slice step`, `range() argument`, `exit() argument`, `bitwise operand`.)
+
+*Reference detail:* the 0.1.0 interpreter still has `f64`-only numbers and uses
+the old `|n| <= 2^53` safe-integer rule (§14.4).
 
 ---
 
@@ -608,7 +1000,9 @@ If it is not a number: `{what} must be a number, got TYPE`.
   - `cannot destructure list of length {n} into {m} names`
   Any other pattern is `invalid destructuring pattern`.
 
-### 6.2 Flow control outside valid contexts
+### 6.2 Flow control, errors, and exceptions
+
+**Flow control outside valid contexts**
 
 - `return` outside a function (top-level script): runtime error
   `'return' outside a function` (in file mode with line 0, so displayed without
@@ -618,6 +1012,44 @@ If it is not a number: `{what} must be a number, got TYPE`.
 - A `break`/`continue` inside a function body called from within a loop does
   not break the caller's loop: the call returns the flow to `call_value`,
   which reports `'break' outside a loop` / `'continue' outside a loop`.
+
+**Error model**
+
+- Failures are **error values** (§3.2): `type(e) == "error"`, `string(e)` is the
+  message, `e.message` and `e.kind` are read-only string properties. Error
+  kinds are stable categories (for example `"type"`, `"index"`, `"key"`,
+  `"zero_division"`, `"undefined"`, `"arity"`, `"immutable"`, `"io"`, `"host"`,
+  `"user"`); new kinds may be added, but existing kind meanings do not change.
+- **Catchable:** any runtime error raised while executing a `try` body or
+  function called from it — type errors, division by zero, missing key/index,
+  undefined variable, use-before-assignment, arity errors, integer overflow,
+  immutable/read-only mutation, host errors, and explicit `throw` (§3.2).
+- **Not catchable:** lex/parse/load/import errors (they occur before execution)
+  and `exit()` (terminates the process immediately). `return`, `break`, and
+  `continue` are control flow, not errors; they propagate through `try`/`catch`
+  normally, running intervening `finally` blocks.
+- **`try` / `catch` / `finally`:**
+  - `catch` catches any error raised in its `try` block; the optional binding
+    receives the error value and is local under the function-wide rule
+    (§6.4). A `catch` body does not catch its own errors.
+  - `finally` runs exactly once on every exit from the `try`/`catch` construct:
+    normal completion, caught or uncaught error, `return`, `break`, or
+    `continue`. If `finally` itself completes normally, the pending completion
+    continues; if it executes `return`/`break`/`continue` or raises an error,
+    that completion overrides the pending one.
+  - Leaving a frame by error, return, break, or continue unwinds it
+    deterministically: local values and host handles held by the frame are
+    dropped in reverse scope order (Rust RAII), closing/releasing resources even
+    without `finally`.
+- **Uncaught errors:** in file mode an uncaught error prints `Error: line N:
+  MESSAGE` (or `Error: MESSAGE` when line is 0) to stderr and exits with code 1;
+  in the REPL it prints `Error: MESSAGE` to stderr and continues.
+- **`throw`:** `throw error_value` re-raises it unchanged; `throw "message"`
+  raises a new error with kind `"user"` and that message; throwing any other
+  value is a runtime error (`can only throw an error or string`).
+
+`try`/`catch`/`finally` and `throw` are specified here but not yet implemented
+in the 0.1.0 interpreter (§14.4).
 
 ### 6.3 Functions and calls
 
@@ -642,53 +1074,93 @@ If it is not a number: `{what} must be a number, got TYPE`.
   (`recv.method(args)`), **arguments are evaluated first (left-to-right), then
   the receiver** (if it must be evaluated). For `sort`, arguments are evaluated
   first and the receiver after.
+  *Reference detail (non-contractual):* this argument-before-receiver ordering
+  for method calls is recorded 0.1.0 behavior only; program logic must not rely
+  on it.
 
 ### 6.4 Scoping and closures
 
-There is **no block scope**: `if`, `while`, `for`, and function bodies do not
-create lexical scopes. A binding is always created/updated in either the
-innermost function call frame's `locals` or, at top level, in `globals`.
+There is **no block scope**: `if`, `while`, `for`, `try`/`catch`, and function
+bodies do not create lexical scopes. Each function call has one frame holding
+its local slots and its by-value captures; top-level code uses the defining
+module's top-level bindings.
 
-- **Lookup order (`lookup`):** from innermost frame to outermost frame, check
-  that frame's `locals`, then that frame's `captured`; after all frames, check
-  `globals`; finally, if the name is a builtin name, produce
-  `Value::Builtin(name)`; else `undefined variable 'NAME'`.
-- **Bare assignment (`assign_var`):** if inside any function call, insert/update
-  the name in the **current (innermost) frame's `locals`**; at top level,
-  insert/update in `globals`. Therefore assignment inside a function can never
-  update an outer/global variable directly — it creates/updates a local in the
-  current call frame (shadowing any captured/local/global value). Global
-  variables are read dynamically if not shadowed, and can be mutated in place
-  through indexed/attribute paths only when the root resolves via
-  `find_binding_mut` (which searches frames then globals).
-- **Capture is by-value snapshot at function definition time
-  (`snapshot_captured`):** when a function value is created (function definition
-  statement, function expression, or arrow desugaring at evaluation time), the
-  interpreter copies all currently visible locals and captured maps from **all
-  active frames**, outermost to innermost, into a new `HashMap` stored in the
-  function value. Later reassignments in the defining scope do not affect the
-  function's captured snapshot; the function sees the values as of definition
-  time. Values inside the snapshot are shared handles (copy-on-write), so
-  mutation inside a call path-copies and never disturbs the defining scope.
-- **Captured mutation inside a call:** modifications to a captured container
-  made through a place (`x.append(1)`, `x[0] = 2`, `x.items()`) update the
-  current call frame's mutable `captured` entry only (the frame gets a fresh
-  clone of the snapshot map on each call). Such changes are visible for the
-  remainder of that call but do **not** persist to the defining scope or to
-  other/later calls.
-- **Compound assignment to a variable** (`x += v`): looks up the old value via
-  `lookup` (so captured/global values can be read), applies the binary
-  operator, then stores via `assign_var` (current local or global). Thus
-  `x += 1` inside a function shadows `x` as a local rather than updating an
-  outer/global `x`.
-- **Recursion:** named function values bind their own name in the call frame,
-  so nested function definitions can recurse even though the enclosing name
-  lookup may not exist at top level. Top-level functions can recurse and be
-  mutually recursive through dynamic global lookup (globals are not captured).
-- **Builtins:** builtin names are ordinary identifiers resolved last in
-  `lookup`. They can be shadowed by locals/parameters/captured variables/globals
-  and can be used as first-class function values (e.g. `p = print; p(1)`).
-  Builtin values are not mutable places (there is no binding to mutate).
+- **Function-wide local bindings.** A name is a **local** of a function if it is:
+  - a parameter;
+  - the function's own name (for named functions);
+  - any name bound anywhere in the function body by a bare assignment
+    (`x = ...`), compound assignment (`x += ...`), destructuring assignment,
+    `for` loop pattern, `catch` binding, or nested `function name(...)`
+    definition (including inside nested blocks/loops/try bodies).
+  Names bound inside a nested function body belong to the nested function, not
+  the enclosing one; the nested function's own name belongs to the enclosing
+  function. Local status is determined statically for the whole function,
+  independent of runtime order (Python-like).
+- **Uninitialized locals.** A local slot exists from function entry but is
+  uninitialized until first assigned; parameters and the function's own name are
+  initialized at entry. Reading an uninitialized local raises
+  `local variable 'NAME' is used before assignment`. It never falls back to a
+  captured variable, module global, or builtin. `celeris check` reports
+  definite cases (§12.4).
+- **Lookup order (`lookup`):** current call frame's local slot (error if
+  uninitialized), then the current frame's `captured` snapshot; then the
+  defining module's top-level bindings (own globals and read-only imports,
+  §9.6); finally builtins. At top level there is no call frame: lookup checks
+  module globals/imports, then builtins. Caller frames are never consulted;
+  scoping is lexical.
+- **Bare assignment:** inside a function, writes the current function's local
+  slot (function-wide rule) and never updates a captured binding or module
+  global. At top level, writes the module's own top-level binding; assigning or
+  pattern-binding to a read-only imported binding is an error (§9.3).
+- **Capture is a by-value snapshot at definition time
+  (`snapshot_captured`).** When a function value is created (function definition
+  statement, function expression, or arrow desugaring), it captures by value
+  the current frame's `captured` entries plus its initialized local values,
+  merged with locals taking precedence. Top-level functions capture no locals;
+  module globals and imports are not copied into the snapshot (they are resolved
+  through the defining module environment). Caller frames are never captured.
+  Later reassignments in the defining scope do not affect a closure's snapshot:
+  the closure sees values as of definition time. Snapshot values are handles:
+  containers share copy-on-write handles, cells/host values share identity. An
+  outer local that is still uninitialized when the closure is created is not
+  captured; reading that name in the closure raises
+  `local variable 'NAME' is used before assignment`.
+- **Captured bindings are read-only.** A closure's captured bindings are a
+  read-only snapshot. Place assignment (`x[0] = v`, `x.a = v`) and mutating
+  methods (`x.append(1)`, `x.pop()`, `x.set(...)`, `sort()`, ...) on a captured
+  binding raise `cannot mutate captured binding 'NAME' (captured by value; use
+  a cell)`. Read-only methods (`length()`, `get()`, `keys()`, `copy()`, string
+  methods, ...) evaluate the receiver by value and remain allowed (§7.1).
+  Shared mutable state is explicit through `std.cell` (§10.5): a cell is a
+  shared handle, so `c.set(v)` mutates its interior and works even when `c` is
+  captured, imported, or otherwise read-only.
+- **Module globals.** A name that is neither local nor captured resolves to the
+  defining module's top-level binding and is looked up dynamically in that
+  module environment. Reading globals is allowed. In-place place mutation of a
+  module global container from inside a function (`g.append(1)`,
+  `g["k"] = v`) is allowed and persists via copy-on-write; bare assignment to
+  `g` in that function would instead make `g` local for the whole function.
+- **Imported bindings and module namespaces are read-only.** Bare assignment,
+  destructuring, place assignment, and mutating methods through an imported
+  binding or namespace are errors (`§9.3`, `§9.4`). Read-only methods evaluate
+  the receiver by value and work; `copy()` yields a local copy that can be
+  modified locally.
+- **Compound assignment (`x += v`).** The target is a bare assignment, so `x`
+  is local to the function by the function-wide rule. It reads the current local
+  slot (must be initialized), applies the binary/bitwise operator, and stores
+  the result back into the same local slot. At top level it updates the module
+  binding; imported bindings reject it as read-only.
+- **Recursion.** Named function values bind their own name in the call frame, so
+  nested functions can recurse without self-referential cycles. Top-level
+  functions recurse and are mutually recursive through dynamic module-global
+  lookup (globals are not captured).
+- **Builtins.** Builtin names are resolved last in `lookup`. They can be
+  shadowed by locals/parameters/captured variables/imports/globals and are
+  first-class values (e.g. `p = print; p(1)`). Builtin names alone are not
+  mutable places.
+- **Static-resolution note.** Function-wide locals, captures, and read-only
+  flags are statically determined; the bytecode VM resolves locals to frame
+  slots and captures only the free variables actually referenced (§13.4).
 
 ### 6.5 Assignment and mutation places
 
@@ -699,7 +1171,9 @@ An assignment target is either a destructuring list pattern or a **place**.
 - Only plain `=` is allowed on list-literal targets (compound operators are
   parse errors `invalid assignment target`).
 - The RHS is evaluated first, then `bind_pattern` assigns names recursively
-  with `assign_var` (current frame locals / globals). Errors as in §6.1.
+  into the current function's local slots (function-wide local rule, §6.4) or,
+  at top level, module globals; read-only imported bindings reject the
+  assignment. Errors as in §6.1.
 
 **Place assignment** (`x = v`, `x[i] = v`, `x.a.b[k] = v`, and compound
 forms):
@@ -717,14 +1191,26 @@ forms):
    is then read before mutation.)
 4. For compound assignment, read the old value through the place, apply the
    binary operator with `new_value` (via the same arithmetic rules as §5.2).
-5. Resolve the root in `find_binding_mut` (innermost frame locals, then
-   captured, then globals). If not found: `undefined variable 'ROOT'`.
+5. Resolve the root binding:
+   - **local slot** (function-wide local, §6.4): must be initialized (else
+     `local variable 'ROOT' is used before assignment`); mutable place allowed;
+   - else **captured binding**: rejected as read-only
+     (`cannot mutate captured binding 'ROOT' (captured by value; use a cell)`);
+   - else **defining-module global**: mutable place allowed; mutation persists
+     in the module environment via copy-on-write;
+   - else **imported binding or module namespace**: rejected as read-only
+     (§9.3, §9.4);
+   - else `undefined variable 'ROOT'`.
+   A `cell` root is never a mutable place as a binding: `c.set(v)` mutates the
+   cell interior through its handle and does not require a mutable place
+   (§10.5).
 6. Descend intermediate segments with `descend_mut`, path-copying each
    container with `Rc::make_mut`:
    - **Index into list:** resolves integer index (negative allowed); index must
      be in bounds (otherwise `index out of bounds`); descends into that element.
-   - **Index into map:** key must already exist (compared with `==`); missing:
-     `key not found: REPR`. Descends into the value.
+   - **Index into map:** key must already exist and must not be or contain NaN
+     (`cannot use NaN as a map key`, §4.8); missing: `key not found: REPR`.
+     Descends into the value.
    - **Key on map** (`.name` intermediate): key string `"name"` must already
      exist; missing: `key not found: "name"`. Descends into the value.
    - **Index into string:** `cannot mutate through a string index (strings are
@@ -734,8 +1220,10 @@ forms):
 7. Write the final segment with `set_final`:
    - **Index on list:** integer index (negative allowed), must be in bounds
      (otherwise `index out of bounds: {i} (length {len})`), replaces element.
-   - **Index on map:** `map_insert` — replaces value if an equal key exists
-     (keeping position), otherwise **inserts a new key at the end**.
+   - **Index on map:** validate the key is not or does not contain NaN
+     (`cannot use NaN as a map key`); `map_insert` replaces the value if an
+     equal key exists (keeping position, with integer and equal whole-number
+     float keys identified, §4.8), otherwise **inserts a new key at the end**.
    - **Key on map:** inserts/replaces key string as above.
    - **Index on string:** `strings are immutable: cannot assign to a string index`.
    - **Key on non-map:** `cannot assign '.name' on TYPE`.
@@ -746,9 +1234,12 @@ Notes:
 - Place assignment creates a container mutation only along the path; if the
   root value is shared with another variable, the root is copied first
   (copy-on-write), so the other variable is unaffected.
-- A root that is only a builtin name (not bound) is not found by
-  `find_binding_mut`: indexing/attribute assignment to an unbound builtin name
-  reports `undefined variable 'NAME'`.
+- Place assignment to a local or module-global container is allowed and
+  persistent (module global mutations persist in the defining module). Place
+  assignment rooted at a captured binding, imported binding, or module
+  namespace is rejected as read-only (see step 5).
+- A root that is only a builtin name (not bound) is not mutable: assignment to
+  an unbound builtin place reports `undefined variable 'NAME'`.
 - Assignment itself has no value and cannot be used inside expressions.
 
 ---
@@ -761,30 +1252,67 @@ value.
 
 ### 7.1 Dispatch and mutation semantics
 
-- Arguments are evaluated first, left-to-right; then dispatch:
-  - `method == "sort"` is handled specially for **any** receiver (see §7.2).
-  - Otherwise, if the receiver AST is a `Var`, `Index`, or `Get` rooted at a
-    variable place, the interpreter resolves the place (`place_parts` →
-    `place_mut`) and invokes the method on the **actual binding in place**.
-    Each container level is path-copied via `Rc::make_mut`, so mutation affects
-    the variable (and its path only) while preserving copy-on-write isolation
-    from aliases. Resolving the place requires the root variable to be bound
-    (builtin-only names are not places: e.g. `print.copy()` errors
-    `undefined variable 'print'` unless `print` was assigned first).
-  - Otherwise (receiver is a literal, call result, parenthesized non-place,
-    etc.), the receiver is evaluated to an owned temporary and the method is
-    applied to that temporary; any mutation is discarded. The method's return
-    value is still returned (useful for `pop`, `join`, `copy`, etc.).
-- `copy()` is accepted with **0 arguments on any value** (checked before the
-  type-specific dispatch) and returns a handle clone of the receiver
-  (copy-on-write snapshot).
-- Calling a method on a value of type `none`, `bool`, `number`, or
+Method call syntax is `receiver.method(args...)`. Arguments are evaluated
+first, left-to-right, then the receiver is handled according to whether the
+method is **read-only** or **mutating**.
+
+**Read-only methods** evaluate their receiver by value and never require a
+mutable place. They work on locals, module globals, captured bindings,
+imported bindings, module namespaces, and temporary values alike.
+
+- any value: `copy()`
+- list: `length()`, `index()`, `count()`, `get()`
+- map: `length()`, `keys()`, `values()`, `items()`, `get()`, `contains()`,
+  `has()`
+- string: every string method (strings are immutable)
+- cell: `get()` (and `copy()`); host values: methods the host type marks
+  read-only (§10.3)
+
+**Mutating methods** change a container binding in place:
+
+- list: `append()`, `push()`, `extend()`, `pop()`, `insert()`, `remove()`,
+  `clear()`, `sort()`
+- map: `pop()`, `remove()`, `set()`, `clear()`
+- cell: `set()` — **exception:** a cell is a shared handle, so `set()` mutates
+  the cell's interior through the handle, not the variable binding. It never
+  requires a mutable place and works on captured, imported, or otherwise
+  read-only bindings and on temporaries (§10.5).
+- host values: methods the host type marks mutating (§10.3).
+
+For a mutating method whose receiver is a place rooted at a variable
+(`Var`, `Index`, or `Get` rooted at `Var`), the root binding is resolved:
+
+- **local slot** (initialized) or **module global**: allowed. Each container
+  level on the path is path-copied via `Rc::make_mut`, so the mutation affects
+  that binding's path only and persists (in the local slot, or in the defining
+  module's global) while preserving copy-on-write isolation from aliases.
+- **captured binding**: rejected with `cannot mutate captured binding 'NAME'
+  (captured by value; use a cell)`.
+- **imported binding or module namespace**: rejected as read-only (§9.3,
+  §9.4); read-only methods remain available by value.
+- **unbound builtin-only name**: `undefined variable 'NAME'` (e.g.
+  `print.copy()` unless `print` was assigned first).
+
+If the receiver is not a place (a literal, call result, parenthesized
+expression, etc.), it is evaluated to an owned temporary and the method is
+applied to that temporary; any mutation is discarded. The method's return
+value is still returned (useful for `pop()`, `join()`, `copy()`, etc.).
+
+Additional rules:
+
+- `copy()` is accepted with **0 arguments on any value** (checked before
+  type-specific dispatch). For ordinary values it returns a handle clone
+  (copy-on-write snapshot); for cells and host values it returns the same
+  shared handle; for module namespaces it returns the same namespace.
+- Calling a method on a value of type `none`, `bool`, `number`, `error`, or
   `function` (other than `copy`) yields `TYPE has no method 'NAME'`.
 - Unknown methods on a container type yield `list has no method 'NAME'`,
   `map has no method 'NAME'`, or `string has no method 'NAME'`.
 - Every method checks arity; mismatches give
   `NAME() expects ARITY argument(s), got N`, where ARITY lists allowed counts
   joined by `" or "` (e.g. `pop() expects 0 or 1 argument(s), got 2`).
+- Map methods that take a key reject keys that are or contain NaN with
+  `cannot use NaN as a map key` (§4.8).
 
 ### 7.2 `sort()` (lists)
 
@@ -800,14 +1328,21 @@ value.
 - Non-empty keys must be **all numbers or all strings**; otherwise
   `sort() keys must be all numbers or all strings` (empty lists sort trivially).
 - Sorting is **stable ascending** using `compare_values`; ties preserve
-  original relative order. Because keys are pre-validated, comparison cannot
-  fail during sorting (numbers use partial_cmp, strings lexicographic).
-- The sorted result is written back into the receiver **only if** the receiver
-  is a place rooted at a variable (`Var`, `Index`, `Get` rooted at `Var`);
-  otherwise the sorted temporary is discarded.
+  original relative order. Any NaN number key raises `cannot compare NaN`
+  during key validation. Because keys are pre-validated, comparison cannot fail
+  during sorting (numbers use `partial_cmp`, strings lexicographic).
+- `sort()` is a mutating method (§7.1). The sorted result is written back
+  into the receiver if the receiver is a mutable place rooted at a local slot
+  or module global; captured bindings, imported bindings, and namespaces reject
+  it as read-only. If the receiver is a temporary (literal, call result, etc.),
+  the sorted temporary is discarded.
 - Always returns `none`.
 
 ### 7.3 List methods
+
+Read-only methods: `length`, `index`, `count`, `get`, `copy`. Mutating
+methods: `append`/`push`, `extend`, `pop`, `insert`, `remove`, `clear`,
+`sort` (§7.1).
 
 | Method | Arity | Returns | Semantics / errors |
 |---|---|---|---|
@@ -822,9 +1357,13 @@ value.
 | `count(value)` | 1 | number | Number of elements equal (`==`) to `value`. |
 | `get(index)` | 1 | element | Same as indexing: integer index, negative allowed, bounds error. |
 | `sort([key])` | 0 or 1 | none | See §7.2. |
-| `copy()` | 0 | list | Handle clone (any-value method). |
+| `copy()` | 0 | list | Handle clone (any-value method; read-only, works on captured/imported receivers). |
 
 ### 7.4 Map methods
+
+Read-only methods: `length`, `keys`, `values`, `items`, `get`,
+`contains`/`has`, `copy`. Mutating methods: `pop`/`remove`, `set`, `clear`
+(§7.1). All methods taking a key reject keys that are or contain NaN (§4.8).
 
 | Method | Arity | Returns | Semantics / errors |
 |---|---|---|---|
@@ -832,12 +1371,12 @@ value.
 | `keys()` | 0 | list | Keys in insertion order. |
 | `values()` | 0 | list | Values in insertion order. |
 | `items()` | 0 | list | List of `[key, value]` 2-element lists in insertion order. |
-| `get(key[, default])` | 1 or 2 | value | Value for key (by `==`), or `default` if provided, else `none`. Does not error on missing. |
+| `get(key[, default])` | 1 or 2 | value | Value for key under map key equality (`==` with exact integer/float keys, §4.4), or `default` if provided, else `none`. Does not error on missing; NaN-containing keys raise `cannot use NaN as a map key`. |
 | `pop(key[, default])` / `remove(key[, default])` | 1 or 2 | value | If key exists: removes the pair and returns its value (order of remaining keys preserved). If missing: returns `default` if provided; otherwise error `key not found: REPR`. |
 | `set(key, value)` | 2 | none | Inserts key with value; existing equal key has its value replaced in place (keeps position); new key appended at end. |
-| `contains(key)` / `has(key)` | 1 | bool | Whether the key exists (by `==`). |
+| `contains(key)` / `has(key)` | 1 | bool | Whether the key exists (map key equality §4.4; NaN-containing keys raise `cannot use NaN as a map key`). |
 | `clear()` | 0 | none | Removes all pairs. |
-| `copy()` | 0 | map | Handle clone (any-value method). |
+| `copy()` | 0 | map | Handle clone (any-value method; read-only, works on captured/imported receivers). |
 
 (Note: map has `has` as an alias of `contains`; list has no `has`.)
 
@@ -862,13 +1401,13 @@ the receiver.
 | `starts_with(s)` | 1 | bool | Prefix test; arg must be string (`starts_with() argument must be a string, got TYPE`). |
 | `ends_with(s)` | 1 | bool | Suffix test; arg must be string (`ends_with() argument must be a string, got TYPE`). |
 | `find(s)` | 1 | number | Character index of the first occurrence of string `s`, or `-1` if not found. Arg must be string (`find() argument must be a string, got TYPE`). |
-| `copy()` | 0 | string | Handle clone (any-value method). |
+| `copy()` | 0 | string | Handle clone (any-value method; read-only). |
 
 ### 7.6 Any-value method
 
 | Method | Arity | Semantics |
 |---|---|---|
-| `copy()` | 0 | Returns a clone of the receiver handle (shared immutable snapshot, copy-on-write). Works on all value types, including lists, maps, strings, numbers, none, bool, functions, builtins. |
+| `copy()` | 0 | Returns a clone of the receiver handle. For ordinary COW values this is a shared immutable snapshot (later mutation copies on write). Works on all value types, including lists, maps, strings, numbers, none, bool, functions, builtins, errors, cells, host values, and namespaces. For cells and host values it returns the same shared handle (so `c == c.copy()` for cells); for namespaces the same namespace. Read-only: works on captured/imported receivers. |
 
 ---
 
@@ -888,118 +1427,564 @@ arguments, compared (by name), and printed (`<builtin name>`).
 |---|---|---|---|
 | `print(...)` | any (0+) | none | Formats each argument with Display, joins with a single space, prints a newline to stdout. |
 | `length(x)` | 1 | number | String char count, list length, or map pair count. Other types: `length() of REPR (type TYPE)`. |
-| `type(x)` | 1 | string | Type name: `none`, `bool`, `number`, `string`, `list`, `map`, or `function` (for both user functions and builtins). |
+| `type(x)` | 1 | string | Type name: `none`, `bool`, `number`, `string`, `list`, `map`, `function` (for both user functions and builtins), `error`, `cell`, `host`, or `module`. |
 | `string(x)` | 1 | string | Display formatting of `x` (strings unchanged; containers rendered in repr form). |
 | `boolean(x)` | 1 | bool | Truthiness of `x` (only `false`/`none` false). |
-| `integer(x)` | 1 | number | Convert to integer-valued number (stored as f64): number → finite numbers truncate toward zero (non-finite → `cannot convert number to integer`); bool → 0/1; string → trimmed text parsed as f64, must parse and be finite, then truncated; parse failure `invalid integer: "TEXT"` (Rust debug quoted). Other types: `cannot convert TYPE to integer`. |
-| `float(x)` | 1 | number | Number → itself; bool → 0.0/1.0; string → trimmed text parsed directly as f64 (failure `invalid float: "TEXT"`; Rust's float parser accepts forms like `1e3`, `inf`, `NaN`). Other types: `cannot convert TYPE to float`. |
-| `abs(x)` | 1 | number | Absolute value; non-number: `abs() argument must be a number, got TYPE`. |
-| `min(a, ...)` / `max(a, ...)` | 1+ | value | Returns the smallest/largest argument (original value, not converted) using `compare_values` ordering (numbers among numbers, strings among strings; NaN/incomparable error). Zero args: `min() expects at least 1 argument, got 0` / `max() expects at least 1 argument, got 0`. Ties keep the earlier argument. |
-| `enumerate(x)` | 1 | list | Returns list of `[index, value]` pairs (0-based numbers). `x` may be a list (elements), string (chars), or map (keys in insertion order); otherwise `enumerate() expects a list, string or map, got TYPE`. |
-| `range(stop)` / `range(start, stop)` / `range(start, stop, step)` | 1–3 | list | All arguments must be integers via `to_i64` (label `range() argument`). Defaults: start 0, step 1. `step == 0` → `range() step must not be zero`. If `(stop - start) * step < 0` (saturating multiply) returns empty list. If `|(stop - start) / step| > 10_000_000` → `range() is too large`. Produces half-open arithmetic sequence `[start, start+step, ...]` while `step > 0 ? i < stop : i > stop`; each element is a number. |
+| `integer(x)` | 1 | number | Convert to an exact integer `number` (`i64` subtype): integer → itself; float → finite value truncated toward zero, error `cannot convert number to integer` if non-finite or outside `i64` range; bool → 0/1; string → trimmed text parsed as an exact integer if it is a plain decimal integer fitting `i64`, otherwise parsed as `f64` and truncated toward zero (must be finite and in range); parse failure `invalid integer: "TEXT"`. Other types: `cannot convert TYPE to integer`. |
+| `float(x)` | 1 | number | Convert to a float `number` (`f64` subtype): number → same value rounded to `f64` if integer (or itself if float); bool → 0.0/1.0; string → trimmed text parsed directly as `f64` (failure `invalid float: "TEXT"`; Rust's float parser accepts forms like `1e3`, `inf`, `NaN`). Other types: `cannot convert TYPE to float`. |
+| `abs(x)` | 1 | number | Absolute value preserving numeric kind: exact integer (checked; `abs(i64::MIN)` raises `integer overflow`) or float. Non-number: `abs() argument must be a number, got TYPE`. |
+| `min(a, ...)` / `max(a, ...)` | 1+ | value | Returns the smallest/largest argument (original value, not converted) using `compare_values` ordering (numbers with exact mixed integer/float ordering, strings lexicographic; NaN/incomparable error). Zero args: `min() expects at least 1 argument, got 0` / `max() expects at least 1 argument, got 0`. Ties keep the earlier argument. |
+| `enumerate(x)` | 1 | list | Returns list of `[index, value]` pairs (0-based exact integers). `x` may be a list (elements), string (chars), or map (keys in insertion order); otherwise `enumerate() expects a list, string or map, got TYPE`. |
+| `range(stop)` / `range(start, stop)` / `range(start, stop, step)` | 1–3 | list | All arguments must be integers under §5.7 (label `range() argument`). Defaults: start 0, step 1. `step == 0` → `range() step must not be zero`. Computes the sequence length with checked/overflow-safe arithmetic; if empty returns `[]`. If the count exceeds `10_000_000` → `range() is too large`. Produces half-open arithmetic sequence of exact integers `[start, start+step, ...]` while `step > 0 ? i < stop : i > stop`. |
 | `input([prompt])` | 0 or 1 | string | If prompt given, prints it via Display without newline and flushes stdout. Reads one line from stdin; strips trailing `\n` and `\r` characters (`trim_end_matches(['\n','\r'])`). EOF yields `""`. Read error: `input() failed: OS_ERROR`. |
-| `now()` | 0 | number | Milliseconds (f64) elapsed since the first call to `now()` in this process (monotonic relative clock initialized once via `OnceLock`), not a wall-clock timestamp. |
+| `now()` | 0 | number | Monotonic milliseconds (f64) from a process-local epoch initialized once on the first `now()` call in the process. Not a wall-clock timestamp and not guaranteed to be `0` for any particular caller (a library may call `now()` first); use differences of `now()` values for elapsed time. |
 | `args()` | 0 | list | List of script arguments (strings) passed after the source file path on the command line. Empty in REPL or when none passed. |
-| `exit([code])` | 0 or 1 | (never returns) | Immediately terminates the process with the given exit code (integer via `to_i64`, label `exit() argument`, cast to `i32`; default 0). |
+| `exit([code])` | 0 or 1 | (never returns) | Immediately terminates the process with the given exit code (integer via `to_i64`, label `exit() argument`, converted to `i32`; default 0). `exit()` is not catchable by `try`/`catch`. |
 
 Builtin arity errors use `NAME() expects ARITY argument(s), got N` (for
-`min`/`max` special-cased as above).
+`min`/`max` special-cased as above). `length()`, `enumerate()`, and
+`range()` produce exact integer numbers; `length` and list/map indices are
+exact integers up to the `i64` range (implementation resource limits may cap
+allocation sizes, but no `2^53` limit applies to exact integers).
 
 ---
 
-## 9. CLI and REPL
+## 9. Modules and Imports
 
-### 9.1 Command-line interface
+This section specifies the module and import system. The 0.1.0 reference
+interpreter does not implement modules yet (§14.4); the design below is
+normative.
 
-Invocation forms:
+When implemented, `import`, `from`, and `as` become **reserved keywords**
+(in 0.1.0 they are ordinary identifiers).
 
-```
-celeris                           start interactive REPL
-celeris <file.cel> [args...]      run a Celeris program
-celeris --help | -h               print help (exit 0)
-celeris --version | -V            print version: "celeris 0.1.0" (exit 0)
-```
+### 9.1 Syntax
 
-Argument handling details (`run()` in `main.rs`):
-
-- 1 argument (program name only) → REPL.
-- 2 arguments:
-  - `--help` or `-h` → help text, exit 0;
-  - `--version` or `-V` → `celeris 0.1.0`, exit 0;
-  - otherwise → run file with no script args.
-- 3+ arguments where `args[1]` is not one of the recognized flags → run file
-  `args[1]` with script args `args[2..]`.
-- 3+ arguments where `args[1]` is a recognized flag (e.g.
-  `celeris --help extra`) → prints
-  `usage: celeris [file.cel [args...] | --help | --version]` to stderr and
-  exits with code 2.
-- `--version` output: `celeris 0.1.0`. Help output:
-
-```
-celeris 0.1.0 - a small interpreted language (value semantics, copy-on-write)
-
-Usage:
-  celeris <file.cel> [args...]   run a Celeris program (extra args available via args())
-  celeris              start the interactive REPL
-  celeris --version    print the version
+```ebnf
+import_decl    := 'import' dotted_name ( 'as' IDENT )? ;
+from_decl      := 'from' dotted_name 'import' import_item ( ',' import_item )* ','? ;
+import_item    := IDENT ( 'as' IDENT )? ;
+dotted_name    := IDENT ( '.' IDENT )* ;
 ```
 
-**Running a file:**
+Forms:
 
-1. Reads the file as UTF-8 text via `fs::read_to_string`. Read failure (missing
-   file, invalid UTF-8, permission): prints
-   `Error: cannot read 'PATH': OS_ERROR` to stderr, exit code 1.
-2. Lexes and parses. Lex/parse error: prints `PATH: line:col: MESSAGE` to
-   stderr, exit code 1.
-3. Creates a fresh interpreter, sets script args to `args[2..]`, executes the
-   program. Success exit code 0. Runtime error: prints `Error: MESSAGE` to
-   stderr (runtime message includes `line N: ` when line > 0), exit code 1.
-   Expression statement results are discarded (nothing printed except via
-   `print`). `exit(code)` terminates immediately with `code`.
+| Form | Binds in the importing module |
+|---|---|
+| `import a.b.c` | `c` → read-only namespace of module `a.b.c` |
+| `import a.b.c as x` | `x` → read-only namespace of module `a.b.c` |
+| `from a.b.c import foo` | `foo` → exported value of `foo` in module `a.b.c` |
+| `from a.b.c import foo as bar, baz` | `bar` and `baz` → exported values |
 
-### 9.2 REPL
+Rules:
 
-Started when `celeris` is run with no arguments.
+- Import declarations are allowed **only at the top level** of a program or
+  module (as direct statements of the module's top-level block). They are not
+  allowed inside functions, `if`/`while`/`for` bodies, expressions, or nested
+  blocks.
+- Import declarations are **static and hoisted**: the entire file is scanned
+  before any module body executes, and all imported bindings are installed and
+  visible throughout the importing module regardless of where the declaration
+  appears textually.
+- One module per `import` declaration: `import a, b` is **not** supported (use
+  two declarations). One or more items are allowed in a `from ... import`
+  declaration; an optional trailing comma is allowed in the item list.
+- **No** wildcard import (`from x import *`), parenthesized item lists,
+  relative dot imports (`.foo`, `..foo`), dynamic import expressions
+  (`import(expr)`), default exports, re-export syntax (`export ...`), or
+  package-resolution features.
+- Malformed declarations or declarations in a non-top-level position are parse
+  errors (with the usual `file:line:col: message` reporting).
 
-- Prints banner:
-  `celeris 0.1.0 - type 'exit' to quit, multi-line blocks are joined automatically`.
-- Prompts `celeris> `; continuation prompt is `... `.
-- Reads lines from stdin. If stdin reaches EOF (`read_line` returns 0), prints
-  a newline and exits 0.
-- Empty/whitespace-only buffered input is cleared and re-prompted.
-- A line whose trimmed buffer is exactly `exit` or `quit` exits the REPL
-  with code 0 (checked before parsing; case-sensitive).
-- The accumulated buffer is attempted to be lexed/parsed as a complete program:
-  - **Parse/lex success:** clears buffer, resets prompt, executes the
-    statements via `run_repl` on the persistent interpreter. If the result is
-    `Some(value)` and the value is not `none`, prints `value.repr()`
-    (top-level strings therefore appear quoted). Runtime errors print
-    `Error: MESSAGE` to stderr and the REPL continues.
-  - **Error flagged as end-of-input (`is_eof`)** (e.g. unclosed brace/paren,
-    trailing binary operator expecting an operand, unterminated multi-line
-    block comment or string at EOF): keeps the buffer and switches prompt to
-    `... ` so the next line is appended. (Lex/parse error position includes
-    the newline consumed; the buffer remains.)
-  - **Any other lex/parse error:** clears the buffer, resets prompt, prints
-    `Error: MESSAGE` to stderr, and continues.
-- **REPL execution result (`run_repl`):** statements execute in order against
-  the same interpreter, so globals and function definitions persist across
-  inputs. It tracks the value of expression statements: whenever a statement
-  is `Expr`, it evaluates it and sets the trailing result to that value;
-  whenever a statement is not `Expr`, it resets the trailing result to `none`.
-  Thus only a final expression statement produces displayed output (and only
-  if its value is not `none`). Empty input produces no output.
-- Flow-control errors at top level in the REPL (`break`, `continue`,
-  `return` outside their valid context) produce runtime errors just like file
-  mode, using the statement's line number.
-- Each REPL input runs through `parse_source_full`, which preserves the
-  `is_eof` flag from lexer/parser errors to drive multi-line joining.
+### 9.2 Module Resolution and Identity
+
+- **Project root:** imports are always resolved relative to the project root —
+  never relative to the importing file and never to the current working
+  directory (unless that is the root).
+  - A directory containing `celeris.toml` is a project manifest/root marker.
+    When the entry file contains at least one top-level `import`/`from`
+    declaration, the runtime searches upward from the entry file's directory
+    (including that directory) for the nearest ancestor containing
+    `celeris.toml`; if found, that directory is the project root. This search
+    is **lazy**: a single-file program with no imports performs no
+    `celeris.toml` filesystem probes, keeping cold start free of extra stat
+    calls (§13.3).
+  - If no manifest is found, `celeris <file.cel>` / `celeris run` uses the
+    directory containing the entry file as the project root.
+  - Tool commands (`test`, `check`, `lint`, `fmt`) use the nearest ancestor
+    manifest from the current working directory; without a manifest the
+    project root is the current working directory (§12.1).
+  - `--root <dir>` (or the embedder's project-root setting) overrides the
+    project root for any command. For the REPL the project root is the process's
+    current working directory at startup unless overridden.
+  - `celeris.toml` currently only needs to exist to mark the root; optional
+    tooling configuration keys in it are specified by the tooling sections
+    (§12).
+- **Name → file mapping:** a dotted module name `a.b.c` maps to exactly one
+  path:
+
+  ```
+  <project-root>/a/b/c.cel
+  ```
+
+  Each dotted segment is an identifier; the `.cel` extension is implicit and
+  fixed. There is no search path, no `CELERIS_PATH`/environment lookup, no
+  extension alternatives, no package `__init__`/index file convention, and no
+  filesystem probing beyond the exact mapped path.
+- **Native modules:** the top-level segment `std` is reserved for bundled
+  native modules supplied by the runtime (§10.2), and an embedder may register
+  additional native modules by explicit registration. These resolve against
+  the runtime's native module registry rather than the filesystem, before file
+  mapping is attempted; see §10.2 for naming and collision rules.
+- **Identity:** a file module's identity is its canonical file path. The same
+  file imported via multiple paths/aliases is the **same module**, initialized
+  once. The entry file itself is the root module and participates in identity
+  resolution: an import that resolves to the entry file's path is a circular
+  import. Native modules (§10.2) are identified by their registered module
+  name instead of a path.
+- **Display name:** the module's dotted name relative to the project root
+  (e.g. `utils.math`); the entry file displays by its file stem (e.g. `main`).
+- Missing or unreadable module files are **load-time errors**, reported before
+  any code runs (§11.5).
+
+Example layout:
+
+```celeris
+// main.cel
+import utils.math
+from utils.text import slugify, wrap as wrap_text
+
+print(utils.math.add(1, 2))       // utils.math namespace
+print(slugify("Hello World"))     // direct from-import binding
+print(wrap_text("hi", 20))
+```
+
+```celeris
+// utils/math.cel
+function add(a, b) { return a + b }
+
+function _internal() { return 42 }   // private: not exported
+```
+
+```celeris
+// utils/text.cel
+import utils.math                     // root-relative, like main.cel
+
+function slugify(s) { return s.lower().replace(" ", "-") }
+
+function wrap(s, width) {
+    return if s.length() > width { s } else { s }
+}
+```
+
+### 9.3 Visibility and Exports
+
+- **Enforced underscore privacy:** a top-level binding whose name begins with
+  `_` is private to its module. Private names cannot be imported with
+  `from ... import` and do not appear in the module namespace.
+- **Exports** of a module are a frozen snapshot taken when the module finishes
+  initialization, containing every **own** (non-imported) top-level binding
+  whose name does not start with `_`. This includes top-level function
+  definitions and top-level variable bindings created during module
+  initialization (assignments, destructuring, `for` loop variables at module
+  top level, etc.). Builtins are never exported.
+- **Imported names are not re-exported.** If module `a` does
+  `from b import foo`, then `foo` is private to `a` and is not part of `a`'s
+  exports; another module must import `foo` from `b` directly. This is the
+  Rust-like rule (importing does not re-export).
+- **Imported bindings are strictly read-only.** In the importing module's
+  top-level scope, assigning to, redefining, or pattern-binding an imported
+  name is an error (load-time error when syntactically detectable, otherwise
+  runtime `cannot assign to imported binding 'NAME'`). Place assignment and
+  mutating methods through an imported binding are also rejected
+  (`cannot mutate imported binding 'NAME' (read-only)`): e.g.
+  `from utils.data import items; items.append(1)` and `items[0] = v` are
+  errors. Read-only methods (`items.length()`, `items.copy()`, `items.get(0)`,
+  string methods, ...) evaluate the receiver by value and remain allowed (§7.1).
+  `copy()` produces a local value that may be modified locally. Inside a
+  function, a bare assignment to an imported name is a bare assignment and is
+  therefore local to the whole function under §6.4, shadowing the import within
+  that function; it never rebinds the import and starts uninitialized until
+  assigned.
+- **No in-place mutation through imports or namespaces** (see also §9.4).
+  Export snapshots and imported handles are frozen views; the exporter and
+  other importers are never affected by anything an importer does.
+- **Snapshot bindings, no live bindings:** `from` imports copy the exported
+  value handle at initialization time; `import` namespaces reference the
+  frozen export table. If a module's own functions later mutate a module-level
+  container in place, copy-on-write means the frozen namespace snapshot and
+  other importers keep the value as of module completion; internal module
+  state and imported namespaces do not stay live-linked.
+
+### 9.4 Namespace Value
+
+A module namespace is a read-only first-class value:
+
+- **Type:** a distinct value type reported by `type(ns)` as `"module"`.
+- **Display / repr:** `<module DOTTED_NAME>` (e.g. `<module utils.math>`).
+- **Equality:** two namespace values are equal (`==`) iff they refer to the
+  same module identity (same canonical module). A namespace is never equal to
+  a value of another type. `copy()` is accepted (any-value method) and returns
+  the same namespace handle (so `ns == ns.copy()` is true).
+- **Attribute read:** `ns.name` returns the exported value bound to `name`.
+  Missing export → `module 'a.b' has no exported name 'name'`; a private
+  `_name` → `name '_name' in module 'a.b' is private`.
+- **Attribute call:** `ns.name(args...)` **calls the exported function value**
+  with no receiver/`self` binding — a module namespace is not a method
+  receiver. If the export is not callable, the normal non-callable error
+  applies. Reading `ns.name` without calling yields the function value
+  (functions remain first-class). `from`-imported functions are called as
+  ordinary variable callees.
+- **No mutation:** assigning or compound-assigning an attribute
+  (`ns.name = v`, `ns.name += v`) raises
+  `module 'a.b' is read-only: cannot assign '.name'`. Place-chained mutation
+  through a namespace is also rejected as read-only:
+  `ns.items[0] = v`, `ns.items.append(1)`, `ns.items.set(...)`,
+  `ns.items.sort()` raise
+  `module 'a.b' is read-only: cannot mutate '.name'`. Read-only access
+  remains allowed: `ns.items[0]`, `ns.items.length()`, `ns.items.copy()`,
+  and calling exported functions `ns.fn()`. Indexing, slicing, iteration,
+  membership, and container methods on the namespace value itself are not
+  supported (ordinary type errors for `module`: `cannot index <module a.b>
+  (type module)`, `cannot iterate over module`, `module has no method 'name'`).
+  Only `copy()` is accepted on the namespace itself.
+- Namespaces can be stored in variables, passed as arguments, returned, and
+  placed in containers like any other value.
+
+### 9.5 Static Loading, Validation, and Initialization
+
+Loading is a separate **static phase** that completes before any module body
+executes. The order is:
+
+1. **Parse entry:** lex/parse the entry file and collect its top-level import
+   declarations.
+2. **Resolve graph:** for every imported dotted name, resolve the path under
+   the project root (or the runtime's native module registry for native
+   modules, §10.2), read UTF-8 source, lex/parse it, and recursively collect
+   its imports. Each canonical file is parsed once. Any missing file, read
+   error, or lex/parse error aborts loading before any user code runs. Errors
+   identify the offending file/module. Manifest discovery for the project root
+   happens here, only for files that have import/from declarations (§9.2).
+3. **Static validation:** check for:
+   - circular imports (§ below);
+   - duplicate imported binding names within a module
+     (`duplicate import binding 'x'`);
+   - imported binding names colliding with the module's own syntactically
+     visible top-level declarations
+     (`cannot bind import name 'x': already defined in this module`). Because
+     Celeris has no block scope, this scan walks top-level `if`, `while`,
+     `for`, and `try`/`catch` bodies recursively (they create module
+     bindings; `catch e` binds `e`) and stops at `function` bodies.
+
+   (Checking that a `from` import names an existing exported binding happens
+   in step 4, immediately after the dependency's exports are frozen and before
+   the importing module's body runs — see below.)
+4. **Topological initialization:** execute module bodies once each in
+   deterministic dependency-first order. For each module, visit its import
+   declarations in source order (depth-first); initialize each not-yet-initialized
+   dependency recursively, then execute the module's own top-level statements
+   in order. All of the module's imports are bound before its body starts.
+   Already-initialized dependencies are skipped. After a dependency's exports
+   are frozen, every `from ... import` binding from that dependency is
+   resolved: a missing or private name aborts execution with the error from
+   §11.5 before the importing module's body runs (the dependency itself has
+   already initialized and may have run top-level statements). The entry module
+   executes last.
+5. **Freeze exports:** after a module's body completes, freeze its export
+   snapshot (§9.3) and mark the module initialized.
+
+- **Imported modules may contain arbitrary top-level statements** (in addition
+  to function/variable definitions). Those statements run exactly once, in the
+  deterministic dependency-first order above. They cannot contain import
+  declarations inside nested blocks/functions; all import declarations are
+  top-level and are processed during the static phase. (A future stricter mode
+  could restrict library modules to declarations only, but the baseline design
+  allows top-level statements.)
+- **Circular imports are rejected.** If resolution encounters a module that is
+  currently being loaded (an in-progress ancestor in the DFS), loading fails
+  with `circular import: a -> b -> a` showing the cycle using module display
+  names. There is no partial initialization and no circular-import support.
+- **Failure ordering:** graph construction and static validation (missing
+  files, read/lex/parse errors, bad import placement, duplicate/conflicting
+  import bindings, cycles) all complete before step 4, so those errors never
+  leave half-initialized modules behind. Missing/private `from`-import names are
+  detected in step 4 after the dependency's exports are frozen and before the
+  importer body runs; already-initialized modules are not rolled back on that
+  error.
+
+### 9.6 Module Environments and Scoping
+
+- Every module (including the entry module) has its **own environment**: its
+  own top-level bindings plus its read-only imported bindings and frozen
+  exports. The entry module's globals are never visible to imported modules.
+- **Lookup** for code executing in a module follows the existing frame rules
+  plus module isolation:
+
+  1. the current call frame's local slots (function-wide locals; error if
+     uninitialized), then its `captured` snapshot (by-value, unchanged from
+     §6.4); caller frames are never consulted;
+  2. the **defining module's** top-level bindings (own globals and read-only
+     imported bindings of the module where the currently executing function was
+     defined);
+  3. the builtin names (§8), resolved last.
+
+  Code never sees the importer's or caller's module globals; cross-module
+  access happens only through explicit imports.
+- **Assignment:**
+  - inside a function call, bare/compound/destructuring assignment, loop
+    patterns, catch bindings, and nested function definitions bind function-wide
+    locals (§6.4); they never write a module global or import;
+  - at module top level, bare assignment writes the module's own top-level
+    binding table; attempting to assign/rebind an imported binding is an error
+    as described in §9.3;
+  - place assignment and mutating methods resolve the root against the current
+    call frame first: a local slot (initialized) or the defining module's own
+    global is mutable (path-copied per §6.5); captured bindings, imported
+    bindings, and namespaces are read-only and rejected. Place mutation never
+    crosses into another module's environment.
+- **Function values carry their defining module identity.** When a function is
+  defined in module `m`, its value records `m` (a module-environment
+  identifier/arena index, not a borrowed reference into the caller). Calling
+  it from any other module still resolves globals and captures relative to
+  `m`. This allows module functions to recurse, call other functions in their
+  module, and use module-level bindings and imports regardless of who calls
+  them — while preserving the acyclic `Rc` value graph: module environments
+  are owned by the interpreter's module arena, and function values refer to
+  them by identifier, avoiding `Rc` cycles for mutually recursive functions
+  and closures.
+- **Builtins** are resolved last in every module; each module may shadow them
+  independently through its own bindings/imports.
+- **Capture semantics are unchanged:** function definitions/expressions take a
+  by-value snapshot of the current frame's captures and initialized locals at
+  definition time (§6.4). Module top-level bindings are not copied into that
+  snapshot; they are resolved dynamically through the defining module's
+  environment.
+
+### 9.7 REPL Behavior
+
+- The REPL runs inside one persistent root module whose project root is the
+  process working directory at startup.
+- Top-level `import`/`from` declarations entered in the REPL use the same
+  static resolution, validation, and initialization rules; a loaded module is
+  cached for the REPL session and initialized at most once.
+- Modules are not hot-reloaded: editing an imported file on disk and importing
+  it again reuses the already-initialized module. (Restart the REPL to reload.)
+- Import bindings created in the REPL root are read-only like any other
+  module's imported bindings; REPL globals/functions persist as root-module
+  top-level bindings across inputs.
+- Multi-line input joining (`... ` prompt / `is_eof`) is unchanged; an import
+  declaration is a complete statement once its dotted/import list is complete.
+
+### 9.8 Interaction with Existing Semantics
+
+- The value types, truthiness, equality, ordering, operators, slicing, and
+  methods of §§4–7 apply unchanged except for the new `module` value described
+  in §9.4.
+- `print(ns)` prints `<module NAME>`; `string(ns)` produces the same Display
+  text; `type(ns)` returns `"module"`; `ns == ns2` follows identity rule;
+  `boolean(ns)` is true (only `none`/`false` are falsy); namespaces are valid
+  map keys/container elements (compared by identity).
+- `length(ns)` is an error (`length() of <module ...> (type module)`).
+- The `copy()` method works on namespaces; no other methods do.
+- When a program contains no import declarations, the entry file is simply the
+  only module and no manifest discovery or module machinery runs. The specified
+  core semantics (newline-aware parsing, function-wide locals, non-associative
+  comparisons, NaN-key rejection, integer model, error handling) still apply to
+  single-file programs; 0.1.0 behavioral differences are temporary implementation
+  gaps listed in §14.4.
 
 ---
 
-## 10. Error Reference
+## 10. Standard Library and Native Modules
 
-### 10.1 Error formats
+This section specifies the Rust-backed standard library, native modules, host
+values, cells, and the embedding API. The 0.1.0 reference interpreter does not
+implement these modules yet (§14.4); the design below is normative.
+
+### 10.1 Principles
+
+- **Batteries included, no install step.** Core functionality ships in the
+  single `celeris` binary. Scripts do not need a package manager for the
+  standard library.
+- **Native is an implementation detail.** Scripts import native and
+  Celeris-written modules through the same `import` syntax and consume them
+  through the same namespace values (§9.4).
+- **Rust-backed, narrowly exposed.** Native functionality is written in Rust
+  and exposed through a small host interface rather than ad-hoc hidden
+  builtins.
+- **Lazy.** Unused standard-library and native modules cost no startup time or
+  memory (§13.3).
+- **Capability-scoped.** Scripts can reach only the host functionality that the
+  runtime or embedder actually registers.
+
+### 10.2 Native modules and resolution
+
+- Bundled native modules live under the reserved top-level module segment
+  `std`, for example `import std.fs` or `from std.json import parse`. The `std`
+  segment resolves against the runtime's native module registry and never
+  against a file or directory named `std`.
+- Embedders may register additional native modules on an interpreter instance
+  by dotted module name. Registration fails if the name is `std`, begins with
+  `std.`, or collides with an already registered native module. The native
+  registry is checked before filesystem mapping, so a registered native module
+  takes precedence over a project file of the same name; embedders should
+  namespace host modules (for example `myapp.fs`) to avoid shadowing project
+  files. Host-registered modules never resolve by filesystem probing.
+- Native modules participate in the static loading model of §9: resolved and
+  validated as part of the module graph, initialized once, exported through a
+  frozen namespace, with `_` privacy and read-only imports. They are not live
+  bindings; shared state is carried by host values and `std.cell` handles.
+- Only modules actually imported by the program are initialized.
+
+### 10.3 Host values (opaque handles)
+
+A distinct value category represents Rust-owned resources and objects that are
+not plain Celeris data: file handles, sockets, regex objects, iterators,
+database connections, or embedder-defined objects. Its type name is
+`"host"` as specified:
+
+- `type(x) == "host"`; host values are truthy.
+- **Equality:** identity by default (`Rc::ptr_eq`); immutable value-like host
+  types may opt into value equality, which must stay consistent with map-key
+  lookup (§4.4). NaN rejection applies only to numeric keys, not host handles.
+- **Display:** declared by the host type (default `<host TYPE>`).
+- **First-class:** can be stored in variables/containers, passed, returned,
+  captured by closures, and used as map keys according to their equality policy.
+
+A host value type declares:
+
+- **Display** — how the value prints and converts with `string()`.
+- **Methods** — callable as `receiver.method(args...)` through the same method
+  syntax as built-in types. Each method is classified read-only (evaluates the
+  receiver by value, works on captured/imported bindings) or mutating
+  (mutates the resource through the shared handle, like `cell.set`, without
+  requiring a mutable place; §7.1). Property-style reads (`x.name` without a
+  call) are available only if the host type opts in.
+- **Explicit conversions** — the native API converts between Celeris values
+  and Rust types explicitly, with errors reported as ordinary catchable Celeris
+  errors (kind `"host"`/`"io"`, §6.2) rather than implicit coercions.
+- **Safety at the boundary** — host handles are validated on every native
+  call. Operations on a closed or invalid resource return an ordinary Celeris
+  error rather than causing undefined behavior. Native code must uphold the
+  same memory-safety standard as the runtime; any `unsafe` FFI glue is
+  encapsulated and audited.
+
+### 10.4 Identity, copy, mutation, and cycles
+
+- **Handles, not deep copies.** Assigning, passing, capturing, storing, or
+  calling `copy()` on a host value copies the handle, not the underlying
+  resource. Native methods mutate the resource and the effect is visible
+  through every handle to it. Copy-on-write applies to Celeris containers only:
+  copying a list that contains a file handle copies the list, not the open
+  file.
+- **Documented exception, alongside cells.** Cells and host values are the
+  explicit shared-mutable handles in the language: aliases never observe
+  mutations of Celeris containers, but they do observe interior/resource-level
+  effects performed through shared cell or host handles. Copying a container
+  holding a cell/host handle copies only the container.
+- **Resource lifecycle.** Native objects follow Rust ownership and
+  deterministic drop where possible; dropping the last handle runs the Rust
+  destructor and releases the resource. Host types that manage external
+  resources may expose an explicit `close()` method; operations on a closed or
+  invalid handle return an ordinary catchable error. No general tracing GC is
+  introduced; the scoped cell/closure collector (§10.5) treats host values as
+  opaque leaves.
+- **Leak-free ownership.** Script callbacks or closures stored inside host
+  objects must not create reference-count cycles that leak. The embedding API
+  stores script callbacks through weak or scope-owned handles tied to the host
+  object's lifetime (exact policy fixed in the embedding API spec). Dropping
+  the last handle to a host value runs the type's Rust destructor and releases
+  the resource; explicit `close()` releases it earlier. Weak/scope-owned
+  callback handles also guarantee host objects cannot participate in
+  uncollectable Rc cycles with closures or cells.
+- **Stress-tested.** Long-running collection cycles, repeated host-handle
+  creation and destruction, callback registration, and module initialization
+  are covered by leak-regression tests (§13.5).
+
+### 10.5 Standard library modules
+
+Bundled modules under `std` are committed parts of the standard library; other
+module names listed below are candidate scope for future additions. All are
+implemented in Rust, lazily initialized on first import, and cost nothing when
+unused.
+
+**Bundled modules**
+
+- **`std.cell`** — explicit shared mutable boxes:
+  - Construction: `from std.cell import cell`; `c = cell(initial)` returns a new
+    cell handle containing `initial` (any value, including lists/maps/closures/
+    other cells).
+  - Methods: `c.get()` (read-only) returns the current value; `c.set(v)`
+    (returns `none`) stores `v` in the cell's interior. `set` mutates through
+    the shared handle, not through the variable binding, so `c.set(v)` works on
+    captured, imported, or otherwise read-only bindings and on temporaries
+    without requiring a mutable place (§7.1).
+  - Type, display, truthiness: `type(c) == "cell"`; truthy (only `false`/`none`
+    are falsy); Display and Repr are always the atomic `<cell>` and never
+    descend into the contents, so `c.set([c]); print(c)` is cycle-safe.
+  - Identity and copy: cells compare by handle identity (`Rc::ptr_eq`):
+    `c == c.copy()` is true, two separately created cells are never equal even
+    with equal contents. Assignment, parameter passing, returning, closure
+    capture, and `copy()` copy the handle to the same cell; all aliases observe
+    `set()` changes.
+  - **Cycle collection:** every possible reference cycle in Celeris must pass
+    through at least one `cell`, because copy-on-write lists/maps, strings,
+    errors, and by-value closures form a strict DAG without cells. Scripts that
+    never create a cell therefore pay **zero** collection cost and normal
+    values carry **zero** GC header bytes. A scoped collector reclaims only
+    Cell-rooted cycles: during a sweep it performs trial-decrement across the
+    Cell-reachable `List`/`Map`/`Closure`/`Cell` nodes using a temporary
+    `HashMap<*const (), usize>` of external reference counts, so intermediate
+    containers/closures reachable from cells (for example `b = [c]; c.set(b)`,
+    or `c.set([c])`, or a closure stored in the cell it captures) are counted
+    correctly without adding GC headers to ordinary values. Host values are
+    opaque leaves: the cell collector does not trace through them, and host
+    objects keep script callbacks via weak/scope-owned handles (§10.4) so they
+    cannot form hidden cycles.
+  - A language-level capture sugar over cells is not committed; `std.cell` is
+    the only shared-state surface for now.
+- **`std.test`** — test registration and assertions used by `celeris test`
+  (§12.6): `from std.test import test, assert, assert_eq`; tests are
+  `test("name", () => { ... })`. Available only in test runs; never loaded or
+  paid for during normal script startup.
+
+**Candidate modules (scope illustrative; final APIs decided when implemented)**
+
+- `std.fs` / `std.io` — file and stream operations, path handling.
+- `std.math` — functions beyond the core operators, including exact
+  integer-division helpers (e.g. `idiv`/`floordiv`) because `//` is a comment
+  and `integer(a / b)` loses precision above `2^53`.
+- `std.json` — parse and serialize JSON.
+- `std.regex` — compiled regular expressions as host values.
+- `std.time` and `std.random` — clocks, durations, random numbers.
+- `std.os` / `std.env` — environment variables, process arguments beyond
+  `args()`, and controlled process facilities.
+- `std.collections` — additional data structures.
+
+### 10.6 Embedding API
+
+- The `celeris` crate exposes an embedding API to create an interpreter,
+  provide arguments and standard I/O, register native functions, modules, and
+  host value types, execute source or modules, and call Celeris functions from
+  Rust.
+- Sandboxing is capability-based: a script can use only the native modules and
+  host functions the embedder registered.
+- Native modules and host values target one engine-independent interface so
+  they work unchanged on the tree-walking interpreter and the bytecode VM
+  (§13.4).
+- The public embedding API is not stable in 0.1.0; it is to be stabilized before
+  1.0.
+
+---
+
+## 11. Errors and Diagnostics
+
+> **Reference detail (non-contractual wording).** This section specifies error
+> formats and lists reference diagnostics. Error formats, source positions, exit
+> codes, and the fact that each condition is an error are part of the contract;
+> exact message wording may be improved without a spec change (§15.2).
+
+### 11.1 Error formats
 
 - **Lex error display:** `line:col: msg` (`LexError::fmt`).
 - **Parse error display:** `line:col: msg` (`ParseError::fmt`).
@@ -1013,7 +1998,7 @@ Started when `celeris` is run with no arguments.
 - All runtime expression errors carry the expression/statement line where
   raised.
 
-### 10.2 Lexical errors
+### 11.2 Lexical errors
 
 - `unexpected character 'CH' (use 'not' for negation, '!=' still works)` for lone `!`
 - `unexpected character '&' (use the word 'and')`
@@ -1024,7 +2009,7 @@ Started when `celeris` is run with no arguments.
 - `unterminated string` (EOF; `is_eof = true`)
 - `unterminated block comment` (EOF; `is_eof = true`, reported at opening position)
 
-### 10.3 Parse errors
+### 11.3 Parse errors
 
 - `expected '{', found ...` / `expected '}', found ...` / `expected '(', found ...`
   / `expected ')', found ...` / `expected ']', found ...` / `expected ':', found ...`
@@ -1045,7 +2030,7 @@ Started when `celeris` is run with no arguments.
 - `expected expression, found ...`
 - Parse errors are flagged `is_eof` when the offending/found token is `Eof`.
 
-### 10.4 Runtime error catalogue
+### 11.4 Runtime error catalogue
 
 **Variables / calls / flow**
 
@@ -1153,41 +2138,595 @@ Started when `celeris` is run with no arguments.
 - `exit() argument must be an integer` / `exit() argument must be a number, got TYPE`
 - `NAME() expects ARITY argument(s), got N` for all fixed-arity builtins
 
+**Additional specified runtime errors (not yet emitted by the 0.1.0 interpreter):**
+
+- `integer overflow` (checked integer arithmetic, unary `-` of `i64::MIN`,
+  `i64::MIN / -1`, `abs(i64::MIN)`, checked exponentiation)
+- `shift count out of range` (shift count not in `0..63`)
+- `bitwise operand must be a number, got TYPE` / `bitwise operand must be an
+  integer`
+- `cannot use NaN as a map key` (keys that are or contain NaN, §4.8)
+- `local variable 'NAME' is used before assignment` (§6.4)
+- `cannot mutate captured binding 'NAME' (captured by value; use a cell)`
+  (§6.4, §7.1)
+- `can only throw an error or string` (§3.2, §6.2)
+- module/import read-only errors in §11.5
+
+**Additional specified lex/parse errors (not yet in 0.1.0):**
+
+- `integer literal out of range` (§2.5)
+- non-associative comparison parse errors: a second comparison, equality, or
+  `in` operator without parentheses (`a < b < c`, `a == b == c`,
+  `a < b == c`, `x in ys in zs`, §3.3)
+
 ---
 
-## 11. Features Not Present (Grammar/Semantics Gaps)
+### 11.5 Module error messages
 
-For completeness, the following are intentionally absent from Celeris 0.1.0 and
-should be treated as syntax errors or unsupported operations:
+Error conditions below are normative for the module system (§9); the exact
+wording is reference text and, like all diagnostic wording, is non-contractual
+(§15.2).
 
-- No `const`/`let`/`var` declarations; variables are created by assignment.
-- No block scope for `if`/`while`/`for` bodies (only function frames and
-  globals exist).
-- No `for` C-style loops, `for … else`, `while … else`, or `loop`; no
-  `break`/`continue` labels.
-- No `do`/`switch`/`match`, no ternary `?:`, no `elif` (use `else if`).
-- No `class`, `struct`, `enum`, `interface`, `trait`, inheritance, or `this`/`self`.
-- No exceptions (`try`/`catch`/`throw`/`finally`), no `assert`.
-- No modules/imports/packages/namespaces; every program is a single file.
-- No user-defined operators, no operator overloading, no index/slice assignment
-  beyond the forms specified, no slice expression as assignment target.
-- No multiple assignment targets (`a = b = 1`) and assignment is not an
-  expression; no chained assignment.
-- No keyword arguments, default parameters, variadic functions, destructuring
-  parameters, or destructuring in `for` beyond list patterns of names.
-- No `&&`, `||`, `!` (use `and`, `or`, `not`; `!=` is allowed).
-- No unary plus, no bitwise operators, no floor division `//` (it is a
-  comment), no compound floor/mod variations.
-- No string interpolation, format strings, raw strings, triple-quoted strings,
-  character literal type (strings of length 1 are used), or escape `\uXXXX`
-  (only the seven escapes listed).
-- No numeric literals with underscores, hex/binary/octal, leading sign,
-  `inf`, or `nan` literals; no integer type distinct from `f64`.
-- No `null`/`nil`/`undefined` (use `none`); no truthy/falsy coercion of
-  strings/numbers beyond the truthiness rule in §4.2.
-- No map/set comprehensions, generators, decorators, macros, or metaprogramming.
-- No garbage collector, weak references, or cyclic data structures (values are
-  acyclic due to by-value capture and `Rc` copy-on-write).
-- No standard-library modules beyond the builtins and methods listed above
-  (no file I/O, no math module, no regex, no JSON, no random, no environment
-  access, no sleep, no user input line editing, no process spawning).
+**Parse/static-position errors** (reported `PATH:line:col: message`):
+
+- import declaration inside a function/block/expression:
+  `'import' is only allowed at the top level` (or equivalent wording for
+  `from ... import`);
+- malformed dotted name/alias/import item: standard parse error
+  (`expected ... , found ...`).
+
+**Load-time errors** (reported before any code runs, exit code 1 in file mode):
+
+- `module 'a.b' not found (expected PATH)`
+- `cannot read module 'a.b' (PATH): OS_ERROR`
+- `circular import: a -> b -> a`
+- `module 'a.b' has no exported name 'x'`
+- `name 'x' in module 'a.b' is private`
+- `duplicate import binding 'x'`
+- `cannot bind import name 'x': already defined in this module`
+
+**Runtime / top-level binding errors:**
+
+- `cannot assign to imported binding 'x'` (bare, compound, or destructuring
+  assignment at module top level)
+- `cannot mutate imported binding 'x' (read-only)` (place assignment or
+  mutating method through a `from`-imported binding)
+- `module 'a.b' is read-only: cannot assign '.x'` (simple and compound
+  attribute assignment on a namespace)
+- `module 'a.b' is read-only: cannot mutate '.x'` (place-chained assignment
+  or mutating method through an exported container, e.g. `ns.items.append(1)`)
+- ordinary type errors mention `module` where a namespace is used as an
+  unsupported operand/receiver (`cannot index <module a.b> (type module)`,
+  `cannot iterate over module`, `module has no method 'name'`, etc.).
+
+---
+
+## 12. CLI and Tooling
+
+The `celeris` binary is the single entry point for running scripts, the REPL,
+static checking, linting, testing, and formatting. All subcommands share the
+same lexer, parser, resolver, and diagnostics engine, and tooling adds zero
+startup cost to normal script execution (§12.8). The 0.1.0 reference
+implementation currently provides only the runner and REPL subset (§14.4); the
+interface below is the specified design.
+
+### 12.1 Command model
+
+Invocation forms:
+
+```
+celeris                              start the REPL
+celeris <file.cel> [args...]         run a program (0.1.0-compatible shorthand)
+celeris run [--root DIR] [--] <file.cel> [args...]
+celeris repl [--root DIR]
+celeris check [--root DIR] [paths...]
+celeris lint [--root DIR] [paths...]
+celeris test [--root DIR] [paths...] [--filter PATTERN]
+celeris fmt [--root DIR] [--check] [paths...]
+celeris --help | -h
+celeris --version | -V
+```
+
+- A first argument matching one of the reserved subcommands (`run`, `repl`,
+  `check`, `lint`, `test`, `fmt`, `help`, `version`) selects that command. A
+  source file whose name collides with a subcommand is run explicitly with
+  `celeris run ./check` (or any path containing a separator).
+- `celeris` with no arguments starts the REPL. `celeris <file.cel> [args...]`
+  is shorthand for `run` and remains compatible with 0.1.0.
+- `--help` / `-h` prints help and exits 0; `--version` / `-V` prints
+  `celeris VERSION` (for this release, `celeris 0.1.0`) and exits 0. Either flag
+  combined with extra arguments prints the usage line to stderr and exits 2.
+  Help lists the invocation forms; its exact wording is non-contractual.
+- `--root <dir>` overrides the project root for that invocation (§9.2).
+  Without it, tool commands (`check`, `lint`, `test`, `fmt`) use the nearest
+  ancestor `celeris.toml` from the current working directory, falling back to
+  the current working directory. `run` and `repl` resolve the project root as
+  specified in §9.2 (manifest search is lazy and only runs for files that
+  contain top-level `import`/`from` declarations).
+- `--` ends option parsing before the source file path, allowing files whose
+  names start with `-`.
+- `paths...` accepts files and directories resolved from the current working
+  directory; directories are scanned recursively for `*.cel`, skipping hidden
+  directories and `target/`. When no path is given, `check`, `lint`, and `fmt`
+  scan the project root, and `test` scans `<project-root>/tests/` if that
+  directory exists, otherwise the project root.
+- Diagnostics are printed to stderr as `PATH:LINE:COL: MESSAGE` (with an
+  optional severity prefix). Exit codes are: `0` clean; `1` errors, lint
+  findings under `--deny-warnings`, or failing tests; `2` usage/internal error.
+  Machine-readable output and stable diagnostic identifiers are extensions of
+  this interface.
+- *0.1.0 reference detail:* the current binary recognizes only the no-argument
+  REPL, `celeris <file.cel> [args...]`, `--help`, and `--version` forms; wrapper
+  arguments after the file become `args()`.
+
+### 12.2 Running files
+
+1. Reads the file as UTF-8 text. Read failure (missing file, invalid UTF-8,
+   permission): prints `Error: cannot read 'PATH': OS_ERROR` to stderr, exit
+   code 1.
+2. Lexes and parses. Lex/parse error: prints `PATH: line:col: MESSAGE` to
+   stderr, exit code 1.
+3. Creates a fresh interpreter (root module), sets script arguments from the
+   arguments after the file path (`args()`), and executes the program in the
+   project root environment (§9.2). Success exit code is 0. Expression
+   statement results are discarded (nothing prints except via `print`).
+   Uncaught runtime error: prints `Error: MESSAGE` to stderr (runtime message
+   includes `line N: ` when line > 0), exit code 1. `exit(code)` terminates
+   immediately with `code` and is not catchable.
+
+### 12.3 REPL
+
+Started by `celeris` with no arguments or by `celeris repl`.
+
+- Runs inside one persistent root module whose project root is the process's
+  current working directory at startup unless `--root` is given (§9.7).
+  Globals and function definitions persist across inputs.
+- Prints banner `celeris <version> - type 'exit' to quit, multi-line blocks are
+  joined automatically` (for 0.1.0:
+  `celeris 0.1.0 - type 'exit' to quit, multi-line blocks are joined automatically`).
+- Prompts `celeris> `; continuation prompt is `... `.
+- Reads lines from stdin. EOF exits with code 0 after printing a newline.
+- Empty/whitespace-only buffered input is cleared and re-prompted. A line whose
+  trimmed buffer is exactly `exit` or `quit` exits with code 0 (checked before
+  parsing; case-sensitive).
+- The accumulated buffer is parsed as a program:
+  - **Incomplete input** (unclosed brace/paren/bracket, trailing continuation
+    token expecting an operand, unterminated string or block comment at EOF)
+    keeps the buffer and switches to `... ` so the next line is appended.
+  - **Complete valid program:** clears the buffer, executes the statements
+    against the persistent interpreter. The trailing expression statement's
+    value is displayed with `repr()` when it is not `none`; any non-expression
+    statement resets the trailing result to `none`. Top-level strings therefore
+    appear quoted.
+  - **Lex/parse error:** clears the buffer and prints `Error: MESSAGE` to
+    stderr; the REPL continues.
+  - **Runtime error:** prints `Error: MESSAGE` to stderr; the REPL continues.
+    Top-level `return`/`break`/`continue` outside their valid contexts are
+    reported the same way.
+- Imports entered at the REPL follow the static rules of §9.7 (loaded modules
+  are cached for the session and not hot-reloaded).
+
+### 12.4 `check` — static checker
+
+- Runs without executing user code: it lexes, parses, resolves imports and
+  names, and reports **definite** errors before the program runs. Nothing with
+  side effects is evaluated.
+- Checks include syntax errors, misplaced `return`/`break`/`continue`,
+  undefined variable references where resolution is definite, reads of
+  uninitialized function-wide locals, invalid assignment targets, place or
+  mutating-method writes to captured/imported/read-only bindings, unresolvable
+  or circular imports, and import-name conflicts under §9.
+- Respects dynamic language semantics: because functions can refer to module
+  globals and dynamically dispatched values, it reports only diagnostics that
+  are certain to fail; it never rejects a program that would run.
+- Builds the same static resolver and slot information the bytecode VM uses
+  (§13.4), so checker and runtime agree on names and captures.
+
+### 12.5 `lint` — style and quality warnings
+
+- Lints without executing code. Diagnostics are warnings by default and do not
+  change the exit code; `--deny-warnings` makes them exit `1`.
+- Rules flag likely mistakes and style drift, for example unused bindings,
+  shadowed builtins, suspicious float equality, or redundant conditions. Each
+  rule has a stable identifier so message wording can evolve; rules can be
+  enabled, disabled, or configured in `celeris.toml` (for example under a
+  `[lint]` table).
+- Lint rules must not contradict the language's deliberate semantics (§1.4).
+
+### 12.6 `test` — built-in test runner
+
+- Discovers test files by convention (`*_test.cel`; default
+  `<project-root>/tests/` when it exists, otherwise the project root or the
+  explicit paths given), each run in an isolated module environment under §9 so
+  top-level state does not leak between test files. Imports resolve from the
+  project root (§9.2), so `tests/math_test.cel` can `import utils.math`.
+- Tests are registered through `std.test` (§10.5):
+  `from std.test import test, assert, assert_eq`; a test is
+  `test("name", () => { ... })`. Assertion failures and uncaught runtime errors
+  inside a test fail that test; each test reports pass/fail, source location,
+  and expected vs actual values on failure.
+- Output is deterministic, with a summary of passed, failed, and skipped tests
+  and a non-zero exit code if any test fails or no tests are found. `--filter`
+  selects tests by name.
+- Test-only functionality (`std.test`, test discovery) is never loaded during
+  normal script execution; the runner adds no startup cost to
+  `celeris <file.cel>`.
+
+### 12.7 `fmt` — canonical formatter
+
+- Built on a full-fidelity syntax tree that preserves comments, blank-line
+  structure, and literal spellings (including quote style of strings and number
+  literal spelling). Formatting is deterministic, idempotent, and
+  semantics-preserving: formatted output must parse to the same abstract syntax
+  tree and newline-aware statement structure.
+- **Canonical style (single style, no option matrix):**
+  - 2-space indentation per nesting level; no tabs.
+  - K&R braces: block-opening `{` on the same line as its header, closing `}`
+    on its own line; `} else {`, `} else if ... {`, `} catch e {`, and
+    `} finally {` on one line.
+  - One statement per line; optional semicolons are omitted.
+  - Target line width 100 columns; overlong expressions break after operators
+    or commas with continuation indentation, while string literals and comments
+    are never split. When a list/map literal, call argument list, or parameter
+    list is forced multiline, it uses one element per line with a trailing
+    comma.
+  - Single spaces around binary/assignment operators and after commas and map
+    colons; no padding inside parentheses/brackets. Unary `-` and `~` bind
+    directly to their operand with no space; `not` takes one space (`not x`);
+    lambdas use `x => expr`.
+  - Runs of blank lines collapse to at most one; comments keep their text and
+    are placed on their own line or remain at end of line.
+- `celeris fmt <paths...>` rewrites files in place; `celeris fmt --check
+  <paths...>` writes nothing and exits `1` if any file would change, printing
+  the file names.
+- Formatting never depends on evaluation.
+
+### 12.8 Shared front end and zero runtime cost
+
+- All tools share one lexer, parser, diagnostics engine, and module resolver.
+  The parser retains trivia (comments and spacing) for the formatter and
+  linter.
+- Tooling code is compiled into the same binary, but parsing for tools,
+  resolver tables, and diagnostic rendering run only when the corresponding
+  subcommand is invoked. Runner and REPL startup paths must not initialize
+  tooling state (see §13.3).
+- A stable diagnostic code accompanies each diagnostic so scripts, editors,
+  and CI can key on codes while human-readable wording remains non-contractual
+  (§15.2).
+
+---
+
+## 13. Performance, Footprint, and the Bytecode VM
+
+This section specifies Celeris's performance goals, the 2026-12 reference
+benchmark snapshot, footprint rules, and the bytecode VM design. The VM is not
+yet implemented in 0.1.0 (§14.4).
+
+### 13.1 Performance goals
+
+Celeris aims at the opposite end of the spectrum from heavyweight runtimes:
+
+1. **Fastest cold start** among mainstream dynamic scripting languages in the
+   benchmark class: process launch to completion of a no-op script.
+2. **Lowest peak memory** in that class across real workloads.
+3. **Competitive compute throughput**, reached by moving execution to a
+   bytecode VM, without giving up goals 1 and 2.
+4. **No regression without evidence.** Cold start and peak memory are
+   regression-gated by `celeris-bench` (§13.5).
+5. **Memory safety and leak-freedom are non-negotiable.** No optimization, VM
+   feature, or native module may introduce memory unsafety, undefined behavior,
+   or leaks. "Lowest peak memory" also means flat memory over long-running
+   workloads.
+
+### 13.2 Reference benchmark snapshot (non-contractual)
+
+Measurement: December 2026, `celeris-bench` in `bench/`. The same seven
+algorithms are implemented in Celeris, Python, and TypeScript (Bun); five timed
+repetitions after two warm-up process runs; medians reported. All seven
+outputs agreed across runtimes.
+
+Cold start (no-op script, median ms): **Celeris 23.0**, Python 54.2, Bun 34.9.
+
+| algorithm | Python total (ms) | Bun total (ms) | Celeris total (ms) | Python peak (MiB) | Bun peak (MiB) | Celeris peak (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| fib_recursive | 64.7 | 40.1 | 158.1 | 13.7 | 23.5 | 7.8 |
+| grid_bfs | 105.6 | 50.3 | 555.0 | 14.0 | 31.8 | 7.9 |
+| levenshtein | 64.8 | 40.5 | 204.5 | 13.8 | 25.8 | 7.9 |
+| matrix_multiply | 65.4 | 41.0 | 143.7 | 14.0 | 25.3 | 7.9 |
+| mergesort | 61.2 | 40.2 | 131.5 | 14.2 | 26.3 | 8.5 |
+| sieve_primes | 82.0 | 45.4 | 399.2 | 16.0 | 30.2 | 21.1 |
+| word_frequency | 64.1 | 42.1 | 45.1 | 15.6 | 27.5 | 10.8 |
+
+Reading of this snapshot:
+
+- **Cold start:** Celeris is fastest (23.0 ms vs 34.9 ms Bun, 54.2 ms Python).
+- **Memory:** Celeris has the lowest peak in six of seven workloads. The
+  exception is `sieve_primes` (21.1 MiB vs Python's 16.0 MiB), which is a
+  tracked memory target.
+- **Throughput:** the 0.1.0 tree-walker is currently slower than both peers on
+  total time in every workload; closing that gap is the purpose of the
+  bytecode VM (§13.4). Cold start and memory take priority over throughput in
+  every trade-off.
+
+These numbers are a dated baseline for regression tracking, not a contractual
+guarantee.
+
+### 13.3 Cold-start and memory design rules
+
+- **Nothing heavy on the startup path.** No prelude scripts, no eagerly
+  initialized native modules, no background threads or runtime services, and
+  no tooling initialization unless a tooling subcommand is invoked.
+- **Lazy project-root discovery.** The upward `celeris.toml` manifest search
+  (§9.2) runs only when a source file actually contains top-level `import` or
+  `from` declarations. Single-file scripts perform zero extra filesystem
+  probes.
+- **Zero cost without cells.** Scripts that never create a `std.cell` never run
+  or initialize the cell/closure cycle collector, and ordinary values carry no
+  GC header bytes (§10.5).
+- **Lean defaults.** Keep runtime dependencies small; initialize optional
+  subsystems (standard library modules, regex engine, host services) lazily on
+  first use.
+- **Cheap values.** Preserve copy-on-write so copies stay pointer copies;
+  avoid eager container copies, per-call captures beyond what semantics
+  require, and unnecessary allocations in hot paths.
+- **Compile only what is needed.** Tooling features (`fmt`, `lint`, `check`,
+  `test`) and the VM compiler must fit inside the cold-start budget; the
+  benchmark harness gates this.
+- **Measure every change.** Cold start, total time, warm time, and peak memory
+  are compared before and after performance-sensitive changes.
+
+### 13.4 Bytecode VM
+
+0.1.0 is an AST tree-walking interpreter. The specified semantics in §§2–11
+are the semantic oracle for the VM; where the 0.1.0 tree-walker diverges from
+this specification (§14.4), the specification is authoritative.
+
+- **Pipeline:** lexer → parser → static resolver → bytecode compiler → VM.
+  The resolver implements function-wide locals and frame slots, free-variable
+  capture sets, read-only binding flags for captured/imported bindings,
+  uninitialized-local checks, and `try`/`catch`/`finally` targets. It is
+  shared with `celeris check` (§12.4).
+- **VM architecture:** a compact bytecode VM (stack-based or register-based,
+  chosen by measurement). Values remain copy-on-write `Rc` handles for normal
+  containers; cells and host values are shared handles; captures are read-only.
+- **Value and closure layout:** keep `Value` compact; `number` carries exact
+  `i64` or `f64`. Builtins are interned/indexed (or NaN-boxed behind audited
+  `unsafe` if measurement justifies it). Closures capture only the free
+  variables they actually reference as a compact immutable snapshot (for
+  example `Rc<[Value]>`), eliminating full-frame `HashMap` cloning at
+  definition time and on every call; captured bindings are read-only, so no
+  per-capture copy-on-write map is needed.
+- **Container representation:** small maps use linear scan; large maps switch
+  to an auxiliary hash index while preserving insertion order. Because
+  copy-on-write keys are immutable while stored, key hashes are stable; cells
+  and identity host values hash by handle identity; whole-number floats in the
+  `i64` range hash like the equal integer; NaN-containing keys are rejected
+  (§4.8).
+- **Exceptions and unwinding:** `try`/`catch`/`finally` and `throw` are
+  compiled as structured handlers; every runtime error is catchable (§6.2), and
+  unwinding deterministically drops frame locals and host handles.
+- **Cells and cycle collection:** `std.cell` uses shared handles and the scoped
+  Cell-rooted collector of §10.5 (temporary trial-decrement map during sweep,
+  zero GC header bytes on ordinary values, zero cost when no cell exists).
+- **Acceptance criteria:**
+  1. Identical observable semantics and diagnostics on the shared conformance
+     and differential test suites.
+  2. No regression in cold start or peak memory versus the current baseline.
+  3. Materially improved compute throughput so real scripts are practical.
+  4. Native modules and host values run unchanged through the same host
+     interface.
+  5. Memory safety, leak-freedom, and zero-GC-cost guarantees for cell-free
+     scripts remain intact.
+- **No semantic shortcuts.** Optimizations may not weaken memory safety,
+  copy-on-write isolation, deterministic errors, explicit type rules, or
+  function-wide lexical semantics. Any proposal that trades cold start, memory,
+  or safety for throughput requires an explicit spec revision.
+
+### 13.5 Measurement and regression gate
+
+- `celeris-bench` (`bench/`) is the reference harness: it compares the same
+  algorithms across runtimes, verifies identical stdout and exit status, and
+  reports medians for cold start, total time, warm time, and peak memory.
+- A change that regresses cold start or peak memory beyond measurement noise
+  is rejected unless it also advances a stated goal and is documented in the
+  spec. Leak-regression checks (long-running allocation/collection loops,
+  repeated host-handle and callback lifecycles) are part of the same gate.
+- New standard-library modules, VM features, and tooling are expected to add
+  benchmark cases covering their startup and memory behavior.
+
+---
+
+## 14. Language Status, Non-Goals, and Implementation Status
+
+All design sections (§§2–13) are normative; there is no core-versus-future
+split. This section records the stable commitments, candidates still under
+consideration, deliberate non-goals, and where the 0.1.0 reference
+implementation currently lags the specification.
+
+### 14.1 Stable core commitments
+
+The following are not expected to change as Celeris grows:
+
+- Copy-on-write value semantics by default for containers, structural equality
+  for containers and errors, and explicit shared mutation only through
+  `std.cell` handles and native host values.
+- Memory safety without a general tracing garbage collector: Rust-enforced
+  safety, validated host boundaries, deterministic reference counting for
+  normal values, and a scoped collector only for Cell-rooted cycles (zero cost
+  for scripts that never create cells). Leak-free ownership for host values and
+  callbacks.
+- Lexical scoping with function-wide locals, by-value closure capture,
+  read-only captured/imported bindings, and module-global place mutation.
+- Explicit truthiness (only `false` and `none`) and explicit type rules with no
+  silent coercion; exact integer/float equality without lossy `i64`-to-`f64`
+  casts.
+- Catchable runtime errors as structured `error` values with deterministic
+  unwinding and `finally` execution on every exit path.
+- Single-binary, no-build-step execution with fast cold start and small peak
+  memory (§13).
+- Identical observable semantics across execution engines (tree-walker,
+  bytecode VM).
+- Readable word-form boolean operators and teaching-oriented diagnostics.
+
+### 14.2 Under consideration (no commitment)
+
+These are candidate ergonomics and features that may be adopted after
+evaluation against §1.2 and §1.3. Appearance here is not a promise:
+
+- String interpolation / format strings, raw strings, triple-quoted strings,
+  `\u{...}` escapes.
+- `elif`, `match`/`switch`, ternary expressions, and `do` blocks.
+- Default, keyword, and variadic parameters; destructuring parameters; richer
+  destructuring assignment and loop patterns.
+- Block-scoped declarations (`let`/`const`) and per-iteration loop variable
+  scoping; syntactic sugar over cells.
+- Bound method values (`f = obj.method`).
+- C-style `for`, labelled `break`/`continue`, `loop`, `for ... else`.
+- Compound bitwise assignment operators (`&=`, `|=`, `^=`, `<<=`, `>>=`);
+  numeric literal separators, hex/binary/octal literals, and `inf`/`nan`
+  literals.
+- User-defined record/struct and enum declarations (not class-based
+  inheritance), a `set` type, comprehensions, generators.
+- Additional `celeris.toml` tooling configuration keys beyond marking the
+  project root.
+
+### 14.3 Non-goals
+
+These are deliberately excluded from the core language. Revisiting one
+requires an explicit spec revision; they are not merely unimplemented:
+
+- **Reference semantics for every value / shared mutable aliasing by default.**
+  Shared mutation is opt-in through \`std.cell\` and host values; ordinary
+  assignment, capture, and imports stay value-semantic or read-only.
+- **A general tracing garbage collector for ordinary values.** Normal COW
+  values carry zero GC header bytes and never enter a tracing collector. A
+  scoped cycle collector exists only for cycles rooted at \`std.cell\` (every
+  possible cycle must pass through a cell); cell-free scripts pay zero cost
+  (§1.3, §10.5).
+- **A mandatory compile or build step to run a script**, a daemon, or heavy
+  runtime services on the startup path.
+- **Eager loading of the standard library or tooling** on the startup path for
+  scripts that do not use them.
+- **Macros or metaprogramming in the core**, user-defined operators, and
+  operator overloading.
+- **Wildcard imports, default exports, re-exports, relative dot imports, and
+  circular imports** (§9.1).
+- **Symbolic short-circuit boolean operators** (`&&`, `||`, `!`); word forms
+  `and`, `or`, `not` are the readable spelling (`!=` remains valid; symbolic
+  `&`, `|`, `^`, `~`, `<<`, `>>` are separate integer bitwise operators).
+- **Class-based inheritance as a core abstraction.** Data modelling, if added,
+  favors records/enums with composition.
+
+### 14.4 Current 0.1.0 implementation status and temporary differences
+
+The 0.1.0 reference implementation is a single-file, tree-walking interpreter
+that lags this specification. Features listed under Under consideration
+(§14.2) or as non-goals (§14.3) are not implementation gaps. The following are gaps to be
+closed or temporary 0.1.0 behaviors to be replaced; the specification is
+authoritative.
+
+- **Modules and project root:** no imports/packages; every program is a single
+  file; no `celeris.toml` discovery or `--root` handling. (Specified in §9,
+  §12.)
+- **Standard library, native interop, and shared state:** no modules beyond the
+  builtins and methods in §§7–8 (no file I/O, math module, regex, JSON, random,
+  environment access, sleep, process spawning, `std.cell`, or `std.test`); no
+  host values, native modules, or embedding API. (Specified in §10, §12.)
+- **Errors and exceptions:** no `try`/`catch`/`finally`/`throw`, no `error`
+  values. Runtime errors abort the script; 0.1.0 still uses `none`/sentinel
+  conventions and non-catchable errors. (Specified in §3.2, §6.2.)
+- **Scoping and binding (temporary 0.1.0 behavior):** locals are currently
+  decided in runtime order (reading/mutating a global before assigning the same
+  name in a function affects the global, then the assignment shadows it);
+  captured place mutation currently mutates an ephemeral per-call copy; and
+  method dispatch currently resolves receivers through mutable places even for
+  read-only methods. The specification requires function-wide locals,
+  uninitialized-local errors, read-only captured/imported bindings, and
+  by-value read-only method dispatch (§6.4, §6.5, §7.1).
+- **Newline handling (temporary 0.1.0 behavior):** 0.1.0 is newline-insensitive
+  and parses `a` newline `(b)` as a call; the specification requires
+  newline-aware termination (§3.1).
+- **Operator chaining (temporary 0.1.0 behavior):** 0.1.0 chains comparisons
+  and equality left-associatively (`a == b == c`, `1 < 2 < 3`); the
+  specification makes them non-associative parse errors (§3.3).
+- **NaN map keys (temporary 0.1.0 behavior):** 0.1.0 accepts NaN-containing
+  map keys as unreachable phantom entries; the specification rejects them with
+  `cannot use NaN as a map key` (§4.8).
+- **Numbers (temporary 0.1.0 behavior):** 0.1.0 has only `f64` numbers and the
+  old `|n| <= 2^53` safe-integer rule, with no integer/float subtype, exact
+  mixed comparison/hashing, checked integer overflow errors, or bitwise
+  operators. The specification's Lua-style integer model (§2.5, §4.1, §4.4,
+  §5.2, §5.7) supersedes it.
+- **Shared-state cycle collector:** 0.1.0 has no `std.cell` and no cycle
+  collector; the specified scoped Cell-rooted collector (§10.5) costs nothing
+  when no cells are created. 0.1.0 also has no general GC or cyclic data
+  structures.
+- **Tooling:** only the runner and REPL subset of §12 exists; no `check`,
+  `lint`, `test`, or `fmt` subcommands. (Specified in §12.)
+- **Execution engine:** tree-walking AST interpreter, not a bytecode VM.
+  (Specified in §13.4.)
+
+---
+
+## 15. Compatibility and Change Policy
+
+### 15.1 Versioning
+
+- The specification is kept ahead of the implementation; the version number
+  tracks the reference implementation release, while this document is the
+  design target for the next implementation work. Pre-1.0 releases may add
+  features and revise behavior, but each change is reflected in this document
+  and noted in the changelog.
+- Patch releases fix bugs and diagnostics without intentional semantic change.
+  1.0 is expected to freeze the language contract, standard-library surface,
+  embedding API, and CLI command interface.
+- The specified language in §§2–11 — not the temporary 0.1.0 implementation
+  gaps in §14.4 — is the semantic reference that conformance tests and the
+  bytecode VM must match.
+
+### 15.2 Contract and reference details
+
+- **Contractual:** values and their semantics, evaluation rules, error
+  conditions and exit codes, error value `kind` categories (new kinds may be
+  added; existing meanings stay stable), supported syntax, module resolution,
+  `celeris.toml` root discovery behavior, and (once implemented) tool
+  subcommand exit codes.
+- **Non-contractual:** exact diagnostic message wording, incidental
+  implementation ordering not stated as a guarantee (for example the 0.1.0
+  argument-before-receiver evaluation order for method calls), benchmark
+  numbers, and API names explicitly listed as remaining implementation choices
+  (§15.4).
+- When in doubt, a behavior is part of the contract only if this document
+  states it as such or tests depend on it as language semantics.
+
+### 15.3 Changing the specification
+
+This is a living specification: all design sections (§§2–13) are normative and
+kept ahead of the implementation. Designs may be revised by editing this
+document before or during implementation; implementation work must follow the
+current specification. Once behavior is implemented and covered by conformance
+tests it joins the compatibility contract. Breaking changes after 1.0 follow a
+deprecation period where feasible.
+
+### 15.4 Remaining implementation choices
+
+All previously tracked language-design questions (binding/mutation rules,
+cells and cycle collection, newline termination, operator chaining, NaN keys,
+map dot-calls, error handling, integers, host values, module root and imports,
+namespace/import mutation, test API, and formatter style) are settled and
+integrated into the relevant sections. The remaining choices are implementation
+details that do not change the language contract:
+
+- **Bytecode VM architecture:** stack-based versus register-based, chosen by
+  measurement (§13.4).
+- **Candidate standard-library APIs:** exact names and signatures of
+  `std.math` integer-division helpers, the full assertion helper set in
+  `std.test`, and candidate modules (§10.5).
+- **Formatter edge cases:** layout details within the fixed canonical style
+  (2-space indentation, K&R braces, 100-column target, semicolon-free
+  statements) that preserve the same syntax tree and comments (§12.7).
+- **Lint rule catalogue:** exact rule identifiers and default severities,
+  configurable through `celeris.toml` (§12.5).
+- **Embedding API surface:** the public Rust API for hosts and native modules;
+  not stable until before 1.0 (§10.6).
+
