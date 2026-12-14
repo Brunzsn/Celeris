@@ -903,3 +903,53 @@ fn namespaced_function_unexpected_keyword_is_arity_error() {
     );
     assert!(err.contains("unexpected keyword"), "{}", err);
 }
+#[test]
+fn namespace_attribute_extraction_and_paren_receivers() {
+    let value = entry_result(
+        "ns-extraction-paren",
+        &[
+            ("a.cel", "items = [1]\nfunction getx() { return 7 }\n"),
+            (
+                "main.cel",
+                "import a\nf = a.getx\nresult = [type(a.getx), f(), (a.getx)(), a.getx(), type(f)]\n",
+            ),
+        ],
+    );
+    assert_eq!(value.repr(), "[\"function\", 7, 7, 7, \"function\"]");
+
+    // Missing-export extraction errors apply inside parentheses too.
+    let (_p, err) = run_project_err(
+        "ns-paren-missing",
+        &[("a.cel", "x = 1\n"), ("main.cel", "import a\nresult = (a.missing)()\n")],
+    );
+    assert!(err.contains("has no exported name 'missing'"), "{}", err);
+
+    // A parenthesized exported container is a temporary receiver (SPEC 7.1):
+    // mutation is discarded and the frozen export is unchanged.
+    let value2 = entry_result(
+        "ns-paren-temp",
+        &[
+            ("a.cel", "items = [1]\n"),
+            ("main.cel", "import a\n(a.items).append(9)\nresult = a.items\n"),
+        ],
+    );
+    assert_eq!(value2.repr(), "[1]");
+}
+
+#[test]
+fn from_imported_functions_with_method_shaped_calls() {
+    let value = entry_result(
+        "from-imported-method-shaped",
+        &[
+            (
+                "a.cel",
+                "function make_list() { return [3, 1] }\nfunction greet(name, punct = \"!\") { return \"hi \" + name + punct }\n",
+            ),
+            (
+                "main.cel",
+                "from a import make_list, greet\nxs = make_list()\nxs.append(2)\nxs.sort()\nresult = [xs, make_list().pop(), make_list().length(), greet(\"bob\"), greet(name = \"ada\", punct = \"?\")]\n",
+            ),
+        ],
+    );
+    assert_eq!(value.repr(), "[[1, 2, 3], 1, 2, \"hi bob!\", \"hi ada?\"]");
+}
