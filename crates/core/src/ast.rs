@@ -21,6 +21,37 @@ pub enum ExprKind {
     Get(Box<Expr>, String),
     IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
     Function { name: Option<String>, params: Vec<String>, body: Vec<Stmt> },
+    // Construction literal Head { field: value, ... }: head is the dotted
+    // path; field initializers keep source order (validation and storage
+    // order are the runtime's job, spec sections 3.3 and 4.11).
+    Construct { head: Vec<String>, fields: Vec<(String, Expr)> },
+    Match { scrutinee: Box<Expr>, arms: Vec<MatchArm> },
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: MatchBody,
+}
+
+#[derive(Debug, Clone)]
+pub enum MatchBody {
+    Expr(Expr),
+    Block(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard,
+    Binding(String),
+    NoneLit,
+    BoolLit(bool),
+    NumberLit(f64),
+    StrLit(String),
+    // Head.Variant with optional field subpatterns; a bare field name is
+    // shorthand binding for the same-named field.
+    Variant { head: Vec<String>, variant: String, fields: Vec<(String, Pattern)> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +78,18 @@ pub enum StmtKind {
     While { cond: Expr, body: Vec<Stmt> },
     For { pattern: Box<Expr>, iter: Expr, body: Vec<Stmt> },
     FnDef { name: String, params: Vec<String>, body: Vec<Stmt> },
+    EnumDecl { name: String, variants: Vec<EnumVariantDecl> },
     Return(Option<Expr>),
     Break,
     Continue,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariantDecl {
+    pub name: String,
+    // Declared field names in declaration order; empty for a nullary
+    // variant and for a zero-field variant (both are the same value).
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

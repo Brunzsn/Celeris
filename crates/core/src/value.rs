@@ -16,6 +16,65 @@ pub struct FunctionVal {
     pub captured: HashMap<String, Value>,
 }
 
+/// One declared variant of an enum type (name plus declared field names
+/// in declaration order; empty fields means a zero-field variant).
+#[derive(Debug, Clone)]
+pub struct EnumVariantVal {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+/// An enum declaration. Identity is the Rc allocation itself: two
+/// declarations are different enum types even with the same name and
+/// variants (Rc::ptr_eq, spec section 4.11).
+#[derive(Debug, Clone)]
+pub struct EnumTypeVal {
+    pub name: String,
+    pub variants: Vec<EnumVariantVal>,
+}
+
+impl EnumTypeVal {
+    pub fn variant(&self, name: &str) -> Option<&EnumVariantVal> {
+        self.variants.iter().find(|v| v.name == name)
+    }
+}
+
+/// An enum value: its declaration, variant name, and field values in
+/// declaration order. Immutable pure data (spec section 4.11).
+#[derive(Debug, Clone)]
+pub struct EnumVal {
+    pub enum_type: Rc<EnumTypeVal>,
+    pub variant: String,
+    pub fields: Vec<(String, Value)>,
+}
+
+impl EnumVal {
+    pub fn field_value(&self, name: &str) -> Option<&Value> {
+        self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// Display/repr form: Name.Variant for a zero-field variant, else
+    /// Name.Variant { field: repr, ... } in declaration order.
+    pub fn render(&self) -> String {
+        if self.fields.is_empty() {
+            format!("{}.{}", self.enum_type.name, self.variant)
+        } else {
+            let parts: Vec<String> = self.fields.iter().map(|(n, v)| format!("{}: {}", n, v.repr())).collect();
+            format!("{}.{} {{ {} }}", self.enum_type.name, self.variant, parts.join(", "))
+        }
+    }
+}
+
+/// A record type declaration (spec section 4.10). Only the declaration
+/// identity is represented here so enum construction head resolution can
+/// report the record-prefix error (spec section 3.3); record values and
+/// record construction are a separate feature.
+#[derive(Debug, Clone)]
+pub struct RecordTypeVal {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
@@ -29,6 +88,9 @@ pub enum Value {
     Map(Rc<Vec<(Value, Value)>>),
     Function(Rc<FunctionVal>),
     Builtin(String),
+    EnumType(Rc<EnumTypeVal>),
+    EnumValue(Rc<EnumVal>),
+    RecordType(Rc<RecordTypeVal>),
 }
 
 impl Value {
@@ -36,7 +98,7 @@ impl Value {
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
 
-    pub fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> &str {
         match self {
             Value::None => "none",
             Value::Bool(_) => "bool",
@@ -45,6 +107,20 @@ impl Value {
             Value::List(_) => "list",
             Value::Map(_) => "map",
             Value::Function(_) | Value::Builtin(_) => "function",
+            Value::EnumType(_) | Value::RecordType(_) => "type",
+            Value::EnumValue(v) => &v.enum_type.name,
+        }
+    }
+
+    /// Whether this value is, or recursively contains, a NaN number
+    /// (the map-key rejection rule of spec section 4.8).
+    pub fn contains_nan(&self) -> bool {
+        match self {
+            Value::Number(n) => n.is_nan(),
+            Value::List(items) => items.iter().any(|v| v.contains_nan()),
+            Value::Map(pairs) => pairs.iter().any(|(k, v)| k.contains_nan() || v.contains_nan()),
+            Value::EnumValue(v) => v.fields.iter().any(|(_, f)| f.contains_nan()),
+            _ => false,
         }
     }
 
@@ -87,6 +163,7 @@ impl Value {
                 let parts: Vec<String> = pairs.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
                 format!("{{{}}}", parts.join(", "))
             }
+            Value::EnumValue(v) => v.render(),
             other => format!("{}", other),
         }
     }
@@ -105,6 +182,9 @@ impl fmt::Display for Value {
                 None => write!(f, "<function>"),
             },
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
+            Value::EnumType(d) => write!(f, "<enum {}>", d.name),
+            Value::RecordType(d) => write!(f, "<record {}>", d.name),
+            Value::EnumValue(v) => write!(f, "{}", v.render()),
         }
     }
 }
@@ -132,6 +212,14 @@ impl PartialEq for Value {
             }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
+            (Value::EnumType(a), Value::EnumType(b)) => Rc::ptr_eq(a, b),
+            (Value::RecordType(a), Value::RecordType(b)) => Rc::ptr_eq(a, b),
+            (Value::EnumValue(a), Value::EnumValue(b)) => {
+                Rc::ptr_eq(&a.enum_type, &b.enum_type)
+                    && a.variant == b.variant
+                    && a.fields.len() == b.fields.len()
+                    && a.fields.iter().zip(b.fields.iter()).all(|((an, av), (bn, bv))| an == bn && av == bv)
+            }
             _ => false,
         }
     }

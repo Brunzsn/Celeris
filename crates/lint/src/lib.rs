@@ -84,6 +84,7 @@ fn lint_block(stmts: &[Stmt], out: &mut Vec<Diagnostic>) {
                 }
                 lint_block(body, out);
             }
+            StmtKind::EnumDecl { name, .. } => check_binding_name(name, stmt.line, out),
             StmtKind::Return(expr) => {
                 if let Some(expr) = expr {
                     lint_expr(expr, out);
@@ -155,6 +156,23 @@ fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
                 out.push(Diagnostic::warning(Some("empty-block"), expr.line, 1, "function has an empty body"));
             }
             lint_block(body, out);
+        }
+        ExprKind::Construct { fields, .. } => {
+            for (_, value) in fields {
+                lint_expr(value, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            lint_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    lint_expr(guard, out);
+                }
+                match &arm.body {
+                    celeris_core::ast::MatchBody::Expr(e) => lint_expr(e, out),
+                    celeris_core::ast::MatchBody::Block(stmts) => lint_block(stmts, out),
+                }
+            }
         }
         ExprKind::NoneLit
         | ExprKind::BoolLit(_)

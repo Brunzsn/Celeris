@@ -1,4 +1,4 @@
-use celeris_core::ast::{AssignOp, Expr, ExprKind, Stmt, StmtKind};
+use celeris_core::ast::{AssignOp, Expr, ExprKind, MatchBody, Pattern, Stmt, StmtKind};
 use std::collections::HashSet;
 
 /// A variable reference that can never resolve at runtime (it is not a local,
@@ -33,26 +33,39 @@ fn collect_bindings(stmts: &[Stmt]) -> HashSet<String> {
 fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
     for stmt in stmts {
         match &stmt.kind {
-            StmtKind::Assign { target, op, .. } => match &target.kind {
-                ExprKind::Var(name) => {
-                    bound.insert(name.clone());
+            StmtKind::Assign { target, op, value, .. } => {
+                match &target.kind {
+                    ExprKind::Var(name) => {
+                        bound.insert(name.clone());
+                    }
+                    ExprKind::List(_) if *op == AssignOp::Set => collect_pattern_bindings(target, bound),
+                    _ => {}
                 }
-                ExprKind::List(_) if *op == AssignOp::Set => collect_pattern_bindings(target, bound),
-                _ => {}
-            },
-            StmtKind::If { then_body, else_body, .. } => {
+                collect_match_bindings_in_expr(value, bound);
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                collect_match_bindings_in_expr(cond, bound);
                 collect_block_bindings(then_body, bound);
                 collect_block_bindings(else_body, bound);
             }
-            StmtKind::While { body, .. } => collect_block_bindings(body, bound),
-            StmtKind::For { pattern, body, .. } => {
+            StmtKind::While { cond, body } => {
+                collect_match_bindings_in_expr(cond, bound);
+                collect_block_bindings(body, bound);
+            }
+            StmtKind::For { pattern, iter, body } => {
                 collect_pattern_bindings(pattern, bound);
+                collect_match_bindings_in_expr(iter, bound);
                 collect_block_bindings(body, bound);
             }
             StmtKind::FnDef { name, .. } => {
                 bound.insert(name.clone());
             }
-            StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::EnumDecl { name, .. } => {
+                bound.insert(name.clone());
+            }
+            StmtKind::Expr(expr) => collect_match_bindings_in_expr(expr, bound),
+            StmtKind::Return(Some(expr)) => collect_match_bindings_in_expr(expr, bound),
+            StmtKind::Break | StmtKind::Continue | StmtKind::Return(None) => {}
         }
     }
 }
@@ -68,6 +81,94 @@ fn collect_pattern_bindings(pattern: &Expr, bound: &mut HashSet<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Collect names bound by match patterns anywhere in an expression
+/// (not descending into nested function bodies, which have their own scope).
+fn collect_match_bindings_in_expr(expr: &Expr, bound: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Match { scrutinee, arms } => {
+            collect_match_bindings_in_expr(scrutinee, bound);
+            for arm in arms {
+                collect_match_pattern_bindings(&arm.pattern, bound);
+                if let Some(guard) = &arm.guard {
+                    collect_match_bindings_in_expr(guard, bound);
+                }
+                match &arm.body {
+                    MatchBody::Expr(e) => collect_match_bindings_in_expr(e, bound),
+                    MatchBody::Block(stmts) => collect_block_bindings(stmts, bound),
+                }
+            }
+        }
+        ExprKind::List(items) => {
+            for item in items { collect_match_bindings_in_expr(item, bound); }
+        }
+        ExprKind::Map(pairs) => {
+            for (k, v) in pairs {
+                collect_match_bindings_in_expr(k, bound);
+                collect_match_bindings_in_expr(v, bound);
+            }
+        }
+        ExprKind::Unary(_, operand) => collect_match_bindings_in_expr(operand, bound),
+        ExprKind::Binary(_, left, right) => {
+            collect_match_bindings_in_expr(left, bound);
+            collect_match_bindings_in_expr(right, bound);
+        }
+        ExprKind::Call(callee, args) => {
+            collect_match_bindings_in_expr(callee, bound);
+            for arg in args { collect_match_bindings_in_expr(arg, bound); }
+        }
+        ExprKind::Index(object, index) => {
+            collect_match_bindings_in_expr(object, bound);
+            collect_match_bindings_in_expr(index, bound);
+        }
+        ExprKind::Slice { object, start, stop, step } => {
+            collect_match_bindings_in_expr(object, bound);
+            for part in [start, stop, step].into_iter().flatten() {
+                collect_match_bindings_in_expr(part, bound);
+            }
+        }
+        ExprKind::Get(object, _) => collect_match_bindings_in_expr(object, bound),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            collect_match_bindings_in_expr(cond, bound);
+            collect_match_bindings_in_expr(then_expr, bound);
+            collect_match_bindings_in_expr(else_expr, bound);
+        }
+        ExprKind::Construct { fields, .. } => {
+            for (_, value) in fields { collect_match_bindings_in_expr(value, bound); }
+        }
+        ExprKind::Var(_) | ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) | ExprKind::Function { .. } => {}
+    }
+}
+
+fn collect_match_pattern_bindings(pattern: &Pattern, bound: &mut HashSet<String>) {
+    match pattern {
+        Pattern::Binding(name) => { bound.insert(name.clone()); }
+        Pattern::Variant { fields, .. } => {
+            for (_, sub) in fields { collect_match_pattern_bindings(sub, bound); }
+        }
+        _ => {}
+    }
+}
+
+/// Check the root name of every variant pattern head (the path prefix is
+/// evaluated with ordinary lookup at runtime).
+fn walk_pattern_heads(
+    pattern: &Pattern,
+    line: usize,
+    globals: &HashSet<String>,
+    scopes: &[HashSet<String>],
+    is_builtin: &impl Fn(&str) -> bool,
+    out: &mut Vec<UndefinedVar>,
+) {
+    if let Pattern::Variant { head, fields, .. } = pattern {
+        if let Some(root) = head.first() {
+            check_reference(root, line, globals, scopes, is_builtin, out);
+        }
+        for (_, sub) in fields {
+            walk_pattern_heads(sub, line, globals, scopes, is_builtin, out);
+        }
     }
 }
 
@@ -144,6 +245,7 @@ fn walk_stmt(
                 walk_expr(expr, globals, scopes, is_builtin, out);
             }
         }
+        StmtKind::EnumDecl { .. } => {}
         StmtKind::Break | StmtKind::Continue => {}
     }
 }
@@ -197,6 +299,27 @@ fn walk_expr(
         }
         ExprKind::Function { name, params, body } => {
             walk_function(name.as_deref(), params, body, globals, scopes, is_builtin, out);
+        }
+        ExprKind::Construct { head, fields } => {
+            if let Some(root) = head.first() {
+                check_reference(root, expr.line, globals, scopes, is_builtin, out);
+            }
+            for (_, value) in fields {
+                walk_expr(value, globals, scopes, is_builtin, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            walk_expr(scrutinee, globals, scopes, is_builtin, out);
+            for arm in arms {
+                walk_pattern_heads(&arm.pattern, expr.line, globals, scopes, is_builtin, out);
+                if let Some(guard) = &arm.guard {
+                    walk_expr(guard, globals, scopes, is_builtin, out);
+                }
+                match &arm.body {
+                    MatchBody::Expr(e) => walk_expr(e, globals, scopes, is_builtin, out),
+                    MatchBody::Block(stmts) => walk_block(stmts, globals, scopes, is_builtin, out),
+                }
+            }
         }
         ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) => {}
     }

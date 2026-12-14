@@ -3,6 +3,14 @@ use crate::error::{err, IResult};
 use crate::value::{map_get, Value};
 use std::cmp::Ordering;
 
+/// Reject a map key that is or recursively contains NaN (spec 4.8).
+pub fn check_map_key(key: &Value, line: usize) -> IResult<()> {
+    if key.contains_nan() {
+        return Err(err(line, "cannot use NaN as a map key"));
+    }
+    Ok(())
+}
+
 pub fn arity(what: &str, args: &[Value], allowed: &[usize], line: usize) -> IResult<()> {
     if allowed.contains(&args.len()) { return Ok(()); }
     let expected = allowed.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" or ");
@@ -90,10 +98,10 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             let pos = resolve_index(key, chars.len(), line)?;
             Ok(Value::str(chars[pos].to_string()))
         }
-        Value::Map(pairs) => match map_get(pairs, key) {
+        Value::Map(pairs) => { check_map_key(key, line)?; match map_get(pairs, key) {
             Some(v) => Ok(v.clone()),
             None => Err(err(line, format!("key not found: {}", key.repr()))),
-        },
+        } },
         other => Err(err(line, format!("cannot index {} (type {})", other.repr(), other.type_name()))),
     }
 }
@@ -155,7 +163,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
         BinaryOp::In => match r {
             Value::List(items) => Ok(Value::Bool(items.iter().any(|v| v == l))),
-            Value::Map(pairs) => Ok(Value::Bool(map_get(pairs, l).is_some())),
+            Value::Map(pairs) => { check_map_key(l, line)?; Ok(Value::Bool(map_get(pairs, l).is_some())) },
             Value::Str(haystack) => match l {
                 Value::Str(needle) => Ok(Value::Bool(haystack.contains(needle.as_str()))),
                 other => Err(err(line, format!("left side of 'in' for a string must be a string, got {}", other.type_name()))),

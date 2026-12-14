@@ -6,6 +6,8 @@ pub enum TokenKind {
     Number(f64),
     Str(String),
     FunctionKw,
+    EnumKw,
+    MatchKw,
     If,
     Else,
     While,
@@ -81,6 +83,8 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Number(n) => format!("number '{}'", crate::value::format_number(*n)),
         TokenKind::Str(_) => "string".to_string(),
         TokenKind::FunctionKw => "'function'".to_string(),
+        TokenKind::EnumKw => "'enum'".to_string(),
+        TokenKind::MatchKw => "'match'".to_string(),
         TokenKind::If => "'if'".to_string(),
         TokenKind::Else => "'else'".to_string(),
         TokenKind::While => "'while'".to_string(),
@@ -256,6 +260,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                 }
                 match name.as_str() {
                     "function" => TokenKind::FunctionKw,
+                    "enum" => TokenKind::EnumKw,
+                    "match" => TokenKind::MatchKw,
                     "and" => TokenKind::AndKw,
                     "or" => TokenKind::OrKw,
                     "not" => TokenKind::NotKw,
