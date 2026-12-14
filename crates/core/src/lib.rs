@@ -6,4 +6,4 @@ pub mod parser;
 pub mod value;
 
 pub use error::{IResult, RuntimeError};
-pub use value::{FunctionVal, RecordTypeVal, RecordVal, Value};
+pub use value::{ErrorVal, FunctionVal, RecordTypeVal, RecordVal, Value};

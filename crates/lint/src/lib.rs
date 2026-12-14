@@ -1,4 +1,4 @@
-use celeris_core::ast::{AssignOp, BinaryOp, Expr, ExprKind, Stmt, StmtKind};
+use celeris_core::ast::{AssignOp, BinaryOp, Expr, ExprKind, FormattedPart, Stmt, StmtKind};
 use celeris_core::lexer;
 use celeris_core::parser;
 use celeris_diagnostics::Diagnostic;
@@ -85,6 +85,16 @@ fn lint_block(stmts: &[Stmt], out: &mut Vec<Diagnostic>) {
                 lint_block(body, out);
             }
             StmtKind::RecordDecl { .. } => {}
+            StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+                lint_block(try_body, out);
+                if let Some(body) = catch_body {
+                    lint_block(body, out);
+                }
+                if let Some(body) = finally_body {
+                    lint_block(body, out);
+                }
+            }
+            StmtKind::Throw(expr) => lint_expr(expr, out),
             StmtKind::Return(expr) => {
                 if let Some(expr) = expr {
                     lint_expr(expr, out);
@@ -164,6 +174,13 @@ fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
             }
             lint_block(body, out);
         }
+        ExprKind::FormattedString(parts) => {
+            for part in parts {
+                if let FormattedPart::Expr(e) = part {
+                    lint_expr(e, out);
+                }
+            }
+        }
         ExprKind::NoneLit
         | ExprKind::BoolLit(_)
         | ExprKind::NumberLit(_)
@@ -215,5 +232,11 @@ mod tests {
     #[test]
     fn clean_source_has_no_diagnostics() {
         assert!(lint_source("x = 1\nprint(x)\n").is_empty());
+    }
+
+    #[test]
+    fn lints_interpolation_expressions() {
+        let diagnostics = lint_source("x = 1.5\nprint(f\"{x == 1.5}\")");
+        assert!(diagnostics.iter().any(|d| d.code == Some("float-equality")), "{:?}", diagnostics);
     }
 }
