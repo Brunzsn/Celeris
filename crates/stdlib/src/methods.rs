@@ -2,16 +2,6 @@ use celeris_core::error::{err_kind, IResult};
 use celeris_core::ops::{arity, resolve_index, to_i64};
 use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, Value};
 
-/// Method names that mutate a copy-on-write container for some value type
-/// (list/map mutating methods, SPEC sections 7.1, 7.3, 7.4). No name is both
-/// read-only and mutating across types, so the interpreter can classify a
-/// method call by name before resolving the receiver: mutating names go
-/// through place resolution, every other name (read-only or unknown) is
-/// dispatched on the receiver evaluated by value.
-pub fn is_mutating_method_name(method: &str) -> bool {
-    matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "sort" | "set")
-}
-
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     if method == "copy" {
         arity("copy()", args, &[0], line)?;

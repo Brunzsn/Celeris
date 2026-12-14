@@ -59,4 +59,11 @@ mod tests {
     fn rejects_invalid_syntax() {
         assert!(format_source("function {").is_err());
     }
+
+    #[test]
+    fn accepts_formatted_strings() {
+        let source = "name = \"ada\"\nprint(f\"Hello, {name}!\")\n";
+        assert_eq!(format_source(source).expect("format"), source);
+        assert!(format_source("x = f\"{}\"").is_err());
+    }
 }
