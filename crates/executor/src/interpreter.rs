@@ -1,5 +1,5 @@
 use celeris_core::ast::*;
-use celeris_core::error::{err, IResult};
+use celeris_core::error::{err_kind, IResult, RuntimeError};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index};
 use celeris_core::value::{map_get, map_insert, map_position, FunctionVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
@@ -34,9 +34,9 @@ impl Interpreter {
     pub fn run(&mut self, stmts: &[Stmt]) -> IResult<()> {
         match self.exec_block(stmts)? {
             Flow::Normal => Ok(()),
-            Flow::Break => Err(err(0, "'break' outside a loop")),
-            Flow::Continue => Err(err(0, "'continue' outside a loop")),
-            Flow::Return(_) => Err(err(0, "'return' outside a function")),
+            Flow::Break => Err(err_kind(0, "value", "'break' outside a loop")),
+            Flow::Continue => Err(err_kind(0, "value", "'continue' outside a loop")),
+            Flow::Return(_) => Err(err_kind(0, "value", "'return' outside a function")),
         }
     }
 
@@ -50,9 +50,9 @@ impl Interpreter {
                 last = None;
                 match self.exec_stmt(stmt)? {
                     Flow::Normal => {}
-                    Flow::Break => return Err(err(stmt.line, "'break' outside a loop")),
-                    Flow::Continue => return Err(err(stmt.line, "'continue' outside a loop")),
-                    Flow::Return(_) => return Err(err(stmt.line, "'return' outside a function")),
+                    Flow::Break => return Err(err_kind(stmt.line, "value", "'break' outside a loop")),
+                    Flow::Continue => return Err(err_kind(stmt.line, "value", "'continue' outside a loop")),
+                    Flow::Return(_) => return Err(err_kind(stmt.line, "value", "'return' outside a function")),
                 }
             }
         }
@@ -69,7 +69,7 @@ impl Interpreter {
         }
         if let Some(v) = self.globals.get(name) { return Ok(v.clone()); }
         if is_builtin(name) { return Ok(Value::Builtin(name.to_string())); }
-        Err(err(line, format!("undefined variable '{}'", name)))
+        Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)))
     }
 
     fn find_binding_mut(&mut self, name: &str) -> Option<&mut Value> {
@@ -105,6 +105,51 @@ impl Interpreter {
             if !matches!(flow, Flow::Normal) { return Ok(flow); }
         }
         Ok(Flow::Normal)
+    }
+
+    /// Execute a try/catch/finally statement. Errors from the try body (or a
+    /// function called from it) are caught by the optional catch clause; the
+    /// catch body never catches its own errors. The finally body runs exactly
+    /// once on every exit path, and a non-normal finally outcome (return,
+    /// break, continue, or a new error) overrides the pending completion.
+    fn exec_try(
+        &mut self,
+        try_body: &[Stmt],
+        catch_binding: &Option<String>,
+        catch_body: &Option<Vec<Stmt>>,
+        finally_body: &Option<Vec<Stmt>>,
+    ) -> IResult<Flow> {
+        enum Pending {
+            Flow(Flow),
+            Error(RuntimeError),
+        }
+        let mut pending = match self.exec_block(try_body) {
+            Ok(flow) => Pending::Flow(flow),
+            Err(error) => match catch_body {
+                Some(body) => {
+                    if let Some(name) = catch_binding {
+                        let value = error.to_value();
+                        self.assign_var(name, value);
+                    }
+                    match self.exec_block(body) {
+                        Ok(flow) => Pending::Flow(flow),
+                        Err(e) => Pending::Error(e),
+                    }
+                }
+                None => Pending::Error(error),
+            },
+        };
+        if let Some(body) = finally_body {
+            match self.exec_block(body) {
+                Ok(Flow::Normal) => {}
+                Ok(flow) => pending = Pending::Flow(flow),
+                Err(e) => pending = Pending::Error(e),
+            }
+        }
+        match pending {
+            Pending::Flow(flow) => Ok(flow),
+            Pending::Error(e) => Err(e),
+        }
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> IResult<Flow> {
@@ -155,6 +200,17 @@ impl Interpreter {
             }
             StmtKind::Break => Ok(Flow::Break),
             StmtKind::Continue => Ok(Flow::Continue),
+            StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
+                self.exec_try(try_body, catch_binding, catch_body, finally_body)
+            }
+            StmtKind::Throw(expr) => {
+                let value = self.eval(expr)?;
+                match &value {
+                    Value::Error(_) => Err(RuntimeError::from_value(&value, stmt.line).expect("error value checked above")),
+                    Value::Str(s) => Err(err_kind(stmt.line, "user", (**s).clone())),
+                    _ => Err(err_kind(stmt.line, "type", "can only throw an error or string")),
+                }
+            }
         }
     }
 
@@ -163,7 +219,7 @@ impl Interpreter {
             Value::List(items) => Ok(items.iter().cloned().collect()),
             Value::Map(pairs) => Ok(pairs.iter().map(|(k, _)| k.clone()).collect()),
             Value::Str(s) => Ok(s.chars().map(|c| Value::str(c.to_string())).collect()),
-            other => Err(err(line, format!("cannot iterate over {}", other.type_name()))),
+            other => Err(err_kind(line, "type", format!("cannot iterate over {}", other.type_name()))),
         }
     }
 
@@ -196,7 +252,7 @@ impl Interpreter {
 
     fn place_mut(&mut self, root: &str, segments: &[Segment], line: usize) -> IResult<&mut Value> {
         let mut cur = self.find_binding_mut(root)
-            .ok_or_else(|| err(line, format!("undefined variable '{}'", root)))?;
+            .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", root)))?;
         for seg in segments {
             cur = descend_mut(cur, seg, line)?;
         }
@@ -208,7 +264,7 @@ impl Interpreter {
         for seg in segments {
             cur = match seg {
                 Segment::Index(v) => index_value(&cur, v, line)?,
-                Segment::Key(k) => index_value(&cur, &Value::str(k.clone()), line)?,
+                Segment::Key(k) => get_attribute(&cur, k, line)?,
             };
         }
         Ok(cur)
@@ -221,17 +277,17 @@ impl Interpreter {
             ExprKind::List(elems) => {
                 let items = match value {
                     Value::List(items) => items,
-                    other => return Err(err(line, format!("cannot destructure {} (type {}) as a list", other.repr(), other.type_name()))),
+                    other => return Err(err_kind(line, "type", format!("cannot destructure {} (type {}) as a list", other.repr(), other.type_name()))),
                 };
                 if items.len() != elems.len() {
-                    return Err(err(line, format!("cannot destructure list of length {} into {} names", items.len(), elems.len())));
+                    return Err(err_kind(line, "value", format!("cannot destructure list of length {} into {} names", items.len(), elems.len())));
                 }
                 for (sub, item) in elems.iter().zip(items.iter()) {
                     self.bind_pattern(sub, item, line)?;
                 }
                 Ok(())
             }
-            _ => Err(err(line, "invalid destructuring pattern")),
+            _ => Err(err_kind(line, "value", "invalid destructuring pattern")),
         }
     }
     fn exec_assign(&mut self, target: &Expr, op: AssignOp, value_expr: &Expr, line: usize) -> IResult<()> {
@@ -250,9 +306,9 @@ impl Interpreter {
             return Ok(());
         }
         let Some((root, segments)) = self.place_parts(target)? else {
-            return Err(err(line, "invalid assignment target"));
+            return Err(err_kind(line, "value", "invalid assignment target"));
         };
-        if segments.is_empty() { return Err(err(line, "invalid assignment target")); }
+        if segments.is_empty() { return Err(err_kind(line, "value", "invalid assignment target")); }
         let computed = match op.binary() {
             None => new_value,
             Some(bop) => {
@@ -315,13 +371,7 @@ impl Interpreter {
             }
             ExprKind::Get(obj, name) => {
                 let base = self.eval(obj)?;
-                match &base {
-                    Value::Map(pairs) => match map_get(pairs, &Value::str(name.clone())) {
-                        Some(v) => Ok(v.clone()),
-                        None => Err(err(expr.line, format!("key not found: {:?}", name))),
-                    },
-                    other => Err(err(expr.line, format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
-                }
+                get_attribute(&base, name, expr.line)
             }
             ExprKind::Unary(op, operand) => {
                 let v = self.eval(operand)?;
@@ -393,7 +443,7 @@ impl Interpreter {
         let base = self.eval(receiver)?;
         let items: Vec<Value> = match &base {
             Value::List(items) => (**items).clone(),
-            other => return Err(err(line, format!("sort() must be called on a list, got {}", other.type_name()))),
+            other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
         };
 
         let mut keys: Vec<Value> = Vec::with_capacity(items.len());
@@ -410,10 +460,10 @@ impl Interpreter {
             && !keys.iter().all(|k| matches!(k, Value::Number(_)))
             && !keys.iter().all(|k| matches!(k, Value::Str(_)))
         {
-            return Err(err(line, "sort() keys must be all numbers or all strings"));
+            return Err(err_kind(line, "type", "sort() keys must be all numbers or all strings"));
         }
         if keys.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
-            return Err(err(line, "cannot compare NaN"));
+            return Err(err_kind(line, "value", "cannot compare NaN"));
         }
 
         let mut order: Vec<usize> = (0..items.len()).collect();
@@ -426,12 +476,12 @@ impl Interpreter {
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
                 let target = self.place_mut(&root, &segments, line)?;
-                *target.make_list_mut().map_err(|e| err(line, e))? = sorted;
+                *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
                 return Ok(Value::None);
             }
         }
         let mut owned = base;
-        *owned.make_list_mut().map_err(|e| err(line, e))? = sorted;
+        *owned.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
         Ok(Value::None)
     }
 
@@ -440,7 +490,7 @@ impl Interpreter {
             Value::Function(f) => {
                 if args.len() != f.params.len() {
                     let name = f.name.clone().unwrap_or_else(|| "<function>".to_string());
-                    return Err(err(line, format!("function '{}' expects {} argument(s), got {}", name, f.params.len(), args.len())));
+                    return Err(err_kind(line, "arity", format!("function '{}' expects {} argument(s), got {}", name, f.params.len(), args.len())));
                 }
                 let f = f.clone();
                 let mut frame = Frame { locals: HashMap::new(), captured: f.captured.clone() };
@@ -458,12 +508,12 @@ impl Interpreter {
                 match result? {
                     Flow::Normal => Ok(Value::None),
                     Flow::Return(v) => Ok(v),
-                    Flow::Break => Err(err(line, "'break' outside a loop")),
-                    Flow::Continue => Err(err(line, "'continue' outside a loop")),
+                    Flow::Break => Err(err_kind(line, "value", "'break' outside a loop")),
+                    Flow::Continue => Err(err_kind(line, "value", "'continue' outside a loop")),
                 }
             }
             Value::Builtin(name) => call_builtin(&name.clone(), &args, line, &self.script_args),
-            other => Err(err(line, format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
+            other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
     }
 }
@@ -473,31 +523,46 @@ fn short(v: &Value) -> String {
     if s.chars().count() > 40 { format!("{}...", s.chars().take(40).collect::<String>()) } else { s }
 }
 
+/// Attribute read (`obj.name`): map key, error `.message`/`.kind`, else an error.
+fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
+    match base {
+        Value::Map(pairs) => match map_get(pairs, &Value::str(name.to_string())) {
+            Some(v) => Ok(v.clone()),
+            None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
+        },
+        Value::Error(payload) if name == "message" => Ok(Value::str(payload.message.clone())),
+        Value::Error(payload) if name == "kind" => Ok(Value::str(payload.kind.clone())),
+        other => Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
+    }
+}
+
 /// Descend one segment into a uniquely-owned container, path-copying with `Rc::make_mut`.
 fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'a mut Value> {
     match seg {
         Segment::Index(key) => match cur {
             Value::List(_) => {
-                let items = cur.make_list_mut().map_err(|e| err(line, e))?;
+                let items = cur.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
                 let pos = resolve_index(key, items.len(), line)?;
-                items.get_mut(pos).ok_or_else(|| err(line, "index out of bounds"))
+                items.get_mut(pos).ok_or_else(|| err_kind(line, "index", "index out of bounds"))
             }
             Value::Map(_) => {
-                let pairs = cur.make_map_mut().map_err(|e| err(line, e))?;
-                let pos = map_position(pairs, key).ok_or_else(|| err(line, format!("key not found: {}", key.repr())))?;
+                let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
+                let pos = map_position(pairs, key).ok_or_else(|| err_kind(line, "key", format!("key not found: {}", key.repr())))?;
                 Ok(&mut pairs[pos].1)
             }
-            Value::Str(_) => Err(err(line, "cannot mutate through a string index (strings are immutable)")),
-            other => Err(err(line, format!("cannot index {} (type {})", other.repr(), other.type_name()))),
+            Value::Str(_) => Err(err_kind(line, "immutable", "cannot mutate through a string index (strings are immutable)")),
+            Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot index {} (type {})", cur.repr(), cur.type_name()))),
+            other => Err(err_kind(line, "type", format!("cannot index {} (type {})", other.repr(), other.type_name()))),
         },
         Segment::Key(name) => match cur {
             Value::Map(_) => {
-                let pairs = cur.make_map_mut().map_err(|e| err(line, e))?;
+                let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
                 let key = Value::str(name.clone());
-                let pos = map_position(pairs, &key).ok_or_else(|| err(line, format!("key not found: {:?}", name)))?;
+                let pos = map_position(pairs, &key).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
                 Ok(&mut pairs[pos].1)
             }
-            other => Err(err(line, format!("cannot access '.{}' on {}", name, other.type_name()))),
+            Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot access '.{}' on {}", name, cur.type_name()))),
+            other => Err(err_kind(line, "type", format!("cannot access '.{}' on {}", name, other.type_name()))),
         },
     }
 }
@@ -506,26 +571,28 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
     match seg {
         Segment::Index(key) => match parent {
             Value::List(_) => {
-                let items = parent.make_list_mut().map_err(|e| err(line, e))?;
+                let items = parent.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
                 let pos = resolve_index(key, items.len(), line)?;
                 items[pos] = value;
                 Ok(())
             }
             Value::Map(_) => {
-                let pairs = parent.make_map_mut().map_err(|e| err(line, e))?;
+                let pairs = parent.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
                 map_insert(pairs, key.clone(), value);
                 Ok(())
             }
-            Value::Str(_) => Err(err(line, "strings are immutable: cannot assign to a string index")),
-            other => Err(err(line, format!("cannot assign index on {} (type {})", other.repr(), other.type_name()))),
+            Value::Str(_) => Err(err_kind(line, "immutable", "strings are immutable: cannot assign to a string index")),
+            Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot assign index on {} (type {})", parent.repr(), parent.type_name()))),
+            other => Err(err_kind(line, "type", format!("cannot assign index on {} (type {})", other.repr(), other.type_name()))),
         },
         Segment::Key(name) => match parent {
             Value::Map(_) => {
-                let pairs = parent.make_map_mut().map_err(|e| err(line, e))?;
+                let pairs = parent.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
                 map_insert(pairs, Value::str(name.clone()), value);
                 Ok(())
             }
-            other => Err(err(line, format!("cannot assign '.{}' on {}", name, other.type_name()))),
+            Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {}", name, parent.type_name()))),
+            other => Err(err_kind(line, "type", format!("cannot assign '.{}' on {}", name, other.type_name()))),
         },
     }
 }
@@ -580,5 +647,193 @@ mod tests {
     fn sort_rejects_nan_keys() {
         let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
         assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
+    }
+
+    fn display_of(source: &str) -> String {
+        let value = run_source(source).unwrap_or_else(|e| panic!("run failed: {e}")).expect("value");
+        format!("{value}")
+    }
+
+    #[test]
+    fn elif_statement_selects_each_branch_and_else() {
+        for (x, expected) in [(1, "one"), (2, "two"), (3, "three"), (4, "other")] {
+            let source = format!(
+                "x = {x}\nresult = \"unset\"\nif x == 1 {{\n  result = \"one\"\n}} elif x == 2 {{\n  result = \"two\"\n}} elif x == 3 {{\n  result = \"three\"\n}} else {{\n  result = \"other\"\n}}\nresult"
+            );
+            assert_eq!(display_of(&source), expected, "x={x}");
+        }
+    }
+
+    #[test]
+    fn chained_comparisons_are_rejected_through_interpreter() {
+        let cases: &[(&str, &str)] = &[
+            ("1 < 2 < 3", "1:7: comparison operators cannot be chained; use parentheses to group comparisons"),
+            ("a < b == c", "1:7: comparison operators cannot be chained; use parentheses to group comparisons"),
+            ("a == b < c", "1:8: comparison operators cannot be chained; use parentheses to group comparisons"),
+            ("x in ys in zs", "1:9: comparison operators cannot be chained; use parentheses to group comparisons"),
+            ("not a == b == c", "1:12: comparison operators cannot be chained; use parentheses to group comparisons"),
+            (
+                "a = 1\nb = 2\nc = 3\na == b == c",
+                "4:8: comparison operators cannot be chained; use parentheses to group comparisons",
+            ),
+        ];
+        for &(source, expected) in cases {
+            let err = run_source(source).unwrap_err();
+            assert_eq!(err.msg, expected, "source: {:?}", source);
+        }
+    }
+
+    #[test]
+    fn normal_comparisons_equality_and_membership_still_work() {
+        let cases: &[(&str, bool)] = &[
+            ("1 < 2", true),
+            ("2 <= 2", true),
+            ("3 > 4", false),
+            ("3 >= 3", true),
+            ("1 != 2", true),
+            ("1 == 1", true),
+            ("1 + 2 == 3", true),
+            ("2 * 3 > 5", true),
+            ("1 + 2 < 3 + 4", true),
+            ("1 < 2 and 2 < 3", true),
+            ("1 < 2 and 3 < 2", false),
+            ("not 1 == 1", false),
+            ("not 1 == 2", true),
+            ("not 1 in [1, 2]", false),
+            ("2 in [1, 2, 3]", true),
+            ("4 in [1, 2, 3]", false),
+            ("ys = [1, 2]\n2 in ys and 1 in ys", true),
+            ("\"a\" in \"abc\"", true),
+        ];
+        for &(source, expected) in cases {
+            let value = run_source(source).unwrap().expect("value");
+            assert!(
+                matches!(value, Value::Bool(actual) if actual == expected),
+                "{:?} evaluated to {}, expected {}",
+                source,
+                value.repr(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn for_loop_in_keyword_still_parses() {
+        let value = run_source("total = 0\nfor x in [1, 2, 3] { total = total + x }\ntotal")
+            .unwrap()
+            .expect("value");
+        assert!(matches!(value, Value::Number(n) if n == 6.0), "{}", value.repr());
+    }
+
+    #[test]
+    fn parenthesized_comparisons_still_work() {
+        let cases: &[(&str, bool)] = &[
+            ("(1 < 2) == true", true),
+            ("(1 < 2) == false", false),
+            ("(1 == 1) == true", true),
+            ("not (1 == 1) == false", true),
+            ("(2 in [1, 2]) == true", true),
+            ("x = 3; (x == 3) == true", true),
+            ("a = 1; b = 1; c = true; (a == b) == c", true),
+        ];
+        for &(source, expected) in cases {
+            let value = run_source(source).unwrap().expect("value");
+            assert!(
+                matches!(value, Value::Bool(actual) if actual == expected),
+                "{:?} evaluated to {}, expected {}",
+                source,
+                value.repr(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn elif_statement_without_else_and_first_truthy_wins() {
+        assert_eq!(
+            display_of("result = \"unset\"\nif true {\n  result = \"first\"\n} elif true {\n  result = \"elif\"\n} else {\n  result = \"else\"\n}\nresult"),
+            "first"
+        );
+        assert_eq!(
+            display_of("result = \"unset\"\nif false {\n  result = \"first\"\n} elif false {\n  result = \"elif\"\n}\nresult"),
+            "unset"
+        );
+    }
+
+    #[test]
+    fn elif_expression_chains_and_missing_else_is_none() {
+        for (x, expected) in [(1, "one"), (2, "two"), (3, "three")] {
+            let source = format!("x = {x}\ny = if x == 1 {{ \"one\" }} elif x == 2 {{ \"two\" }} elif x == 3 {{ \"three\" }} else {{ \"other\" }}\ny");
+            assert_eq!(display_of(&source), expected, "x={x}");
+        }
+        assert_eq!(display_of("x = 9\ny = if x == 1 { \"one\" } elif x == 2 { \"two\" } else { \"other\" }\ny"), "other");
+        let missing = run_source("y = if false { \"one\" } elif false { \"two\" }\ny").expect("run").expect("value");
+        assert!(matches!(missing, Value::None), "{}", missing.repr());
+        assert_eq!(display_of("y = if false { \"one\" } elif false { \"two\" }\ny"), "none");
+    }
+
+    #[test]
+    fn elif_mixes_with_else_if_in_statements_and_expressions() {
+        assert_eq!(
+            display_of("x = 3\nresult = \"unset\"\nif x == 1 {\n  result = \"one\"\n} else if x == 2 {\n  result = \"two\"\n} elif x == 3 {\n  result = \"three\"\n} else {\n  result = \"other\"\n}\nresult"),
+            "three"
+        );
+        assert_eq!(
+            display_of("x = 3\nresult = \"unset\"\nif x == 1 {\n  result = \"one\"\n} elif x == 2 {\n  result = \"two\"\n} else if x == 3 {\n  result = \"three\"\n} else {\n  result = \"other\"\n}\nresult"),
+            "three"
+        );
+        assert_eq!(display_of("x = 3\ny = if x == 1 { 1 } else if x == 2 { 2 } elif x == 3 { 3 } else { 4 }\ny"), "3");
+        assert_eq!(display_of("x = 3\ny = if x == 9 { 9 } elif x == 8 { 8 } else if x == 3 { 33 } else { 44 }\ny"), "33");
+        assert_eq!(
+            display_of("x = 2\ny = if x == 1 { \"one\" } elif x == 2 { \"two\" }\ny"),
+            display_of("x = 2\ny = if x == 1 { \"one\" } else if x == 2 { \"two\" }\ny")
+        );
+    }
+
+    #[test]
+    fn elif_conditions_run_in_order_only_until_truthy() {
+        let source = "log = {}\nfunction check(name, result) {\n  log[name] = true\n  return result\n}\nx = 0\nif check(\"a\", false) {\n  x = 1\n} elif check(\"b\", true) {\n  x = 2\n} elif check(\"c\", true) {\n  x = 3\n} else {\n  x = 4\n}\n[x, log]";
+        assert_eq!(display_of(source), "[2, {\"a\": true, \"b\": true}]");
+        let expr_source = "log = {}\nfunction check(name, result) {\n  log[name] = true\n  return result\n}\ny = if check(\"d\", true) { \"picked\" } elif check(\"e\", true) { \"no\" } else { \"else\" }\nresult = [y, log]\nresult";
+        assert_eq!(display_of(expr_source), "[\"picked\", {\"d\": true}]");
+        let falsy_source = "log = {}\nfunction check(name, result) {\n  log[name] = true\n  return result\n}\nz = if check(\"f\", false) { \"no\" } elif check(\"g\", false) { \"no\" }\nresult = [z, log]\nresult";
+        assert_eq!(display_of(falsy_source), "[none, {\"f\": true, \"g\": true}]");
+    }
+
+    #[test]
+    fn elif_expression_evaluates_only_the_selected_branch() {
+        let source = "log = {}\nfunction boom() {\n  log[\"boom\"] = true\n  return \"boom\"\n}\na = if true { \"ok\" } elif boom() == \"boom\" { \"bad\" } else { boom() }\nb = if false { boom() } elif true { \"elif-ok\" } else { boom() }\nresult = [a, b, log]\nresult";
+        assert_eq!(display_of(source), "[\"ok\", \"elif-ok\", {}]");
+    }
+
+    #[test]
+    fn elif_and_else_may_start_a_new_line_after_the_closing_brace() {
+        let stmt = "x = 2\nresult = \"unset\"\nif x == 1 {\n  result = \"one\"\n}\nelif x == 2 {\n  result = \"two\"\n}\nelse {\n  result = \"other\"\n}\nresult";
+        assert_eq!(display_of(stmt), "two");
+        let expr = "x = 2\ny = if x == 1 { \"one\" }\nelif x == 2 { \"two\" }\nelse { \"other\" }\ny";
+        assert_eq!(display_of(expr), "two");
+    }
+
+    #[test]
+    fn elif_conditions_use_truthiness() {
+        let source = "a = if 0 { \"zero\" } elif true { \"no\" } else { \"else\" }\nb = if none { \"no\" } elif \"\" { \"empty\" } else { \"else\" }\nc = if false { \"no\" } elif none { \"no\" } else { \"else\" }\nresult = [a, b, c]\nresult";
+        assert_eq!(display_of(source), "[\"zero\", \"empty\", \"else\"]");
+        let stmt = "result = \"unset\"\nif 0 {\n  result = \"zero\"\n} elif true {\n  result = \"no\"\n}\nresult";
+        assert_eq!(display_of(stmt), "zero");
+    }
+
+    #[test]
+    fn elif_inside_functions_loops_and_return() {
+        let classify = "function classify(n) {\n  if n < 0 {\n    return \"neg\"\n  } elif n == 0 {\n    return \"zero\"\n  } elif n == 1 {\n    return \"one\"\n  }\n  return \"big\"\n}\n[classify(-1), classify(0), classify(1), classify(2)]";
+        assert_eq!(display_of(classify), "[\"neg\", \"zero\", \"one\", \"big\"]");
+        let ret = "function f(x) {\n  return if x == 1 { \"one\" } elif x == 2 { \"two\" } else { \"other\" }\n}\n[f(1), f(2), f(3)]";
+        assert_eq!(display_of(ret), "[\"one\", \"two\", \"other\"]");
+        let break_loop = "x = 0\nwhile true {\n  x = x + 1\n  if x == 1 {\n    y = \"one\"\n  } elif x == 2 {\n    break\n  } else {\n    y = \"other\"\n  }\n}\n[x, y]";
+        assert_eq!(display_of(break_loop), "[2, \"one\"]");
+    }
+
+    #[test]
+    fn identifiers_containing_elif_are_not_keywords() {
+        assert_eq!(display_of("elifx = 5\nmyelif = 6\nelifx + myelif"), "11");
     }
 }

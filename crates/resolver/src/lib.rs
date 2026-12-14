@@ -52,7 +52,19 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
             StmtKind::FnDef { name, .. } => {
                 bound.insert(name.clone());
             }
-            StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
+                if let Some(name) = catch_binding {
+                    bound.insert(name.clone());
+                }
+                collect_block_bindings(try_body, bound);
+                if let Some(body) = catch_body {
+                    collect_block_bindings(body, bound);
+                }
+                if let Some(body) = finally_body {
+                    collect_block_bindings(body, bound);
+                }
+            }
+            StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue | StmtKind::Throw(_) => {}
         }
     }
 }
@@ -144,6 +156,16 @@ fn walk_stmt(
                 walk_expr(expr, globals, scopes, is_builtin, out);
             }
         }
+        StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+            walk_block(try_body, globals, scopes, is_builtin, out);
+            if let Some(body) = catch_body {
+                walk_block(body, globals, scopes, is_builtin, out);
+            }
+            if let Some(body) = finally_body {
+                walk_block(body, globals, scopes, is_builtin, out);
+            }
+        }
+        StmtKind::Throw(expr) => walk_expr(expr, globals, scopes, is_builtin, out),
         StmtKind::Break | StmtKind::Continue => {}
     }
 }
