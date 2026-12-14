@@ -1783,6 +1783,7 @@ f()
         assert_eq!(eval_repr(source6), "[2, 9]");
     }
 
+    #[test]
     fn global_container_mutation_from_function_persists() {
         assert_repr(r#"
 g = [1]
@@ -3485,6 +3486,45 @@ xs = [1, 2]
 xs.sort(key)
 xs"#),
             list(vec![num(2.0), num(1.0)])
+        );
+    }
+
+    #[test]
+    fn method_keyword_arguments_are_rejected_before_arity() {
+        assert_eq!(err_msg("xs = []\nxs.append(x=1)"), "append() does not accept keyword arguments");
+        assert_eq!(err_msg("[1].copy(x=1)"), "copy() does not accept keyword arguments");
+        assert_eq!(err_msg("xs = [2, 1]\nxs.sort(1, key=2)"), "sort() does not accept keyword arguments");
+        assert_eq!(err_msg("[10, 20].get(index=0)"), "get() does not accept keyword arguments");
+        assert_eq!(err_msg("m = {}\nm.get(key=\"a\")"), "get() does not accept keyword arguments");
+        assert_eq!(err_msg(r#"b = b"hi"
+b.get(index=0)"#), "get() does not accept keyword arguments");
+        assert_eq!(err_msg("\"x\".upper(y=1)"), "upper() does not accept keyword arguments");
+        assert_eq!(err_msg("xs = [1]\n(xs).append(x=2)"), "append() does not accept keyword arguments");
+        assert_eq!(err_msg("xs = [2, 1]\n(xs).sort(key=1)"), "sort() does not accept keyword arguments");
+        assert_eq!(err_msg("print(x=1)"), "print() does not accept keyword arguments");
+        assert_eq!(err_msg("length(x=[1])"), "length() does not accept keyword arguments");
+        // Keyword rejection carries kind "arity" and is catchable.
+        assert_eq!(
+            val(r#"r = "none"
+try { xs = []
+xs.append(x=1) } catch e { r = [e.kind, e.message] }
+r"#),
+            list(vec![s("arity"), s("append() does not accept keyword arguments")])
+        );
+        // Keyword values evaluate (in source order) before the receiver.
+        assert_eq!(
+            val(r#"log = []
+function mark(v) { log.append(v); return v }
+function getlist() { log.append("recv"); return [1] }
+r = "none"
+try { getlist().append(x=mark(1)) } catch e { r = e.message }
+[r, log]"#),
+            list(vec![s("append() does not accept keyword arguments"), list(vec![num(1.0), s("recv")])])
+        );
+        // User-function keyword arguments and defaults still work.
+        assert_eq!(
+            val("function f(a, b=2) { return [a, b] }\n[f(1, b=5), f(a=9), f(3)]"),
+            list(vec![list(vec![num(1.0), num(5.0)]), list(vec![num(9.0), num(2.0)]), list(vec![num(3.0), num(2.0)])])
         );
     }
 }
