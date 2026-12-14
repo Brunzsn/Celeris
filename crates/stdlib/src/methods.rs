@@ -1,6 +1,6 @@
 use celeris_core::error::{err_kind, IResult};
 use celeris_core::ops::{arity, bytes_find_arg, resolve_index, to_byte, to_i64};
-use celeris_core::value::{map_get, map_insert, map_position, Value};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, Value};
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     if method == "copy" {
@@ -88,6 +88,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "get" => {
             arity("get()", args, &[1, 2], line)?;
+            validate_map_key(&args[0], line)?;
             match map_get(receiver.map_pairs().unwrap(), &args[0]) {
                 Some(v) => Ok(v.clone()),
                 None => Ok(if args.len() == 2 { args[1].clone() } else { Value::None }),
@@ -95,6 +96,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "pop" | "remove" => {
             arity(&format!("{}()", method), args, &[1, 2], line)?;
+            validate_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
             match map_position(pairs, &args[0]) {
                 Some(pos) => Ok(pairs.remove(pos).1),
@@ -104,12 +106,14 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "set" => {
             arity("set()", args, &[2], line)?;
+            validate_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
             map_insert(pairs, args[0].clone(), args[1].clone());
             Ok(Value::None)
         }
         "contains" | "has" => {
             arity(&format!("{}()", method), args, &[1], line)?;
+            validate_map_key(&args[0], line)?;
             Ok(Value::Bool(map_get(receiver.map_pairs().unwrap(), &args[0]).is_some()))
         }
         "clear" => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }

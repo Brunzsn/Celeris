@@ -473,3 +473,17 @@ fn bytes_errors_carry_upstream_kinds() {
     assert_eq!(err.kind, "index");
     assert_eq!(err.msg, "index out of bounds: 9 (length 2)");
 }
+#[test]
+fn bytes_keys_are_valid_alongside_nan_key_rejection() {
+    // Bytes (and containers of bytes) contain no NaN, so they stay valid keys
+    // even with upstream NaN-key validation on every map operation.
+    assert_eq!(repr_of("m = {[b\"a\", b\"b\"]: 7}\nm[[b\"a\", b\"b\"]]"), "7");
+    assert_eq!(repr_of("m = {}\nm[b\"k\"] = 1\nm[b\"k\"]"), "1");
+    assert_err("{float(\"NaN\"): 1}", "cannot use NaN as a map key");
+    assert_err("m = {}\nm[float(\"NaN\")]", "cannot use NaN as a map key");
+    assert_err("{[b\"a\", float(\"NaN\")]: 1}", "cannot use NaN as a map key");
+    assert_eq!(
+        repr_of("try { m = {float(\"NaN\"): 1} } catch e { result = [e.kind, e.message] }\nresult"),
+        "[\"value\", \"cannot use NaN as a map key\"]"
+    );
+}
