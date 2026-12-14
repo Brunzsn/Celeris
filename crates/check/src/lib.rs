@@ -196,6 +196,7 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
         | ExprKind::BoolLit(_)
         | ExprKind::NumberLit(_)
         | ExprKind::StrLit(_)
+        | ExprKind::BytesLit(_)
         | ExprKind::Var(_) => {}
     }
 }

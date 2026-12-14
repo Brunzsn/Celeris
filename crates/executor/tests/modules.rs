@@ -837,3 +837,23 @@ fn multi_line_import_declarations() {
     );
     assert_eq!(value.repr(), "[1, 1, 2]");
 }
+#[test]
+fn bytes_exports_and_imported_mutation_rules() {
+    let value = entry_result(
+        "bytes-in-module",
+        &[
+            ("a.cel", "data = b\"hi\"\n"),
+            (
+                "main.cel",
+                "from a import data\nlocal_copy = data.copy()\nlocal_copy.append(33)\nresult = [data.length(), data[0], local_copy.length()]\n",
+            ),
+        ],
+    );
+    assert_eq!(value.repr(), "[2, 104, 3]");
+
+    let (_p, err) = run_project_err(
+        "bytes-imported-mutate",
+        &[("a.cel", "data = b\"hi\"\n"), ("main.cel", "from a import data\ndata.append(33)\n")],
+    );
+    assert!(err.contains("cannot mutate imported binding 'data' (read-only)"), "{}", err);
+}

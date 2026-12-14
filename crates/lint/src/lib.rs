@@ -178,6 +178,7 @@ fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
         | ExprKind::BoolLit(_)
         | ExprKind::NumberLit(_)
         | ExprKind::StrLit(_)
+        | ExprKind::BytesLit(_)
         | ExprKind::Var(_) => {}
     }
 }
