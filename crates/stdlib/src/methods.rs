@@ -1,6 +1,6 @@
 use celeris_core::error::{err_kind, IResult};
 use celeris_core::ops::{arity, resolve_index, to_i64};
-use celeris_core::value::{map_get, map_insert, map_position, Value};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, Value};
 
 /// Method names that mutate a copy-on-write container for some value type
 /// (list/map mutating methods, SPEC sections 7.1, 7.3, 7.4). No name is both
@@ -10,24 +10,6 @@ use celeris_core::value::{map_get, map_insert, map_position, Value};
 /// dispatched on the receiver evaluated by value.
 pub fn is_mutating_method_name(method: &str) -> bool {
     matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "sort" | "set")
-}
-
-fn contains_nan(v: &Value) -> bool {
-    match v {
-        Value::Number(n) => n.is_nan(),
-        Value::List(items) => items.iter().any(contains_nan),
-        Value::Map(pairs) => pairs.iter().any(|(k, val)| contains_nan(k) || contains_nan(val)),
-        _ => false,
-    }
-}
-
-/// Map methods that take a key reject keys that are or contain NaN (SPEC 4.8/7.4).
-fn check_map_key(key: &Value, line: usize) -> IResult<()> {
-    if contains_nan(key) {
-        Err(err_kind(line, "value", "cannot use NaN as a map key"))
-    } else {
-        Ok(())
-    }
 }
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
@@ -122,7 +104,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "get" => {
             arity("get()", args, &[1, 2], line)?;
-            check_map_key(&args[0], line)?;
+            validate_map_key(&args[0], line)?;
             match map_get(receiver.map_pairs().unwrap(), &args[0]) {
                 Some(v) => Ok(v.clone()),
                 None => Ok(if args.len() == 2 { args[1].clone() } else { Value::None }),
@@ -130,7 +112,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "pop" | "remove" => {
             arity(&format!("{}()", method), args, &[1, 2], line)?;
-            check_map_key(&args[0], line)?;
+            validate_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
             match map_position(pairs, &args[0]) {
                 Some(pos) => Ok(pairs.remove(pos).1),
@@ -140,14 +122,14 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "set" => {
             arity("set()", args, &[2], line)?;
-            check_map_key(&args[0], line)?;
+            validate_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
             map_insert(pairs, args[0].clone(), args[1].clone());
             Ok(Value::None)
         }
         "contains" | "has" => {
             arity(&format!("{}()", method), args, &[1], line)?;
-            check_map_key(&args[0], line)?;
+            validate_map_key(&args[0], line)?;
             Ok(Value::Bool(map_get(receiver.map_pairs().unwrap(), &args[0]).is_some()))
         }
         "clear" => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
