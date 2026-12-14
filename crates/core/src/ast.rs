@@ -41,6 +41,9 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     Slice { object: Box<Expr>, start: Option<Box<Expr>>, stop: Option<Box<Expr>>, step: Option<Box<Expr>> },
     Get(Box<Expr>, String),
+    /// Parenthesized expression: transparent when evaluated, but not a
+    /// place (SPEC 7.1/5.5), so a parenthesized receiver is a temporary.
+    Paren(Box<Expr>),
     IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
     Function { name: Option<String>, params: Vec<Param>, body: Vec<Stmt> },
 }

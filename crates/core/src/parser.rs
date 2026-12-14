@@ -814,7 +814,7 @@ impl Parser {
                     let inner = self.parse_expr()?;
                     self.expect(&TokenKind::RParen, "')'")?;
                     self.suppress_newlines -= 1;
-                    Ok(inner)
+                    Ok(Expr { line, kind: ExprKind::Paren(Box::new(inner)) })
                 }
             }
             TokenKind::LBracket => {
@@ -1033,6 +1033,9 @@ mod tests {
     fn as_binary(expr: &Expr) -> (BinaryOp, &Expr, &Expr) {
         match &expr.kind {
             ExprKind::Binary(op, left, right) => (*op, left, right),
+            // Grouping parens are recorded in the AST (SPEC 7.1) but are
+            // transparent for precedence/shape assertions here.
+            ExprKind::Paren(inner) => as_binary(inner),
             _ => panic!("expected binary expression"),
         }
     }
@@ -1040,6 +1043,7 @@ mod tests {
     fn as_not(expr: &Expr) -> &Expr {
         match &expr.kind {
             ExprKind::Unary(UnaryOp::Not, operand) => operand,
+            ExprKind::Paren(inner) => as_not(inner),
             _ => panic!("expected not expression"),
         }
     }
@@ -1047,6 +1051,7 @@ mod tests {
     fn as_var(expr: &Expr) -> &str {
         match &expr.kind {
             ExprKind::Var(name) => name,
+            ExprKind::Paren(inner) => as_var(inner),
             _ => panic!("expected variable expression"),
         }
     }
@@ -1244,16 +1249,25 @@ mod tests {
         parse(tokens).expect("parse")
     }
 
+    // Grouping parens are recorded in the AST (SPEC 7.1, non-place
+    // receivers) but are transparent for shape assertions here.
+    fn unwrap_paren(expr: &Expr) -> &Expr {
+        match &expr.kind {
+            ExprKind::Paren(inner) => unwrap_paren(inner),
+            _ => expr,
+        }
+    }
+
     fn assign_parts(stmt: &Stmt) -> (AssignOp, &Expr, &Expr) {
         match &stmt.kind {
-            StmtKind::Assign { target, op, value } => (*op, target, value),
+            StmtKind::Assign { target, op, value } => (*op, unwrap_paren(target), unwrap_paren(value)),
             other => panic!("expected assignment, got {:?}", std::mem::discriminant(other)),
         }
     }
 
     fn expr_stmt(stmt: &Stmt) -> &Expr {
         match &stmt.kind {
-            StmtKind::Expr(expr) => expr,
+            StmtKind::Expr(expr) => unwrap_paren(expr),
             other => panic!("expected expression stmt, got {:?}", std::mem::discriminant(other)),
         }
     }

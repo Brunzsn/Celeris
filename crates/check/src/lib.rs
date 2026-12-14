@@ -183,6 +183,7 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
             }
         }
         ExprKind::Get(object, _) => check_expr_control_flow(object, function_depth, loop_depth, out),
+        ExprKind::Paren(inner) => check_expr_control_flow(inner, function_depth, loop_depth, out),
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
             check_expr_control_flow(cond, function_depth, loop_depth, out);
             check_expr_control_flow(then_expr, function_depth, loop_depth, out);
