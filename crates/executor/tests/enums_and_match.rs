@@ -462,4 +462,17 @@ fn fstrings_elif_and_nonassoc_in_match() {
     assert!(err("match 5 { x if 1 < x < 10 => 'y' _ => 'n' }").contains("cannot be chained"));
     assert!(err("match 1 { _ => 1 < 2 < 3 }").contains("cannot be chained"));
 }
+#[test]
+fn multiline_enum_and_match_forms() {
+    // Enum declarations may span lines freely (upstream newline parser).
+    assert_eq!(string("enum E\n{\n  A,\n  B {\n    x,\n    y\n  }\n}\ntype(E.B { x: 1, y: 2 })"), "E");
+    // Construction literals with multiline field lists.
+    assert_eq!(ok("enum E { B { x, y } }\nE.B {\n  x: 1,\n  y: 2\n}").repr(), "E.B { x: 1, y: 2 }");
+    // Variant patterns with multiline field lists.
+    assert_eq!(num("enum E { B { x, y } }\nmatch (E.B { x: 3, y: 4 }) {\n  E.B {\n    x,\n    y\n  } => x + y\n  _ => 0\n}"), 7.0);
+    // The match arm-list brace may open on the line after the scrutinee.
+    assert_eq!(string("match 1\n{\n  _ => 'one'\n}"), "one");
+    // A dotted construction head split across lines inside parentheses.
+    assert_eq!(ok("enum Shape { Circle { radius } }\n(Shape.\nCircle { radius: 5 })\n").repr(), "Shape.Circle { radius: 5 }");
+}
 
