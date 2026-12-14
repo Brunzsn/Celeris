@@ -1,0 +1,64 @@
+function run_once() {
+  limit = 300000
+  is_prime = [true] * (limit + 1)
+  is_prime[0] = false
+  is_prime[1] = false
+
+  p = 2
+  while p * p <= limit {
+    if is_prime[p] {
+      multiple = p * p
+      while multiple <= limit {
+        is_prime[multiple] = false
+        multiple += p
+      }
+    }
+    p += 1
+  }
+
+  count = 0
+  for prime in is_prime {
+    if prime {
+      count += 1
+    }
+  }
+  return string(count)
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print("warm_ms", warm_ms)
+} else {
+  print(run_once())
+}

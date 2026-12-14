@@ -1,0 +1,13 @@
+[package]
+name = "celeris"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "celeris"
+path = "src/main.rs"
+
+[workspace]
+members = ["bench"]
+default-members = [".", "bench"]
+resolver = "2"

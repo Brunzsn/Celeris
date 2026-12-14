@@ -1,0 +1,70 @@
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub line: usize,
+    pub kind: ExprKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    NoneLit,
+    BoolLit(bool),
+    NumberLit(f64),
+    StrLit(String),
+    Var(String),
+    List(Vec<Expr>),
+    Map(Vec<(Expr, Expr)>),
+    Unary(UnaryOp, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
+    Slice { object: Box<Expr>, start: Option<Box<Expr>>, stop: Option<Box<Expr>>, step: Option<Box<Expr>> },
+    Get(Box<Expr>, String),
+    IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
+    Function { name: Option<String>, params: Vec<String>, body: Vec<Stmt> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp { Neg, Not }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add, Sub, Mul, Div, Rem, Pow,
+    Eq, NotEq, Lt, LtEq, Gt, GtEq, In,
+    And, Or,
+}
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub line: usize,
+    pub kind: StmtKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Expr(Expr),
+    Assign { target: Box<Expr>, op: AssignOp, value: Expr },
+    If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
+    While { cond: Expr, body: Vec<Stmt> },
+    For { pattern: Box<Expr>, iter: Expr, body: Vec<Stmt> },
+    FnDef { name: String, params: Vec<String>, body: Vec<Stmt> },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp { Set, Add, Sub, Mul, Div, Rem, Pow }
+
+impl AssignOp {
+    pub fn binary(self) -> Option<BinaryOp> {
+        Some(match self {
+            AssignOp::Set => return None,
+            AssignOp::Add => BinaryOp::Add,
+            AssignOp::Sub => BinaryOp::Sub,
+            AssignOp::Mul => BinaryOp::Mul,
+            AssignOp::Div => BinaryOp::Div,
+            AssignOp::Rem => BinaryOp::Rem,
+            AssignOp::Pow => BinaryOp::Pow,
+        })
+    }
+}

@@ -1,0 +1,83 @@
+function merge_sort(values) {
+  if length(values) <= 1 {
+    return values
+  }
+  mid = integer(length(values) / 2)
+  left = merge_sort(values[:mid])
+  right = merge_sort(values[mid:])
+
+  merged = []
+  i = 0
+  j = 0
+  while i < length(left) and j < length(right) {
+    if left[i] <= right[j] {
+      merged.append(left[i])
+      i += 1
+    } else {
+      merged.append(right[j])
+      j += 1
+    }
+  }
+  while i < length(left) {
+    merged.append(left[i])
+    i += 1
+  }
+  while j < length(right) {
+    merged.append(right[j])
+    j += 1
+  }
+  return merged
+}
+
+function run_once() {
+  values = []
+  seed = 12345
+  for i in range(4000) {
+    seed = (seed * 48271) % 1000003
+    values.append(seed % 100000)
+  }
+
+  sorted = merge_sort(values)
+  checksum = 0
+  for [idx, value] in enumerate(sorted) {
+    checksum += value * (idx + 1)
+  }
+  return string(length(sorted)) + " " + string(sorted[0]) + " " + string(sorted[length(sorted) - 1]) + " " + string(checksum)
+}
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print("warm_ms", warm_ms)
+} else {
+  print(run_once())
+}
