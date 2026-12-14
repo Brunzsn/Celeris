@@ -238,6 +238,7 @@ mod tests {
             params: Vec::new(),
             body: Rc::new(Vec::new()),
             captured: HashMap::from([("x".to_string(), nan())]),
+            captured_uninitialized: HashSet::new(),
         }));
         assert!(!contains_nan(&func));
     }
