@@ -329,6 +329,19 @@ impl Interpreter {
             ExprKind::BoolLit(b) => Ok(Value::Bool(*b)),
             ExprKind::NumberLit(n) => Ok(Value::Number(*n)),
             ExprKind::StrLit(s) => Ok(Value::str(s.clone())),
+            ExprKind::FormattedString(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        FormattedPart::Text(s) => out.push_str(s),
+                        FormattedPart::Expr(e) => {
+                            let v = self.eval(e)?;
+                            out.push_str(&format!("{}", v));
+                        }
+                    }
+                }
+                Ok(Value::str(out))
+            },
             ExprKind::Var(name) => self.lookup(name, expr.line),
             ExprKind::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -1124,4 +1137,12 @@ mod tests {
         assert_eq!(err.msg, "5:1: comparison operators cannot be chained; use parentheses to group comparisons");
         let err = run_source("x = (1 < 2\n< 3)").unwrap_err();
         assert!(err.msg.contains("comparison operators cannot be chained"), "{}", err.msg);
+    }
+    #[test]
+    fn formatted_strings_with_newline_termination_when_run() {
+        assert!(matches!(value_of("name = \"ada\"\nx = f\"hi {name}\"\nx"), Value::Str(s) if s.as_str() == "hi ada"));
+        assert!(matches!(value_of("x = f\"a\" +\n\"b\"\nx"), Value::Str(s) if s.as_str() == "ab"));
+        assert!(matches!(value_of("s = \" AB \"\nx = f\" {s} \"\n.strip()\nx"), Value::Str(s) if s.as_str() == "AB"));
+        assert!(matches!(value_of("name = \"ada\"\nx = [\nf\"{name}\",\n]\nx[0]"), Value::Str(s) if s.as_str() == "ada"));
+        assert!(matches!(value_of("v = 3\nx = f\"outer {f'inner {v}'}\"\nx"), Value::Str(s) if s.as_str() == "outer inner 3"));
     }}
