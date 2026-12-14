@@ -1,6 +1,6 @@
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::{err_kind, IResult};
-use crate::value::{map_get, numbers_cmp, Number, Value};
+use crate::value::{map_get, numbers_cmp, validate_map_key, Number, Value};
 use std::cmp::Ordering;
 
 pub fn arity(what: &str, args: &[Value], allowed: &[usize], line: usize) -> IResult<()> {
@@ -84,10 +84,13 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             let pos = resolve_index(key, chars.len(), line)?;
             Ok(Value::str(chars[pos].to_string()))
         }
-        Value::Map(pairs) => { check_map_key(key, line)?; match map_get(pairs, key) {
-            Some(v) => Ok(v.clone()),
-            None => Err(err_kind(line, "key", format!("key not found: {}", key.repr()))),
-            } }
+        Value::Map(pairs) => {
+            validate_map_key(key, line)?;
+            match map_get(pairs, key) {
+                Some(v) => Ok(v.clone()),
+                None => Err(err_kind(line, "key", format!("key not found: {}", key.repr()))),
+            }
+        },
         other => Err(err_kind(line, "type", format!("cannot index {} (type {})", other.repr(), other.type_name()))),
     }
 }
@@ -110,11 +113,6 @@ pub fn to_i64(value: &Value, line: usize, what: &str) -> IResult<i64> {
 
 pub fn expect_number(value: &Value, line: usize, what: &str) -> IResult<Number> {
     match value { Value::Number(n) => Ok(*n), other => Err(err_kind(line, "type", format!("{} must be a number, got {}", what, other.type_name()))) }
-}
-
-/// Reject map keys that are or contain NaN (SPEC 4.8).
-pub fn check_map_key(key: &Value, line: usize) -> IResult<()> {
-    if key.contains_nan() { Err(err_kind(line, "value", "cannot use NaN as a map key")) } else { Ok(()) }
 }
 
 pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
@@ -161,7 +159,10 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
         BinaryOp::In => match r {
             Value::List(items) => Ok(Value::Bool(items.iter().any(|v| v == l))),
-            Value::Map(pairs) => { check_map_key(l, line)?; Ok(Value::Bool(map_get(pairs, l).is_some())) }
+            Value::Map(pairs) => {
+                validate_map_key(l, line)?;
+                Ok(Value::Bool(map_get(pairs, l).is_some()))
+            }
             Value::Str(haystack) => match l {
                 Value::Str(needle) => Ok(Value::Bool(haystack.contains(needle.as_str()))),
                 other => Err(err_kind(line, "type", format!("left side of 'in' for a string must be a string, got {}", other.type_name()))),

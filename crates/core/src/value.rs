@@ -1,5 +1,5 @@
 use crate::ast::Stmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -170,16 +170,6 @@ impl Value {
         }
     }
 
-    /// Whether this value is, or recursively contains, a NaN number (SPEC 4.8).
-    pub fn contains_nan(&self) -> bool {
-        match self {
-            Value::Number(n) => n.is_nan(),
-            Value::List(items) => items.iter().any(|v| v.contains_nan()),
-            Value::Map(pairs) => pairs.iter().any(|(k, v)| k.contains_nan() || v.contains_nan()),
-            _ => false,
-        }
-    }
-
     /// Nested (repr) rendering used inside containers and by the REPL: strings are quoted.
     pub fn repr(&self) -> String {
         match self {
@@ -246,6 +236,42 @@ impl PartialEq for Value {
             (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             _ => false,
         }
+    }
+}
+
+/// Exact error message for a NaN-containing map key (SPEC 4.8).
+pub const NAN_MAP_KEY_MESSAGE: &str = "cannot use NaN as a map key";
+
+/// Deep scan applied only to map key operations (SPEC 4.8): true iff the
+/// value is NaN, or is a list/map containing NaN recursively in any
+/// element, key, or value. Strings, bools, none, functions, and builtins
+/// are always safe. NaN stored as a map value is fine on its own; it is
+/// rejected here only when the whole value is used as a key. Shared
+/// containers are visited once, so a shared key cannot blow up.
+pub fn contains_nan(value: &Value) -> bool {
+    fn scan(value: &Value, seen: &mut HashSet<usize>) -> bool {
+        match value {
+            Value::Number(n) => n.is_nan(),
+            Value::List(items) => {
+                if !seen.insert(Rc::as_ptr(items) as usize) { return false; }
+                items.iter().any(|item| scan(item, seen))
+            }
+            Value::Map(pairs) => {
+                if !seen.insert(Rc::as_ptr(pairs) as usize) { return false; }
+                pairs.iter().any(|(k, v)| scan(k, seen) || scan(v, seen))
+            }
+            _ => false,
+        }
+    }
+    scan(value, &mut HashSet::new())
+}
+
+/// Reject a NaN-containing map key with the exact SPEC 4.8 message (kind "value").
+pub fn validate_map_key(key: &Value, line: usize) -> crate::error::IResult<()> {
+    if contains_nan(key) {
+        Err(crate::error::err_kind(line, "value", NAN_MAP_KEY_MESSAGE))
+    } else {
+        Ok(())
     }
 }
 
@@ -334,10 +360,10 @@ mod tests {
 
     #[test]
     fn contains_nan_deep() {
-        assert!(Value::float(f64::NAN).contains_nan());
-        assert!(Value::list(vec![Value::int(1), Value::float(f64::NAN)]).contains_nan());
-        assert!(Value::map(vec![(Value::str("k"), Value::list(vec![Value::float(f64::NAN)]))]).contains_nan());
-        assert!(!Value::list(vec![Value::int(1), Value::float(1.5)]).contains_nan());
+        assert!(contains_nan(&Value::float(f64::NAN)));
+        assert!(contains_nan(&Value::list(vec![Value::int(1), Value::float(f64::NAN)])));
+        assert!(contains_nan(&Value::map(vec![(Value::str("k"), Value::list(vec![Value::float(f64::NAN)]))])));
+        assert!(!contains_nan(&Value::list(vec![Value::int(1), Value::float(1.5)])));
     }
 
     #[test]
@@ -350,5 +376,50 @@ mod tests {
         let mut big: Vec<(Value, Value)> = Vec::new();
         map_insert(&mut big, Value::int(9007199254740993), Value::str("a"));
         assert_eq!(map_get(&big, &Value::float(9007199254740992.0)), None);
+    }
+
+    fn nan() -> Value { Value::float(f64::NAN) }
+
+    #[test]
+    fn contains_nan_scans_lists_and_maps_deeply() {
+        assert!(contains_nan(&nan()));
+        assert!(contains_nan(&Value::list(vec![Value::float(1.0), Value::list(vec![nan()])])));
+        // NaN as a map value inside the key, and as a map key inside the key.
+        assert!(contains_nan(&Value::map(vec![(Value::str("a"), nan())])));
+        assert!(contains_nan(&Value::map(vec![(nan(), Value::float(1.0))])));
+        assert!(contains_nan(&Value::list(vec![Value::map(vec![(Value::str("a"), Value::list(vec![nan()]))])])));
+        // Safe values.
+        assert!(!contains_nan(&Value::None));
+        assert!(!contains_nan(&Value::Bool(true)));
+        assert!(!contains_nan(&Value::str("NaN")));
+        assert!(!contains_nan(&Value::float(1.5)));
+        assert!(!contains_nan(&Value::list(vec![Value::float(1.0), Value::map(vec![(Value::str("a"), Value::float(2.0))])])));
+        assert!(!contains_nan(&Value::Builtin("print".to_string())));
+        assert!(!contains_nan(&Value::error("value", "x")));
+        // Functions are safe keys even if a captured value is NaN.
+        let func = Value::Function(Rc::new(FunctionVal {
+            name: None,
+            params: Vec::new(),
+            body: Rc::new(Vec::new()),
+            captured: HashMap::from([("x".to_string(), nan())]),
+        }));
+        assert!(!contains_nan(&func));
+    }
+
+    #[test]
+    fn contains_nan_shared_container_terminates() {
+        let shared = Value::list(vec![Value::float(1.0)]);
+        let key = Value::list(vec![shared.clone(), shared]);
+        assert!(!contains_nan(&key));
+    }
+
+    #[test]
+    fn validate_map_key_error_message_and_line() {
+        let err = validate_map_key(&Value::list(vec![nan()]), 7).unwrap_err();
+        assert_eq!(err.msg, "cannot use NaN as a map key");
+        assert_eq!(err.kind, "value");
+        assert_eq!(err.line, 7);
+        assert!(validate_map_key(&Value::str("a"), 7).is_ok());
+        assert!(validate_map_key(&Value::map(vec![(Value::str("a"), nan())]), 1).is_err());
     }
 }
