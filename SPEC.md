@@ -198,15 +198,26 @@ to meet first. Each is a consequence of the principles above, not an accident:
   dictionaries: `handler.run(5)` on a map with key `"run"` fails with
   `map has no method 'run'`; use `handler["run"](5)`. Keys named like map
   methods (for example `"get"`) call the built-in method, and parentheses do
-  not bypass this. Record/struct types are the candidate dot-call data
-  abstraction under consideration (§14.2).
+  not bypass this. Records (§4.10) are the named, fixed-field data
+  abstraction: `p.x` reads a declared field and unknown fields are errors;
+  maps stay pure dictionaries.
+- **Iterators are stepped explicitly, and done is not `none`.** An iterator
+  host value advances with `it.next()`, which returns a 2-element list:
+  `[true, value]` while producing elements and `[false, none]` once exhausted.
+  Because `none` is an ordinary element, check the flag (`[ok, v] = it.next()`),
+  never the value. `for x in it { ... }` consumes iterator host values lazily,
+  one element per iteration, while lists, maps, and strings still iterate a
+  snapshot. Host failures raise catchable errors rather than reporting done.
+  There is no `yield` generator syntax yet; if added it implements the same
+  protocol (§10.3).
 - **Comparisons do not chain.** `1 < 2 < 3`, `a == b == c`, `a < b == c`, and
   `x in ys in zs` are syntax errors; use parentheses (§3.3).
 - **NaN cannot be a map key.** A map key that is or contains NaN raises
   `cannot use NaN as a map key` (§4.8).
 - **Containers compare structurally; functions compare by identity.** Maps
-  iterate in insertion order but compare equal without regard to order. Cells
-  and host values compare by identity.
+  iterate in insertion order but compare equal without regard to order.
+  Records compare structurally but only within the same record type (§4.10).
+  Cells, host values, and record type values compare by identity.
 
 ### 1.5 Specification and implementation status
 
@@ -244,7 +255,7 @@ These identifiers are reserved and are always keywords:
 
 ```
 function  if      else    while   for     in      return   break
-continue  true    false   none    and     or      not
+continue  true    false   none    and     or      not     record
 try       catch   finally throw
 ```
 
@@ -253,8 +264,9 @@ Everything else matching the identifier rule is a variable/name.
 Note: `import`, `from`, and `as` are **not** keywords in 0.1.0 (they are
 ordinary identifiers); they become reserved keywords when the module system
 (§9) is implemented. The 0.1.0 interpreter does not yet reserve `try`,
-`catch`, `finally`, or `throw`; they become keywords when error handling
-(§3.2) is implemented.
+`catch`, `finally`, `throw`, or `record`; the first four become keywords when
+error handling (§3.2) is implemented, and `record` becomes a keyword when
+records (§4.10) are implemented.
 
 ### 2.4 Identifiers
 
@@ -357,6 +369,7 @@ block          := '{' ( ';'* statement )* ';'* '}' ;
 ;; Semicolons are ignored everywhere between statements.
 
 statement      := fn_def
+                | record_decl
                 | if_stmt
                 | while_stmt
                 | for_stmt
@@ -371,6 +384,10 @@ statement      := fn_def
 
 fn_def         := 'function' IDENT '(' param_list? ')' block ;
 ;; Only when 'function' is immediately followed by IDENT.
+
+record_decl    := 'record' IDENT '{' field_list? '}' ;
+;; Only at the top level of a program or module (not inside blocks/functions).
+field_list     := IDENT ( ',' IDENT )* ','? ;
 
 param_list     := IDENT ( ',' IDENT )* ','? ;
 
@@ -425,12 +442,19 @@ slice          := [ expr ] ':' [ expr ] [ ':' [ expr ] ] ;
 primary        := NUMBER | STRING | 'true' | 'false' | 'none'
                 | function_expr
                 | IDENT '=>' expr
+                | record_literal
                 | '(' ( param_list? '=>' expr | expr ) ')'
                 | '[' ( expr ( ',' expr )* ','? )? ']'
                 | '{' ( expr ':' expr ( ',' expr ':' expr )* ','? )? '}'
                 | if_expr ;
 
 function_expr  := 'function' IDENT? '(' param_list? ')' block ;
+
+record_literal := IDENT ( '.' IDENT )* '{' ( record_field ( ',' record_field )* ','? )? '}' ;
+record_field   := IDENT ':' expr ;
+;; A record literal is not recognized in a block-header expression position
+;; (`if`/`while` condition, `for` iterable, `if`-expression condition); wrap
+;; it in parentheses there (§3.1, §3.3).
 
 if_expr        := 'if' expr '{' expr '}' ( 'else' 'if' expr '{' expr '}' )*
                   ( 'else' '{' expr '}' )? ;
@@ -471,6 +495,12 @@ Celeris uses **newline-aware statement termination**.
 - **Block opening:** a construct that expects a block may place its `{` on the
   next line after the header (`if cond`, `while cond`, `for ...`, `function`
   headers, `else`, `try`, `catch e`, `finally`).
+- **Record literals and blocks:** in a block-header expression position — the
+  condition of `if` or `while`, the iterable of `for`, or the condition of an
+  `if` expression — a `{` following an identifier or dotted name opens the
+  block, not a record literal. A record literal used at the start of such an
+  expression must be parenthesized: `if (Point { x: 1 }).ok { ... }`.
+  Elsewhere record literals need no parentheses.
 - **No implicit postfix continuation across lines:** a `(` or `[` starting a
   new line does **not** continue the previous expression.
   - `a` then `(b)` on the next line is two statements (an expression statement
@@ -507,15 +537,26 @@ be updated to the rules above (§14.4).
   If `function` is not followed by an identifier in statement position, it is
   parsed as an expression statement containing a function expression (value
   discarded unless used).
+- **Record declaration statement** `record Name { field1, field2 }`: allowed
+  only as a direct top-level statement of a program or module (and in the REPL
+  root module); inside a function or any nested block it is a parse error
+  (`record declarations are only allowed at the top level`). Field names are
+  comma-separated identifiers with an optional trailing comma and must be
+  unique (`duplicate field 'x' in record Name`, a parse error). The
+  declaration binds `Name` in the module's top-level bindings to a first-class
+  record type value (§4.10). Like other top-level bindings it is exported
+  under the §9.3 visibility rules and may be reassigned or replaced by a later
+  top-level declaration.
 - **`if` statement:** `else if` chains share one closing `}` (C/JS style).
   The condition uses truthiness.
 - **`for` statement:** supports `for x in iterable { }` and destructuring
   patterns `for [a, b] in iterable { }`, including arbitrarily nested list
   patterns `for [a, [b, c]] in iterable { }`. The pattern after `for` is
   parsed as a single list literal (or identifier) so the loop's `in` is not
-  consumed as the membership operator. Invalid pattern syntax produces
-  `invalid loop pattern (expected a name or [names])` (line = pattern token
-  line, col 1 in the error object).
+  consumed as the membership operator. The iterable may be a list, map,
+  string, or iterator host value (§6.1, §10.3). Invalid pattern syntax
+  produces `invalid loop pattern (expected a name or [names])` (line = pattern
+  token line, col 1 in the error object).
 - **`break` / `continue`:** allowed syntactically anywhere; runtime errors if
   not inside a loop (see §6.2).
 - **`try` / `catch` / `finally`:** `try` must have at least one `catch` or
@@ -534,7 +575,7 @@ be updated to the rules above (§14.4).
   `type(e) == "error"`, `string(e)` is the message, and `e.message` (string)
   and `e.kind` (string category, e.g. `"type"`, `"index"`, `"key"`,
   `"zero_division"`, `"undefined"`, `"arity"`, `"immutable"`, `"io"`,
-  `"host"`, `"user"`) are read-only. Error values are immutable and compare
+  `"host"`, `"parse"`, `"value"`, `"user"`) are read-only. Error values are immutable and compare
   structurally by `(kind, message)` (§4.4).
 - **Assignment statement:** an expression parsed first; if the following token
   is an assignment operator it becomes an assignment. Allowed targets:
@@ -604,9 +645,20 @@ be updated to the rules above (§14.4).
 - **Slicing:** `obj[start:stop]`, `obj[start:stop:step]`; any part may be
   omitted: `obj[:]`, `obj[start:]`, `obj[:stop]`, `obj[::step]`,
   `obj[start::step]`, `obj[::]`. `obj[expr]` without a colon is indexing.
+- **Record literals:** `Point { x: 1, y: 2 }` or through a dotted name path
+  `shapes.Point { x: 1, y: 2 }` (§4.10). The head (`Point` / `shapes.Point`) is
+  evaluated first and must be a record type value, otherwise `cannot construct
+  record from REPR (type TYPE)`. Field keys are static identifiers; each
+  declared field must appear exactly once, in any order, with an optional
+  trailing comma. Initializer expressions are evaluated left-to-right in
+  source order; the resulting record stores fields in declaration order.
+  Errors: `missing field 'y' for record Point`, `record Point has no field
+  'z'` (unknown field), `duplicate field 'x' in record Point`. Record literals
+  are not recognized directly in block-header expression positions (§3.1);
+  parenthesize them there: `if (Point { x: 1 }).ok { ... }`.
 - **Attribute access:** `obj.name` requires `name` to be an identifier.
   `obj.name` as the direct callee of a call (`obj.name(args)`) is dispatched
-  as a method call; otherwise it reads a map key.
+  as a method call; otherwise it reads a map key or a record field (§5.5).
 
 ---
 
@@ -624,14 +676,17 @@ be updated to the rules above (§14.4).
 | Map | `"map"` | `{k: v, ...}` | mutable through places (COW) |
 | Function | `"function"` | `function…`, `… => …` | immutable value |
 | Builtin | `"function"` | resolved identifier | immutable value |
+| Record | declared name, e.g. `"Point"` | `Name { field: value, ... }` (§4.10) | mutable through places (COW) |
+| Record type | `"type"` | binding created by a `record` declaration (§4.10) | immutable value |
 
 - Builtin functions are values (`Value::Builtin(name)`) with `type()` equal to
   `"function"`. They print as `<builtin name>`; user functions print as
   `<fn name>` (named) or `<function>` (anonymous).
 
 Additional value types specified outside the 0.1.0 subset: `error` (type
-`"error"`, §3.2), `cell` (type `"cell"`, §10.5), `host` (type `"host"`,
-§10.3), and `module` (type `"module"`, §9.4).
+`"error"`, §3.2), record values (type = declared record name, §4.10), record
+type values (type `"type"`, §4.10), `cell` (type `"cell"`, §10.5), `host`
+(type `"host"`, §10.3), and `module` (type `"module"`, §9.4).
 
 **Number subtypes (Lua-style, decided):** `number` unifies exact signed 64-bit
 integers (`i64`) and IEEE-754 doubles (`f64`). `type(1)` and `type(1.0)` both
@@ -648,9 +703,9 @@ Only two values are falsy:
 - `false`
 - `none`
 
-Everything else is truthy, including `0`, `0.0`, `""`, `[]`, `{}`, functions,
-builtins, errors, cells, host values, and module namespaces (Lua-like
-truthiness).
+Everything else is truthy, including `0`, `0.0`, `""`, `[]`, `{}`, records,
+record type values, functions, builtins, errors, cells, host values, and
+module namespaces (Lua-like truthiness).
 
 Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 `boolean()`.
@@ -658,8 +713,8 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 ### 4.3 Value semantics / copy-on-write
 
 - Every value is represented by a cheaply cloned handle; `Rc` makes mutation
-  copy-on-write (`Rc::make_mut`): a list or map is cloned only if its handle is
-  currently shared.
+  copy-on-write (`Rc::make_mut`): a list, map, or record is cloned only if its
+  handle is currently shared.
 - Assigning a variable, passing an argument, returning a value, storing into a
   container, and capturing a variable all copy the handle. Therefore:
   ```celeris
@@ -704,6 +759,11 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   the right map with an equal value (**order-insensitive**). Keys that are or
   contain NaN are rejected (§4.8), so key matching is reflexive and uses the
   same numeric equality as above (so `1` and `1.0` are the same key).
+- `record`: structurally — same record type (same declaration, §4.10) and
+  field-wise equal values (recursively). A record is never equal to a map,
+  list, or a record of another declaration, even with identical fields.
+- `record type`: handle identity — equal only when both refer to the same
+  declaration (`Rc::ptr_eq`); `copy()` returns the same type value.
 - `error`: structurally by `(kind, message)` (§3.2).
 - `function`: **reference identity** (`Rc::ptr_eq`). Only aliases/copies of the
   exact same function value are equal; two separately evaluated function
@@ -727,7 +787,8 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   `cannot compare NaN`.
 - Mixed integer/float ordering is exact and does not convert `i64` to `f64`
   (so huge integers order correctly against floats, consistent with §4.4).
-- Any other type combination raises `cannot compare TYPE and TYPE`.
+- Any other type combination raises `cannot compare TYPE and TYPE` (records
+  and record type values are not orderable).
 - Comparison, equality, and membership operators are **non-associative**
   (§3.3): `1 < 2 < 3`, `a == b == c`, `a < b == c`, and `x in ys in zs` are
   syntax errors requiring parentheses. There is no chained-comparison
@@ -762,6 +823,8 @@ top-level elements):
 | named function | `<fn name>` |
 | anonymous function | `<function>` |
 | builtin | `<builtin name>` |
+| record | repr form: `Point { x: 1, y: 2 }` |
+| record type | `<record Point>` |
 
 **Repr** (used inside containers and for REPL results):
 
@@ -770,6 +833,11 @@ top-level elements):
   `{:?}` produces);
 - list: `[` + elements' repr joined by `", "` + `]`;
 - map: `{` + `key_repr: value_repr` joined by `", "` + `}` (insertion order);
+- record: `Name {` + `field: field_repr` pairs joined by `", "` in
+  declaration order + `}` (with a single space after `{` and before `}`); a
+  zero-field record renders as `Name {}`. Field values use repr, so strings
+  are quoted, e.g. `Point { x: 1, y: 2 }`, `User { name: "ada" }`. Display
+  uses the same text;
 - all other types use Display.
 - Examples: `[1, "a", none]`, `{"k": [1, 2]}`, `[]`, `{}`.
 - `error`: Display is the message; Repr is a readable `error("KIND", "MESSAGE")`.
@@ -790,12 +858,14 @@ A map is an ordered list of `(key, value)` pairs.
 - Adding a new key appends it at the end.
 - Duplicate keys in a map literal are folded left-to-right: the first
   occurrence fixes position, later values replace the value.
-- **NaN keys are rejected.** A map key that is NaN, or is a list/map containing
-  NaN recursively, raises `cannot use NaN as a map key`. The check applies to
-  map literals, index lookup/assignment, place mutation, membership (`in`),
-  and every map method taking a key (`get`, `set`, `has`/`contains`,
-  `pop`/`remove`). It is a deep scan performed only on key operations.
-  Rejecting NaN keys keeps lookup deterministic and map equality reflexive.
+- **NaN keys are rejected.** A map key that is NaN, or is a list, map, or
+  record containing NaN recursively, raises `cannot use NaN as a map key`.
+  The check applies to map literals, index lookup/assignment, place mutation,
+  membership (`in`), and every map method taking a key (`get`, `set`,
+  `has`/`contains`, `pop`/`remove`). It is a deep scan performed only on key
+  operations. Rejecting NaN keys keeps lookup deterministic and map equality
+  reflexive. Records are valid keys when they contain no NaN; key equality
+  follows §4.4 (type identity plus field equality).
 - **Exact number keys:** a whole-number float in the `i64` range compares and
   hashes identically to its equal integer (§4.4), so `m[1]` and `m[1.0]` access
   the same entry.
@@ -806,6 +876,98 @@ A map is an ordered list of `(key, value)` pairs.
   **Unicode scalar values (`char`)**, not bytes.
 - A string index or iteration step yields a one-character string.
 - `upper()`/`lower()` use Rust's full Unicode case mapping.
+
+### 4.10 Records
+
+Records are named, fixed-field data values with copy-on-write value semantics.
+They are declared at the top level and constructed with a record literal
+(§3.2, §3.3):
+
+```celeris
+record Point {
+    x,
+    y
+}
+
+p = Point { x: 1, y: 2 }
+q = p
+q.x = 3            // p is still Point { x: 1, y: 2 }
+```
+
+**Declaration and record type values**
+
+- `record Name { a, b }` declares a record type and binds `Name` in the
+  module's top-level bindings to a first-class **record type value**. Fields
+  are comma-separated identifiers with an optional trailing comma; declaration
+  order is field order. Field names must be unique within a declaration
+  (`duplicate field 'a' in record Name` is a parse error). A record may have
+  zero fields (`record Empty {}`).
+- A record type value is an immutable first-class value: `type(Point) ==
+  "type"`, it displays as `<record Name>`, compares by identity (two
+  declarations are different types even with the same name and fields), is a
+  valid map key, and `copy()` returns the same handle. It can be stored,
+  passed, exported and imported (§9.3), stored in containers, and used as the
+  head of a record literal.
+- The declaration creates an ordinary top-level binding: it is exported from
+  its module under the §9.3 visibility rules (`_Name` is private), and like
+  other top-level bindings it may be reassigned or replaced by a later
+  top-level declaration. Existing record values keep the type they were
+  constructed with; nominal identity is the declaration (the type value), not
+  the name.
+- Record declarations are allowed only at the top level of a program or
+  module (§3.2). Record types are nominal: two record values have the same
+  type only when constructed from the same declaration.
+
+**Construction**
+
+- `TypeExpr { field: value, ... }` creates a record value (§3.3).
+  `TypeExpr` is an identifier or dotted name path evaluating to a record type
+  value (`Point { ... }`, `shapes.Point { ... }`, or a variable holding a type
+  value). The head is evaluated first, then the field initializers
+  left-to-right in source order.
+- Every declared field must be given exactly once. Missing, unknown, and
+  duplicate fields are errors (`missing field 'y' for record Point`, `record
+  Point has no field 'z'`, `duplicate field 'x' in record Point`); fields are
+  never defaulted and never implicitly created. Fields may be listed in any
+  order; the value stores them in declaration order. A field value may be any
+  Celeris value, including `none`.
+- A record literal is not recognized directly at the start of a block-header
+  expression (`if`/`while` condition, `for` iterable, `if`-expression
+  condition); parenthesize it there: `if (Point { x: 1 }).ok { ... }` (§3.1).
+
+**Access, mutation, and value semantics**
+
+- `p.x` reads the declared field `x`; reading an undeclared field raises
+  `record Point has no field 'x'` (§5.5).
+- `p.x = v` and compound forms (`p.x += v`) are ordinary place assignments
+  (§6.5): they path-copy shared records and ancestors so aliases stay
+  isolated, descend through nested containers and records (`p.pos.x = v`),
+  and obey the read-only captured/imported binding rules like any place.
+  Assigning an undeclared field raises `record Point has no field 'z'` — it
+  never inserts a field.
+- Records are COW values like lists and maps: assignment, argument passing,
+  returns, storage, and closure capture copy the handle; mutation through a
+  place clones the shared record (and any shared ancestors) first. Records
+  hold no interior mutability, so they cannot participate in reference cycles
+  and add no GC or collector cost (§10.4, §10.5).
+- Records are pure data. They are always truthy, are not iterable,
+  indexable, or sliceable, have no length, and are not orderable (`cannot
+  iterate over Point`, `cannot index ...`, `length() of ... (type Point)`,
+  `cannot compare Point and Point`). `p.copy()` returns a handle clone and is
+  the only method record values accept; any other method raises `Point has no
+  method 'NAME'` (§7.1). A function stored in a field is called as
+  `(p.callback)(args)` or through a variable, never as `p.callback(args)`.
+- `==` compares records structurally: same record type (same declaration) and
+  field-wise equal values recursively (§4.4). A record is never equal to a
+  map, list, or a record of another declaration, even with identical fields.
+  Records are valid map keys when they contain no NaN anywhere in their
+  fields; key equality and hashing use type identity plus field values
+  (§4.8).
+- Display and Repr of a record are `Name { field: value, ... }` in declaration
+  order with field values in repr form (strings quoted), for example
+  `Point { x: 1, y: 2 }` and `User { name: "ada" }`; a zero-field record
+  renders as `Name {}` (§4.7). `type(p)` returns the declared record name
+  (for example `"Point"`); `string(p)` is the display form.
 
 ---
 
@@ -918,15 +1080,19 @@ Repetition rules (`repeat`):
 - On a **map**: equivalent to `map["name"]`. Missing key:
   `key not found: "name"`. A map can be accessed with `m.name` only if the key
   is the string `"name"`.
-- On any **non-map**: reading `x.name` is an error even for types with methods:
-  `TYPE has no attribute 'name' (methods must be called)`. To invoke a method
-  you must call it (`x.name(...)`); extracting it as a value is not supported.
-  Host types may opt into property reads (§10.3).
+- On a **record**: reads the declared field `name` (§4.10). Reading an
+  undeclared field raises `record Point has no field 'name'`. Dot access on a
+  record without a call is always a field read.
+- On any **other type**: reading `x.name` is an error even for types with
+  methods: `TYPE has no attribute 'name' (methods must be called)`. To invoke a
+  method you must call it (`x.name(...)`); extracting it as a value is not
+  supported. Host types may opt into property reads (§10.3).
 - **Maps stay pure dictionaries:** `m.name(args)` is always a method call, never
   a lookup of a function stored under key `"name"`. Call function-valued map
-  entries with `m["name"](args)` (or assign to a variable first). Record/struct
-  types are the candidate dot-call data abstraction under consideration
-  (§14.2).
+  entries with `m["name"](args)` (or assign to a variable first). Records
+  (§4.10) are the named, fixed-field data abstraction: `p.name` reads a
+  declared field, and `p.name(args)` is still a method call, so a function
+  stored in a field is called as `(p.name)(args)` or through a variable.
 
 ### 5.6 Slicing
 
@@ -982,18 +1148,38 @@ the old `|n| <= 2^53` safe-integer rule (§14.4).
   `break` exits the innermost loop, `continue` starts the next condition
   check, `return` propagates out of the enclosing function (and through the
   loop).
-- `for` evaluates the iterable expression once, converts it to a snapshot
-  list of items (`iter_items`), and iterates:
-  - **list:** elements in order;
-  - **map:** keys in insertion order;
+- `for` evaluates the iterable expression once and iterates according to its
+  type:
+  - **list:** elements of a snapshot of the list, in order;
+  - **map:** keys of a snapshot of the map, in insertion order;
   - **string:** one-character strings for each Unicode scalar;
-  - otherwise: `cannot iterate over TYPE`.
-  Mutating the source container inside the loop does not change the already
-  captured items. Each iteration binds the loop pattern via assignment into
-  the current binding scope, then executes the body. `break` exits, `continue`
-  proceeds to the next item, `return` propagates. The loop variable remains
-  bound after the loop (or retains its last value) because there is no block
-  scope.
+  - **iterator host value (§10.3):** elements consumed lazily, one per
+    iteration. No snapshot is taken and nothing is prefetched: each iteration
+    performs exactly one native next step on the iterator, and the loop ends
+    as soon as that step reports done. Advancing an alias of the same
+    iterator inside the loop body consumes elements from the same shared
+    position;
+  - otherwise: `cannot iterate over TYPE` (`host` for a host value that is
+    not an iterator).
+  Mutating a source container inside the loop does not change the already
+  captured snapshot items. Each iteration binds the loop pattern via
+  assignment into the current binding scope, then executes the body. `break`
+  exits, `continue` proceeds to the next item, `return` propagates. The loop
+  variable remains bound after the loop (or retains its last value) because
+  there is no block scope.
+- **Iterator lifetime in `for`:** the iterator value is held for the duration
+  of the loop and released when the loop exits by any path (completion,
+  `break`, `return`, or an error). If the iterable expression produced the
+  only handle (for example `for line in std.fs.lines(path) { ... }`), that
+  release drops the last handle and the host resource is freed (closed)
+  deterministically (§10.4). If another alias still refers to the iterator,
+  the resource stays alive until the last handle drops or the host type's
+  `close()` is called.
+- **Iterator failures in `for`:** if a next step raises a runtime error (for
+  example an I/O failure), the error propagates out of the loop like any
+  other runtime error: an enclosing `try`/`catch` can catch it, `finally`
+  blocks run, and the loop's iterator reference is released as above. A
+  raised error is never treated as done and never silently ends the loop.
 - **Loop pattern binding** (`bind_pattern`): a variable binds directly; a list
   pattern requires a **list** value of **exact same length**, recursively else:
   - `cannot destructure REPR (type TYPE) as a list`
@@ -1019,7 +1205,8 @@ the old `|n| <= 2^53` safe-integer rule (§14.4).
   message, `e.message` and `e.kind` are read-only string properties. Error
   kinds are stable categories (for example `"type"`, `"index"`, `"key"`,
   `"zero_division"`, `"undefined"`, `"arity"`, `"immutable"`, `"io"`, `"host"`,
-  `"user"`); new kinds may be added, but existing kind meanings do not change.
+  `"parse"`, `"value"`, `"user"`); new kinds may be added, but existing kind
+  meanings do not change.
 - **Catchable:** any runtime error raised while executing a `try` body or
   function called from it — type errors, division by zero, missing key/index,
   undefined variable, use-before-assignment, arity errors, integer overflow,
@@ -1213,9 +1400,12 @@ forms):
      Descends into the value.
    - **Key on map** (`.name` intermediate): key string `"name"` must already
      exist; missing: `key not found: "name"`. Descends into the value.
+   - **Key on record** (`.name` intermediate): field `name` must exist on the
+     record's type; missing: `record Point has no field 'name'`. Path-copies
+     the record and descends into the field value.
    - **Index into string:** `cannot mutate through a string index (strings are
      immutable)`.
-   - **Key on non-map:** `cannot access '.name' on TYPE`.
+   - **Key on other type:** `cannot access '.name' on TYPE`.
    - **Index on other type:** `cannot index REPR (type TYPE)`.
 7. Write the final segment with `set_final`:
    - **Index on list:** integer index (negative allowed), must be in bounds
@@ -1225,15 +1415,20 @@ forms):
      equal key exists (keeping position, with integer and equal whole-number
      float keys identified, §4.8), otherwise **inserts a new key at the end**.
    - **Key on map:** inserts/replaces key string as above.
+   - **Key on record:** field `name` must exist on the record's type; missing:
+     `record Point has no field 'name'`. Replaces the field value. Unknown
+     fields are always errors and are never inserted.
    - **Index on string:** `strings are immutable: cannot assign to a string index`.
-   - **Key on non-map:** `cannot assign '.name' on TYPE`.
+   - **Key on other type:** `cannot assign '.name' on TYPE`.
    - **Index on other type:** `cannot assign index on REPR (type TYPE)`.
 
 Notes:
 
 - Place assignment creates a container mutation only along the path; if the
   root value is shared with another variable, the root is copied first
-  (copy-on-write), so the other variable is unaffected.
+  (copy-on-write), so the other variable is unaffected. Paths may pass through
+  record fields (`p.pos.x = 1`, `p.items.append(x)`), which path-copy each
+  shared record like any other container.
 - Place assignment to a local or module-global container is allowed and
   persistent (module global mutations persist in the defining module). Place
   assignment rooted at a captured binding, imported binding, or module
@@ -1261,6 +1456,8 @@ mutable place. They work on locals, module globals, captured bindings,
 imported bindings, module namespaces, and temporary values alike.
 
 - any value: `copy()`
+- record: only `copy()` (no other methods, §4.10)
+- record type: only `copy()` (no other methods)
 - list: `length()`, `index()`, `count()`, `get()`
 - map: `length()`, `keys()`, `values()`, `items()`, `get()`, `contains()`,
   `has()`
@@ -1305,7 +1502,10 @@ Additional rules:
   (copy-on-write snapshot); for cells and host values it returns the same
   shared handle; for module namespaces it returns the same namespace.
 - Calling a method on a value of type `none`, `bool`, `number`, `error`, or
-  `function` (other than `copy`) yields `TYPE has no method 'NAME'`.
+  `function` (other than `copy`) yields `TYPE has no method 'NAME'`. A record
+  value accepts only `copy()`; any other method yields `Point has no method
+  'NAME'` using the declared record name. A record type value accepts only
+  `copy()`; any other method yields `type has no method 'NAME'`.
 - Unknown methods on a container type yield `list has no method 'NAME'`,
   `map has no method 'NAME'`, or `string has no method 'NAME'`.
 - Every method checks arity; mismatches give
@@ -1407,7 +1607,7 @@ the receiver.
 
 | Method | Arity | Semantics |
 |---|---|---|
-| `copy()` | 0 | Returns a clone of the receiver handle. For ordinary COW values this is a shared immutable snapshot (later mutation copies on write). Works on all value types, including lists, maps, strings, numbers, none, bool, functions, builtins, errors, cells, host values, and namespaces. For cells and host values it returns the same shared handle (so `c == c.copy()` for cells); for namespaces the same namespace. Read-only: works on captured/imported receivers. |
+| `copy()` | 0 | Returns a clone of the receiver handle. For ordinary COW values (including records) this is a shared immutable snapshot (later mutation copies on write). Works on all value types, including lists, maps, strings, numbers, none, bool, functions, builtins, errors, records, record type values, cells, host values, and namespaces. For cells, host values, and immutable record type values it returns the same shared handle (so `c == c.copy()` for cells, `Point == Point.copy()` for record types); for namespaces the same namespace. Read-only: works on captured/imported receivers. |
 
 ---
 
@@ -1427,7 +1627,7 @@ arguments, compared (by name), and printed (`<builtin name>`).
 |---|---|---|---|
 | `print(...)` | any (0+) | none | Formats each argument with Display, joins with a single space, prints a newline to stdout. |
 | `length(x)` | 1 | number | String char count, list length, or map pair count. Other types: `length() of REPR (type TYPE)`. |
-| `type(x)` | 1 | string | Type name: `none`, `bool`, `number`, `string`, `list`, `map`, `function` (for both user functions and builtins), `error`, `cell`, `host`, or `module`. |
+| `type(x)` | 1 | string | Type name: `none`, `bool`, `number`, `string`, `list`, `map`, `function` (for both user functions and builtins), `error`, `cell`, `host`, or `module`; for a record value the declared record name (for example `"Point"`, §4.10); for a record type value `"type"`. |
 | `string(x)` | 1 | string | Display formatting of `x` (strings unchanged; containers rendered in repr form). |
 | `boolean(x)` | 1 | bool | Truthiness of `x` (only `false`/`none` false). |
 | `integer(x)` | 1 | number | Convert to an exact integer `number` (`i64` subtype): integer → itself; float → finite value truncated toward zero, error `cannot convert number to integer` if non-finite or outside `i64` range; bool → 0/1; string → trimmed text parsed as an exact integer if it is a plain decimal integer fitting `i64`, otherwise parsed as `f64` and truncated toward zero (must be finite and in range); parse failure `invalid integer: "TEXT"`. Other types: `cannot convert TYPE to integer`. |
@@ -1587,7 +1787,7 @@ function wrap(s, width) {
   whose name does not start with `_`. This includes top-level function
   definitions and top-level variable bindings created during module
   initialization (assignments, destructuring, `for` loop variables at module
-  top level, etc.). Builtins are never exported.
+  top level, `record` declarations, etc.). Builtins are never exported.
 - **Imported names are not re-exported.** If module `a` does
   `from b import foo`, then `foo` is private to `a` and is not part of `a`'s
   exports; another module must import `foo` from `b` directly. This is the
@@ -1628,7 +1828,9 @@ A module namespace is a read-only first-class value:
   the same namespace handle (so `ns == ns.copy()` is true).
 - **Attribute read:** `ns.name` returns the exported value bound to `name`.
   Missing export → `module 'a.b' has no exported name 'name'`; a private
-  `_name` → `name '_name' in module 'a.b' is private`.
+  `_name` → `name '_name' in module 'a.b' is private`. Reading an exported
+  record type value is an ordinary read-only attribute read, so
+  `ns.Point { x: 1 }` constructs a record (§4.10).
 - **Attribute call:** `ns.name(args...)` **calls the exported function value**
   with no receiver/`self` binding — a module namespace is not a method
   receiver. If the export is not callable, the normal non-callable error
@@ -1834,6 +2036,9 @@ implement these modules yet (§14.4); the design below is normative.
   validated as part of the module graph, initialized once, exported through a
   frozen namespace, with `_` privacy and read-only imports. They are not live
   bindings; shared state is carried by host values and `std.cell` handles.
+- Native modules are declared in Rust through the native-module definitions
+  of §10.6 and are compiled into the interpreter binary or embedding
+  application; modules are not loaded from dynamic libraries.
 - Only modules actually imported by the program are initialized.
 
 ### 10.3 Host values (opaque handles)
@@ -1869,6 +2074,49 @@ A host value type declares:
   same memory-safety standard as the runtime; any `unsafe` FFI glue is
   encapsulated and audited.
 
+The Rust-side descriptor surface that declares these capabilities (methods,
+property reads, equality policy, iterator opt-in, optional close) and the
+reentrancy rule are specified in §10.6.
+
+**Iterator protocol (opt-in).** A host value type may declare itself an
+*iterator*: a stateful handle over a sequence of Celeris values. An iterator
+host value has `type(it) == "host"`, is truthy, compares by identity, and
+`copy()` returns the handle to the same iterator; every alias shares the same
+iteration position (§10.4). It may be used as the iterable of `for` (§6.1)
+and exposes the protocol method:
+
+- `it.next()` — 0 arguments. It is a mutating host method through the shared
+  handle (like `cell.set`), so it works on captured, imported, or otherwise
+  read-only bindings and on temporaries without requiring a mutable place
+  (§7.1). Each call advances the iterator by one step:
+  - **element produced:** returns the 2-element list `[true, value]`. `value`
+    may be any Celeris value, including `none`.
+  - **exhausted:** returns `[false, none]`. Exhaustion is sticky: every later
+    call returns `[false, none]` (unless the iterator is closed).
+  - **failure:** raises an ordinary catchable error (for example kind `"io"`
+    or `"host"`, §6.2). A failure is never reported as a done pair.
+  - **closed or invalid handle:** raises an ordinary catchable error (§10.4);
+    in particular `next()` on an iterator after an explicit `close()` (for
+    host types that provide one) is an error, not done.
+  - Arity errors follow the method convention of §7.1.
+
+The `[ok, value]` pair is the script-facing shape only, designed for the
+existing list/destructuring conventions: `[ok, v] = it.next()`, then
+`if ok { ... }`. `none` is never overloaded as a done marker. The native
+iterator step returns an optional value plus a possible error
+(`Option<Value>` / `Result<...>` in Rust), and `for` drives the native step
+directly without allocating a pair per element.
+
+Iterators are single-pass and stateful: there is no restart, rewind, length,
+or membership operation. `length(it)` is an ordinary type error and
+`enumerate(it)` rejects host values like any other non-list/string/map
+argument. Language-level generators (`yield`) are not part of the language yet
+(§14.2); if added, a generator value implements this same protocol, so `for`
+and iterator consumers accept it without new rules. The exact standard-library
+helpers built on top of this protocol (for example collecting an iterator to a
+list, or lazy `map`/`filter`/`take` adapters) are part of the standard-library
+API, not of this protocol.
+
 ### 10.4 Identity, copy, mutation, and cycles
 
 - **Handles, not deep copies.** Assigning, passing, capturing, storing, or
@@ -1890,11 +2138,11 @@ A host value type declares:
   introduced; the scoped cell/closure collector (§10.5) treats host values as
   opaque leaves.
 - **Leak-free ownership.** Script callbacks or closures stored inside host
-  objects must not create reference-count cycles that leak. The embedding API
-  stores script callbacks through weak or scope-owned handles tied to the host
-  object's lifetime (exact policy fixed in the embedding API spec). Dropping
-  the last handle to a host value runs the type's Rust destructor and releases
-  the resource; explicit `close()` releases it earlier. Weak/scope-owned
+  objects must not create reference-count cycles that leak. The host API
+  (§10.6) stores script callbacks only through weak, scope-owned `Callback`
+  handles created by `HostContext::callback`. Dropping the last handle to a
+  host value runs the type's Rust destructor and releases the resource;
+  explicit `close()` releases it earlier. Weak/scope-owned
   callback handles also guarantee host objects cannot participate in
   uncollectable Rc cycles with closures or cells.
 - **Stress-tested.** Long-running collection cycles, repeated host-handle
@@ -1903,10 +2151,10 @@ A host value type declares:
 
 ### 10.5 Standard library modules
 
-Bundled modules under `std` are committed parts of the standard library; other
-module names listed below are candidate scope for future additions. All are
-implemented in Rust, lazily initialized on first import, and cost nothing when
-unused.
+Bundled modules under `std` are committed parts of the standard library. Each
+module is a separate capability: an embedder enables the modules it wants
+(§10.6), and all are implemented in Rust, lazily initialized on first import,
+and cost nothing when unused.
 
 **Bundled modules**
 
@@ -1948,32 +2196,316 @@ unused.
   `test("name", () => { ... })`. Available only in test runs; never loaded or
   paid for during normal script startup.
 
-**Candidate modules (scope illustrative; final APIs decided when implemented)**
+**`std.math`**
 
-- `std.fs` / `std.io` — file and stream operations, path handling.
-- `std.math` — functions beyond the core operators, including exact
-  integer-division helpers (e.g. `idiv`/`floordiv`) because `//` is a comment
-  and `integer(a / b)` loses precision above `2^53`.
-- `std.json` — parse and serialize JSON.
-- `std.regex` — compiled regular expressions as host values.
-- `std.time` and `std.random` — clocks, durations, random numbers.
-- `std.os` / `std.env` — environment variables, process arguments beyond
-  `args()`, and controlled process facilities.
-- `std.collections` — additional data structures.
+Exact integer helpers and a few rounding functions that the core operators
+and builtins do not provide. Pure value functions; no host values.
 
-### 10.6 Embedding API
+| Export | Arity | Returns | Semantics / errors |
+|---|---|---|---|
+| `pi` | — | number | Constant π as a float (exported constant value). |
+| `e` | — | number | Constant e as a float (exported constant value). |
+| `idiv(a, b)` | 2 | number | Exact floor division. Both arguments must satisfy the integer rule (§5.7, label `idiv() argument`). Returns the exact integer `floor(a / b)` (rounded toward negative infinity). Zero divisor: `division by zero` (kind `"zero_division"`). `idiv(i64::MIN, -1)` raises `integer overflow` (kind `"value"`). |
+| `divmod(a, b)` | 2 | list | Floor-division pair `[q, r]` of exact integers with `q = idiv(a, b)` and `r = a - q * b`, so `r` has the sign of `b` (or is 0). Argument, zero-divisor, and overflow rules as for `idiv` with label `divmod() argument`. |
+| `floor(x)` | 1 | number | Exact integer greatest integer ≤ `x`; integers are returned unchanged. Non-number: `floor() argument must be a number, got TYPE` (kind `"type"`). A float that is NaN, infinite, or whose result lies outside the `i64` range: `cannot convert number to integer` (kind `"value"`). |
+| `ceil(x)` | 1 | number | Exact integer least integer ≥ `x`; same rules and errors as `floor`, with `ceil()` in messages. |
+| `round(x)` | 1 | number | Exact integer nearest to `x`, ties rounding away from zero (`round(2.5) == 3`, `round(-2.5) == -3`); same rules and errors as `floor`, with `round()` in messages. |
 
-- The `celeris` crate exposes an embedding API to create an interpreter,
-  provide arguments and standard I/O, register native functions, modules, and
-  host value types, execute source or modules, and call Celeris functions from
-  Rust.
-- Sandboxing is capability-based: a script can use only the native modules and
-  host functions the embedder registered.
-- Native modules and host values target one engine-independent interface so
-  they work unchanged on the tree-walking interpreter and the bytecode VM
-  (§13.4).
-- The public embedding API is not stable in 0.1.0; it is to be stabilized before
-  1.0.
+- Examples: `idiv(7, 2) == 3`, `idiv(-7, 2) == -4`, `divmod(-7, 2) == [-4, 1]`,
+  `divmod(7, -2) == [-4, -1]`, `[q, r] = divmod(a, b)`.
+- Integral floats are accepted by the integer rule: `idiv(7.0, 2) == 3`.
+  Fractional or non-finite floats fail with `idiv() argument must be an
+  integer` (kind `"type"`).
+- Further float functions (trigonometry, logarithms, `is_nan`, ...) are not
+  part of the v1 surface; they can be added later without breaking existing
+  code.
+
+**`std.json`**
+
+JSON parsing and serialization over core values. Exports: `parse` and
+`stringify`.
+
+**`parse(text)`** — 1 argument, must be a string (`parse() argument must be a
+string, got TYPE`, kind `"type"`). Accepts any RFC 8259 JSON value as the
+top-level value, with optional surrounding JSON whitespace (space, tab, LF,
+CR); trailing non-whitespace is an error.
+
+- JSON → Celeris mapping:
+  - `null` → `none`; `true`/`false` → bool;
+  - array → list; object → map with string keys in source order;
+  - string → string, with escapes `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
+    `\t`, `\uXXXX` decoded. A `\u` escape pair that forms a UTF-16 surrogate
+    pair decodes to the one Unicode scalar value it encodes; a lone high or
+    low surrogate is an error (Celeris strings hold scalar values). Unescaped
+    control characters U+0000–U+001F are errors; non-ASCII characters pass
+    through as-is;
+  - number: a token with no fraction and no exponent (`0`, `-12`, `42`) that
+    fits the `i64` range becomes an exact integer; any other number becomes a
+    float parsed to the nearest `f64`. An integer token outside the `i64`
+    range, or a float that overflows to infinity, is an error (no silent
+    precision loss).
+- Duplicate object keys follow the map-literal folding rule (§4.8): the key
+  keeps its first position and the last value wins.
+- `parse` always returns core values: lists, maps, strings, numbers, bools,
+  and `none`. It never creates records or other types.
+- **Errors:** every failure to produce a value raises a catchable error of
+  kind `"parse"` (a non-string argument is kind `"type"`): syntax errors, bad
+  escapes, lone surrogates, unescaped control characters, out-of-range
+  numbers, trailing data, and nesting deeper than the limit. Messages report
+  the position (line and column) where the problem was found; wording is
+  non-contractual.
+- **Nesting limit:** `parse` rejects input nested deeper than **256** levels
+  (arrays/objects) with `JSON nesting is too deep (limit 256)` (kind
+  `"parse"`) instead of risking stack exhaustion; it is always a catchable
+  error, never a crash.
+
+**`stringify(value)`** — 1 argument of any type. Produces compact JSON text
+with no insignificant whitespace (no spaces after `,` or `:`); object keys
+keep their insertion or declaration order.
+
+- Celeris → JSON mapping:
+  - `none` → `null`; bool → `true`/`false`;
+  - exact integer → decimal integer token;
+  - float → a JSON number token that parses back to the same `f64`: the
+    shortest round-trip decimal form, always containing a `.` or an exponent
+    so it re-parses as a float (`2.0`), with `-0.0` preserved; NaN and
+    ±infinity cannot be represented and are errors;
+  - string → JSON string: `"` and `\` escaped, `\b`, `\f`, `\n`, `\r`, `\t`
+    as short escapes, other control characters U+0000–U+001F as `\u00XX`
+    (lowercase hex), all other characters emitted as UTF-8 (`/` is not
+    escaped);
+  - list → JSON array; map → JSON object in insertion order, and **keys must
+    be strings** (any other key type is an error); record → JSON object with
+    its field names as keys in declaration order, recursively serializing
+    field values;
+  - values with no JSON form — errors, functions/builtins, record type
+    values, cells, host values, module namespaces — are errors; cells and
+    host handles are never traversed.
+- **Errors:** unrepresentable values raise a catchable error of kind
+  `"value"` (for example `cannot serialize NaN as JSON`, `cannot serialize
+  map with non-string key as JSON`, `cannot serialize host as JSON`);
+  wording is non-contractual. Arity errors follow the uniform message of §8.
+- **Nesting limit:** values nested deeper than **256** levels are rejected
+  with `JSON nesting is too deep (limit 256)` (kind `"value"`), never a stack
+  overflow.
+- **Round-trip:** `parse(stringify(v)) == v` for JSON-representable values
+  built from `none`, bools, strings, exact integers, finite floats, lists,
+  and string-keyed maps. Records serialize as objects and therefore parse
+  back as maps (JSON has no record type): `stringify(Point { x: 1, y: 2 })`
+  is `{"x":1,"y":2}`, and parsing it yields a map, never a `Point`.
+
+Example:
+
+```celeris
+from std.json import parse, stringify
+
+data = parse('{"name": "ada", "scores": [1, 2.5, null]}')
+print(data.name)                          // ada
+print(stringify(Point { x: 1, y: 2 }))    // {"x":1,"y":2}
+```
+
+**Planned bundled modules (scope decided; APIs designed when implemented)**
+
+Each module is one capability, so embedders can enable or disable it
+independently (§10.6). All are bundled into the `celeris` binary and lazily
+materialized on first import (§10.6); their exact exports are decided module
+by module in later passes and added here as normative sections.
+
+- `std.fs` — filesystem capability: path helpers (`join`, `basename`,
+  `dirname`, extension), text read/write/append, `exists`, `remove`, `rename`,
+  directory listing, file handles, `cwd()`, and streaming line reads as
+  iterator host values (§10.3). Console output/input stays in the builtins
+  `print` and `input`; file streaming belongs here.
+- `std.env` — environment variables only (for example `get(name[, default])`,
+  `vars()`, optionally `set`).
+- `std.process` — running other programs as a separate, stronger capability:
+  direct argv with no shell by default, returning a record of exit status,
+  stdout, and stderr; streaming child handles can be added later.
+- `std.time` — wall-clock access (`unix`, `unix_ms`) and `sleep(ms)`, because
+  the builtin `now()` is monotonic timing only; date formatting/parsing can
+  be added later.
+- `std.random` — random numbers from a per-interpreter RNG created by the
+  module init hook (§10.6) (for example `random()`, `integer(lo, hi)`,
+  `choice(list)`, `shuffle`).
+- `std.regex` — phase 2, after the v1 modules: compiled regular expressions
+  as host values, with match iterators, captures, and replacement.
+
+**Dropped or deferred module ideas**
+
+- `std.os` — rejected: an umbrella module mixes unrelated capabilities
+  (environment, process spawning, filesystem, platform details) and defeats
+  per-module capability scoping.
+- `std.io` — not a v1 module: console output/input is covered by `print` and
+  `input`, and files/streams by `std.fs` and the iterator protocol. stderr
+  output is the one open gap, to be placed when `std.fs` is designed.
+- `std.collections` — dropped: no speculative container API before concrete
+  needs or a `set` type exist.
+- `std.net` — not in v1; if added later it is its own capability module,
+  never part of an `os` module.
+
+### 10.6 Rust host API and embedding
+
+The Rust-facing API has two consumers: native modules (bundled `std.*` modules
+and modules registered by an embedder) and applications embedding the
+interpreter. Both use one engine-independent contract, defined next to `Value`
+in `celeris-core` (a `host` module). It requires no external dependencies and
+no `unsafe` code (§1.3). Native modules depend only on `celeris-core`, never on
+engine internals (AST, frames, bytecode), so the same module code runs
+unchanged on the tree-walking interpreter and the bytecode VM (§13.4). The
+engine supplies the implementation of the contract; native code never
+constructs or touches engine state directly.
+
+**Call contract**
+
+- **One ABI for native callables.** Every native function has the shape
+  `fn(&mut dyn HostContext, &[Value]) -> NativeResult`, where
+  `NativeResult = Result<Value, HostError>`. Exported module functions and
+  host-value methods use this shape; arguments and results are ordinary `Value`
+  handles, passed without deep copies (COW handles, §10.4).
+- **Errors are values.** `HostError` carries a `kind` (a stable Celeris error
+  kind such as `"io"`, `"host"`, `"type"`, or `"parse"`, §6.2) and a
+  human-readable `message`. Returning `Err` raises a catchable `error` value
+  at the script call site with that kind and message; `Ok` allocates no error.
+  Rust panics are not an error mechanism: native code returns `HostError`
+  instead of panicking.
+- **Arity is declared, checked by the bridge.** Every callable carries
+  `Arity` metadata — `Exact(n)`, `Range(min, max)` with optional `max`, or
+  `Any`. Before invoking the native function, the bridge checks the argument
+  count and emits the uniform messages of §7.1 and §8
+  (`NAME() expects ARITY argument(s), got N`). Native code can assume the
+  declared count.
+- **`HostContext`** is the only window from native code back into the engine:
+  - `call(callee, args)` invokes a Celeris callable. A runtime error raised by
+    the callee crosses back as `HostError` with the same kind and message;
+    returning it unchanged re-raises an equal error value in the script.
+  - `callback(callee)` returns a `Callback`: a **weak, scope-owned handle**
+    that may be stored inside host objects. It keeps no strong reference to
+    the callee or the interpreter, so storing it cannot form an `Rc` cycle
+    (§10.4). `invoke(&callback, args)` calls it while its interpreting scope is
+    alive; after that scope or interpreter is gone it returns a catchable
+    `"host"` error. Storing a strong closure `Value` inside a host object is
+    not possible through the API.
+- **Explicit, checked conversions.** Converting between `Value` and Rust types
+  is explicit and never coerces: `i64` accepts exact integers only, `f64`
+  numbers, `bool` booleans, `String`/`&str` strings; lists and maps go through
+  validating helpers. A failed conversion returns `HostError` of kind
+  `"type"` following the wording conventions of builtins. Construction uses
+  runtime-checked constructors so value invariants hold (NaN-containing map
+  keys are rejected, §4.8; whole-number float keys identify with equal
+  integers, §4.4). Conversions never panic.
+
+**Host type descriptors**
+
+A host value type is declared by a descriptor built for a concrete Rust type
+`T` (for example `HostType::new::<FileHandle>("file")`) and stored behind the
+shared handle of §10.3. `T` keeps mutable state in `RefCell`/`Cell` fields
+(the runtime is single-threaded and host values are not `Send`). A descriptor
+declares:
+
+- **Type name** — used as the default display `<host NAME>` and in diagnostics.
+- **Display** — a function `fn(&T) -> String`; defaults to `<host NAME>`.
+- **Methods** — name, `Arity`, classification as read-only or mutating (§7.1),
+  and the native function. Methods are looked up in the type's static
+  descriptor; mutating host methods act through the shared handle and never
+  require a mutable place (§10.3).
+- **Property reads** — opt-in `x.name` reads (§10.3), each declared with a
+  native read function.
+- **Equality policy** — identity (same handle) by default. A value-equality
+  type must supply both an equality function and a hash function consistent
+  with §4.4 and §4.8, so its values behave correctly as map keys; a
+  value-equality type without a hash function is rejected at registration.
+- **Iterator opt-in** — a step function
+  `fn(&T) -> Result<Option<Value>, HostError>` declares the host type an
+  iterator and implements the protocol of §10.3. The bridge supplies the
+  script-visible `next()` pair shape (`[true, value]` / `[false, none]`,
+  sticky exhaustion, failures raised as errors) and lets `for` call the step
+  directly without allocating a pair (§6.1).
+- **Optional close** — a close function `fn(&T) -> Result<(), HostError>`
+  makes handles closable. Closed state is tracked on the shared handle: once
+  `close()` has returned (whether `Ok` or `Err`), every later method call,
+  property read, and iterator step through any alias raises a catchable
+  `"host"` error, while a repeated `close()` is an allowed no-op returning
+  `none`. A type without a close function has no explicit close; dropping the
+  last handle releases it (§10.4).
+
+**Reentrancy rule (required for safety).** Native code must not hold a
+`RefCell` borrow guard or comparable exclusive borrow of host-object state
+across a call into the engine (`HostContext::call`, `invoke`, or anything that
+may run script code or re-enter the same object). A script callback may
+legally call back into the same handle, and a held borrow would panic on
+double borrow. The required pattern is: borrow → copy out what is needed →
+release the borrow → perform I/O or the engine call → re-borrow → store the
+result. The rule is part of the host API contract and is covered by
+reentrancy tests in the standard library and conformance suite (§13.5).
+
+**Native module definitions**
+
+Native modules are compiled into the interpreter binary or the embedding
+application; runtime loading of dynamic libraries is not part of this design
+(§14.2). A module is declared through a `NativeModule` descriptor/builder that
+lists, without executing anything:
+
+- its dotted module name (for example `std.math` or `myapp.fs`);
+- exported functions (name, `Arity`, native function) and exported constant
+  values;
+- the host types it declares (their descriptors).
+
+Registration and loading rules:
+
+- **Validated at registration.** `std` and `std.*` names are reserved for
+  bundled modules and rejected for embedder-registered modules (§10.2);
+  duplicate module names, duplicate export names within a module, and export
+  names that are not valid Celeris identifiers (§2.4) are rejected. Exports
+  whose name begins with `_` are private: they do not appear in the module
+  namespace, and `from ... import` reports the §11.5 privacy error.
+- **Lazy materialization.** Registration only records descriptors: it
+  allocates no namespace and runs no module code, so an unimported module costs
+  nothing at startup (§13.3). The first import of a module (during the static
+  loading phase of §9.5) initializes it once per interpreter. A module that
+  needs per-interpreter state supplies an init hook that runs once and returns
+  its exports; otherwise the declared exports are materialized directly.
+  Initialization failure aborts loading before the importing module's body
+  runs. The exports are then frozen in a namespace exactly like a file module
+  (§9.3). One function value is created per export per interpreter, so
+  namespace access and `from` imports yield the same function handle and
+  identity equality holds across them.
+- **No hidden global state.** Native modules keep state only in host values,
+  `std.cell` handles, or Rust state owned by their exported function values
+  for that interpreter's lifetime. Module initialization spawns no threads and
+  starts no background work (§13.3).
+- **Native function values** have `type() == "function"` and display as
+  `<native MODULE.NAME>` (for example `<native std.math.idiv>`).
+- **Capability scoping** follows from registration: an interpreter exposes
+  exactly the bundled modules it was built with plus the native modules the
+  embedder registered (§10.2); importing anything else is a module-not-found
+  load error (§9.5).
+
+**Embedding API**
+
+The public `celeris` crate exposes the embedding API as a thin layer over the
+same contract:
+
+- An interpreter is created through a builder that selects which bundled
+  standard-library modules are enabled (none, a subset, or all; the CLI binary
+  enables all), registers additional native modules, sets script arguments
+  (`args()`, §8), provides standard I/O (used by `input`, `print`, and
+  standard-library I/O), and sets the project root for imports (§9.2).
+  Capability-based sandboxing means a script can reach only what the embedder
+  provided: with no modules enabled or registered, only builtins exist.
+- Entry points run a source string or a file as an entry module in the
+  project-root environment, or load modules by name. Running produces either
+  success or an uncaught-error report carrying the error kind, message, and
+  source location (rendered as in §11.1).
+- `call_function(value, args)` calls a Celeris function value from Rust and
+  returns `NativeResult`; script errors cross the boundary as `HostError` with
+  their original kind and message.
+- Function values remember the interpreter that defined them. Calling a
+  function value through any other interpreter — including after its defining
+  interpreter has been dropped — returns a catchable `"host"` error and never
+  touches freed state, so retaining values past interpreter teardown cannot
+  cause use-after-free.
+- The semantics in this section are the settled design. Exact public Rust
+  type, method, and module-path names may still be refined before 1.0 (§15.4).
 
 ---
 
@@ -2021,6 +2553,9 @@ unused.
 - `expected function name after 'function', found ...` (only in fn-def path;
   in practice the statement-level check distinguishes by lookahead)
 - `expected parameter name, found ...`
+- `expected field name, found ...`
+- `duplicate field 'NAME' in record NAME`
+- `record declarations are only allowed at the top level`
 - `expected loop variable after 'for', found ...`
 - `invalid loop pattern (expected a name or [names])`
 - `invalid assignment target` (target not Var/Index/Get, or list literal with
@@ -2094,6 +2629,14 @@ unused.
 - `strings are immutable: cannot assign to a string index`
 - `cannot assign index on REPR (type TYPE)`
 - `cannot assign '.NAME' on TYPE`
+
+**Records**
+
+- `cannot construct record from REPR (type TYPE)` (record literal head is not a record type value)
+- `missing field 'FIELD' for record NAME`
+- `duplicate field 'FIELD' in record NAME`
+- `record NAME has no field 'FIELD'` (read, place path, final assignment, or unknown literal field)
+- `NAME has no method 'M'` (record value; `NAME` is the declared record name, e.g. `Point has no method 'foo'`) and `type has no method 'M'` (record type value; only `copy()` exists, §7.1)
 
 **Methods**
 
@@ -2585,10 +3128,20 @@ evaluation against §1.2 and §1.3. Appearance here is not a promise:
 - Compound bitwise assignment operators (`&=`, `|=`, `^=`, `<<=`, `>>=`);
   numeric literal separators, hex/binary/octal literals, and `inf`/`nan`
   literals.
-- User-defined record/struct and enum declarations (not class-based
-  inheritance), a `set` type, comprehensions, generators.
+- Enums/tagged unions (to be designed together with `match`/pattern
+  matching), record destructuring patterns, default field values, field type
+  annotations, and methods on records. Record types themselves are settled
+  (§4.10).
+- A `set` type, comprehensions, generators. If language-level generators are
+  added, a generator value implements the iterator protocol of §10.3 so `for`
+  and iterator consumers need no new rules.
 - Additional `celeris.toml` tooling configuration keys beyond marking the
   project root.
+- Runtime dynamic loading of native libraries (`.dll`/`.so`/`.dylib`) as
+  plugins. If added, it exports the host contract of §10.6 through a versioned
+  C ABI with a separate, audited `unsafe` loader; loading is explicit opt-in
+  and never triggered by `import`; a loaded library is never unloaded while
+  any host value or callback that refers to it is still alive.
 
 ### 14.3 Non-goals
 
@@ -2614,8 +3167,9 @@ requires an explicit spec revision; they are not merely unimplemented:
 - **Symbolic short-circuit boolean operators** (`&&`, `||`, `!`); word forms
   `and`, `or`, `not` are the readable spelling (`!=` remains valid; symbolic
   `&`, `|`, `^`, `~`, `<<`, `>>` are separate integer bitwise operators).
-- **Class-based inheritance as a core abstraction.** Data modelling, if added,
-  favors records/enums with composition.
+- **Class-based inheritance as a core abstraction.** Data modelling uses
+  records (§4.10) and, if added, enums with composition; records have no
+  methods, prototypes, or inheritance.
 
 ### 14.4 Current 0.1.0 implementation status and temporary differences
 
@@ -2657,6 +3211,9 @@ authoritative.
   mixed comparison/hashing, checked integer overflow errors, or bitwise
   operators. The specification's Lua-style integer model (§2.5, §4.1, §4.4,
   §5.2, §5.7) supersedes it.
+- **Records:** 0.1.0 has no `record` declarations, record literals, or record
+  type values; the `record` keyword is not reserved yet. (Specified in §3.2,
+  §4.10.)
 - **Shared-state cycle collector:** 0.1.0 has no `std.cell` and no cycle
   collector; the specified scoped Cell-rooted collector (§10.5) costs nothing
   when no cells are created. 0.1.0 also has no general GC or cyclic data
@@ -2715,21 +3272,24 @@ deprecation period where feasible.
 
 All previously tracked language-design questions (binding/mutation rules,
 cells and cycle collection, newline termination, operator chaining, NaN keys,
-map dot-calls, error handling, integers, host values, module root and imports,
-namespace/import mutation, test API, and formatter style) are settled and
-integrated into the relevant sections. The remaining choices are implementation
-details that do not change the language contract:
+map dot-calls, error handling, integers, host values, the iterator protocol,
+records, the Rust host API, module root and imports, namespace/import mutation,
+test API, and formatter style) are settled and integrated into the relevant
+sections. The remaining choices are implementation details that do not change
+the language contract:
 
 - **Bytecode VM architecture:** stack-based versus register-based, chosen by
   measurement (§13.4).
-- **Candidate standard-library APIs:** exact names and signatures of
-  `std.math` integer-division helpers, the full assertion helper set in
-  `std.test`, and candidate modules (§10.5).
+- **Remaining standard-library APIs:** exact exports and signatures of the
+  planned modules `std.fs`, `std.env`, `std.process`, `std.time`,
+  `std.random`, and `std.regex`, and the remaining assertion helper set in
+  `std.test` (§10.5). `std.math` and `std.json` are settled.
 - **Formatter edge cases:** layout details within the fixed canonical style
   (2-space indentation, K&R braces, 100-column target, semicolon-free
   statements) that preserve the same syntax tree and comments (§12.7).
 - **Lint rule catalogue:** exact rule identifiers and default severities,
   configurable through `celeris.toml` (§12.5).
-- **Embedding API surface:** the public Rust API for hosts and native modules;
-  not stable until before 1.0 (§10.6).
+- **Rust host API names:** exact public type, method, and module-path names of
+  the host and embedding API (§10.6) may be refined before 1.0; its semantics
+  are settled.
 
