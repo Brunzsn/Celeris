@@ -84,6 +84,7 @@ fn lint_block(stmts: &[Stmt], out: &mut Vec<Diagnostic>) {
                 }
                 lint_block(body, out);
             }
+            StmtKind::RecordDecl { .. } => {}
             StmtKind::Return(expr) => {
                 if let Some(expr) = expr {
                     lint_expr(expr, out);
@@ -143,6 +144,13 @@ fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
             lint_expr(cond, out);
             lint_expr(then_expr, out);
             lint_expr(else_expr, out);
+        }
+        ExprKind::Paren(inner) => lint_expr(inner, out),
+        ExprKind::Construct { head, fields } => {
+            lint_expr(head, out);
+            for (_, value) in fields {
+                lint_expr(value, out);
+            }
         }
         ExprKind::Function { name, params, body } => {
             if let Some(name) = name {

@@ -16,6 +16,21 @@ pub struct FunctionVal {
     pub captured: HashMap<String, Value>,
 }
 
+/// A record declaration: nominal identity is this allocation (Rc identity),
+/// not the name, so two declarations with the same name/fields differ.
+#[derive(Debug, Clone)]
+pub struct RecordTypeVal {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+/// A record value: `fields` are stored in declaration order.
+#[derive(Debug, Clone)]
+pub struct RecordVal {
+    pub typ: Rc<RecordTypeVal>,
+    pub fields: Vec<Value>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
@@ -29,6 +44,8 @@ pub enum Value {
     Map(Rc<Vec<(Value, Value)>>),
     Function(Rc<FunctionVal>),
     Builtin(String),
+    RecordType(Rc<RecordTypeVal>),
+    Record(Rc<RecordVal>),
 }
 
 impl Value {
@@ -36,15 +53,44 @@ impl Value {
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
 
-    pub fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> String {
         match self {
-            Value::None => "none",
-            Value::Bool(_) => "bool",
-            Value::Number(_) => "number",
-            Value::Str(_) => "string",
-            Value::List(_) => "list",
-            Value::Map(_) => "map",
-            Value::Function(_) | Value::Builtin(_) => "function",
+            Value::None => "none".to_string(),
+            Value::Bool(_) => "bool".to_string(),
+            Value::Number(_) => "number".to_string(),
+            Value::Str(_) => "string".to_string(),
+            Value::List(_) => "list".to_string(),
+            Value::Map(_) => "map".to_string(),
+            Value::Function(_) | Value::Builtin(_) => "function".to_string(),
+            Value::RecordType(_) => "type".to_string(),
+            Value::Record(rec) => rec.typ.name.clone(),
+        }
+    }
+
+    /// Declaration-order index of a record field, if this is a record declaring it.
+    pub fn record_field_position(&self, name: &str) -> Option<usize> {
+        match self {
+            Value::Record(rec) => rec.typ.fields.iter().position(|f| f == name),
+            _ => None,
+        }
+    }
+
+    pub fn make_record_mut(&mut self) -> Result<&mut RecordVal, String> {
+        match self {
+            Value::Record(rc) => Ok(Rc::make_mut(rc)),
+            other => Err(format!("expected record, got {}", other.type_name())),
+        }
+    }
+
+    /// Deep NaN scan for map-key validation (§4.8): true if this value is
+    /// NaN or contains NaN anywhere inside lists/maps/records.
+    pub fn contains_nan(&self) -> bool {
+        match self {
+            Value::Number(n) => n.is_nan(),
+            Value::List(items) => items.iter().any(|v| v.contains_nan()),
+            Value::Map(pairs) => pairs.iter().any(|(k, v)| k.contains_nan() || v.contains_nan()),
+            Value::Record(rec) => rec.fields.iter().any(|v| v.contains_nan()),
+            _ => false,
         }
     }
 
@@ -87,6 +133,14 @@ impl Value {
                 let parts: Vec<String> = pairs.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
                 format!("{{{}}}", parts.join(", "))
             }
+            Value::Record(rec) => {
+                if rec.fields.is_empty() {
+                    format!("{} {{}}", rec.typ.name)
+                } else {
+                    let parts: Vec<String> = rec.typ.fields.iter().zip(rec.fields.iter()).map(|(name, v)| format!("{}: {}", name, v.repr())).collect();
+                    format!("{} {{ {} }}", rec.typ.name, parts.join(", "))
+                }
+            }
             other => format!("{}", other),
         }
     }
@@ -99,7 +153,8 @@ impl fmt::Display for Value {
             Value::Bool(b) => write!(f, "{}", b),
             Value::Number(n) => write!(f, "{}", format_number(*n)),
             Value::Str(s) => write!(f, "{}", s),
-            Value::List(_) | Value::Map(_) => write!(f, "{}", self.repr()),
+            Value::List(_) | Value::Map(_) | Value::Record(_) => write!(f, "{}", self.repr()),
+            Value::RecordType(typ) => write!(f, "<record {}>", typ.name),
             Value::Function(func) => match &func.name {
                 Some(name) => write!(f, "<fn {}>", name),
                 None => write!(f, "<function>"),
@@ -132,6 +187,12 @@ impl PartialEq for Value {
             }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
+            (Value::RecordType(a), Value::RecordType(b)) => Rc::ptr_eq(a, b),
+            (Value::Record(a), Value::Record(b)) => {
+                Rc::ptr_eq(&a.typ, &b.typ)
+                    && a.fields.len() == b.fields.len()
+                    && a.fields.iter().zip(b.fields.iter()).all(|(x, y)| x == y)
+            }
             _ => false,
         }
     }

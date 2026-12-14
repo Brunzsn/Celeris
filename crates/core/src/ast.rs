@@ -21,6 +21,8 @@ pub enum ExprKind {
     Get(Box<Expr>, String),
     IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
     Function { name: Option<String>, params: Vec<String>, body: Vec<Stmt> },
+    Construct { head: Box<Expr>, fields: Vec<(String, Expr)> },
+    Paren(Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,7 @@ pub enum StmtKind {
     While { cond: Expr, body: Vec<Stmt> },
     For { pattern: Box<Expr>, iter: Expr, body: Vec<Stmt> },
     FnDef { name: String, params: Vec<String>, body: Vec<Stmt> },
+    RecordDecl { name: String, fields: Vec<String> },
     Return(Option<Expr>),
     Break,
     Continue,
