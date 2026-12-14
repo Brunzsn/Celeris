@@ -1,6 +1,6 @@
 use celeris_core::ast::*;
 use celeris_core::error::{err_kind, IResult, RuntimeError};
-use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index};
+use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
 use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, FunctionVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
@@ -339,6 +339,7 @@ impl Interpreter {
             Value::List(items) => Ok(items.iter().cloned().collect()),
             Value::Map(pairs) => Ok(pairs.iter().map(|(k, _)| k.clone()).collect()),
             Value::Str(s) => Ok(s.chars().map(|c| Value::str(c.to_string())).collect()),
+            Value::Bytes(data) => Ok(data.iter().map(|b| Value::Number(f64::from(*b))).collect()),
             other => Err(err_kind(line, "type", format!("cannot iterate over {}", other.type_name()))),
         }
     }
@@ -486,6 +487,7 @@ impl Interpreter {
             ExprKind::BoolLit(b) => Ok(Value::Bool(*b)),
             ExprKind::NumberLit(n) => Ok(Value::Number(*n)),
             ExprKind::StrLit(s) => Ok(Value::str(s.clone())),
+            ExprKind::BytesLit(data) => Ok(Value::bytes(data.clone())),
             ExprKind::FormattedString(parts) => {
                 let mut out = String::new();
                 for part in parts {
@@ -586,13 +588,14 @@ impl Interpreter {
     // mutating calls on a builtin-only root (an unbound builtin is not a
     // mutable place, SPEC 6.5, so such a call reports the root undefined).
     fn is_mutating_method_name(method: &str) -> bool {
-        matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "set" | "sort")
+        matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "set" | "sort" | "reverse")
     }
 
     fn is_mutating_method(receiver: &Value, method: &str) -> bool {
         match receiver {
             Value::List(_) => matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear"),
             Value::Map(_) => matches!(method, "pop" | "remove" | "set" | "clear"),
+            Value::Bytes(_) => matches!(method, "append" | "push" | "extend" | "pop" | "clear" | "reverse"),
             _ => false,
         }
     }
@@ -637,13 +640,15 @@ impl Interpreter {
                 keys.push(self.call_value(&args[0], vec![item.clone()], line)?);
             }
         }
-        // Keys must be mutually comparable; checking up front keeps the
-        // sort comparator infallible.
+        // Keys must be mutually comparable in our ordering (all numbers, all
+        // strings, or all bytes); checking up front lets the sort comparator
+        // stay infallible.
         if !keys.is_empty()
             && !keys.iter().all(|k| matches!(k, Value::Number(_)))
             && !keys.iter().all(|k| matches!(k, Value::Str(_)))
+            && !keys.iter().all(|k| matches!(k, Value::Bytes(_)))
         {
-            return Err(err_kind(line, "type", "sort() keys must be all numbers or all strings"));
+            return Err(err_kind(line, "type", "sort() keys must be all numbers, all strings, or all bytes"));
         }
         if keys.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
             return Err(err_kind(line, "value", "cannot compare NaN"));
@@ -761,6 +766,7 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
                 Ok(&mut pairs[pos].1)
             }
             Value::Str(_) => Err(err_kind(line, "immutable", "cannot mutate through a string index (strings are immutable)")),
+            Value::Bytes(_) => Err(err_kind(line, "immutable", "cannot mutate through a bytes index (bytes elements are numbers)")),
             Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot index {} (type {})", cur.repr(), cur.type_name()))),
             other => Err(err_kind(line, "type", format!("cannot index {} (type {})", other.repr(), other.type_name()))),
         },
@@ -793,6 +799,14 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
                 Ok(())
             }
             Value::Str(_) => Err(err_kind(line, "immutable", "strings are immutable: cannot assign to a string index")),
+            Value::Bytes(data) => {
+                let len = data.len();
+                let pos = resolve_index(key, len, line)?;
+                let byte = to_byte(&value, line)?;
+                let data = parent.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?;
+                data[pos] = byte;
+                Ok(())
+            }
             Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot assign index on {} (type {})", parent.repr(), parent.type_name()))),
             other => Err(err_kind(line, "type", format!("cannot assign index on {} (type {})", other.repr(), other.type_name()))),
         },
