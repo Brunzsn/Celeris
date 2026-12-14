@@ -18,7 +18,7 @@ pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], 
 
 fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     match method {
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(receiver.list_items().unwrap().len() as f64)) }
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.list_items().unwrap().len() as i64)) }
         "append" | "push" => {
             arity(&format!("{}()", method), args, &[1], line)?;
             receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.push(args[0].clone());
@@ -65,14 +65,14 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
             arity("index()", args, &[1], line)?;
             let items = receiver.list_items().unwrap();
             match items.iter().position(|v| v == &args[0]) {
-                Some(pos) => Ok(Value::Number(pos as f64)),
+                Some(pos) => Ok(Value::int(pos as i64)),
                 None => Err(err_kind(line, "value", format!("index: value not in list: {}", args[0].repr()))),
             }
         }
         "count" => {
             arity("count()", args, &[1], line)?;
             let items = receiver.list_items().unwrap();
-            Ok(Value::Number(items.iter().filter(|v| *v == &args[0]).count() as f64))
+            Ok(Value::int(items.iter().filter(|v| *v == &args[0]).count() as i64))
         }
         "get" => {
             arity("get()", args, &[1], line)?;
@@ -86,7 +86,7 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
 
 fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     match method {
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(receiver.map_pairs().unwrap().len() as f64)) }
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.map_pairs().unwrap().len() as i64)) }
         "keys" => { arity("keys()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(k, _)| k.clone()).collect())) }
         "values" => { arity("values()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(_, v)| v.clone()).collect())) }
         "items" => {
@@ -130,12 +130,12 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
 
 fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     match method {
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(receiver.bytes_items().unwrap().len() as f64)) }
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.bytes_items().unwrap().len() as i64)) }
         "get" => {
             arity("get()", args, &[1], line)?;
             let data = receiver.bytes_items().unwrap().clone();
             let pos = resolve_index(&args[0], data.len(), line)?;
-            Ok(Value::Number(f64::from(data[pos])))
+            Ok(Value::int(i64::from(data[pos])))
         }
         "contains" => {
             arity("contains()", args, &[1], line)?;
@@ -147,7 +147,7 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
             arity("find()", args, &[1], line)?;
             let data = receiver.bytes_items().unwrap().clone();
             let found = bytes_find_arg(&data, &args[0], line, format!("find() argument must be a byte integer or bytes, got {}", args[0].type_name()))?;
-            Ok(Value::Number(found.map(|i| i as f64).unwrap_or(-1.0)))
+            Ok(Value::int(found.map(|i| i as i64).unwrap_or(-1)))
         }
         "hex" => {
             arity("hex()", args, &[0], line)?;
@@ -165,7 +165,7 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
         }
         "to_list" => {
             arity("to_list()", args, &[0], line)?;
-            Ok(Value::list(receiver.bytes_items().unwrap().iter().map(|b| Value::Number(f64::from(*b))).collect()))
+            Ok(Value::list(receiver.bytes_items().unwrap().iter().map(|b| Value::int(i64::from(*b))).collect()))
         }
         "append" | "push" => {
             arity(&format!("{}()", method), args, &[1], line)?;
@@ -184,14 +184,14 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
             if args.is_empty() {
                 let data = receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?;
                 if data.is_empty() { return Err(err_kind(line, "value", "pop from empty bytes")); }
-                Ok(Value::Number(f64::from(data.pop().unwrap())))
+                Ok(Value::int(i64::from(data.pop().unwrap())))
             } else {
                 // With an explicit index, index validation applies (an empty
                 // buffer therefore reports the bounds error).
                 let len = receiver.bytes_items().unwrap().len();
                 let pos = resolve_index(&args[0], len, line)?;
                 let data = receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?;
-                Ok(Value::Number(f64::from(data.remove(pos))))
+                Ok(Value::int(i64::from(data.remove(pos))))
             }
         }
         "clear" => { arity("clear()", args, &[0], line)?; receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
@@ -211,7 +211,7 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
         "strip" | "trim" => { arity(&format!("{}()", method), args, &[0], line)?; Ok(Value::str(text.trim().to_string())) }
         "lstrip" => { arity("lstrip()", args, &[0], line)?; Ok(Value::str(text.trim_start().to_string())) }
         "rstrip" => { arity("rstrip()", args, &[0], line)?; Ok(Value::str(text.trim_end().to_string())) }
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(text.chars().count() as f64)) }
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(text.chars().count() as i64)) }
         "split" => {
             arity("split()", args, &[0, 1], line)?;
             if args.is_empty() {
@@ -245,8 +245,8 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
             arity("find()", args, &[1], line)?;
             let needle = need_str(&args[0], "find() argument")?;
             match text.find(&needle) {
-                Some(byte) => Ok(Value::Number(text[..byte].chars().count() as f64)),
-                None => Ok(Value::Number(-1.0)),
+                Some(byte) => Ok(Value::int(text[..byte].chars().count() as i64)),
+                None => Ok(Value::int(-1)),
             }
         }
         _ => Err(err_kind(line, "type", format!("string has no method '{}'", method))),
