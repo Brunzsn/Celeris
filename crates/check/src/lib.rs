@@ -67,6 +67,7 @@ fn check_control_flow(stmts: &[Stmt], function_depth: usize, loop_depth: usize, 
 
 fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize, out: &mut Vec<Diagnostic>) {
     match &stmt.kind {
+        StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
         StmtKind::Expr(expr) => check_expr_control_flow(expr, function_depth, loop_depth, out),
         StmtKind::Assign { target, value, .. } => {
             check_expr_control_flow(target, function_depth, loop_depth, out);

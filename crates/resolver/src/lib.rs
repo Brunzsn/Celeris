@@ -52,6 +52,7 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
             StmtKind::FnDef { name, .. } => {
                 bound.insert(name.clone());
             }
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
             StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => {}
         }
     }
@@ -144,6 +145,7 @@ fn walk_stmt(
                 walk_expr(expr, globals, scopes, is_builtin, out);
             }
         }
+        StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
         StmtKind::Break | StmtKind::Continue => {}
     }
 }

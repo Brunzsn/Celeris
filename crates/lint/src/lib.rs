@@ -31,6 +31,7 @@ pub fn lint_stmts(stmts: &[Stmt]) -> Vec<Diagnostic> {
 fn lint_block(stmts: &[Stmt], out: &mut Vec<Diagnostic>) {
     for stmt in stmts {
         match &stmt.kind {
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
             StmtKind::Expr(expr) => lint_expr(expr, out),
             StmtKind::Assign { target, op, value } => {
                 match &target.kind {

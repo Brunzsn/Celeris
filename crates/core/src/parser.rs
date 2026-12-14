@@ -52,31 +52,31 @@ impl Parser {
     fn skip_semis(&mut self) { while self.eat(&TokenKind::Semi) {} }
 
     fn parse_program(&mut self) -> PResult<Vec<Stmt>> {
-        let stmts = self.parse_block(&[])?;
+        let stmts = self.parse_block(&[], true)?;
         self.expect(&TokenKind::Eof, "end of input")?;
         Ok(stmts)
     }
 
     /// Parse statements until EOF or any terminator discriminant in `terminators`.
-    fn parse_block(&mut self, terminators: &[TokenKind]) -> PResult<Vec<Stmt>> {
+    fn parse_block(&mut self, terminators: &[TokenKind], top_level: bool) -> PResult<Vec<Stmt>> {
         let mut stmts = Vec::new();
         loop {
             self.skip_semis();
             if self.check(&TokenKind::Eof) { break; }
             if terminators.iter().any(|t| self.check(t)) { break; }
-            stmts.push(self.parse_statement()?);
+            stmts.push(self.parse_statement(top_level)?);
         }
         Ok(stmts)
     }
 
     fn parse_braced_block(&mut self) -> PResult<Vec<Stmt>> {
         self.expect(&TokenKind::LBrace, "'{'")?;
-        let body = self.parse_block(&[TokenKind::RBrace])?;
+        let body = self.parse_block(&[TokenKind::RBrace], false)?;
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(body)
     }
 
-    fn parse_statement(&mut self) -> PResult<Stmt> {
+    fn parse_statement(&mut self, top_level: bool) -> PResult<Stmt> {
         let line = self.peek().line;
         match self.peek().kind.clone() {
             TokenKind::FunctionKw if self.is_named_function_start() => {
@@ -98,7 +98,7 @@ impl Parser {
                 if self.eat(&TokenKind::Else) {
                     // `else if` chains share the final `}` (C/JS-style), unlike a nested block.
                     if self.check(&TokenKind::If) {
-                        else_body = vec![self.parse_statement()?];
+                        else_body = vec![self.parse_statement(top_level)?];
                         return Ok(Stmt { line, kind: StmtKind::If { cond, then_body, else_body } });
                     }
                     else_body = self.parse_braced_block()?;
@@ -131,6 +131,38 @@ impl Parser {
                 let iter = self.parse_expr()?;
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::For { pattern, iter, body } })
+            }
+            TokenKind::ImportKw => {
+                let tok = self.peek().clone();
+                if !top_level {
+                    return Err(ParseError { msg: "'import' is only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                }
+                self.advance();
+                let module = self.parse_dotted_name()?;
+                let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
+                if self.check(&TokenKind::Comma) {
+                    let t = self.peek().clone();
+                    return Err(ParseError { msg: "expected end of import declaration, found ','".to_string(), line: t.line, col: t.col, is_eof: false });
+                }
+                Ok(Stmt { line, kind: StmtKind::Import { module, alias } })
+            }
+            TokenKind::FromKw => {
+                let tok = self.peek().clone();
+                if !top_level {
+                    return Err(ParseError { msg: "'from' is only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                }
+                self.advance();
+                let module = self.parse_dotted_name()?;
+                self.expect(&TokenKind::ImportKw, "'import'")?;
+                let mut items = Vec::new();
+                loop {
+                    let name = self.parse_import_ident("imported name")?;
+                    let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
+                    items.push((name, alias));
+                    if !self.eat(&TokenKind::Comma) { break; }
+                    if !self.import_item_continues() { break; }
+                }
+                Ok(Stmt { line, kind: StmtKind::FromImport { module, items } })
             }
             TokenKind::Return => {
                 self.advance();
@@ -166,6 +198,56 @@ impl Parser {
                     Ok(Stmt { line, kind: StmtKind::Expr(expr) })
                 }
             }
+        }
+    }
+
+    fn parse_dotted_name(&mut self) -> PResult<Vec<String>> {
+        let mut segments = vec![self.parse_import_ident("module name")?];
+        while self.eat(&TokenKind::Dot) {
+            segments.push(self.parse_import_ident("module name segment")?);
+        }
+        Ok(segments)
+    }
+
+    /// After a ',' in a from-import list, decide whether the next identifier
+    /// is another import item or the start of the next statement. The parser
+    /// is newline-insensitive (§14.4), so a trailing comma followed by a
+    /// call/assignment/postfix statement must not swallow that statement.
+    fn import_item_continues(&self) -> bool {
+        if !matches!(self.peek().kind, TokenKind::Ident(_)) { return false; }
+        match self.tokens.get(self.pos + 1).map(|t| &t.kind) {
+            Some(TokenKind::LParen)
+            | Some(TokenKind::LBracket)
+            | Some(TokenKind::Dot)
+            | Some(TokenKind::Assign)
+            | Some(TokenKind::PlusEq)
+            | Some(TokenKind::MinusEq)
+            | Some(TokenKind::StarEq)
+            | Some(TokenKind::SlashEq)
+            | Some(TokenKind::PercentEq)
+            | Some(TokenKind::StarStarEq)
+            | Some(TokenKind::Plus)
+            | Some(TokenKind::Minus)
+            | Some(TokenKind::Star)
+            | Some(TokenKind::Slash)
+            | Some(TokenKind::Percent)
+            | Some(TokenKind::EqEq)
+            | Some(TokenKind::NotEq)
+            | Some(TokenKind::Lt)
+            | Some(TokenKind::LtEq)
+            | Some(TokenKind::Gt)
+            | Some(TokenKind::GtEq)
+            | Some(TokenKind::Arrow)
+            | Some(TokenKind::Colon) => false,
+            _ => true,
+        }
+    }
+
+    fn parse_import_ident(&mut self, what: &str) -> PResult<String> {
+        let tok = self.peek().clone();
+        match tok.kind.clone() {
+            TokenKind::Ident(name) => { self.advance(); Ok(name) }
+            other => Err(ParseError { msg: format!("expected {}, found {}", what, describe(&other)), line: tok.line, col: tok.col, is_eof: matches!(other, TokenKind::Eof) }),
         }
     }
 
@@ -242,7 +324,7 @@ impl Parser {
         match &self.peek().kind {
             TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Semi => false,
             // `if` is allowed here: `return if cond { a } else { b }` is an if-expression.
-            TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue => false,
+            TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::ImportKw | TokenKind::FromKw | TokenKind::AsKw => false,
             _ => true,
         }
     }

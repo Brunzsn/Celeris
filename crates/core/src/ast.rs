@@ -50,6 +50,8 @@ pub enum StmtKind {
     Return(Option<Expr>),
     Break,
     Continue,
+    Import { module: Vec<String>, alias: Option<String> },
+    FromImport { module: Vec<String>, items: Vec<(String, Option<String>)> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

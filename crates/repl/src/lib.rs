@@ -5,8 +5,22 @@ use std::io::Write;
 
 /// Run the interactive REPL until EOF or `exit`/`quit`.
 pub fn run(version: &str) -> i32 {
+    run_with_root(version, None)
+}
+
+/// Run the REPL with an explicit project root override (`--root`); without
+/// one the project root is the process working directory at startup (§9.7).
+pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
     println!("celeris {} - type 'exit' to quit, multi-line blocks are joined automatically", version);
     let mut interp = Interpreter::new();
+    match root {
+        Some(root) => interp.set_project_root(root),
+        None => {
+            if let Ok(cwd) = std::env::current_dir() {
+                interp.set_project_root(cwd);
+            }
+        }
+    }
     let stdin = std::io::stdin();
     let mut buffer = String::new();
     let mut prompt = "celeris> ";

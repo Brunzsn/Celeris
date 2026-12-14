@@ -14,6 +14,15 @@ pub struct FunctionVal {
     pub params: Vec<String>,
     pub body: Rc<Vec<Stmt>>,
     pub captured: HashMap<String, Value>,
+    pub captured_uninitialized: std::collections::HashSet<String>,
+    pub module_id: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleVal {
+    pub id: usize,
+    pub display: String,
+    pub identity: String,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +38,7 @@ pub enum Value {
     Map(Rc<Vec<(Value, Value)>>),
     Function(Rc<FunctionVal>),
     Builtin(String),
+    Module(ModuleVal),
 }
 
 impl Value {
@@ -45,6 +55,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Map(_) => "map",
             Value::Function(_) | Value::Builtin(_) => "function",
+            Value::Module(_) => "module",
         }
     }
 
@@ -105,6 +116,7 @@ impl fmt::Display for Value {
                 None => write!(f, "<function>"),
             },
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
+            Value::Module(m) => write!(f, "<module {}>", m.display),
         }
     }
 }
@@ -132,6 +144,7 @@ impl PartialEq for Value {
             }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
+            (Value::Module(a), Value::Module(b)) => a.identity == b.identity,
             _ => false,
         }
     }
