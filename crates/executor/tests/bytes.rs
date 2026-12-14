@@ -425,3 +425,51 @@ fn identifier_b_and_bytes_variable() {
     assert_eq!(repr_of("b = b\"hi\"\nb[0]"), "104");
     assert_eq!(repr_of("b = 'hi'\nb"), "\"hi\"");
 }
+#[test]
+fn bytes_errors_carry_upstream_kinds() {
+    fn caught_pair(source: &str) -> Vec<String> {
+        match value_of(source) {
+            Value::List(items) => items
+                .iter()
+                .map(|x| match x {
+                    Value::Str(s) => (**s).clone(),
+                    other => panic!("expected string, got {}", other.repr()),
+                })
+                .collect(),
+            other => panic!("expected list, got {}", other.repr()),
+        }
+    }
+    // (setup, statement, expected kind, expected message)
+    let cases: Vec<(&str, &str, &str, &str)> = vec![
+        ("", r#"x = b"\xff".decode()"#, "value", "invalid UTF-8 at byte 0"),
+        ("", r#"x = b"hi"[5]"#, "index", "index out of bounds: 5 (length 2)"),
+        ("", r#"x = b"hi"[-3]"#, "index", "index out of bounds: -3 (length 2)"),
+        ("b = b\"hi\"\n", "b.append(256)", "value", "byte value must be in 0..255"),
+        ("b = b\"hi\"\n", "b.append(\"x\")", "type", "byte must be a number, got string"),
+        ("b = b\"hi\"\n", "b.append(1.5)", "value", "byte must be an integer"),
+        ("", "x = bytes(5)", "type", "cannot convert number to bytes"),
+        ("", "x = bytes([256])", "value", "byte value must be in 0..255"),
+        ("b = b\"hi\"\n", "x = b.foo()", "type", "bytes has no method 'foo'"),
+        ("b = b\"hi\"\n", "b.extend(\"x\")", "type", "extend() expects bytes, got string"),
+        ("", r#"x = "a" in b"hi""#, "type", "left side of 'in' for bytes must be a byte integer or bytes, got string"),
+        ("", r#"x = b"hi" < "a""#, "type", "cannot compare bytes and string"),
+        ("b = b\"hi\"\n", "b[0][0] = 1", "immutable", "cannot mutate through a bytes index (bytes elements are numbers)"),
+        ("b = b\"\"\n", "x = b.pop()", "value", "pop from empty bytes"),
+        ("", r#"x = b"hi" + "a""#, "type", "cannot add bytes and string"),
+        ("b = b\"hi\"\n", r#"x = b.contains("a")"#, "type", "contains() argument must be a byte integer or bytes, got string"),
+        ("", r#"x = b"hi"[1.5]"#, "value", "index must be an integer"),
+        ("b = b\"hi\"\n", "x = b.get()", "arity", "get() expects 1 argument(s), got 0"),
+        ("b = b\"hi\"\n", "b[0] = \"x\"", "type", "byte must be a number, got string"),
+    ];
+    for (setup, stmt, kind, msg) in cases {
+        let source = format!("{}try {{ {} }} catch e {{ result = [e.kind, e.message] }}\nresult", setup, stmt);
+        assert_eq!(caught_pair(&source), vec![kind.to_string(), msg.to_string()], "case: {}", stmt);
+    }
+    // Uncaught bytes errors also carry the kind on the RuntimeError itself.
+    let err = run_source(r#"b"\xff".decode()"#).unwrap_err();
+    assert_eq!(err.kind, "value");
+    assert_eq!(err.msg, "invalid UTF-8 at byte 0");
+    let err = run_source(r#"b"hi"[9]"#).unwrap_err();
+    assert_eq!(err.kind, "index");
+    assert_eq!(err.msg, "index out of bounds: 9 (length 2)");
+}
