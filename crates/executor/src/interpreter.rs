@@ -1330,6 +1330,128 @@ mod tests {
     }
 
     #[test]
+    fn multiline_params_defaults_and_kwargs() {
+        // Parameter list spread over lines, with defaults and a trailing comma.
+        let source = "function f(\n  a,\n  b=2,\n  c=3,\n) { return [a, b, c] }\n[f(1), f(1, 5), f(c=9, a=1)]";
+        assert_eq!(eval_repr(source), "[[1, 2, 3], [1, 5, 3], [1, 2, 9]]");
+        // Newline after '=' in a default continues the default expression.
+        assert_eq!(eval_repr("function f(a =\n 2 + 3) { return a }\n[f(), f(9)]"), "[5, 9]");
+        // A default list spread over lines inside the parameter list.
+        assert_eq!(eval_repr("function f(a=[1,\n2]) { return a }\nf()"), "[1, 2]");
+        // Multiline call: newline after '(', after commas, around a keyword
+        // argument's '=', and a trailing comma after the keyword argument.
+        let source2 = "function f(a, b=2, c=3) { return [a, b, c] }\nf(\n 1,\n c=9,\n b=8,\n)";
+        assert_eq!(eval_repr(source2), "[1, 8, 9]");
+        assert_eq!(eval_repr("function f(a, b=2) { return [a, b] }\n[f(a =\n 1), f(1, b\n= 7)]"), "[[1, 2], [1, 7]]");
+        // Parenthesized arrow with multiline parameters and a default.
+        assert_eq!(eval_repr("g = (\n a,\n b=a+1,\n) => [a, b]\ng(1)"), "[1, 2]");
+        // Parameter error positions point at the offending name's line.
+        err_contains("function f(a,\na) { return a }", "2:1: duplicate parameter 'a'");
+        err_contains("function f(a=1,\nb=2,\nc) { return c }", "required parameter 'c' cannot follow parameter 'b' with a default value");
+    }
+
+    #[test]
+    fn newline_before_postfix_starts_a_new_statement() {
+        // '(' on a new line does not call the previous expression.
+        assert_eq!(eval_repr("f = (x) => x + 1\nx = f\n(5)\nx"), "<function>");
+        // '[' on a new line does not index the previous expression
+        // (indexing 5 would be a runtime error).
+        assert_eq!(eval_repr("x = 5\n[0]\nx"), "5");
+    }
+
+    fn value_of(source: &str) -> Value {
+        run_source(source).unwrap().expect("value")
+    }
+
+    #[test]
+    fn trailing_operators_evaluate_on_next_line() {
+        assert!(matches!(value_of("x = 10 -\n3\nx"), Value::Number(n) if n == 7.0));
+        assert!(matches!(value_of("x = 2 **\n3\nx"), Value::Number(n) if n == 8.0));
+        assert!(matches!(value_of("x = 1\nx +=\n5\nx"), Value::Number(n) if n == 6.0));
+        assert!(matches!(value_of("x = 1\nx *=\n4\nx"), Value::Number(n) if n == 4.0));
+        assert!(matches!(value_of("x = true and\nfalse\nx"), Value::Bool(false)));
+        assert!(matches!(value_of("x = not\nfalse\nx"), Value::Bool(true)));
+        assert!(matches!(value_of("x = -\n5\nx"), Value::Number(n) if n == -5.0));
+        assert!(matches!(value_of("x = 2 in\n[1, 2]\nx"), Value::Bool(true)));
+        assert!(matches!(value_of("x = 1 ==\n1\nx"), Value::Bool(true)));
+    }
+
+    #[test]
+    fn fluent_chain_on_next_lines_evaluates() {
+        assert!(matches!(value_of("s = \"  ABC \"\n.strip()\n.lower()\ns"), Value::Str(s) if s.as_str() == "abc"));
+        assert!(matches!(value_of("s = \"  AB \"\nt = s.\nstrip()\nt"), Value::Str(s) if s.as_str() == "AB"));
+        assert!(matches!(value_of("x = .5\nx"), Value::Number(n) if n == 0.5));
+    }
+
+    #[test]
+    fn else_and_brace_on_next_line_evaluate() {
+        assert!(matches!(value_of("x = 0\nif false { x = 1 }\nelse { x = 2 }\nx"), Value::Number(n) if n == 2.0));
+        assert!(matches!(value_of("x = 0\nif false { x = 1 }\nelse if true { x = 3 }\nelse { x = 2 }\nx"), Value::Number(n) if n == 3.0));
+        assert!(matches!(value_of("x = 0\nif true\n{\n x = 3\n}\nx"), Value::Number(n) if n == 3.0));
+        assert!(matches!(value_of("x = 0\nwhile x < 2\n{\n x += 1\n}\nx"), Value::Number(n) if n == 2.0));
+        assert!(matches!(value_of("x = 0\nfor i in [1, 2]\n{\n x += i\n}\nx"), Value::Number(n) if n == 3.0));
+        assert!(matches!(value_of("function f()\n{\n return 9\n}\nf()"), Value::Number(n) if n == 9.0));
+        assert!(matches!(value_of("x = 0\nif false { x = 1 } else\n{ x = 4 }\nx"), Value::Number(n) if n == 4.0));
+    }
+
+    #[test]
+    fn paren_or_bracket_on_new_line_starts_new_statement_when_run() {
+        // If "(note)" were parsed as a call of callee, callee would append 1.
+        let log = value_of("log = []\nfunction callee(x) { log.append(1) return 0 }\nfunction note() { log.append(2) return 0 }\ncallee\n(note)\nlog");
+        assert_eq!(log.repr(), "[]");
+        // If "[0]" indexed the result of f(), this would be a runtime error.
+        assert!(matches!(value_of("function f() { return 5 }\nf()\n[0]\n7"), Value::Number(n) if n == 7.0));
+        // x = y is complete before the destructuring assignment on the next line.
+        assert!(matches!(value_of("pair = [7, 8]\nx = 0\n[a, b] = pair\na + b"), Value::Number(n) if n == 15.0));
+    }
+
+    #[test]
+    fn leading_operators_when_run() {
+        let err = run_source("a = 1\n+ a\n").unwrap_err();
+        assert!(err.msg.contains("2:1: expected expression, found Plus"), "{}", err.msg);
+        let err = run_source("a = true\nand false\n").unwrap_err();
+        assert!(err.msg.contains("2:1: expected expression, found 'and'"), "{}", err.msg);
+        // "- x" is a separate unary-negation statement, so x keeps its value.
+        assert!(matches!(value_of("x = 5\n- x\nx"), Value::Number(n) if n == 5.0));
+    }
+
+    #[test]
+    fn return_same_line_vs_next_line_when_run() {
+        assert!(matches!(value_of("function f() { return 5 }\nf()"), Value::Number(n) if n == 5.0));
+        assert!(matches!(value_of("function f() {\n return\n 5\n}\nf()"), Value::None));
+        assert!(matches!(value_of("function f(c) { return if c { 1 } else { 2 } }\nf(true)"), Value::Number(n) if n == 1.0));
+        assert!(matches!(value_of("function f(c) { return if c { 1 } else { 2 } }\nf(false)"), Value::Number(n) if n == 2.0));
+        assert!(matches!(value_of("function f() { return function() { return 7 } }\ng = f()\ng()"), Value::Number(n) if n == 7.0));
+        let err = run_source("return 5\n").unwrap_err();
+        assert!(err.msg.contains("'return' outside a function"), "{}", err.msg);
+    }
+
+    #[test]
+    fn multiline_containers_and_comments_when_run() {
+        assert_eq!(value_of("x = [\n1,\n2,\n]\nx").repr(), "[1, 2]");
+        assert!(matches!(value_of("m = {\"a\":\n42}\nm[\"a\"]"), Value::Number(n) if n == 42.0));
+        assert!(matches!(value_of("m = {\n\"b\": 2\n}\nm[\"b\"]"), Value::Number(n) if n == 2.0));
+        assert!(matches!(value_of("y = max(\n3,\n9\n)\ny"), Value::Number(n) if n == 9.0));
+        assert!(matches!(value_of("x = (10\n+ 5)\nx"), Value::Number(n) if n == 15.0));
+        assert!(matches!(value_of("x = 1 /* multi\nline */ + 2\nx"), Value::Number(n) if n == 3.0));
+        assert!(matches!(value_of("function f() {\n return /* c\n*/ 5\n}\nf()"), Value::Number(n) if n == 5.0));
+    }
+
+    #[test]
+    fn if_expression_and_arrow_continuations_when_run() {
+        assert!(matches!(value_of("x = if true {\n 10\n}\nelse {\n 20\n}\nx"), Value::Number(n) if n == 10.0));
+        assert!(matches!(value_of("x = if false {\n 10\n}\nelse {\n 20\n}\nx"), Value::Number(n) if n == 20.0));
+        assert!(matches!(value_of("f = x =>\n x + 1\nf(4)"), Value::Number(n) if n == 5.0));
+        assert!(matches!(value_of("g = (a, b) => a +\n b\ng(1, 2)"), Value::Number(n) if n == 3.0));
+    }
+
+    #[test]
+    fn semicolons_when_run() {
+        assert!(matches!(value_of("x = 1; y = 2;;\nx + y"), Value::Number(n) if n == 3.0));
+    }
+
+
+    #[test]
     fn static_local_read_before_assignment_does_not_fall_back_to_global() {
         assert_error(r#"
 g = 99
@@ -2547,6 +2669,47 @@ f()
         assert_eq!(display_of("elifx = 5\nmyelif = 6\nelifx + myelif"), "11");
     }
 
+    #[test]
+    fn elif_else_on_new_lines_evaluate() {
+        for (x, expected) in [(1, "one"), (2, "two"), (3, "three"), (4, "other")] {
+            let source = format!(
+                "x = {x}\nresult = \"unset\"\nif x == 1 {{\n  result = \"one\"\n}}\nelif x == 2 {{\n  result = \"two\"\n}}\nelif x == 3 {{\n  result = \"three\"\n}}\nelse {{\n  result = \"other\"\n}}\nresult"
+            );
+            assert_eq!(display_of(&source), expected, "x={x}");
+        }
+        assert!(matches!(value_of("x = 2\ny = if x == 1 { 10 }\nelif x == 2 { 20 }\nelse { 30 }\ny"), Value::Number(n) if n == 20.0));
+    }
+
+    #[test]
+    fn catch_finally_on_new_lines_evaluate() {
+        assert!(matches!(value_of("result = \"\"\ntry { throw \"boom\" }\ncatch e { result = e.message }\nresult"), Value::Str(s) if s.as_str() == "boom"));
+        assert!(matches!(value_of("result = \"\"\ntry { throw \"boom\" }\ncatch e { result = e.kind }\nresult"), Value::Str(s) if s.as_str() == "user"));
+        assert!(matches!(value_of("x = 0\ntry { x = 1 }\nfinally { x = x + 10 }\nx"), Value::Number(n) if n == 11.0));
+        assert!(matches!(value_of("x = 0\ntry { throw \"e\" }\ncatch e { x = 2 }\nfinally { x = x + 10 }\nx"), Value::Number(n) if n == 12.0));
+        assert!(matches!(value_of("result = \"\"\ntry\n{\n throw\n \"zap\"\n}\ncatch e\n{\n result = e.message\n}\nresult"), Value::Str(s) if s.as_str() == "zap"));
+    }
+
+    #[test]
+    fn return_inside_catch_and_newline_rule() {
+        assert!(matches!(value_of("function f() {\n try { throw \"x\" }\n catch e { return 7 }\n return 9\n}\nf()"), Value::Number(n) if n == 7.0));
+        assert!(matches!(value_of("function f() {\n try { throw \"x\" }\n catch e { return\n 7 }\n return 9\n}\nf()"), Value::None));
+    }
+
+    #[test]
+    fn chained_comparisons_across_lines_are_rejected_when_run() {
+        let err = run_source("a = 1\nb = 2\nc = 3\na == b\n== c").unwrap_err();
+        assert_eq!(err.msg, "5:1: comparison operators cannot be chained; use parentheses to group comparisons");
+        let err = run_source("x = (1 < 2\n< 3)").unwrap_err();
+        assert!(err.msg.contains("comparison operators cannot be chained"), "{}", err.msg);
+    }
+    #[test]
+    fn formatted_strings_with_newline_termination_when_run() {
+        assert!(matches!(value_of("name = \"ada\"\nx = f\"hi {name}\"\nx"), Value::Str(s) if s.as_str() == "hi ada"));
+        assert!(matches!(value_of("x = f\"a\" +\n\"b\"\nx"), Value::Str(s) if s.as_str() == "ab"));
+        assert!(matches!(value_of("s = \" AB \"\nx = f\" {s} \"\n.strip()\nx"), Value::Str(s) if s.as_str() == "AB"));
+        assert!(matches!(value_of("name = \"ada\"\nx = [\nf\"{name}\",\n]\nx[0]"), Value::Str(s) if s.as_str() == "ada"));
+        assert!(matches!(value_of("v = 3\nx = f\"outer {f'inner {v}'}\"\nx"), Value::Str(s) if s.as_str() == "outer inner 3"));
+    }
 
     #[test]
     fn catch_binding_is_function_wide_local_before_try() {
