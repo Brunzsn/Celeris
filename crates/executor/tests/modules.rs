@@ -823,3 +823,17 @@ fn import_inside_try_body_is_parse_error() {
     let err = parse_err("try { import a } catch { }\n");
     assert!(err.contains("'import' is only allowed at the top level"), "{}", err);
 }
+#[test]
+fn multi_line_import_declarations() {
+    let value = entry_result(
+        "multiline-imports",
+        &[
+            ("a/b.cel", "x = 1\ny = 2\n"),
+            (
+                "main.cel",
+                "import a.\nb\nfrom a.b\nimport x,\n    y\nresult = [b.x, x, y]\n",
+            ),
+        ],
+    );
+    assert_eq!(value.repr(), "[1, 1, 2]");
+}

@@ -101,4 +101,12 @@ mod tests {
         // A complete formatted string parses (no continuation either way).
         assert!(parse_source_full("x = f\"{1 + 2}\"").is_ok());
     }
-}
+    #[test]
+    fn newline_terminated_statements_and_continuations() {
+        assert!(parse_source_full("x = f\"{1 + 2}\"\nprint(x)\n").is_ok());
+        assert!(parse_source_full("f\" x \"\n.strip()\n").is_ok());
+        let (_, is_eof) = parse_source_full("x = 1 +\n").unwrap_err();
+        assert!(is_eof, "trailing operator must request continuation");
+        let (_, is_eof) = parse_source_full("a = 1\n+ a\n").unwrap_err();
+        assert!(!is_eof, "leading operator is a definite error");
+    }}
