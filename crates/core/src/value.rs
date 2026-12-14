@@ -96,6 +96,13 @@ pub fn numbers_cmp(a: Number, b: Number) -> Option<std::cmp::Ordering> {
     }
 }
 
+/// Immutable first-class error payload: a stable kind category plus a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorVal {
+    pub kind: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
@@ -109,6 +116,7 @@ pub enum Value {
     Map(Rc<Vec<(Value, Value)>>),
     Function(Rc<FunctionVal>),
     Builtin(String),
+    Error(Rc<ErrorVal>),
 }
 
 impl Value {
@@ -116,6 +124,9 @@ impl Value {
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
     pub fn float(n: f64) -> Value { Value::Number(Number::Float(n)) }
     pub fn str(s: impl Into<String>) -> Value { Value::Str(Rc::new(s.into())) }
+    pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
+        Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
+    }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
 
@@ -128,6 +139,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Map(_) => "map",
             Value::Function(_) | Value::Builtin(_) => "function",
+            Value::Error(_) => "error",
         }
     }
 
@@ -180,6 +192,7 @@ impl Value {
                 let parts: Vec<String> = pairs.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
                 format!("{{{}}}", parts.join(", "))
             }
+            Value::Error(payload) => format!("error({:?}, {:?})", payload.kind, payload.message),
             other => format!("{}", other),
         }
     }
@@ -198,6 +211,7 @@ impl fmt::Display for Value {
                 None => write!(f, "<function>"),
             },
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
+            Value::Error(payload) => write!(f, "{}", payload.message),
         }
     }
 }
@@ -229,6 +243,7 @@ impl PartialEq for Value {
             }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
+            (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             _ => false,
         }
     }
