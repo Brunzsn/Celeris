@@ -1,4 +1,4 @@
-use crate::ast::Stmt;
+use crate::ast::{Param, Stmt};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use std::rc::Rc;
 #[derive(Debug, Clone)]
 pub struct FunctionVal {
     pub name: Option<String>,
-    pub params: Vec<String>,
+    pub params: Vec<Param>,
     pub body: Rc<Vec<Stmt>>,
     pub captured: HashMap<String, Value>,
     /// Names whose captured value was suppressed because an outer local was
