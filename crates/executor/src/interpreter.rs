@@ -1,7 +1,7 @@
 use celeris_core::ast::*;
 use celeris_core::error::{err_kind, IResult, RuntimeError};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index};
-use celeris_core::value::{map_get, map_insert, map_position, FunctionVal, Value};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, FunctionVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -339,6 +339,7 @@ impl Interpreter {
                 let mut built: Vec<(Value, Value)> = Vec::new();
                 for (k, v) in pairs {
                     let key = self.eval(k)?;
+                    validate_map_key(&key, k.line)?;
                     let value = self.eval(v)?;
                     map_insert(&mut built, key, value);
                 }
@@ -533,6 +534,7 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
                 items.get_mut(pos).ok_or_else(|| err_kind(line, "index", "index out of bounds"))
             }
             Value::Map(_) => {
+                validate_map_key(key, line)?;
                 let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
                 let pos = map_position(pairs, key).ok_or_else(|| err_kind(line, "key", format!("key not found: {}", key.repr())))?;
                 Ok(&mut pairs[pos].1)
@@ -564,6 +566,7 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
                 Ok(())
             }
             Value::Map(_) => {
+                validate_map_key(key, line)?;
                 let pairs = parent.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
                 map_insert(pairs, key.clone(), value);
                 Ok(())
@@ -824,6 +827,180 @@ mod tests {
                 expected
             );
         }
+    }
+
+    fn nan_key_error(source: &str) {
+        let err = run_source(source).unwrap_err();
+        assert_eq!(err.msg, "cannot use NaN as a map key", "source: {source}");
+        assert_eq!(err.kind, "value", "source: {source}");
+    }
+
+    fn nan_ok(source: &str) -> Value {
+        run_source(source).unwrap().expect("trailing expression value")
+    }
+
+    #[test]
+    fn nan_map_keys_rejected_in_literals_and_indexing() {
+        for source in [
+            // Map literals: direct, nested list, map-as-key carrying NaN as a value.
+            "m = {float(\"NaN\"): 1}",
+            "m = {[float(\"NaN\")]: 1}",
+            "m = {[1, [float(\"NaN\")]]: 1}",
+            "m = {{\"a\": float(\"NaN\")}: 1}",
+            "m = {{\"a\": [float(\"NaN\")]}: 1}",
+            "m = {[{\"a\": float(\"NaN\")}]: 1}",
+            "m = {\"a\": 1, float(\"NaN\"): 2}",
+            // Index reads.
+            "m = {\"a\": 1}\nm[float(\"NaN\")]",
+            "m = {\"a\": 1}\nm[[float(\"NaN\")]]",
+            "m = {\"a\": 1}\nm[[1, [float(\"NaN\")]]]",
+            "m = {\"a\": 1}\nm[{\"a\": float(\"NaN\")}]",
+            // Index assignment: final and intermediate segments.
+            "m = {\"a\": 1}\nm[float(\"NaN\")] = 2",
+            "m = {\"a\": 1}\nm[[float(\"NaN\")]] = 2",
+            "m = {\"a\": 1}\nm[{\"b\": [float(\"NaN\")]}] = 2",
+            "m = {\"a\": {\"b\": 1}}\nm[[float(\"NaN\")]][\"b\"] = 2",
+            "m = {\"a\": {\"b\": 1}}\nm[\"a\"][[float(\"NaN\")]][\"b\"] = 2",
+            // Compound assignment: final and intermediate segments.
+            "m = {\"a\": 1}\nm[float(\"NaN\")] += 2",
+            "m = {\"a\": 1}\nm[[float(\"NaN\")]] += 2",
+            "m = {\"a\": {\"b\": 1}}\nm[\"a\"][[float(\"NaN\")]][\"b\"] += 2",
+            // Membership against a map.
+            "m = {\"a\": 1}\nfloat(\"NaN\") in m",
+            "m = {\"a\": 1}\n[float(\"NaN\")] in m",
+            "m = {\"a\": 1}\n{\"x\": float(\"NaN\")} in m",
+        ] {
+            nan_key_error(source);
+        }
+    }
+
+    #[test]
+    fn nan_map_keys_rejected_in_map_methods() {
+        for source in [
+            "m = {\"a\": 1}\nm.get(float(\"NaN\"))",
+            "m = {\"a\": 1}\nm.get(float(\"NaN\"), 0)",
+            "m = {\"a\": 1}\nm.get([float(\"NaN\")], 0)",
+            "m = {\"a\": 1}\nm.set(float(\"NaN\"), 2)",
+            "m = {\"a\": 1}\nm.set([1, float(\"NaN\")], 2)",
+            "m = {\"a\": 1}\nm.set({\"x\": float(\"NaN\")}, 2)",
+            "m = {\"a\": 1}\nm.contains(float(\"NaN\"))",
+            "m = {\"a\": 1}\nm.has([float(\"NaN\")])",
+            "m = {\"a\": 1}\nm.pop(float(\"NaN\"), 0)",
+            "m = {\"a\": 1}\nm.pop(float(\"NaN\"))",
+            "m = {\"a\": 1}\nm.remove(float(\"NaN\"), 0)",
+            "m = {\"a\": 1}\nm.remove([float(\"NaN\")])",
+            "m = {\"a\": {}}\nm[\"a\"].set(float(\"NaN\"), 1)",
+            "m = {\"a\": {\"b\": 1}}\nm[[float(\"NaN\")]].get(\"b\")",
+            "{}.get(float(\"NaN\"), 0)",
+            "{}.set(float(\"NaN\"), 1)",
+        ] {
+            nan_key_error(source);
+        }
+    }
+
+    #[test]
+    fn nan_variable_keys_rejected_everywhere() {
+        let prelude = "nan = float(\"NaN\")\n";
+        for tail in [
+            "m = {nan: 1}",
+            "m = {[nan]: 1}",
+            "m = {\"a\": 1}\nm[nan]",
+            "m = {\"a\": 1}\nm[[nan]]",
+            "d = {\"a\": 1}\nd[nan] = 1",
+            "d = {\"a\": 1}\nd[[nan]] = 1",
+            "d = {\"a\": 1}\nd[nan] += 1",
+            "m = {\"a\": 1}\nnan in m",
+            "m = {\"a\": 1}\nm.get(nan)",
+            "m = {\"a\": 1}\nm.get(nan, 0)",
+            "m = {\"a\": 1}\nm.set(nan, 1)",
+            "m = {\"a\": 1}\nm.contains(nan)",
+            "m = {\"a\": 1}\nm.has(nan)",
+            "m = {\"a\": 1}\nm.pop(nan, 0)",
+            "m = {\"a\": 1}\nm.remove(nan)",
+        ] {
+            nan_key_error(&format!("{prelude}{tail}"));
+        }
+    }
+
+    #[test]
+    fn nan_values_and_safe_keys_still_work() {
+        // NaN as a map value, in a list, and in a nested map value is fine.
+        assert!(matches!(nan_ok("m = {\"a\": float(\"NaN\")}\nm[\"a\"]"), Value::Number(n) if n.is_nan()));
+        assert!(matches!(nan_ok("[float(\"NaN\"), 1][0]"), Value::Number(n) if n.is_nan()));
+        assert!(matches!(nan_ok("m = {\"k\": {\"a\": float(\"NaN\")}}\nm[\"k\"][\"a\"]"), Value::Number(n) if n.is_nan()));
+        // Safe composite keys: lists and maps without NaN.
+        assert!(matches!(nan_ok("m = {[1, [2, 3]]: 5}\nm[[1, [2, 3]]]"), Value::Number(n) if n == 5.0));
+        assert!(matches!(nan_ok("m = {{\"a\": 1}: 5}\nm[{\"a\": 1}]"), Value::Number(n) if n == 5.0));
+        // Safe scalar keys: bool, none, string, non-integer float, function.
+        assert!(matches!(nan_ok("m = {true: 1, none: 2, \"x\": 3, 1.5: 4}\nm[true] + m[none] + m[\"x\"] + m[1.5]"), Value::Number(n) if n == 10.0));
+        assert!(matches!(nan_ok("function f() { return 1 }\nm = {f: 7}\nm[f]"), Value::Number(n) if n == 7.0));
+        // Duplicate folding and ordinary map operations are unchanged.
+        assert!(matches!(nan_ok("m = {\"a\": 1, \"a\": 2}\nm[\"a\"] + length(m)"), Value::Number(n) if n == 3.0));
+        assert!(matches!(nan_ok("m = {\"a\": 1}\nm.get(\"missing\", 42)"), Value::Number(n) if n == 42.0));
+        assert!(matches!(nan_ok("m = {\"a\": 1}\nm.contains(\"a\")"), Value::Bool(true)));
+        assert!(matches!(nan_ok("m = {}\nm.set(\"a\", 3)\nm[\"a\"]"), Value::Number(n) if n == 3.0));
+        assert!(matches!(nan_ok("\"a\" in {\"a\": 1}"), Value::Bool(true)));
+        // Equality and list membership are unchanged (NaN != NaN, not rejected).
+        assert!(matches!(nan_ok("float(\"NaN\") == float(\"NaN\")"), Value::Bool(false)));
+        assert!(matches!(nan_ok("[float(\"NaN\")] == [float(\"NaN\")]"), Value::Bool(false)));
+        assert!(matches!(nan_ok("float(\"NaN\") in [float(\"NaN\")]"), Value::Bool(false)));
+        assert!(matches!(nan_ok("{\"a\": float(\"NaN\")} == {\"a\": float(\"NaN\")}"), Value::Bool(false)));
+    }
+
+    #[test]
+    fn non_map_nan_uses_keep_existing_errors() {
+        let err = run_source("[10, 20][float(\"NaN\")]").unwrap_err();
+        assert!(err.msg.contains("index must be an integer"), "{}", err.msg);
+        let err = run_source("\"ab\"[float(\"NaN\")]").unwrap_err();
+        assert!(err.msg.contains("index must be an integer"), "{}", err.msg);
+        let err = run_source("{\"a\": 1}[\"b\"]").unwrap_err();
+        assert!(err.msg.contains("key not found"), "{}", err.msg);
+    }
+
+    fn run_on(interp: &mut Interpreter, source: &str) -> IResult<Option<Value>> {
+        let tokens = lexer::lex(source).map_err(|e| RuntimeError::new(0, e.to_string()))?;
+        let stmts = parser::parse(tokens).map_err(|e| RuntimeError::new(0, e.to_string()))?;
+        interp.run_repl(&stmts)
+    }
+
+    #[test]
+    fn failed_nan_key_operations_do_not_mutate_the_map() {
+        let mut interp = Interpreter::new();
+        run_on(&mut interp, "d = {\"a\": 1}").unwrap();
+        for source in [
+            "d[float(\"NaN\")] = 2",
+            "d[[float(\"NaN\")]] = 2",
+            "d[float(\"NaN\")] += 2",
+            "d.set(float(\"NaN\"), 2)",
+            "d.pop(float(\"NaN\"), 0)",
+            "d.remove(float(\"NaN\"), 0)",
+        ] {
+            let err = run_on(&mut interp, source).unwrap_err();
+            assert_eq!(err.msg, "cannot use NaN as a map key", "source: {source}");
+            assert_eq!(err.kind, "value", "source: {source}");
+            let len = run_on(&mut interp, "length(d)").unwrap().expect("length");
+            assert!(matches!(len, Value::Number(n) if n == 1.0), "source: {source}");
+            let a = run_on(&mut interp, "d[\"a\"]").unwrap().expect("d[a]");
+            assert!(matches!(a, Value::Number(n) if n == 1.0), "source: {source}");
+        }
+    }
+
+    #[test]
+    fn nan_key_validation_happens_after_rhs_and_index_evaluation() {
+        // SPEC 6.5: RHS first, then index sub-expressions, then validation.
+        let mut interp = Interpreter::new();
+        run_on(
+            &mut interp,
+            "log = []\nfunction rhs() {\n  log.append(\"rhs\")\n  return 2\n}\nfunction idx() {\n  log.append(\"idx\")\n  return [float(\"NaN\")]\n}\nd = {}",
+        )
+        .unwrap();
+        let err = run_on(&mut interp, "d[idx()] = rhs()").unwrap_err();
+        assert_eq!(err.msg, "cannot use NaN as a map key");
+        assert_eq!(err.kind, "value");
+        let order = run_on(&mut interp, "log[0] + \",\" + log[1]").unwrap().expect("order");
+        assert!(matches!(&order, Value::Str(s) if s.as_str() == "rhs,idx"), "{}", order.repr());
+        let len = run_on(&mut interp, "length(d)").unwrap().expect("length");
+        assert!(matches!(len, Value::Number(n) if n == 0.0));
     }
 
     #[test]
