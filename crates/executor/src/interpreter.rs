@@ -175,6 +175,7 @@ fn collect_match_bindings_in_expr(expr: &Expr, bound: &mut HashSet<String>) {
                 }
             }
         }
+        ExprKind::Paren(inner) => collect_match_bindings_in_expr(inner, bound),
         ExprKind::Var(_) | ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) | ExprKind::BytesLit(_) | ExprKind::Function { .. } => {}
     }
 }
