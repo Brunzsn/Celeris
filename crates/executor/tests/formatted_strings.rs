@@ -249,7 +249,7 @@ fn f_is_an_ordinary_identifier_elsewhere() {
 fn f_identifier_still_works_at_runtime() {
     assert_eq!(eval_str("f = 41\nf\"{f}\""), "41");
     match run_value("f = 41\nf + 1") {
-        Value::Number(n) => assert_eq!(n, 42.0),
+        Value::Number(n) => assert_eq!(n, celeris_core::Number::Int(42)),
         other => panic!("expected 42, got {}", other.repr()),
     }
     // f as a function name, called with a string argument.

@@ -30,7 +30,7 @@ fn err(source: &str) -> String {
 
 fn num(source: &str) -> f64 {
     match ok(source) {
-        Value::Number(n) => n,
+        Value::Number(n) => n.as_f64(),
         other => panic!("expected number, got {}", other.repr()),
     }
 }
@@ -481,5 +481,26 @@ fn bytes_literal_patterns() {
     assert_eq!(string("match b\"a\" { b\"a\" => 'yes' _ => 'no' }"), "yes");
     assert_eq!(string("match b\"a\" { \"a\" => 'str' _ => 'no' }"), "no");
     assert_eq!(string("match \"a\" { b\"a\" => 'bytes' _ => 'no' }"), "no");
+}
+#[test]
+fn numeric_literal_patterns_exact() {
+    // Exact mixed int/float equality (SPEC 4.4/6.6): 1 matches 1.0 both ways.
+    assert_eq!(string("match 1.0 { 1 => 'int-pat' _ => 'no' }"), "int-pat");
+    assert_eq!(string("match 1 { 1.0 => 'float-pat' _ => 'no' }"), "float-pat");
+    assert_eq!(string("match -0.0 { 0 => 'zero' _ => 'no' }"), "zero");
+    assert_eq!(string("match 0 { -0.0 => 'negzero' _ => 'no' }"), "negzero");
+    assert_eq!(string("match 2 { 2.0 => 'two' _ => 'no' }"), "two");
+    // Big integers beyond 2^53 stay exact: no float rounding anywhere.
+    let src = "function check(v) { return match v { 9007199254740993 => 'exact' _ => 'no' } }\n";
+    assert_eq!(ok(&format!("{src}[check(9007199254740993), check(9007199254740992.0), check(9007199254740992)]")).repr(), "[\"exact\", \"no\", \"no\"]");
+    // INT_MIN arises by computation; a literal magnitude past i64::MAX is a lex error.
+    assert_eq!(string("match (-9223372036854775807 - 1) { x if x == -9223372036854775807 - 1 => 'min' _ => 'no' }"), "min");
+    assert!(err("match 1 { -9223372036854775808 => 'x' _ => 'no' }").contains("out of range"));
+    // Enum fields keep exact integers in display and equality.
+    assert_eq!(ok("enum E { V { x } }\nE.V { x: 9007199254740993 }").repr(), "E.V { x: 9007199254740993 }");
+    assert!(boolean("enum E { V { x } }\nE.V { x: 1 } == E.V { x: 1.0 }"));
+    assert!(!boolean("enum E { V { x } }\nE.V { x: 9007199254740993 } == E.V { x: 9007199254740992.0 }"));
+    // Bitwise operators work in guards (upstream number model).
+    assert_eq!(string("match 12 { x if (x & 4) == 4 => 'y' _ => 'n' }"), "y");
 }
 

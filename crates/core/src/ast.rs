@@ -1,3 +1,5 @@
+use crate::value::Number;
+
 #[derive(Debug, Clone)]
 pub enum FormattedPart {
     Text(String),
@@ -28,7 +30,7 @@ pub struct CallArg {
 pub enum ExprKind {
     NoneLit,
     BoolLit(bool),
-    NumberLit(f64),
+    NumberLit(Number),
     StrLit(String),
     BytesLit(Vec<u8>),
     FormattedString(Vec<FormattedPart>),
@@ -72,7 +74,7 @@ pub enum Pattern {
     Binding(String),
     NoneLit,
     BoolLit(bool),
-    NumberLit(f64),
+    NumberLit(Number),
     StrLit(String),
     BytesLit(Vec<u8>),
     // Head.Variant with optional field subpatterns; a bare field name is
@@ -81,11 +83,12 @@ pub enum Pattern {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp { Neg, Not }
+pub enum UnaryOp { Neg, Not, BitNot }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
     Add, Sub, Mul, Div, Rem, Pow,
+    BitAnd, BitOr, BitXor, Shl, Shr,
     Eq, NotEq, Lt, LtEq, Gt, GtEq, In,
     And, Or,
 }
