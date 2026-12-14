@@ -20,6 +20,13 @@ struct Frame {
     captured_uninitialized: HashSet<String>,
 }
 
+/// Arguments of a call after caller-side evaluation: positional values plus
+/// keyword values kept in source order (SPEC §6.3).
+struct EvaluatedArgs {
+    positional: Vec<Value>,
+    keywords: Vec<(String, Value)>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RootKind {
     Local,
@@ -92,18 +99,18 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
     }
 }
 
-/// Statically determine every local name of a function (SPEC 6.4): parameters,
+/// Statically determine every local name of a function (SPEC §6.4): parameters,
 /// the function's own name, and every name bound anywhere in the body by a
 /// bare or compound assignment, destructuring assignment, for pattern,
-/// catch binding (SPEC 6.2/6.4), or nested function definition,
+/// catch binding (SPEC §6.2/§6.4), or nested function definition,
 /// recursively through nested blocks, loops, and try/catch/finally bodies.
 /// Names bound inside a nested function body belong to that nested function.
-fn collect_function_locals(name: Option<&str>, params: &[String], body: &[Stmt]) -> HashSet<String> {
+fn collect_function_locals(name: Option<&str>, params: &[Param], body: &[Stmt]) -> HashSet<String> {
     let mut locals = HashSet::new();
     if let Some(name) = name {
         locals.insert(name.to_string());
     }
-    locals.extend(params.iter().cloned());
+    locals.extend(params.iter().map(|p| p.name.clone()));
     collect_block_bindings(body, &mut locals);
     locals
 }
@@ -372,7 +379,7 @@ impl Interpreter {
     }
 
     fn place_mut(&mut self, root: &str, segments: &[Segment], line: usize) -> IResult<&mut Value> {
-        // Resolve the root binding (SPEC 6.5 step 5): an initialized local
+        // Resolve the root binding (SPEC §6.5 step 5): an initialized local
         // or a module global is a mutable place; a captured binding is
         // read-only; an uninitialized local is an error; a builtin-only or
         // undefined root is not a place at all.
@@ -572,12 +579,27 @@ impl Interpreter {
                 if let ExprKind::Get(receiver, name) = &callee.kind {
                     return self.eval_method_call(receiver, name, arg_exprs, expr.line);
                 }
+                // Non-method calls: callee first, then every argument
+                // expression left-to-right in source order (SPEC §6.3).
                 let func = self.eval(callee)?;
-                let mut args = Vec::with_capacity(arg_exprs.len());
-                for arg in arg_exprs { args.push(self.eval(arg)?); }
-                self.call_value(&func, args, expr.line)
+                let args = self.eval_call_args(arg_exprs)?;
+                self.call_value_with_args(&func, args, expr.line)
             }
         }
+    }
+
+    /// Evaluate call argument expressions left-to-right in source order,
+    /// separating positional values from keyword values.
+    fn eval_call_args(&mut self, arg_exprs: &[CallArg]) -> IResult<EvaluatedArgs> {
+        let mut evaluated = EvaluatedArgs { positional: Vec::new(), keywords: Vec::new() };
+        for arg in arg_exprs {
+            let value = self.eval(&arg.expr)?;
+            match &arg.keyword {
+                Some(name) => evaluated.keywords.push((name.clone(), value)),
+                None => evaluated.positional.push(value),
+            }
+        }
+        Ok(evaluated)
     }
 
     // Mutating methods of copy-on-write containers. Shared-handle values
@@ -586,7 +608,7 @@ impl Interpreter {
     // binding is captured.
     // Mutating method names regardless of receiver type, used to reject
     // mutating calls on a builtin-only root (an unbound builtin is not a
-    // mutable place, SPEC 6.5, so such a call reports the root undefined).
+    // mutable place, SPEC §6.5, so such a call reports the root undefined).
     fn is_mutating_method_name(method: &str) -> bool {
         matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "set" | "sort" | "reverse")
     }
@@ -600,12 +622,23 @@ impl Interpreter {
         }
     }
 
-    fn eval_method_call(&mut self, receiver: &Expr, method: &str, arg_exprs: &[Expr], line: usize) -> IResult<Value> {
-        let mut args = Vec::with_capacity(arg_exprs.len());
-        for arg in arg_exprs { args.push(self.eval(arg)?); }
+    fn eval_method_call(&mut self, receiver: &Expr, method: &str, arg_exprs: &[CallArg], line: usize) -> IResult<Value> {
+        // Method calls: arguments are evaluated first (left-to-right,
+        // including keyword values), then the receiver (SPEC §6.3, §7.1).
+        let args = self.eval_call_args(arg_exprs)?;
         if method == "sort" {
             return self.eval_sort_call(receiver, args, line);
         }
+        // Methods are positional-only: reject keywords before the arity
+        // check (and before any dispatch/mutation), but only after the
+        // receiver has been evaluated/resolved, mirroring sort below.
+        let reject_keywords = |args: &EvaluatedArgs| -> IResult<()> {
+            if args.keywords.is_empty() {
+                Ok(())
+            } else {
+                Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)))
+            }
+        };
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
                 let kind = self.root_kind(&root);
@@ -613,14 +646,15 @@ impl Interpreter {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
                 }
                 let mut receiver_value = self.read_place_by_value(&root, &segments, line)?;
+                reject_keywords(&args)?;
                 if !Self::is_mutating_method(&receiver_value, method) {
-                    return call_method_on_value(&mut receiver_value, method, &args, line);
+                    return call_method_on_value(&mut receiver_value, method, &args.positional, line);
                 }
                 return match kind {
                     RootKind::Captured => Err(captured_mutation_error(line, &root)),
                     RootKind::Local | RootKind::Global => {
                         let target = self.place_mut(&root, &segments, line)?;
-                        call_method_on_value(target, method, &args, line)
+                        call_method_on_value(target, method, &args.positional, line)
                     }
                     RootKind::LocalUninitialized | RootKind::CapturedUninitialized => Err(uninitialized_error(line, &root)),
                     RootKind::BuiltinOnly | RootKind::Undefined => Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
@@ -628,7 +662,8 @@ impl Interpreter {
             }
         }
         let mut owned = self.eval(receiver)?;
-        call_method_on_value(&mut owned, method, &args, line)
+        reject_keywords(&args)?;
+        call_method_on_value(&mut owned, method, &args.positional, line)
     }
 
     fn sorted_items(&mut self, items: &[Value], args: &[Value], line: usize) -> IResult<Vec<Value>> {
@@ -663,7 +698,14 @@ impl Interpreter {
 
     // list.sort(): stable, in place through a mutable place, returns none.
     // Handled here because a user-supplied key function needs the interpreter.
-    fn eval_sort_call(&mut self, receiver: &Expr, args: Vec<Value>, line: usize) -> IResult<Value> {
+    fn eval_sort_call(&mut self, receiver: &Expr, args: EvaluatedArgs, line: usize) -> IResult<Value> {
+        // Keywords are rejected before the arity check, as for every method
+        // (SPEC §6.3, §7.1/§7.2; kind "arity"). Caller-side argument
+        // expressions were already evaluated by eval_method_call.
+        if !args.keywords.is_empty() {
+            return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
+        }
+        let args = args.positional;
         arity("sort()", &args, &[0, 1], line)?;
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
@@ -684,6 +726,7 @@ impl Interpreter {
                 *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
                 return Ok(Value::None);
             }
+
         }
         let base = self.eval(receiver)?;
         let items: Vec<Value> = match &base {
@@ -696,27 +739,79 @@ impl Interpreter {
         Ok(Value::None)
     }
 
+    /// Positional-only internal call (e.g. a `sort` key function): omitted
+    /// optional parameters take their call-time defaults normally (§6.3).
     fn call_value(&mut self, func: &Value, args: Vec<Value>, line: usize) -> IResult<Value> {
+        self.call_value_with_args(func, EvaluatedArgs { positional: args, keywords: Vec::new() }, line)
+    }
+
+    fn call_value_with_args(&mut self, func: &Value, args: EvaluatedArgs, line: usize) -> IResult<Value> {
         match func {
             Value::Function(f) => {
-                if args.len() != f.params.len() {
-                    let name = f.name.clone().unwrap_or_else(|| "<function>".to_string());
-                    return Err(err_kind(line, "arity", format!("function '{}' expects {} argument(s), got {}", name, f.params.len(), args.len())));
-                }
                 let f = f.clone();
+                let display_name = f.name.clone().unwrap_or_else(|| "<function>".to_string());
                 // Function entry creates every static local slot uninitialized
-                // (SPEC 6.4); the function's own name and parameters are then
+                // (SPEC §6.4); the function's own name and parameters are then
                 // initialized. Binding the own name here lets nested functions
                 // recurse without a self-reference inside the function value.
+                // Defaults are evaluated in this frame below, so later
+                // parameters and body locals read as uninitialized (SPEC §6.3).
                 let mut locals: HashMap<String, Option<Value>> = collect_function_locals(f.name.as_deref(), &f.params, &f.body).into_iter().map(|name| (name, None)).collect();
                 if let Some(name) = &f.name {
                     locals.insert(name.clone(), Some(Value::Function(f.clone())));
                 }
-                for (param, arg) in f.params.iter().zip(args) {
-                    locals.insert(param.clone(), Some(arg));
+                // Argument binding (SPEC §6.3): steps 1-3 complete before any
+                // default expression is evaluated or the body runs. Caller-side
+                // argument expressions were already evaluated by the caller.
+                let mut bound: HashSet<String> = HashSet::new();
+                // Step 1: positional arguments bind leading parameters.
+                if args.positional.len() > f.params.len() {
+                    return Err(err_kind(line, "arity", format!("function '{}' expects at most {} argument(s), got {}", display_name, f.params.len(), args.positional.len())));
+                }
+                for (param, arg) in f.params.iter().zip(args.positional) {
+                    locals.insert(param.name.clone(), Some(arg));
+                    bound.insert(param.name.clone());
+                }
+                // Step 2: keyword arguments, in source order.
+                for (keyword, value) in args.keywords {
+                    if !f.params.iter().any(|p| p.name == keyword) {
+                        return Err(err_kind(line, "arity", format!("function '{}' got an unexpected keyword argument '{}'", display_name, keyword)));
+                    }
+                    if bound.contains(&keyword) {
+                        return Err(err_kind(line, "arity", format!("function '{}' got multiple values for argument '{}'", display_name, keyword)));
+                    }
+                    locals.insert(keyword.clone(), Some(value));
+                    bound.insert(keyword);
+                }
+                // Step 3: any required parameter still unbound is an error,
+                // names in declaration order.
+                let missing: Vec<String> = f.params.iter()
+                    .filter(|p| p.default.is_none() && !bound.contains(&p.name))
+                    .map(|p| format!("'{}'", p.name))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(err_kind(line, "arity", format!("function '{}' missing required argument(s): {}", display_name, missing.join(", "))));
                 }
                 let frame = Frame { locals, captured: f.captured.clone(), captured_uninitialized: f.captured_uninitialized.clone() };
                 self.frames.push(frame);
+                let mut defaults_result: IResult<()> = Ok(());
+                for param in &f.params {
+                    if bound.contains(&param.name) { continue; }
+                    if let Some(default) = &param.default {
+                        match self.eval(default) {
+                            Ok(value) => {
+                                if let Some(frame) = self.frames.last_mut() {
+                                    frame.locals.insert(param.name.clone(), Some(value));
+                                }
+                            }
+                            Err(e) => { defaults_result = Err(e); break; }
+                        }
+                    }
+                }
+                if let Err(e) = defaults_result {
+                    self.frames.pop();
+                    return Err(e);
+                }
                 let result = self.exec_block(&f.body);
                 self.frames.pop();
                 match result? {
@@ -726,7 +821,14 @@ impl Interpreter {
                     Flow::Continue => Err(err_kind(line, "value", "'continue' outside a loop")),
                 }
             }
-            Value::Builtin(name) => call_builtin(&name.clone(), &args, line, &self.script_args),
+            Value::Builtin(name) => {
+                // Builtins are positional-only; keywords are rejected before
+                // the arity check (SPEC §6.3, §8; kind "arity", §11.4).
+                if !args.keywords.is_empty() {
+                    return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
+                }
+                call_builtin(&name.clone(), &args.positional, line, &self.script_args)
+            }
             other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
     }
@@ -896,23 +998,26 @@ mod tests {
         assert!(matches!(value, Value::Number(Number::Int(3))), "{}", value.repr());
     }
 
+    fn eval_value(source: &str) -> Value {
+        run_source(source).unwrap().expect("trailing value")
+    }
+
+    fn eval_repr(source: &str) -> String {
+        eval_value(source).repr()
+    }
+
+    fn err_contains(source: &str, needle: &str) {
+        let err = run_source(source).unwrap_err();
+        assert!(err.msg.contains(needle), "expected {:?} in {:?} (source: {})", needle, err.msg, source);
+    }
+
     #[test]
     fn sort_rejects_nan_keys() {
         let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
         assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
     }
 
-    fn eval_value(source: &str) -> Value {
-        match run_source(source) {
-            Ok(Some(v)) => v,
-            Ok(None) => panic!("no trailing value for source: {}", source),
-            Err(e) => panic!("source failed: {} (error: {})", source, e.msg),
-        }
-    }
-
     fn eval_display(source: &str) -> String { format!("{}", eval_value(source)) }
-
-    fn eval_repr(source: &str) -> String { eval_value(source).repr() }
 
     fn assert_display(source: &str, expected: &str) {
         assert_eq!(eval_display(source), expected, "source: {}", source);
@@ -1303,6 +1408,363 @@ mod tests {
         }
     }
 
+    #[test]
+    fn defaults_and_keyword_combinations() {
+        let source = "function f(a, b=2, c=3) { return [a, b, c] };[f(1), f(1, 5), f(1, c=9), f(a=1, c=9), f(c=9, a=1), f(1, 5, c=9), f(b=8, a=1), f(a=1, b=7, c=6)]";
+        assert_eq!(eval_repr(source), "[[1, 2, 3], [1, 5, 3], [1, 2, 9], [1, 2, 9], [1, 2, 9], [1, 5, 9], [1, 8, 3], [1, 7, 6]]");
+    }
+
+    #[test]
+    fn required_params_can_be_supplied_by_keyword_in_any_order() {
+        let source = "function f(a, b, c=30) { return [a, b, c] };[f(c=3, b=2, a=1), f(1, b=2), f(b=2, a=1)]";
+        assert_eq!(eval_repr(source), "[[1, 2, 3], [1, 2, 30], [1, 2, 30]]");
+    }
+
+    #[test]
+    fn defaults_read_earlier_params_and_earlier_defaults() {
+        let source = "function f(a, b=a+1, c=b+1) { return [a, b, c] }\nfunction g(a=2, b=a*10) { return b };[f(1), f(3), f(a=10), g(), g(5)]";
+        assert_eq!(eval_repr(source), "[[1, 2, 3], [3, 4, 5], [10, 11, 12], 20, 50]");
+    }
+
+    #[test]
+    fn defaults_are_fresh_per_call() {
+        let source = "function counter(xs=[]) { xs.append(1); return xs };[counter(), counter(), counter()]";
+        assert_eq!(eval_repr(source), "[[1], [1], [1]]");
+        // A fresh default list is not shared with a supplied argument either.
+        let source2 = "function f(xs=[9]) { return xs }\na=f()\na.append(8);[f(), a]";
+        assert_eq!(eval_repr(source2), "[[9], [9, 8]]");
+    }
+
+    #[test]
+    fn defaults_not_evaluated_at_definition_time() {
+        let source = "log=[]\nfunction mark(v) { log.append(v); return v }\nfunction f(a=mark(1), b=mark(2)) { return [a, b] }\nlog";
+        assert_eq!(eval_repr(source), "[]");
+    }
+
+    #[test]
+    fn defaults_evaluated_left_to_right_only_when_omitted() {
+        let prefix = "log=[]\nfunction mark(v) { log.append(v); return v }\nfunction f(a=mark(1), b=mark(2), c=mark(3)) { return [a, b, c] }\n";
+        // All omitted: declaration order.
+        assert_eq!(eval_repr(&format!("{}r=f();[r, log]", prefix)), "[[1, 2, 3], [1, 2, 3]]");
+        // Leading supplied positionally: its default is skipped.
+        assert_eq!(eval_repr(&format!("{}r=f(9);[r, log]", prefix)), "[[9, 2, 3], [2, 3]]");
+        // Supplied by keyword (out of declaration order): only the rest run,
+        // still in declaration order.
+        assert_eq!(eval_repr(&format!("{}r=f(c=99);[r, log]", prefix)), "[[1, 2, 99], [1, 2]]");
+        assert_eq!(eval_repr(&format!("{}r=f(b=20);[r, log]", prefix)), "[[1, 20, 3], [1, 3]]");
+        // All supplied: no default runs at all.
+        assert_eq!(eval_repr(&format!("{}r=f(7, 8, 9);[r, log]", prefix)), "[[7, 8, 9], []]");
+        assert_eq!(eval_repr(&format!("{}r=f(a=7, b=8, c=9);[r, log]", prefix)), "[[7, 8, 9], []]");
+    }
+
+    #[test]
+    fn supplied_arguments_skip_defaults_that_would_raise() {
+        assert_eq!(eval_repr("function f(a=missing_name) { return a }\nf(3)"), "3");
+        assert_eq!(eval_repr("function f(a=1/0) { return a }\nf(9)"), "9");
+        assert_eq!(eval_repr("function f(a=1, b=missing_name) { return [a, b] }\nf(b=4)"), "[1, 4]");
+    }
+
+    #[test]
+    fn default_errors_propagate_from_the_call() {
+        err_contains("function f(a=missing_name) { return a }\nf()", "undefined variable 'missing_name'");
+        err_contains("function f(a=1/0) { return a }\nf()", "division by zero");
+    }
+
+    #[test]
+    fn default_reading_later_param_is_uninitialized_local() {
+        err_contains("function f(a=b, b=2) { return a }\nf()", "local variable 'b' is used before assignment");
+        // No fall-through to a same-named global.
+        err_contains("b=99\nfunction f(a=b, b=2) { return a }\nf()", "local variable 'b' is used before assignment");
+        // Also when the later parameter is a method receiver in a default.
+        err_contains("function f(a=b.append(1), b=[]) { return a }\nf()", "local variable 'b' is used before assignment");
+    }
+
+    #[test]
+    fn default_reading_body_local_is_uninitialized_local() {
+        err_contains("function f(a=local) { local=5; return a }\nf()", "local variable 'local' is used before assignment");
+        err_contains("local=99\nfunction f(a=local) { local=5; return a }\nf()", "local variable 'local' is used before assignment");
+    }
+
+    #[test]
+    fn default_may_read_globals_and_builtins() {
+        // Global assigned after definition but before the call.
+        assert_eq!(eval_repr("function f(a=g) { return a }\ng=42\nf()"), "42");
+        assert_eq!(eval_repr("function f(a=length([1, 2, 3])) { return a }\nf()"), "3");
+        assert_eq!(eval_repr("function f(a=string(7)) { return a }\nf()"), "\"7\"");
+    }
+
+    #[test]
+    fn default_reads_functions_own_name() {
+        let value = eval_value("function f(a=f) { return a == f }\nf()");
+        assert!(matches!(value, Value::Bool(true)), "{}", value.repr());
+        assert_eq!(eval_repr("function f(a=f) { return type(a) }\nf()"), "\"function\"");
+        // The own-name default can drive recursion.
+        let source = "function count(n, me=count) { if n == 0 { return 0 } return 1 + me(n - 1) }\ncount(3)";
+        assert_eq!(eval_repr(source), "3");
+    }
+
+    #[test]
+    fn too_many_positional_arguments_errors() {
+        err_contains("function f(a, b=2) { return a }\nf(1, 2, 3)", "function 'f' expects at most 2 argument(s), got 3");
+        err_contains("g=(a)=>a\ng(1, 2)", "function '<function>' expects at most 1 argument(s), got 2");
+        err_contains("g=function foo(a) { return a }\ng(1, 2)", "function 'foo' expects at most 1 argument(s), got 2");
+        err_contains("function f() { return 1 }\nf(1)", "function 'f' expects at most 0 argument(s), got 1");
+    }
+
+    #[test]
+    fn missing_required_argument_errors() {
+        err_contains("function f(a, b) { return a }\nf(1)", "function 'f' missing required argument(s): 'b'");
+        err_contains("function f(a, b, c=3) { return a }\nf()", "function 'f' missing required argument(s): 'a', 'b'");
+        err_contains("function f(a, b=2, c=3) { return a }\nf(c=9)", "function 'f' missing required argument(s): 'a'");
+        err_contains("g=(a, b)=>a\ng(1)", "function '<function>' missing required argument(s): 'b'");
+    }
+
+    #[test]
+    fn unexpected_keyword_argument_errors() {
+        err_contains("function f(a) { return a }\nf(1, zz=2)", "function 'f' got an unexpected keyword argument 'zz'");
+        err_contains("function f(a) { return a }\nf(zz=2)", "function 'f' got an unexpected keyword argument 'zz'");
+        err_contains("g=(a)=>a\ng(a=1, zz=2)", "function '<function>' got an unexpected keyword argument 'zz'");
+    }
+
+    #[test]
+    fn multiple_values_for_argument_errors() {
+        err_contains("function f(a, b=2) { return a }\nf(1, a=5)", "function 'f' got multiple values for argument 'a'");
+        err_contains("function f(a, b=2) { return a }\nf(1, 2, b=5)", "function 'f' got multiple values for argument 'b'");
+    }
+
+    #[test]
+    fn binding_error_precedence_follows_spec_steps() {
+        // Step 1 (too many positional) before step 2 (unknown keyword).
+        err_contains("function f(a) { return a }\nf(1, 2, zz=3)", "function 'f' expects at most 1 argument(s), got 2");
+        // Step 2 (unknown keyword) before step 3 (missing required).
+        err_contains("function f(a, b=2) { return a }\nf(zz=1)", "function 'f' got an unexpected keyword argument 'zz'");
+    }
+
+    #[test]
+    fn binding_checks_complete_before_any_default_runs() {
+        // Each default below would raise division by zero; the binding error
+        // must win, proving defaults (and the body) never ran.
+        err_contains("function f(a=1/0) { return a }\nf(1, 2)", "function 'f' expects at most 1 argument(s), got 2");
+        err_contains("function f(a=1/0) { return a }\nf(zz=1)", "function 'f' got an unexpected keyword argument 'zz'");
+        err_contains("function f(a, b=1/0) { return a }\nf(1, a=2)", "function 'f' got multiple values for argument 'a'");
+        err_contains("function f(r, a=1/0) { return r }\nf()", "function 'f' missing required argument(s): 'r'");
+        // Unknown keyword also beats a default side effect: the mark() call
+        // in the default must not happen, proven by a raising default above.
+    }
+
+    #[test]
+    fn defaults_capture_enclosing_bindings_at_definition_time() {
+        // Nested definition: default reads the enclosing local.
+        assert_eq!(eval_repr("function make() { n=10; function inner(a=n+1) { return a } return inner() }\nmake()"), "11");
+        // Snapshot is taken at definition time: later reassignment in the
+        // defining scope is not visible to the default.
+        assert_eq!(eval_repr("function make() { n=10; function inner(a=n) { return a } n=99; return inner() }\nmake()"), "10");
+        // A default that is itself a closure captures the enclosing local.
+        assert_eq!(eval_repr("function make() { n=5; function inner(f=()=>n) { return f() } return inner() }\nmake()"), "5");
+        // A default can call a function captured from the enclosing scope.
+        assert_eq!(eval_repr("function make() { function helper(x) { return x*3 } function inner(a=helper(4)) { return a } return inner() }\nmake()"), "12");
+        // Enclosing parameters are captured into defaults too, whether the
+        // inner function is a definition or a function expression.
+        assert_eq!(eval_repr("function make(n) { function inner(a=n) { return a } return inner() }\nmake(7)"), "7");
+        assert_eq!(eval_repr("function make() { n=10; g=function(a=n) { return a }; return g() }\nmake()"), "10");
+        // Default is a lambda with its own default, closing over an outer local.
+        assert_eq!(eval_repr("function make() { n=2; function inner(f=(x=n)=>x*10) { return f() } return inner() }\nmake()"), "20");
+    }
+
+    #[test]
+    fn nested_function_defaults_capture_like_the_body() {
+        let source = "function make() { n=10; return (d=n) => d + 1 }\nmake()()";
+        assert_eq!(eval_repr(source), "11");
+        let source2 = "function make() { n=10; f=(d=n) => d + 1; n=99; return f() }\nmake()";
+        assert_eq!(eval_repr(source2), "11");
+    }
+
+    #[test]
+    fn lambda_and_function_expression_defaults() {
+        let source = "g=(a, b=2)=>[a, b]\nh=x=>x*2;[g(1), g(1, 9), g(b=5, a=1), h(21)]";
+        assert_eq!(eval_repr(source), "[[1, 2], [1, 9], [1, 5], 42]");
+        // Parenthesized arrow with only defaults, and with no parameters.
+        assert_eq!(eval_repr("g=(a=5)=>a;[g(), g(9), g(a=3)]"), "[5, 9, 3]");
+        assert_eq!(eval_repr("g=()=>7\ng()"), "7");
+        // Anonymous and named function expressions.
+        assert_eq!(eval_repr("g=function(a, b=a+1) { return [a, b] };[g(1), g(b=9, a=1)]"), "[[1, 2], [1, 9]]");
+        assert_eq!(eval_repr("g=function foo(a, b=2) { return [a, b] }\ng(a=1)"), "[1, 2]");
+        // Single-identifier arrow still works unchanged.
+        assert_eq!(eval_repr("g=x=>x+1\ng(41)"), "42");
+    }
+
+    #[test]
+    fn trailing_commas_in_params_and_args() {
+        let source = "function f(a, b=2,) { return [a, b] }\ng=(a, b=3,)=>[a, b];[f(1,), f(1, b=9,), g(1,), g(b=4, a=2,)]";
+        assert_eq!(eval_repr(source), "[[1, 2], [1, 9], [1, 3], [2, 4]]");
+    }
+
+    #[test]
+    fn arbitrary_default_expressions() {
+        // Lists, maps, calls with keyword arguments, and lambdas as defaults.
+        assert_eq!(eval_repr("function f(a=[1, 2]) { return a }\nf()"), "[1, 2]");
+        assert_eq!(eval_repr("function f(d={\"k\": 3}) { return d[\"k\"] }\nf()"), "3");
+        assert_eq!(eval_repr("function g(u, v=10) { return u+v }\nfunction f(a=g(u=1, v=2)) { return a }\nf()"), "3");
+        assert_eq!(eval_repr("function f(c=(x=4)=>x*2) { return c() }\nf()"), "8");
+        assert_eq!(eval_repr("function f(c=(x)=>(y=3)=>x+y) { return c(10)() }\nf()"), "13");
+    }
+
+    #[test]
+    fn duplicate_parameter_parse_errors() {
+        err_contains("function f(a, a) { return a }", "duplicate parameter 'a'");
+        err_contains("function f(a, b=1, a=2) { return a }", "duplicate parameter 'a'");
+        err_contains("x=function(a, a) { return a }", "duplicate parameter 'a'");
+        err_contains("g=(a, b, a)=>a", "duplicate parameter 'a'");
+        err_contains("g=(a=1, a)=>a", "duplicate parameter 'a'");
+    }
+
+    #[test]
+    fn required_after_default_parse_errors() {
+        err_contains("function f(a=1, b) { return b }", "required parameter 'b' cannot follow parameter 'a' with a default value");
+        err_contains("function f(a, b=1, c) { return c }", "required parameter 'c' cannot follow parameter 'b' with a default value");
+        err_contains("x=function(a=1, b) { return b }", "required parameter 'b' cannot follow parameter 'a' with a default value");
+        err_contains("g=(a=1, b)=>b", "required parameter 'b' cannot follow parameter 'a' with a default value");
+        // Defaults-only and required-then-defaults remain valid.
+        assert_eq!(eval_repr("function f(a=1, b=2) { return [a, b] }\nf()"), "[1, 2]");
+    }
+
+    #[test]
+    fn call_argument_parse_errors() {
+        err_contains("function f(a, b=2) { return a }\nf(a=1, 2)", "positional argument follows keyword argument");
+        err_contains("function f(a=1) { return a }\nf(a=1, a=2)", "duplicate keyword argument 'a'");
+        err_contains("function f(timeout=1) { return timeout }\nf(timeout=1, timeout=2)", "duplicate keyword argument 'timeout'");
+        // The same grammar rules apply inside method calls.
+        err_contains("xs=[]\nxs.append(x=1, x=2)", "duplicate keyword argument 'x'");
+        err_contains("xs=[]\nxs.append(x=1, 2)", "positional argument follows keyword argument");
+    }
+
+    #[test]
+    fn equality_in_calls_and_defaults_is_not_a_keyword_argument() {
+        // `==` must not be mistaken for keyword `=`.
+        assert_eq!(eval_repr("function f(a) { return a }\nf(1 == 1)"), "true");
+        assert_eq!(eval_repr("function f(a=1 == 1) { return a }\nf()"), "true");
+        assert_eq!(eval_repr("function f(a) { return a }\nf(a=1 == 2)"), "false");
+    }
+
+    #[test]
+    fn builtins_are_positional_only() {
+        err_contains("print(length(x=[1]))", "length() does not accept keyword arguments");
+        // Keyword rejection wins over the arity check (type wants 1 positional).
+        err_contains("x=type(a=1, b=2)", "type() does not accept keyword arguments");
+        err_contains("x=length([1], extra=2)", "length() does not accept keyword arguments");
+        err_contains("print(x=1)", "print() does not accept keyword arguments");
+        // Also when the builtin is reached through a variable alias.
+        err_contains("g=length\nprint(g(x=[1]))", "length() does not accept keyword arguments");
+        // Argument expressions are still evaluated before the rejection:
+        // `missing_name` as the keyword value errors first.
+        err_contains("x=length(v=missing_name)", "undefined variable 'missing_name'");
+    }
+
+    #[test]
+    fn builtin_methods_are_positional_only() {
+        err_contains("xs=[]\nxs.append(x=1)", "append() does not accept keyword arguments");
+        err_contains("s=\"hi\"\nprint(s.length(x=1))", "length() does not accept keyword arguments");
+        err_contains("xs=[1]\nprint(xs.pop(x=0))", "pop() does not accept keyword arguments");
+        err_contains("xs=[2, 1]\nxs.sort(key=1)", "sort() does not accept keyword arguments");
+        err_contains("xs=[2, 1]\nxs.sort(1, 2, key=3)", "sort() does not accept keyword arguments");
+        err_contains("xs=[]\nprint(xs.copy(x=1))", "copy() does not accept keyword arguments");
+        // Keyword rejection wins over arity (append wants exactly 1 argument).
+        err_contains("xs=[]\nxs.append(1, x=2)", "append() does not accept keyword arguments");
+    }
+
+    #[test]
+    fn evaluation_order_callee_then_arguments() {
+        let source = "log=[]\nfunction mark(v) { log.append(v); return v }\nfunction getf() { log.append(\"callee\"); return (x, y)=>x }\ngetf()(mark(\"a1\"), mark(\"a2\"))\nlog";
+        assert_eq!(eval_repr(source), "[\"callee\", \"a1\", \"a2\"]");
+    }
+
+    #[test]
+    fn evaluation_order_keyword_values_in_source_order() {
+        let source = "log=[]\nfunction mark(v) { log.append(v); return v }\nfunction f(a, b=0, c=0) { return [a, b, c] }\nr=f(mark(1), c=mark(3), b=mark(2));[r, log]";
+        assert_eq!(eval_repr(source), "[[1, 2, 3], [1, 3, 2]]");
+    }
+
+    #[test]
+    fn evaluation_order_method_arguments_before_receiver() {
+        // Temporary receiver: the receiver call runs after the argument.
+        let source = "log=[]\nfunction mark(v) { log.append(v); return v }\nfunction getlist() { log.append(\"recv\"); return [] }\ngetlist().append(mark(\"arg\"))\nlog";
+        assert_eq!(eval_repr(source), "[\"arg\", \"recv\"]");
+        // Place receiver: index sub-expressions run after the arguments.
+        let source2 = "log=[]\nlists=[[1]]\nfunction idx() { log.append(\"idx\"); return 0 }\nfunction mark(v) { log.append(v); return 9 }\nlists[idx()].append(mark(\"arg\"));[lists, log]";
+        assert_eq!(eval_repr(source2), "[[[1, 9]], [\"arg\", \"idx\"]]");
+    }
+
+    #[test]
+    fn evaluation_order_sort_arguments_before_receiver() {
+        let source = "log=[]\nfunction getlist() { log.append(\"recv\"); return [2, 1] }\nfunction keyfn() { log.append(\"arg\"); return (x)=>x }\ngetlist().sort(keyfn())\nlog";
+        assert_eq!(eval_repr(source), "[\"arg\", \"recv\"]");
+        // Place receiver: arguments first, then receiver index expressions
+        // exactly once, and the sorted list is written back in place.
+        let source2 = "log=[]\nlists=[[3, 1, 2]]\nfunction idx() { log.append(\"idx\"); return 0 }\nfunction keyfn() { log.append(\"arg\"); return (x)=>x }\nlists[idx()].sort(keyfn());[lists, log]";
+        assert_eq!(eval_repr(source2), "[[[1, 2, 3]], [\"arg\", \"idx\"]]");
+    }
+
+    #[test]
+    fn function_values_display_unchanged() {
+        assert_eq!(eval_repr("function foo(a) { return a }\nstring(foo)"), "\"<fn foo>\"");
+        assert_eq!(eval_repr("g=(a)=>a\nstring(g)"), "\"<function>\"");
+        assert_eq!(eval_repr("g=function bar(a) { return a }\nstring(g)"), "\"<fn bar>\"");
+        assert_eq!(eval_repr("string(length)"), "\"<builtin length>\"");
+    }
+
+    #[test]
+    fn existing_calls_and_recursion_still_work() {
+        assert_eq!(eval_repr("function fib(n) { if n < 2 { return n } return fib(n-1) + fib(n-2) }\nfib(10)"), "55");
+        // Too few arguments for a plain function now uses the §6.3 message.
+        err_contains("function f(a, b) { return a }\nf(1)", "function 'f' missing required argument(s): 'b'");
+        err_contains("function f(a, b) { return a }\nf(1, 2, 3)", "function 'f' expects at most 2 argument(s), got 3");
+        // Non-callable values keep their existing error shape.
+        err_contains("x=1\nx()", "cannot call value of type number");
+    }
+
+    #[test]
+    fn sort_key_function_receives_defaults() {
+        // Internal positional calls fill omitted optional parameters.
+        let source = "xs=[3, 1, 2]\nxs.sort((x, unused=0)=>x)\nxs";
+        assert_eq!(eval_repr(source), "[1, 2, 3]");
+    }
+
+    #[test]
+    fn keyword_argument_can_supply_every_parameter() {
+        let source = "function f(a=1, b=2, c=3) { return [a, b, c] };[f(), f(c=30, b=20, a=10)]";
+        assert_eq!(eval_repr(source), "[[1, 2, 3], [10, 20, 30]]");
+    }
+
+    #[test]
+    fn multiline_params_defaults_and_kwargs() {
+        // Parameter list spread over lines, with defaults and a trailing comma.
+        let source = "function f(\n  a,\n  b=2,\n  c=3,\n) { return [a, b, c] }\n[f(1), f(1, 5), f(c=9, a=1)]";
+        assert_eq!(eval_repr(source), "[[1, 2, 3], [1, 5, 3], [1, 2, 9]]");
+        // Newline after '=' in a default continues the default expression.
+        assert_eq!(eval_repr("function f(a =\n 2 + 3) { return a }\n[f(), f(9)]"), "[5, 9]");
+        // A default list spread over lines inside the parameter list.
+        assert_eq!(eval_repr("function f(a=[1,\n2]) { return a }\nf()"), "[1, 2]");
+        // Multiline call: newline after '(', after commas, around a keyword
+        // argument's '=', and a trailing comma after the keyword argument.
+        let source2 = "function f(a, b=2, c=3) { return [a, b, c] }\nf(\n 1,\n c=9,\n b=8,\n)";
+        assert_eq!(eval_repr(source2), "[1, 8, 9]");
+        assert_eq!(eval_repr("function f(a, b=2) { return [a, b] }\n[f(a =\n 1), f(1, b\n= 7)]"), "[[1, 2], [1, 7]]");
+        // Parenthesized arrow with multiline parameters and a default.
+        assert_eq!(eval_repr("g = (\n a,\n b=a+1,\n) => [a, b]\ng(1)"), "[1, 2]");
+        // Parameter error positions point at the offending name's line.
+        err_contains("function f(a,\na) { return a }", "2:1: duplicate parameter 'a'");
+        err_contains("function f(a=1,\nb=2,\nc) { return c }", "required parameter 'c' cannot follow parameter 'b' with a default value");
+    }
+
+    #[test]
+    fn newline_before_postfix_starts_a_new_statement() {
+        // '(' on a new line does not call the previous expression.
+        assert_eq!(eval_repr("f = (x) => x + 1\nx = f\n(5)\nx"), "<function>");
+        // '[' on a new line does not index the previous expression
+        // (indexing 5 would be a runtime error).
+        assert_eq!(eval_repr("x = 5\n[0]\nx"), "5");
+    }
+
     fn value_of(source: &str) -> Value {
         run_source(source).unwrap().expect("value")
     }
@@ -1671,6 +2133,46 @@ f()
 
 
     #[test]
+    fn binding_and_keyword_errors_are_catchable_with_arity_kind() {
+        let prefix = "function f(a, b=2) { return a }\nxs=[]\n";
+        assert_eq!(eval_repr(&format!("{}try {{ y = f(1, 2, 3) }} catch e {{ result = [e.kind, e.message] }}\nresult", prefix)), "[\"arity\", \"function 'f' expects at most 2 argument(s), got 3\"]");
+        assert_eq!(eval_repr("function g(a, b) { return a }\ntry { y = g(1) } catch e { result = [e.kind, e.message] }\nresult"), "[\"arity\", \"function 'g' missing required argument(s): 'b'\"]");
+        assert_eq!(eval_repr(&format!("{}try {{ y = f(1, zz=2) }} catch e {{ result = [e.kind, e.message] }}\nresult", prefix)), "[\"arity\", \"function 'f' got an unexpected keyword argument 'zz'\"]");
+        assert_eq!(eval_repr(&format!("{}try {{ y = f(1, a=2) }} catch e {{ result = [e.kind, e.message] }}\nresult", prefix)), "[\"arity\", \"function 'f' got multiple values for argument 'a'\"]");
+        assert_eq!(eval_repr("try { y = length(x=[1]) } catch e { result = [e.kind, e.message] }\nresult"), "[\"arity\", \"length() does not accept keyword arguments\"]");
+        assert_eq!(eval_repr(&format!("{}try {{ xs.append(v=1) }} catch e {{ result = [e.kind, e.message] }}\nresult", prefix)), "[\"arity\", \"append() does not accept keyword arguments\"]");
+    }
+
+    #[test]
+    fn defaults_raising_errors_are_catchable_with_their_kind() {
+        assert_eq!(eval_repr("function f(a=1/0) { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"zero_division\", \"division by zero\"]");
+        assert_eq!(eval_repr("function f(a=1+\"x\") { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"type\", \"cannot add number and string\"]");
+        assert_eq!(eval_repr("function f(a=missing_xyz) { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"undefined\", \"undefined variable 'missing_xyz'\"]");
+        assert_eq!(eval_repr("function boom() { throw \"bang\" }\nfunction f(a=boom()) { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"user\", \"bang\"]");
+    }
+
+    #[test]
+    fn elif_and_try_with_defaulted_functions() {
+        // elif statements dispatch on a parameter supplied by its default.
+        let source = "function f(a=2) { if a == 1 { return 1 } elif a == 2 { return 2 } else { return 3 } };[f(), f(1), f(9)]";
+        assert_eq!(eval_repr(source), "[2, 1, 3]");
+        // A function defined in an elif branch, with defaults and keywords.
+        let source2 = "x=2\nif x == 1 { function gg(a=1) { return a } } elif x == 2 { function gg(a=4) { return a } } else { function gg(a=3) { return a } }\ngg()";
+        assert_eq!(eval_repr(source2), "4");
+        // An arrow with defaults defined in an elif branch.
+        let source3 = "x=2\nif x == 1 { g=(a=1)=>a } elif x == 2 { g=(a=2, b=a+10)=>[a, b] } else { g=(a=3)=>a }\ng(b=5, a=1)";
+        assert_eq!(eval_repr(source3), "[1, 5]");
+        // finally runs on a caught binding error raised by a defaulted call.
+        let source4 = "function f(a, b) { return a }\nresult=\"\"\ntry { y=f(1) } catch e { result=e.kind } finally { result=result+\"!\" }\nresult";
+        assert_eq!(eval_repr(source4), "\"arity!\"");
+        // A named function expression with defaults, defined and called in try.
+        let source5 = "try { g=function fact(n, acc=1) { if n == 0 { return acc } return fact(n-1, acc=acc*n) } y=g(5) } catch e { y=e.message }\ny";
+        assert_eq!(eval_repr(source5), "120");
+        // An elif expression is a valid default expression.
+        let source6 = "function f(a=if false { 1 } elif true { 2 } else { 3 }) { return a };[f(), f(9)]";
+        assert_eq!(eval_repr(source6), "[2, 9]");
+    }
+
     fn global_container_mutation_from_function_persists() {
         assert_repr(r#"
 g = [1]
@@ -2261,6 +2763,28 @@ f()
         assert_eq!(eval_repr("b = bytes([65.0, 66])\nb"), "b\"AB\"");
         assert_error("b = bytes([256])", "byte value must be in 0..255");
         assert_error("b = bytes([1.5])", "byte must be an integer");
+    }
+    #[test]
+    fn numeric_defaults_and_keyword_arguments() {
+        assert_int("function f(x=1, y=0.5) { return x }\nf()", 1);
+        assert_float("function f(x=1, y=0.5) { return y }\nf()", 0.5);
+        assert_eq!(eval_repr("function f(x=1, y=0.5) { return [x, y] }\nf(x=9007199254740993)"), "[9007199254740993, 0.5]");
+        assert_eq!(eval_repr("function f(x=1, y=0.5) { return [x, y] }\nf(y=2.5)"), "[1, 2.5]");
+        assert_int("function f(a=2, b=a * 3) { return b }\nf()", 6);
+        assert_int("function f(a=2, b=a * 3) { return b }\nf(a=9007199254740993)", 27021597764222979);
+        // Keyword binding failures carry the arity kind (SPEC 6.3).
+        for (stmt, expected) in [
+            ("function f(a) { return a }\nx = f(zz=2)", "arity:function 'f' got an unexpected keyword argument 'zz'"),
+            ("function f(a, b=2) { return a }\nx = f(1, a=5)", "arity:function 'f' got multiple values for argument 'a'"),
+            ("function f(a, b) { return a }\nx = f(1)", "arity:function 'f' missing required argument(s): 'b'"),
+            ("x = length([1], extra=2)", "arity:length() does not accept keyword arguments"),
+        ] {
+            let source = format!(
+                "s = \"\"\ntry {{ {} }} catch e {{ s = e.kind + \":\" + e.message }}\ns",
+                stmt
+            );
+            assert_eq!(eval_display(&source), expected, "source: {}", source);
+        }
     }
     #[test]
     fn chained_comparisons_are_rejected_through_interpreter() {
