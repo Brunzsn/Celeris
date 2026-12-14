@@ -67,12 +67,12 @@ combines:
   global service required to run a script.
 - **Memory-safe and leak-free without a general GC.** The interpreter and
   native modules are written in Rust, so memory safety is enforced by
-  ownership and the type system rather than by a tracing collector. Normal
-  Celeris values are acyclic reference-counted handles; the only cycles that
-  can form pass through `cell` and are reclaimed by a scoped cell/closure
-  collector with zero overhead for scripts that never create a cell (§10.5).
-  Leaks and dangling references are defects, not accepted costs of
-  convenience.
+  ownership and the type system rather than by a tracing collector. Celeris
+  values are reference-counted handles whose graph is acyclic except for
+  cycles that pass through `cell`; those cycles are reclaimed by a scoped
+  cell/closure collector with zero overhead for scripts that never create a
+  cell (§10.5). Leaks and dangling references are defects, not accepted costs
+  of convenience.
 - **A fast, small footprint.** Celeris targets the fastest cold start and the
   lowest peak memory among mainstream dynamic scripting languages (§13).
 - **Rust-backed reach.** The standard library and native modules are written in
@@ -135,13 +135,14 @@ state, and first-class CLI tooling while preserving the properties in §1.3.
   audited boundaries. Scripts cannot cause use-after-free, double-free,
   dangling references, or out-of-bounds memory access, and native boundaries
   validate opaque handles before use.
-- **No general garbage collector; zero GC cost for cell-free code.** Normal
-  copy-on-write lists, maps, records, enums, bytes, strings, errors, and
-  by-value closures form a strict DAG and are freed deterministically by
-  reference counting. Every possible cycle must pass through at least one
-  `cell`, so a scoped collector traces only Cell-rooted cycles. Normal values
-  carry zero GC header bytes and scripts that never create a cell pay zero
-  collector cost.
+- **No general garbage collector; zero GC cost for cell-free code.** Without
+  `cell` handles, normal copy-on-write lists, maps, records, enums, bytes,
+  strings, errors, and by-value closures form a strict DAG and are freed
+  deterministically by reference counting. Every possible cycle must pass
+  through at least one `cell`, so a scoped collector traces only Cell-rooted
+  cycles (including any records, enums, containers, or closures reachable
+  from them). Normal values carry zero GC header bytes and scripts that never
+  create a cell pay zero collector cost.
 - **Leak-freedom is part of correctness.** The scoped cell/closure collector
   reclaims unreachable Cell-rooted cycles; cycles through host callbacks or
   embedder registrations are prevented by ownership rules (§10.4). Memory
@@ -221,8 +222,11 @@ to meet first. Each is a consequence of the principles above, not an accident:
   `.kind`; parse/load errors and `exit()` are not catchable (§3.2, §6.2).
 - **Methods must be called directly.** `x.method()` works; extracting
   `f = x.method` is an error. Read-only methods evaluate their receiver by
-  value, so they work on captured or imported values; mutating methods need a
-  mutable place (§7.1).
+  value, so they work on captured or imported values. Mutating methods of
+  copy-on-write containers (lists, maps, bytes) need a mutable place;
+  mutating `cell` and host-value methods act through their shared handle and
+  also work on captured/imported bindings and temporaries (§7.1, §10.3,
+  §10.5).
 - **Map dot-calls are method calls, not key lookups.** Maps remain pure
   dictionaries: `handler.run(5)` on a map with key `"run"` fails with
   `map has no method 'run'`; use `handler["run"](5)`. Keys named like map
@@ -253,8 +257,9 @@ to meet first. Each is a consequence of the principles above, not an accident:
   `[true, value]` while producing elements and `[false, none]` once exhausted.
   Because `none` is an ordinary element, check the flag (`[ok, v] = it.next()`),
   never the value. `for x in it { ... }` consumes iterator host values lazily,
-  one element per iteration, while lists, maps, and strings still iterate a
-  snapshot. Host failures raise catchable errors rather than reporting done.
+  one element per iteration, while lists, maps, strings, and bytes still
+  iterate a snapshot. Host failures raise catchable errors rather than
+  reporting done.
   There is no `yield` generator syntax yet; if added it implements the same
   protocol (§10.3).
 - **Comparisons do not chain.** `1 < 2 < 3`, `a == b == c`, `a < b == c`, and
@@ -272,12 +277,13 @@ to meet first. Each is a consequence of the principles above, not an accident:
 This document specifies the full Celeris design; the 0.1.0 reference
 interpreter is a single-file, tree-walking implementation that lags the
 specification in known ways. Modules and imports (§9), the Rust-backed
-standard library, cells, host values and the embedding API (§10), the bytecode
-VM (§13), and the checker, linter, test runner, and formatter (§12) are
-specified here and not yet implemented in 0.1.0. §14.4 lists the current
-implementation gaps and temporary 0.1.0 behaviors. Where this specification
-and the current interpreter disagree, the specification is authoritative and
-the interpreter is to be updated.
+standard library, cells, host values and the embedding API (§10), and the
+bytecode VM (§13) are specified here and not yet implemented in 0.1.0; the
+static checker, linter, test runner, and formatter (§12) exist as initial
+`check`, `lint`, `test`, and `fmt` subcommands with a small rule/format
+subset. §14.4 lists the current implementation gaps and temporary 0.1.0
+behaviors. Where this specification and the current interpreter disagree, the
+specification is authoritative and the interpreter is to be updated.
 
 ---
 
@@ -587,7 +593,8 @@ primary        := NUMBER | STRING | BYTES | FSTRING | 'true' | 'false' | 'none'
                 | IDENT '=>' expr
                 | construct_literal
                 | match_expr
-                | '(' ( param_list? '=>' expr | expr ) ')'
+                | '(' param_list? ')' '=>' expr
+                | '(' expr ')'
                 | '[' ( expr ( ',' expr )* ','? )? ']'
                 | '{' ( expr ':' expr ( ',' expr ':' expr )* ','? )? '}'
                 | if_expr ;
@@ -695,11 +702,12 @@ Celeris uses **newline-aware statement termination**.
   otherwise skipped.
 - **`return` value rule:** `return` takes a value only if the next token is on
   the *same line* as `return` and the token can start an expression
-  (`can_start_expr`). A value may **not** start with `function`, `while`,
-  `for`, `return`, `break`, `continue`, `elif`, `else`, `}`, `;`, or EOF.
-  `return if cond { a } else { b }` and `return match x { ... }` **are**
-  allowed because `if` and `match` can start an expression. `return` followed
-  by a newline returns `none`.
+  (`can_start_expr`). A value may **not** start with `while`, `for`, `return`,
+  `break`, `continue`, `elif`, `else`, `}`, `;`, or EOF.
+  `return if cond { a } else { b }`, `return match x { ... }`, and
+  `return function() { ... }` **are** allowed because `if`, `match`, and
+  `function` can start an expression. `return` followed by a newline returns
+  `none`.
 - `if`, `elif`, `while`, `for`, `else`, and `function` **statements** always use
   braced blocks. There is no standalone block statement: `{ ... }` in
   expression position is a map literal.
@@ -753,9 +761,9 @@ be updated to the rules above (§14.4).
   patterns `for [a, [b, c]] in iterable { }`. The pattern after `for` is
   parsed as a single list literal (or identifier) so the loop's `in` is not
   consumed as the membership operator. The iterable may be a list, map,
-  string, or iterator host value (§6.1, §10.3). Invalid pattern syntax
-  produces `invalid loop pattern (expected a name or [names])` (line = pattern
-  token line, col 1 in the error object).
+  string, bytes, or iterator host value (§6.1, §10.3, §4.12). Invalid pattern
+  syntax produces `invalid loop pattern (expected a name or [names])` (line =
+  pattern token line, col 1 in the error object).
 - **`break` / `continue`:** allowed syntactically anywhere; runtime errors if
   not inside a loop (see §6.2).
 - **`try` / `catch` / `finally`:** `try` must have at least one `catch` or
@@ -806,11 +814,12 @@ be updated to the rules above (§14.4).
   8. `<<`, `>>` (left-associative)
   9. `+`, `-` (left-associative)
   10. `*`, `/`, `%` (left-associative)
-  11. Unary `-` and `~` (prefix, right-recursive; bind **tighter** than `**`
-      on their left, so `-2 ** 2` is `-(2 ** 2) = -4`, and `--x` is allowed;
-      `~` is bitwise NOT and requires an integer)
-  12. `**` (right-associative: `2 ** 3 ** 2 = 2 ** (3 ** 2) = 512`; the
-      right operand is parsed as unary, so `2 ** -1` is valid)
+  11. Unary `-` and `~` (prefix, right-recursive; `**` binds **tighter** than
+      unary on its left, so `-2 ** 2` is `-(2 ** 2) = -4`, while unary binds
+      tighter than `**` on its right, so `2 ** -1` is `2 ** (-1)`; `--x` is
+      allowed; `~` is bitwise NOT and requires an integer)
+  12. `**` (right-associative: `2 ** 3 ** 2 = 2 ** (3 ** 2) = 512`; its right
+      operand is parsed as unary, so `2 ** -1` is valid)
   13. Postfix: calls, indexing/slicing, `.name` attribute access (left-to-right
       chaining, e.g. `f(x)[0].name.y`)
   14. Primary literals, grouping, lists, maps, functions/lambdas, if-expressions,
@@ -844,13 +853,14 @@ be updated to the rules above (§14.4).
 - **Arrow functions (lambdas):** `x => expr` (single parameter) or
   `(p1, p2 = default) => expr` (zero or more parameters, optional trailing
   comma, optional default values). The body is a single expression, desugared
-  to `{ return expr }`. An arrow is recognized after `IDENT` immediately
-  followed by `=>`, or when a parenthesized parameter list is immediately
-  followed by `=>` (matching parentheses are scanned; only the matching `)`
-  followed by `=>` triggers arrow parsing). Parenthesized arrow parameters
-  follow the parameter rules of §6.3 (identifiers with optional defaults,
-  required before defaulted, unique names); the single-parameter form `x =>
-  expr` has no default.
+  to `{ return expr }`; arrows have no block body, so a multi-statement
+  callback is written as a function expression (`function() { ... }`). An
+  arrow is recognized after `IDENT` immediately followed by `=>`, or when a
+  parenthesized parameter list is immediately followed by `=>` (matching
+  parentheses are scanned; only the matching `)` followed by `=>` triggers
+  arrow parsing). Parenthesized arrow parameters follow the parameter rules of
+  §6.3 (identifiers with optional defaults, required before defaulted, unique
+  names); the single-parameter form `x => expr` has no default.
 - **List literals:** `[a, b, c]`, empty `[]`, optional trailing comma.
 - **Map literals:** `{k: v, ...}`, empty `{}`, optional trailing comma. Keys
   are arbitrary expressions evaluated left-to-right; duplicate equal keys keep
@@ -927,11 +937,12 @@ be updated to the rules above (§14.4).
   `"function"`. They print as `<builtin name>`; user functions print as
   `<fn name>` (named) or `<function>` (anonymous).
 
-Additional value types specified outside the 0.1.0 subset: `error` (type
-`"error"`, §3.2), record values (type = declared record name, §4.10), record
-type values (type `"type"`, §4.10), enum values (type = declared enum name,
-§4.11), enum type values (type `"type"`, §4.11), `cell` (type `"cell"`, §10.5),
-`host` (type `"host"`, §10.3), and `module` (type `"module"`, §9.4).
+Additional value types specified outside the 0.1.0 subset: `bytes` (type
+`"bytes"`, §4.12), `error` (type `"error"`, §3.2), record values (type =
+declared record name, §4.10), record type values (type `"type"`, §4.10), enum
+values (type = declared enum name, §4.11), enum type values (type `"type"`,
+§4.11), `cell` (type `"cell"`, §10.5), `host` (type `"host"`, §10.3), and
+`module` (type `"module"`, §9.4).
 
 **Number subtypes (Lua-style, decided):** `number` unifies exact signed 64-bit
 integers (`i64`) and IEEE-754 doubles (`f64`). `type(1)` and `type(1.0)` both
@@ -1220,8 +1231,11 @@ q.x = 3            // p is still Point { x: 1, y: 2 }
 - Records are COW values like lists and maps: assignment, argument passing,
   returns, storage, and closure capture copy the handle; mutation through a
   place clones the shared record (and any shared ancestors) first. Records
-  hold no interior mutability, so they cannot participate in reference cycles
-  and add no GC or collector cost (§10.4, §10.5).
+  hold no interior mutability and cannot create reference cycles by
+  themselves; without cells they add no GC or collector cost. A record that
+  contains a `cell` (directly or through other values) can lie on a
+  Cell-rooted cycle, so the scoped collector traces record fields like other
+  containers when they are reachable from a cell (§10.4, §10.5).
 - Records are pure data. They are always truthy, are not iterable,
   indexable, or sliceable, have no length, and are not orderable (`cannot
   iterate over Point`, `cannot index ...`, `length() of ... (type Point)`,
@@ -1327,8 +1341,11 @@ s = Shape.Circle { radius: 2 }
   new value)`; an intermediate place path (`e.radius[0] = 1`) raises
   `cannot access '.radius' on enum Shape (match the value to extract its
   fields)` (§6.5). To change a field, construct a new enum value.
-- Records and enums hold no interior mutability, so neither can participate in
-  reference cycles and enums add no GC or collector cost (§10.4, §10.5).
+- Records and enums hold no interior mutability and cannot create reference
+  cycles by themselves. When reachable from a `cell`, the scoped collector
+  traces record fields and enum payload fields like any other container so
+  Cell-rooted cycles passing through them are reclaimed (§10.4, §10.5);
+  cell-free records and enums add no collector work and no GC header bytes.
 - Enums are always truthy, are not iterable, indexable, or sliceable, have no
   length, and are not orderable (`cannot iterate over Shape`, `cannot index
   Shape.Circle { radius: 2 } (type Shape)`, `length() of ... (type Shape)`,
@@ -1748,10 +1765,12 @@ the old `|n| <= 2^53` safe-integer rule (§14.4).
   function called from it — type errors, division by zero, missing key/index,
   undefined variable, use-before-assignment, arity errors, integer overflow,
   immutable/read-only mutation, host errors, and explicit `throw` (§3.2).
-- **Not catchable:** lex/parse/load/import errors (they occur before execution)
-  and `exit()` (terminates the process immediately). `return`, `break`, and
-  `continue` are control flow, not errors; they propagate through `try`/`catch`
-  normally, running intervening `finally` blocks.
+- **Not catchable:** lex/parse/load errors (they occur before any module body
+  executes), import-resolution and native-module initialization errors (raised
+  during module initialization before the importing module's body runs, so no
+  user `try` is active), and `exit()` (terminates the process immediately). `return`,
+  `break`, and `continue` are control flow, not errors; they propagate through
+  `try`/`catch` normally, running intervening `finally` blocks.
 - **`try` / `catch` / `finally`:**
   - `catch` catches any error raised in its `try` block; the optional binding
     receives the error value and is local under the function-wide rule
@@ -1860,10 +1879,9 @@ in the 0.1.0 interpreter (§14.4).
   binding begins. For **method calls** (`recv.method(args)`), **arguments are
   evaluated first (left-to-right, including keyword argument values), then the
   receiver** (if it must be evaluated). For `sort`, arguments are evaluated
-  first and the receiver after.
-  *Reference detail (non-contractual):* this argument-before-receiver ordering
-  for method calls is recorded 0.1.0 behavior only; program logic must not rely
-  on it.
+  first and the receiver after. This ordering is deterministic language
+  semantics, mirroring place assignment where the RHS is evaluated before
+  target index sub-expressions (§6.5).
 - Calls from native code through `HostContext::call(callee, args)` and the
   embedding `call_function(value, args)` pass positional arguments only;
   omitted optional user-function parameters take their defaults normally
@@ -1871,10 +1889,10 @@ in the 0.1.0 interpreter (§14.4).
 
 ### 6.4 Scoping and closures
 
-There is **no block scope**: `if`, `while`, `for`, `try`/`catch`, and function
-bodies do not create lexical scopes. Each function call has one frame holding
-its local slots and its by-value captures; top-level code uses the defining
-module's top-level bindings.
+There is **no block scope**: `if`, `while`, `for`, `try`/`catch`, `match`
+bodies/arms, and nested blocks do not create lexical scopes. Each function
+call has one function-level frame holding its local slots and its by-value
+captures; top-level code uses the defining module's top-level bindings.
 
 - **Function-wide local bindings.** A name is a **local** of a function if it is:
   - a parameter (including a parameter with a default value);
@@ -1913,26 +1931,31 @@ module's top-level bindings.
   (`snapshot_captured`).** When a function value is created (function definition
   statement, function expression, or arrow desugaring), it captures by value
   the current frame's `captured` entries plus its initialized local values,
-  merged with locals taking precedence. Top-level functions capture no locals;
-  module globals and imports are not copied into the snapshot (they are resolved
-  through the defining module environment). Caller frames are never captured.
-  Later reassignments in the defining scope do not affect a closure's snapshot:
-  the closure sees values as of definition time. Snapshot values are handles:
-  containers share copy-on-write handles, cells/host values share identity. An
-  outer local that is still uninitialized when the closure is created is not
-  captured; reading that name in the closure raises
-  `local variable 'NAME' is used before assignment`. Free variables referenced
-  in parameter default expressions (§6.3) are captured in the same snapshot as
-  free variables referenced in the body.
+  merged with local slots taking precedence: any name that is a local slot of
+  the current frame — initialized or not — shadows a same-named captured
+  entry, and only initialized local values are added to the snapshot.
+  Top-level functions capture no locals; module globals and imports are not
+  copied into the snapshot (they are resolved through the defining module
+  environment). Caller frames are never captured. Later reassignments in the
+  defining scope do not affect a closure's snapshot: the closure sees values as
+  of definition time. Snapshot values are handles: containers share
+  copy-on-write handles, cells/host values share identity. An outer local that
+  is still uninitialized when the closure is created is not captured (and
+  suppresses any same-named captured entry from an outer scope); reading that
+  name in the closure raises `local variable 'NAME' is used before assignment`.
+  Free variables referenced in parameter default expressions (§6.3) are
+  captured in the same snapshot as free variables referenced in the body.
 - **Captured bindings are read-only.** A closure's captured bindings are a
   read-only snapshot. Place assignment (`x[0] = v`, `x.a = v`) and mutating
-  methods (`x.append(1)`, `x.pop()`, `x.set(...)`, `sort()`, ...) on a captured
-  binding raise `cannot mutate captured binding 'NAME' (captured by value; use
-  a cell)`. Read-only methods (`length()`, `get()`, `keys()`, `copy()`, string
-  methods, ...) evaluate the receiver by value and remain allowed (§7.1).
-  Shared mutable state is explicit through `std.cell` (§10.5): a cell is a
-  shared handle, so `c.set(v)` mutates its interior and works even when `c` is
-  captured, imported, or otherwise read-only.
+  methods of copy-on-write containers (`x.append(1)`, `x.pop()`,
+  `m.set(k, v)`, `sort()`, ...) on a captured binding raise `cannot mutate
+  captured binding 'NAME' (captured by value; use a cell)`. Read-only methods
+  (`length()`, `get()`, `keys()`, `copy()`, string methods, ...) evaluate the
+  receiver by value and remain allowed (§7.1). Shared mutable state is explicit
+  through `std.cell` and host values: a cell or host value is a shared handle,
+  so `c.set(v)` and mutating host-value methods act on the shared interior or
+  resource and work even when the binding is captured, imported, or otherwise
+  read-only (§7.1, §10.3, §10.5).
 - **Module globals.** A name that is neither local nor captured resolves to the
   defining module's top-level binding and is looked up dynamically in that
   module environment. Reading globals is allowed. In-place place mutation of a
@@ -1940,10 +1963,12 @@ module's top-level bindings.
   `g["k"] = v`) is allowed and persists via copy-on-write; bare assignment to
   `g` in that function would instead make `g` local for the whole function.
 - **Imported bindings and module namespaces are read-only.** Bare assignment,
-  destructuring, place assignment, and mutating methods through an imported
-  binding or namespace are errors (`§9.3`, `§9.4`). Read-only methods evaluate
-  the receiver by value and work; `copy()` yields a local copy that can be
-  modified locally.
+  destructuring, place assignment, and mutating methods of copy-on-write
+  containers through an imported binding or namespace are errors (`§9.3`,
+  `§9.4`). Read-only methods evaluate the receiver by value and work; `copy()`
+  yields a local copy that can be modified locally. Mutating methods of a
+  captured/imported `cell` or host handle act through the shared handle and
+  remain allowed (§7.1, §10.3, §10.5).
 - **Compound assignment (`x += v`).** The target is a bare assignment, so `x`
   is local to the function by the function-wide rule. It reads the current local
   slot (must be initialized), applies the binary/bitwise operator, and stores
@@ -2211,20 +2236,26 @@ imported bindings, module namespaces, and temporary values alike.
 - cell: `get()` (and `copy()`); host values: methods the host type marks
   read-only (§10.3)
 
-**Mutating methods** change a container binding in place:
+**Mutating methods** either change a copy-on-write container binding in place
+or act through a shared handle:
 
 - list: `append()`, `push()`, `extend()`, `pop()`, `insert()`, `remove()`,
   `clear()`, `sort()`
 - bytes: `append()`, `push()`, `extend()`, `pop()`, `clear()`, `reverse()`
 - map: `pop()`, `remove()`, `set()`, `clear()`
-- cell: `set()` — **exception:** a cell is a shared handle, so `set()` mutates
-  the cell's interior through the handle, not the variable binding. It never
-  requires a mutable place and works on captured, imported, or otherwise
-  read-only bindings and on temporaries (§10.5).
-- host values: methods the host type marks mutating (§10.3).
+- cell: `set()` — **shared-handle exception:** a cell is a shared handle, so
+  `set()` mutates the cell's interior through the handle, not the variable
+  binding. It never requires a mutable place and works on captured, imported,
+  or otherwise read-only bindings and on temporaries (§10.5).
+- host values: methods the host type marks mutating (§10.3) —
+  **shared-handle exception:** like a cell, a host value is a shared handle, so
+  a mutating host method mutates the underlying resource through the handle,
+  never requires a mutable place, and works on captured, imported, or
+  otherwise read-only bindings and on temporaries (§10.3, §10.6).
 
-For a mutating method whose receiver is a place rooted at a variable
-(`Var`, `Index`, or `Get` rooted at `Var`), the root binding is resolved:
+For a mutating method of a copy-on-write container (list, map, or bytes) whose
+receiver is a place rooted at a variable (`Var`, `Index`, or `Get` rooted at
+`Var`), the root binding is resolved:
 
 - **local slot** (initialized) or **module global**: allowed. Each container
   level on the path is path-copied via `Rc::make_mut`, so the mutation affects
@@ -2233,14 +2264,16 @@ For a mutating method whose receiver is a place rooted at a variable
 - **captured binding**: rejected with `cannot mutate captured binding 'NAME'
   (captured by value; use a cell)`.
 - **imported binding or module namespace**: rejected as read-only (§9.3,
-  §9.4); read-only methods remain available by value.
+  §9.4); read-only methods remain available by value. Shared-handle mutation
+  through a cell or host value is handled above and remains allowed.
 - **unbound builtin-only name**: `undefined variable 'NAME'` (e.g.
-  `print.copy()` unless `print` was assigned first).
+  `print.append(1)` unless `print` was assigned first).
 
-If the receiver is not a place (a literal, call result, parenthesized
-expression, etc.), it is evaluated to an owned temporary and the method is
-applied to that temporary; any mutation is discarded. The method's return
-value is still returned (useful for `pop()`, `join()`, `copy()`, etc.).
+If a copy-on-write container mutating method's receiver is not a place (a
+literal, call result, parenthesized expression, etc.), it is evaluated to an
+owned temporary and the method is applied to that temporary; any mutation is
+discarded. The method's return value is still returned (useful for `pop()`,
+`join()`, `copy()`, etc.).
 
 Additional rules:
 
@@ -2484,7 +2517,7 @@ Rules:
   (`import(expr)`), default exports, re-export syntax (`export ...`), or
   package-resolution features.
 - Malformed declarations or declarations in a non-top-level position are parse
-  errors (with the usual `file:line:col: message` reporting).
+  errors (with the usual `file: line:col: message` reporting).
 
 ### 9.2 Module Resolution and Identity
 
@@ -2587,25 +2620,34 @@ function wrap(s, width) {
   top-level scope, assigning to, redefining, or pattern-binding an imported
   name is an error (load-time error when syntactically detectable, otherwise
   runtime `cannot assign to imported binding 'NAME'`). Place assignment and
-  mutating methods through an imported binding are also rejected
-  (`cannot mutate imported binding 'NAME' (read-only)`): e.g.
-  `from utils.data import items; items.append(1)` and `items[0] = v` are
-  errors. Read-only methods (`items.length()`, `items.copy()`, `items.get(0)`,
+  mutating methods of copy-on-write containers (lists, maps, bytes) through an
+  imported binding are also rejected (`cannot mutate imported binding 'NAME'
+  (read-only)`): e.g. `from utils.data import items; items.append(1)` and
+  `items[0] = v` are errors. Shared-handle mutation is the explicit exception:
+  `c.set(v)` on an imported `cell` and mutating host-value methods on an
+  imported host handle act through the handle and remain allowed (§10.3,
+  §10.5). Read-only methods (`items.length()`, `items.copy()`, `items.get(0)`,
   string methods, ...) evaluate the receiver by value and remain allowed (§7.1).
   `copy()` produces a local value that may be modified locally. Inside a
   function, a bare assignment to an imported name is a bare assignment and is
   therefore local to the whole function under §6.4, shadowing the import within
   that function; it never rebinds the import and starts uninitialized until
   assigned.
-- **No in-place mutation through imports or namespaces** (see also §9.4).
-  Export snapshots and imported handles are frozen views; the exporter and
-  other importers are never affected by anything an importer does.
+- **No in-place mutation of copy-on-write values through imports or
+  namespaces** (see also §9.4). Export snapshots and imported handles are
+  frozen views for ordinary COW values; the exporter and other importers are
+  never affected by container mutation through an importer. Shared-handle
+  state (`cell`/host value interiors) is the deliberate exception: handles
+  copied into snapshots keep their identity, so interior/resource mutation
+  through one alias is visible through every alias (§10.4, §10.5).
 - **Snapshot bindings, no live bindings:** `from` imports copy the exported
   value handle at initialization time; `import` namespaces reference the
   frozen export table. If a module's own functions later mutate a module-level
   container in place, copy-on-write means the frozen namespace snapshot and
-  other importers keep the value as of module completion; internal module
-  state and imported namespaces do not stay live-linked.
+  other importers keep the COW value as of module completion; internal module
+  state and imported namespaces do not stay live-linked. Cells and host values
+  embedded in an export are shared handles; their interior/resource state
+  remains visible through all aliases (§10.4, §10.5).
 
 ### 9.4 Namespace Value
 
@@ -2632,19 +2674,22 @@ A module namespace is a read-only first-class value:
   ordinary variable callees. Keyword arguments follow §6.3: an exported
   user-defined function accepts them according to its parameters, while
   built-in and native exports are positional-only.
-- **No mutation:** assigning or compound-assigning an attribute
-  (`ns.name = v`, `ns.name += v`) raises
+- **No mutation of the namespace or COW exports:** assigning or
+  compound-assigning an attribute (`ns.name = v`, `ns.name += v`) raises
   `module 'a.b' is read-only: cannot assign '.name'`. Place-chained mutation
-  through a namespace is also rejected as read-only:
-  `ns.items[0] = v`, `ns.items.append(1)`, `ns.items.set(...)`,
-  `ns.items.sort()` raise
-  `module 'a.b' is read-only: cannot mutate '.name'`. Read-only access
-  remains allowed: `ns.items[0]`, `ns.items.length()`, `ns.items.copy()`,
-  and calling exported functions `ns.fn()`. Indexing, slicing, iteration,
-  membership, and container methods on the namespace value itself are not
-  supported (ordinary type errors for `module`: `cannot index <module a.b>
-  (type module)`, `cannot iterate over module`, `module has no method 'name'`).
-  Only `copy()` is accepted on the namespace itself.
+  of copy-on-write containers through a namespace is also rejected as
+  read-only: `ns.items[0] = v`, `ns.items.append(1)`, `ns.items.set(...)`,
+  `ns.items.sort()` raise `module 'a.b' is read-only: cannot mutate '.name'`.
+  Shared-handle interior/resource mutation is the explicit exception: calling
+  `ns.c.set(v)` on an exported `cell` or a mutating method on an exported host
+  handle works through the handle without rebinding or mutating the namespace
+  (§7.1, §10.3, §10.5). Read-only access remains allowed: `ns.items[0]`,
+  `ns.items.length()`, `ns.items.copy()`, and calling exported functions
+  `ns.fn()`. Indexing, slicing, iteration, membership, and container methods
+  on the namespace value itself are not supported (ordinary type errors for
+  `module`: `cannot index <module a.b> (type module)`, `cannot iterate over
+  module`, `module has no method 'name'`). Only `copy()` is accepted on the
+  namespace itself.
 - Namespaces can be stored in variables, passed as arguments, returned, and
   placed in containers like any other value.
 
@@ -2736,11 +2781,14 @@ executes. The order is:
   - at module top level, bare assignment writes the module's own top-level
     binding table; attempting to assign/rebind an imported binding is an error
     as described in §9.3;
-  - place assignment and mutating methods resolve the root against the current
-    call frame first: a local slot (initialized) or the defining module's own
-    global is mutable (path-copied per §6.5); captured bindings, imported
-    bindings, and namespaces are read-only and rejected. Place mutation never
-    crosses into another module's environment.
+  - place assignment and mutating methods of copy-on-write containers resolve
+    the root against the current call frame first: a local slot (initialized)
+    or the defining module's own global is mutable (path-copied per §6.5);
+    captured bindings, imported bindings, and namespaces are read-only and
+    rejected for these mutations. Place mutation never crosses into another
+    module's environment. Shared-handle mutation (`cell.set()`, mutating
+    host-value methods) acts through the handle and remains allowed wherever
+    the handle is reachable (§7.1, §10.3, §10.5).
 - **Function values carry their defining module identity.** When a function is
   defined in module `m`, its value records `m` (a module-environment
   identifier/arena index, not a borrowed reference into the caller). Calling
@@ -2973,25 +3021,27 @@ and cost nothing when unused.
     capture, and `copy()` copy the handle to the same cell; all aliases observe
     `set()` changes.
   - **Cycle collection:** every possible reference cycle in Celeris must pass
-    through at least one `cell`, because copy-on-write lists/maps, strings,
-    errors, and by-value closures form a strict DAG without cells. Scripts that
-    never create a cell therefore pay **zero** collection cost and normal
-    values carry **zero** GC header bytes. A scoped collector reclaims only
-    Cell-rooted cycles: during a sweep it performs trial-decrement across the
-    Cell-reachable `List`/`Map`/`Closure`/`Cell` nodes using a temporary
-    `HashMap<*const (), usize>` of external reference counts, so intermediate
-    containers/closures reachable from cells (for example `b = [c]; c.set(b)`,
-    or `c.set([c])`, or a closure stored in the cell it captures) are counted
-    correctly without adding GC headers to ordinary values. Host values are
-    opaque leaves: the cell collector does not trace through them, and host
-    objects keep script callbacks via weak/scope-owned handles (§10.4) so they
-    cannot form hidden cycles.
+    through at least one `cell`, because copy-on-write lists, maps, records,
+    enums, bytes, strings, errors, and by-value closures form a strict DAG
+    without cells. Scripts that never create a cell therefore pay **zero**
+    collection cost and normal values carry **zero** GC header bytes. A scoped
+    collector reclaims only Cell-rooted cycles: during a sweep it performs
+    trial-decrement across the Cell-reachable `List`/`Map`/`Record`/`Enum`/
+    `Closure`/`Cell` nodes using a temporary `HashMap<*const (), usize>` of
+    external reference counts, so intermediate containers, records, enums, and
+    closures reachable from cells (for example `b = [c]; c.set(b)`,
+    `c.set([c])`, a cell stored in a record field, or a closure stored in the
+    cell it captures) are counted correctly without adding GC headers to
+    ordinary values. Host values are opaque leaves: the cell collector does
+    not trace through them, and host objects keep script callbacks via
+    weak/scope-owned handles (§10.4) so they cannot form hidden cycles.
   - A language-level capture sugar over cells is not committed; `std.cell` is
     the only shared-state surface for now.
 - **`std.test`** — test registration and assertions used by `celeris test`
   (§12.6): `from std.test import test, assert, assert_eq`; tests are
-  `test("name", () => { ... })`. Available only in test runs; never loaded or
-  paid for during normal script startup.
+  `test("name", function() { ... })` (or an expression-bodied lambda such as
+  `test("name", () => assert_eq(1 + 1, 2))`). Available only in test runs;
+  never loaded or paid for during normal script startup.
 
 **`std.math`**
 
@@ -3349,9 +3399,8 @@ same contract:
 ### 11.2 Lexical errors
 
 - `unexpected character 'CH' (use 'not' for negation, '!=' still works)` for lone `!`
-- `unexpected character '&' (use the word 'and')`
-- `unexpected character '|' (use the word 'or')`
-- `unexpected character 'CH'` for any other unknown char
+- `unexpected character 'CH'` for any other unknown char (`&`, `|`, `^`, `~`,
+  `<<`, and `>>` are valid bitwise operators, §2.7)
 - `unknown escape sequence '\X'`
 - `unterminated string (newline in string)`
 - `unterminated string` (EOF; `is_eof = true`)
@@ -3557,7 +3606,8 @@ same contract:
 **Additional specified runtime errors (not yet emitted by the 0.1.0 interpreter):**
 
 - `integer overflow` (checked integer arithmetic, unary `-` of `i64::MIN`,
-  `i64::MIN / -1`, `abs(i64::MIN)`, checked exponentiation)
+  `abs(i64::MIN)`, checked exponentiation, and `std.math.idiv`/`divmod` of
+  `i64::MIN` by `-1`; `/` itself always produces a float)
 - `shift count out of range` (shift count not in `0..63`)
 - `bitwise operand must be a number, got TYPE` / `bitwise operand must be an
   integer`
@@ -3583,7 +3633,7 @@ Error conditions below are normative for the module system (§9); the exact
 wording is reference text and, like all diagnostic wording, is non-contractual
 (§15.2).
 
-**Parse/static-position errors** (reported `PATH:line:col: message`):
+**Parse/static-position errors** (reported `PATH: line:col: message`):
 
 - import declaration inside a function/block/expression:
   `'import' is only allowed at the top level` (or equivalent wording for
@@ -3591,26 +3641,37 @@ wording is reference text and, like all diagnostic wording, is non-contractual
 - malformed dotted name/alias/import item: standard parse error
   (`expected ... , found ...`).
 
-**Load-time errors** (reported before any code runs, exit code 1 in file mode):
+**Graph/load-time errors** (reported before any module body executes, exit
+code 1 in file mode):
 
 - `module 'a.b' not found (expected PATH)`
 - `cannot read module 'a.b' (PATH): OS_ERROR`
 - `circular import: a -> b -> a`
-- `module 'a.b' has no exported name 'x'`
-- `name 'x' in module 'a.b' is private`
 - `duplicate import binding 'x'`
 - `cannot bind import name 'x': already defined in this module`
+
+**Import-resolution errors during initialization** (detected in §9.5 step 4
+after the dependency's exports are frozen and before the importing module's
+body runs; exit code 1 in file mode; the dependency has already initialized
+and is not rolled back):
+
+- `module 'a.b' has no exported name 'x'`
+- `name 'x' in module 'a.b' is private`
 
 **Runtime / top-level binding errors:**
 
 - `cannot assign to imported binding 'x'` (bare, compound, or destructuring
   assignment at module top level)
-- `cannot mutate imported binding 'x' (read-only)` (place assignment or
-  mutating method through a `from`-imported binding)
+- `cannot mutate imported binding 'x' (read-only)` (place assignment or a
+  mutating method of a copy-on-write container through a `from`-imported
+  binding; shared-handle `cell`/host mutation remains allowed, §7.1)
 - `module 'a.b' is read-only: cannot assign '.x'` (simple and compound
   attribute assignment on a namespace)
 - `module 'a.b' is read-only: cannot mutate '.x'` (place-chained assignment
-  or mutating method through an exported container, e.g. `ns.items.append(1)`)
+  or a mutating method of a copy-on-write container through an exported
+  container, e.g. `ns.items.append(1)`; shared-handle calls such as
+  `ns.c.set(v)` on an exported cell or mutating host methods are allowed,
+  §9.4)
 - ordinary type errors mention `module` where a namespace is used as an
   unsupported operand/receiver (`cannot index <module a.b> (type module)`,
   `cannot iterate over module`, `module has no method 'name'`, etc.).
@@ -3623,7 +3684,8 @@ The `celeris` binary is the single entry point for running scripts, the REPL,
 static checking, linting, testing, and formatting. All subcommands share the
 same lexer, parser, resolver, and diagnostics engine, and tooling adds zero
 startup cost to normal script execution (§12.8). The 0.1.0 reference
-implementation currently provides only the runner and REPL subset (§14.4); the
+implementation provides the runner and REPL plus initial `check`, `lint`,
+`test`, and `fmt` subcommands with a small rule/format subset (§14.4); the full
 interface below is the specified design.
 
 ### 12.1 Command model
@@ -3639,8 +3701,10 @@ celeris check [--root DIR] [paths...]
 celeris lint [--root DIR] [paths...]
 celeris test [--root DIR] [paths...] [--filter PATTERN]
 celeris fmt [--root DIR] [--check] [paths...]
-celeris --help | -h
-celeris --version | -V
+celeris --help | -h                  print help
+celeris help                         same as --help
+celeris --version | -V               print celeris VERSION
+celeris version                      same as --version
 ```
 
 - A first argument matching one of the reserved subcommands (`run`, `repl`,
@@ -3649,10 +3713,11 @@ celeris --version | -V
   `celeris run ./check` (or any path containing a separator).
 - `celeris` with no arguments starts the REPL. `celeris <file.cel> [args...]`
   is shorthand for `run` and remains compatible with 0.1.0.
-- `--help` / `-h` prints help and exits 0; `--version` / `-V` prints
-  `celeris VERSION` (for this release, `celeris 0.1.0`) and exits 0. Either flag
-  combined with extra arguments prints the usage line to stderr and exits 2.
-  Help lists the invocation forms; its exact wording is non-contractual.
+- `--help` / `-h` and `help` print help and exit 0; `--version` / `-V` and
+  `version` print `celeris VERSION` (for this release, `celeris 0.1.0`) and
+  exit 0. Any of these combined with extra arguments prints the usage line to
+  stderr and exits 2. Help lists the invocation forms; its exact wording is
+  non-contractual.
 - `--root <dir>` overrides the project root for that invocation (§9.2).
   Without it, tool commands (`check`, `lint`, `test`, `fmt`) use the nearest
   ancestor `celeris.toml` from the current working directory, falling back to
@@ -3671,9 +3736,11 @@ celeris --version | -V
   findings under `--deny-warnings`, or failing tests; `2` usage/internal error.
   Machine-readable output and stable diagnostic identifiers are extensions of
   this interface.
-- *0.1.0 reference detail:* the current binary recognizes only the no-argument
-  REPL, `celeris <file.cel> [args...]`, `--help`, and `--version` forms; wrapper
-  arguments after the file become `args()`.
+- *0.1.0 reference detail:* the current binary implements the invocation forms
+  above, including `run`, `repl`, `check`, `lint`, `test`, `fmt`, `help`,
+  `version`, and `--root`; the tool subcommands currently provide a small
+  rule/format subset (§14.4), and wrapper arguments after the file become
+  `args()`.
 
 ### 12.2 Running files
 
@@ -3771,9 +3838,10 @@ Started by `celeris` with no arguments or by `celeris repl`.
   project root (§9.2), so `tests/math_test.cel` can `import utils.math`.
 - Tests are registered through `std.test` (§10.5):
   `from std.test import test, assert, assert_eq`; a test is
-  `test("name", () => { ... })`. Assertion failures and uncaught runtime errors
-  inside a test fail that test; each test reports pass/fail, source location,
-  and expected vs actual values on failure.
+  `test("name", function() { ... })` (or an expression-bodied lambda such as
+  `test("name", () => assert_eq(1 + 1, 2))`). Assertion failures and uncaught
+  runtime errors inside a test fail that test; each test reports pass/fail,
+  source location, and expected vs actual values on failure.
 - Output is deterministic, with a summary of passed, failed, and skipped tests
   and a non-zero exit code if any test fails or no tests are found. `--filter`
   selects tests by name.
@@ -3885,8 +3953,10 @@ Reading of this snapshot:
 - **Memory:** Celeris has the lowest peak in six of seven workloads. The
   exception is `sieve_primes` (21.1 MiB vs Python's 16.0 MiB), which is a
   tracked memory target.
-- **Throughput:** the 0.1.0 tree-walker is currently slower than both peers on
-  total time in every workload; closing that gap is the purpose of the
+- **Throughput:** the 0.1.0 tree-walker is currently slower than Bun on total
+  time in every workload and slower than Python in six of seven; the exception
+  is `word_frequency`, where Celeris (45.1 ms) beats Python (64.1 ms) but is
+  still slower than Bun (42.1 ms). Closing that gap is the purpose of the
   bytecode VM (§13.4). Cold start and memory take priority over throughput in
   every trade-off.
 
@@ -4130,9 +4200,11 @@ that lags this specification. Features listed under Under consideration
 closed or temporary 0.1.0 behaviors to be replaced; the specification is
 authoritative.
 
-- **Modules and project root:** no imports/packages; every program is a single
-  file; no `celeris.toml` discovery or `--root` handling. (Specified in §9,
-  §12.)
+- **Modules and project root:** no imports/packages or module resolution; every
+  program is a single file. The CLI parses `--root` for its subcommands, and
+  `check`/`lint`/`test`/`fmt` use the nearest `celeris.toml` (or `--root`) as
+  their scanning root, but there is no module loading/import system yet.
+  (Specified in §9, §12.)
 - **Standard library, native interop, and shared state:** no modules beyond the
   builtins and methods in §§7–8 (no file I/O, math module, regex, JSON, random,
   environment access, sleep, process spawning, `std.cell`, or `std.test`); no
@@ -4211,10 +4283,9 @@ authoritative.
   `celeris.toml` root discovery behavior, and (once implemented) tool
   subcommand exit codes.
 - **Non-contractual:** exact diagnostic message wording, incidental
-  implementation ordering not stated as a guarantee (for example the 0.1.0
-  argument-before-receiver evaluation order for method calls), benchmark
-  numbers, and API names explicitly listed as remaining implementation choices
-  (§15.4).
+  implementation ordering not stated as a guarantee (for example the order in
+  which independent diagnostics are emitted), benchmark numbers, and API names
+  explicitly listed as remaining implementation choices (§15.4).
 - When in doubt, a behavior is part of the contract only if this document
   states it as such or tests depend on it as language semantics.
 
