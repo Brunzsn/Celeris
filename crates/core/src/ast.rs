@@ -50,6 +50,8 @@ pub enum StmtKind {
     Return(Option<Expr>),
     Break,
     Continue,
+    Try { try_body: Vec<Stmt>, catch_binding: Option<String>, catch_body: Option<Vec<Stmt>>, finally_body: Option<Vec<Stmt>> },
+    Throw(Expr),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
