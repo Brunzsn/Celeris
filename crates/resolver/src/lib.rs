@@ -228,7 +228,7 @@ fn walk_expr(
                 }
             }
         }
-        ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) => {}
+        ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) | ExprKind::BytesLit(_) => {}
     }
 }
 

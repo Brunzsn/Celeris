@@ -15,13 +15,14 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
     if step == 0 { return Err(err_kind(line, "value", "slice step cannot be zero")); }
 
     // Collect the elements (or characters) to be sliced.
-    enum Elems<'a> { List(&'a Vec<Value>), Chars(Vec<char>) }
+    enum Elems<'a> { List(&'a Vec<Value>), Chars(Vec<char>), Bytes(&'a Vec<u8>) }
     let elems = match base {
         Value::List(items) => Elems::List(items),
         Value::Str(s) => Elems::Chars(s.chars().collect()),
+        Value::Bytes(data) => Elems::Bytes(data),
         other => return Err(err_kind(line, "type", format!("cannot slice {} (type {})", other.repr(), other.type_name()))),
     };
-    let len = match &elems { Elems::List(items) => items.len(), Elems::Chars(chars) => chars.len() } as i64;
+    let len = match &elems { Elems::List(items) => items.len(), Elems::Chars(chars) => chars.len(), Elems::Bytes(data) => data.len() } as i64;
 
     let bound = |value: Option<&Value>, default: i64, line: usize| -> IResult<i64> {
         match value {
@@ -48,8 +49,20 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
         match elems {
             Elems::List(items) => items[i].clone(),
             Elems::Chars(chars) => Value::str(chars[i].to_string()),
+            Elems::Bytes(data) => Value::Number(f64::from(data[i])),
         }
     };
+    if let Elems::Bytes(data) = &elems {
+        let mut out: Vec<u8> = Vec::new();
+        if step > 0 {
+            let mut i = lo;
+            while i < hi { out.push(data[i as usize]); i += step; }
+        } else {
+            let mut i = lo;
+            while i > hi { out.push(data[i as usize]); i += step; }
+        }
+        return Ok(Value::bytes(out));
+    }
     if matches!(base, Value::List(_)) {
         let mut out = Vec::new();
         if step > 0 {
@@ -90,13 +103,17 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             let pos = resolve_index(key, chars.len(), line)?;
             Ok(Value::str(chars[pos].to_string()))
         }
+        Value::Bytes(data) => {
+            let pos = resolve_index(key, data.len(), line)?;
+            Ok(Value::Number(f64::from(data[pos])))
+        }
         Value::Map(pairs) => {
             validate_map_key(key, line)?;
             match map_get(pairs, key) {
                 Some(v) => Ok(v.clone()),
                 None => Err(err_kind(line, "key", format!("key not found: {}", key.repr()))),
             }
-        },
+        }
         other => Err(err_kind(line, "type", format!("cannot index {} (type {})", other.repr(), other.type_name()))),
     }
 }
@@ -118,6 +135,37 @@ pub fn to_i64(value: &Value, line: usize, what: &str) -> IResult<i64> {
     }
 }
 
+/// Byte rule (SPEC 4.12): a number satisfying the integer rule (label `byte`)
+/// and lying in 0..=255. Never truncates or wraps.
+pub fn to_byte(value: &Value, line: usize) -> IResult<u8> {
+    let n = to_i64(value, line, "byte")?;
+    if !(0..=255).contains(&n) {
+        return Err(err_kind(line, "value", "byte value must be in 0..255"));
+    }
+    Ok(n as u8)
+}
+
+/// 0-based index of the first occurrence of `needle` in `haystack`.
+pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() { return Some(0); }
+    if needle.len() > haystack.len() { return None; }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Shared `in`/`contains`/`find` operand handling for bytes targets:
+/// a number must satisfy the byte rule, bytes is a subsequence search, and
+/// any other type yields `wrong_type_msg`.
+pub fn bytes_find_arg(haystack: &[u8], arg: &Value, line: usize, wrong_type_msg: String) -> IResult<Option<usize>> {
+    match arg {
+        Value::Bytes(needle) => Ok(find_bytes(haystack, needle)),
+        Value::Number(_) => {
+            let byte = to_byte(arg, line)?;
+            Ok(haystack.iter().position(|&b| b == byte))
+        }
+        _ => Err(err_kind(line, "type", wrong_type_msg)),
+    }
+}
+
 pub fn expect_number(value: &Value, line: usize, what: &str) -> IResult<f64> {
     match value { Value::Number(n) => Ok(*n), other => Err(err_kind(line, "type", format!("{} must be a number, got {}", what, other.type_name()))) }
 }
@@ -126,6 +174,7 @@ pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x.partial_cmp(y).ok_or_else(|| err_kind(line, "value", "cannot compare NaN")),
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
+        (Value::Bytes(x), Value::Bytes(y)) => Ok(x.cmp(y)),
         _ => Err(err_kind(line, "type", format!("cannot compare {} and {}", a.type_name(), b.type_name()))),
     }
 }
@@ -139,11 +188,17 @@ pub fn apply_unary(op: UnaryOp, v: &Value, line: usize) -> IResult<Value> {
 
 pub fn repeat(value: &Value, count: i64, line: usize) -> IResult<Value> {
     if count <= 0 {
-        return Ok(match value { Value::Str(_) => Value::str(""), _ => Value::list(vec![]) });
+        return Ok(match value { Value::Str(_) => Value::str(""), Value::Bytes(_) => Value::bytes(vec![]), _ => Value::list(vec![]) });
     }
     if count > 1_000_000 { return Err(err_kind(line, "value", "repeat count is too large")); }
     Ok(match value {
         Value::Str(s) => Value::str(s.repeat(count as usize)),
+        Value::Bytes(data) => {
+            let data = (**data).clone();
+            let mut out = Vec::with_capacity(data.len() * count as usize);
+            for _ in 0..count { out.extend(data.iter().copied()); }
+            Value::bytes(out)
+        }
         Value::List(items) => {
             let mut out = Vec::with_capacity(items.len() * count as usize);
             for _ in 0..count { out.extend(items.iter().cloned()); }
@@ -166,7 +221,11 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
                 Value::Str(needle) => Ok(Value::Bool(haystack.contains(needle.as_str()))),
                 other => Err(err_kind(line, "type", format!("left side of 'in' for a string must be a string, got {}", other.type_name()))),
             },
-            other => Err(err_kind(line, "type", format!("right side of 'in' must be a list, map or string, got {}", other.type_name()))),
+            Value::Bytes(haystack) => {
+                let found = bytes_find_arg(haystack, l, line, format!("left side of 'in' for bytes must be a byte integer or bytes, got {}", l.type_name()))?;
+                Ok(Value::Bool(found.is_some()))
+            }
+            other => Err(err_kind(line, "type", format!("right side of 'in' must be a list, map, string or bytes, got {}", other.type_name()))),
         },
         BinaryOp::NotEq => Ok(Value::Bool(l != r)),
         BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
@@ -186,6 +245,11 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
                 out.extend(b.iter().cloned());
                 Ok(Value::list(out))
             }
+            (Value::Bytes(a), Value::Bytes(b)) => {
+                let mut out: Vec<u8> = (**a).clone();
+                out.extend(b.iter().copied());
+                Ok(Value::bytes(out))
+            }
             _ => Err(err_kind(line, "type", format!("cannot add {} and {}", l.type_name(), r.type_name()))),
         },
         BinaryOp::Mul => {
@@ -193,8 +257,8 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
                 return Ok(Value::Number(expect_number(l, line, "operand")? * expect_number(r, line, "operand")?));
             }
             match (l, r) {
-                (Value::Str(_), Value::Number(_)) | (Value::List(_), Value::Number(_)) => repeat(l, to_i64(r, line, "repeat count")?, line),
-                (Value::Number(_), Value::Str(_)) | (Value::Number(_), Value::List(_)) => repeat(r, to_i64(l, line, "repeat count")?, line),
+                (Value::Str(_), Value::Number(_)) | (Value::List(_), Value::Number(_)) | (Value::Bytes(_), Value::Number(_)) => repeat(l, to_i64(r, line, "repeat count")?, line),
+                (Value::Number(_), Value::Str(_)) | (Value::Number(_), Value::List(_)) | (Value::Number(_), Value::Bytes(_)) => repeat(r, to_i64(l, line, "repeat count")?, line),
                 _ => Err(err_kind(line, "type", format!("cannot multiply {} and {}", l.type_name(), r.type_name()))),
             }
         }

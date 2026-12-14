@@ -1,5 +1,5 @@
 use celeris_core::error::{err_kind, IResult};
-use celeris_core::ops::{arity, resolve_index, to_i64};
+use celeris_core::ops::{arity, bytes_find_arg, resolve_index, to_byte, to_i64};
 use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, Value};
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
@@ -11,6 +11,7 @@ pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], 
         Value::List(_) => list_method(receiver, method, args, line),
         Value::Map(_) => map_method(receiver, method, args, line),
         Value::Str(_) => string_method(receiver, method, args, line),
+        Value::Bytes(_) => bytes_method(receiver, method, args, line),
         other => Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
     }
 }
@@ -124,6 +125,78 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "clear" => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
         _ => Err(err_kind(line, "type", format!("map has no method '{}'", method))),
+    }
+}
+
+fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match method {
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(receiver.bytes_items().unwrap().len() as f64)) }
+        "get" => {
+            arity("get()", args, &[1], line)?;
+            let data = receiver.bytes_items().unwrap().clone();
+            let pos = resolve_index(&args[0], data.len(), line)?;
+            Ok(Value::Number(f64::from(data[pos])))
+        }
+        "contains" => {
+            arity("contains()", args, &[1], line)?;
+            let data = receiver.bytes_items().unwrap().clone();
+            let found = bytes_find_arg(&data, &args[0], line, format!("contains() argument must be a byte integer or bytes, got {}", args[0].type_name()))?;
+            Ok(Value::Bool(found.is_some()))
+        }
+        "find" => {
+            arity("find()", args, &[1], line)?;
+            let data = receiver.bytes_items().unwrap().clone();
+            let found = bytes_find_arg(&data, &args[0], line, format!("find() argument must be a byte integer or bytes, got {}", args[0].type_name()))?;
+            Ok(Value::Number(found.map(|i| i as f64).unwrap_or(-1.0)))
+        }
+        "hex" => {
+            arity("hex()", args, &[0], line)?;
+            let mut out = String::with_capacity(receiver.bytes_items().unwrap().len() * 2);
+            for b in receiver.bytes_items().unwrap().iter() { out.push_str(&format!("{:02x}", b)); }
+            Ok(Value::str(out))
+        }
+        "decode" => {
+            arity("decode()", args, &[0], line)?;
+            let data = receiver.bytes_items().unwrap().clone();
+            match std::str::from_utf8(&data) {
+                Ok(s) => Ok(Value::str(s.to_string())),
+                Err(e) => Err(err_kind(line, "value", format!("invalid UTF-8 at byte {}", e.valid_up_to()))),
+            }
+        }
+        "to_list" => {
+            arity("to_list()", args, &[0], line)?;
+            Ok(Value::list(receiver.bytes_items().unwrap().iter().map(|b| Value::Number(f64::from(*b))).collect()))
+        }
+        "append" | "push" => {
+            arity(&format!("{}()", method), args, &[1], line)?;
+            let byte = to_byte(&args[0], line)?;
+            receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.push(byte);
+            Ok(Value::None)
+        }
+        "extend" => {
+            arity("extend()", args, &[1], line)?;
+            let extra = match &args[0] { Value::Bytes(data) => (**data).clone(), other => return Err(err_kind(line, "type", format!("extend() expects bytes, got {}", other.type_name()))) };
+            receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.extend(extra);
+            Ok(Value::None)
+        }
+        "pop" => {
+            arity("pop()", args, &[0, 1], line)?;
+            if args.is_empty() {
+                let data = receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?;
+                if data.is_empty() { return Err(err_kind(line, "value", "pop from empty bytes")); }
+                Ok(Value::Number(f64::from(data.pop().unwrap())))
+            } else {
+                // With an explicit index, index validation applies (an empty
+                // buffer therefore reports the bounds error).
+                let len = receiver.bytes_items().unwrap().len();
+                let pos = resolve_index(&args[0], len, line)?;
+                let data = receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?;
+                Ok(Value::Number(f64::from(data.remove(pos))))
+            }
+        }
+        "clear" => { arity("clear()", args, &[0], line)?; receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
+        "reverse" => { arity("reverse()", args, &[0], line)?; receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.reverse(); Ok(Value::None) }
+        _ => Err(err_kind(line, "type", format!("bytes has no method '{}'", method))),
     }
 }
 
