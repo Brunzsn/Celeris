@@ -709,3 +709,117 @@ fn hoisted_imports_are_visible_before_declaration_textually() {
     );
     assert_eq!(value.repr(), "4");
 }
+#[test]
+fn collision_scan_covers_try_catch_and_finally_at_top_level() {
+    for (name, main, binding) in [
+        ("collide-catch-binding", "from a import e\ntry { throw \"x\" } catch e { }\n", "e"),
+        ("collide-try-body", "from a import x\ntry { x = 5 } catch { }\n", "x"),
+        ("collide-finally-body", "from a import x\ntry { } finally { x = 5 }\n", "x"),
+        ("collide-catch-body", "from a import x\ntry { throw \"x\" } catch { x = 5 }\n", "x"),
+    ] {
+        let (_p, err) = run_project_err(name, &[("a.cel", "x = 1\ne = 2\n"), ("main.cel", main)]);
+        assert!(
+            err.contains(&format!("cannot bind import name '{}': already defined in this module", binding)),
+            "{}: {}",
+            name,
+            err
+        );
+    }
+
+    // A catch binding inside a function is function-local: no collision, and
+    // it shadows the import within that function only.
+    let value = entry_result(
+        "catch-in-fn-no-collide",
+        &[
+            ("a.cel", "x = 1\n"),
+            (
+                "main.cel",
+                "from a import x\nfunction f() { try { throw \"boom\" } catch x { return x.message } }\nresult = [f(), x]\n",
+            ),
+        ],
+    );
+    assert_eq!(value.repr(), "[\"boom\", 1]");
+}
+
+#[test]
+fn module_errors_carry_upstream_kinds() {
+    // Load-time: missing module is io, dependency parse errors are parse.
+    let project = TempProject::new("kind-missing-module");
+    project.write("main.cel", "import nope.mod\n");
+    let mut interp = Interpreter::new();
+    let err = interp.run_entry_file(&project.entry()).expect_err("missing module");
+    assert_eq!(err.kind, "io", "{}", err);
+    assert!(err.msg.contains("module 'nope.mod' not found"), "{}", err.msg);
+
+    let project2 = TempProject::new("kind-dep-parse");
+    project2.write("main.cel", "import bad\n");
+    project2.write("bad.cel", "x = \n");
+    let mut interp2 = Interpreter::new();
+    let err2 = interp2.run_entry_file(&project2.entry()).expect_err("dep parse error");
+    assert_eq!(err2.kind, "parse", "{}", err2);
+    assert!(err2.msg.contains("bad.cel"), "{}", err2.msg);
+
+    // Load-time: circular/duplicate bindings are value errors.
+    let project3 = TempProject::new("kind-circular");
+    project3.write("main.cel", "import a\n");
+    project3.write("a.cel", "import main\n");
+    let mut interp3 = Interpreter::new();
+    let err3 = interp3.run_entry_file(&project3.entry()).expect_err("circular");
+    assert_eq!(err3.kind, "value", "{}", err3);
+
+    let project4 = TempProject::new("kind-duplicate");
+    project4.write("main.cel", "import a\nimport a\n");
+    project4.write("a.cel", "x = 1\n");
+    let mut interp4 = Interpreter::new();
+    let err4 = interp4.run_entry_file(&project4.entry()).expect_err("duplicate");
+    assert_eq!(err4.kind, "value", "{}", err4);
+    assert!(err4.msg.contains("duplicate import binding 'a'"), "{}", err4.msg);
+
+    // Init-time: missing from-import name is a key error.
+    let project5 = TempProject::new("kind-from-missing");
+    project5.write("a.cel", "x = 1\n");
+    project5.write("main.cel", "from a import nope\n");
+    let mut interp5 = Interpreter::new();
+    let err5 = interp5.run_entry_file(&project5.entry()).expect_err("from missing");
+    assert_eq!(err5.kind, "key", "{}", err5);
+
+    // Runtime namespace errors are catchable with proper kinds.
+    let value = entry_result(
+        "kind-runtime-ns",
+        &[
+            ("a.cel", "x = 1\n"),
+            (
+                "main.cel",
+                "import a\nseen = []\ntry { print(a.nope) } catch e { seen = [e.kind, e.message] }\ntry { a.x = 9 } catch e { seen = seen + [e.kind, e.message] }\nresult = seen\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        value.repr(),
+        "[\"key\", \"module 'a' has no exported name 'nope'\", \"immutable\", \"module 'a' is read-only: cannot assign '.x'\"]"
+    );
+}
+
+#[test]
+fn try_catch_elif_and_fstrings_inside_modules() {
+    let value = entry_result(
+        "upstream-in-modules",
+        &[
+            (
+                "a.cel",
+                "base = 40\ntry { throw \"inner\" } catch e { recovered = e.message }\nfunction classify(n) { if n < 0 { return \"neg\" } elif n == 0 { return \"zero\" } else { return f\"pos:{n + base}\" } }\nfunction boom() { throw \"from-a\" }\n",
+            ),
+            (
+                "main.cel",
+                "import a\nseen = \"\"\ntry { a.boom() } catch e { seen = e.kind + \":\" + e.message }\nresult = [a.recovered, a.classify(0 - 5), a.classify(0), a.classify(2), seen, f\"x={a.base}\"]\n",
+            ),
+        ],
+    );
+    assert_eq!(value.repr(), "[\"inner\", \"neg\", \"zero\", \"pos:42\", \"user:from-a\", \"x=40\"]");
+}
+
+#[test]
+fn import_inside_try_body_is_parse_error() {
+    let err = parse_err("try { import a } catch { }\n");
+    assert!(err.contains("'import' is only allowed at the top level"), "{}", err);
+}

@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::lexer::{describe, Token, TokenKind};
+use crate::lexer::{describe, FStrPart, Token, TokenKind};
 use std::fmt;
 use std::mem::discriminant;
 
@@ -76,6 +76,30 @@ impl Parser {
         Ok(body)
     }
 
+    /// `if cond block (elif cond block)* (else if_stmt | else block)?`
+    /// `elif` is `else if` sugar: an elif branch becomes a nested `if`
+    /// statement in `else_body`, so mixed elif/else-if chains share one
+    /// evaluation path (conditions run only while all previous were falsy).
+    /// The current token must be `if` or `elif`.
+    fn parse_if_statement(&mut self, top_level: bool) -> PResult<Stmt> {
+        let line = self.peek().line;
+        self.advance(); // 'if' or 'elif'
+        let cond = self.parse_expr()?;
+        let then_body = self.parse_braced_block()?;
+        let else_body = if self.check(&TokenKind::Elif) {
+            vec![self.parse_if_statement(top_level)?]
+        } else if self.eat(&TokenKind::Else) {
+            if self.check(&TokenKind::If) {
+                vec![self.parse_statement(top_level)?]
+            } else {
+                self.parse_braced_block()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt { line, kind: StmtKind::If { cond, then_body, else_body } })
+    }
+
     fn parse_statement(&mut self, top_level: bool) -> PResult<Stmt> {
         let line = self.peek().line;
         match self.peek().kind.clone() {
@@ -90,21 +114,7 @@ impl Parser {
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::FnDef { name, params, body } })
             }
-            TokenKind::If => {
-                self.advance();
-                let cond = self.parse_expr()?;
-                let then_body = self.parse_braced_block()?;
-                let mut else_body = Vec::new();
-                if self.eat(&TokenKind::Else) {
-                    // `else if` chains share the final `}` (C/JS-style), unlike a nested block.
-                    if self.check(&TokenKind::If) {
-                        else_body = vec![self.parse_statement(top_level)?];
-                        return Ok(Stmt { line, kind: StmtKind::If { cond, then_body, else_body } });
-                    }
-                    else_body = self.parse_braced_block()?;
-                }
-                Ok(Stmt { line, kind: StmtKind::If { cond, then_body, else_body } })
-            }
+            TokenKind::If => self.parse_if_statement(top_level),
             TokenKind::While => {
                 self.advance();
                 let cond = self.parse_expr()?;
@@ -172,6 +182,32 @@ impl Parser {
             }
             TokenKind::Break => { self.advance(); Ok(Stmt { line, kind: StmtKind::Break }) }
             TokenKind::Continue => { self.advance(); Ok(Stmt { line, kind: StmtKind::Continue }) }
+            TokenKind::Try => {
+                self.advance();
+                let try_body = self.parse_braced_block()?;
+                let mut catch_binding = None;
+                let mut catch_body = None;
+                let mut finally_body = None;
+                if self.eat(&TokenKind::Catch) {
+                    if let TokenKind::Ident(name) = self.peek().kind.clone() {
+                        self.advance();
+                        catch_binding = Some(name);
+                    }
+                    catch_body = Some(self.parse_braced_block()?);
+                }
+                if self.eat(&TokenKind::Finally) {
+                    finally_body = Some(self.parse_braced_block()?);
+                }
+                if catch_body.is_none() && finally_body.is_none() {
+                    return Err(self.error("expected 'catch' or 'finally' after try block"));
+                }
+                Ok(Stmt { line, kind: StmtKind::Try { try_body, catch_binding, catch_body, finally_body } })
+            }
+            TokenKind::Throw => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                Ok(Stmt { line, kind: StmtKind::Throw(expr) })
+            }
             _ => {
                 let expr = self.parse_expr()?;
                 let op = match self.peek().kind {
@@ -322,9 +358,9 @@ impl Parser {
 
     fn can_start_expr(&self) -> bool {
         match &self.peek().kind {
-            TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Semi => false,
+            TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Elif | TokenKind::Semi => false,
             // `if` is allowed here: `return if cond { a } else { b }` is an if-expression.
-            TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::ImportKw | TokenKind::FromKw | TokenKind::AsKw => false,
+            TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Try | TokenKind::Catch | TokenKind::Finally | TokenKind::Throw | TokenKind::ImportKw | TokenKind::FromKw | TokenKind::AsKw => false,
             _ => true,
         }
     }
@@ -355,16 +391,36 @@ impl Parser {
             let operand = self.parse_not()?;
             return Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Not, Box::new(operand)) });
         }
-        self.parse_equality()
+        self.parse_comparison()
     }
-    fn parse_equality(&mut self) -> PResult<Expr> {
-        self.binary(&[(TokenKind::EqEq, BinaryOp::Eq), (TokenKind::NotEq, BinaryOp::NotEq)], Self::parse_comparison)
-    }
+    /// Comparisons, equality and membership share one precedence level and
+    /// are non-associative (SPEC 3.3, 4.5, 5.3): after one such operator
+    /// and its right operand, a second such operator without parentheses is
+    /// a parse error (no chaining, e.g. 1 < 2 < 3 or x in ys in zs).
     fn parse_comparison(&mut self) -> PResult<Expr> {
-        self.binary(&[
-            (TokenKind::Lt, BinaryOp::Lt), (TokenKind::LtEq, BinaryOp::LtEq),
-            (TokenKind::Gt, BinaryOp::Gt), (TokenKind::GtEq, BinaryOp::GtEq), (TokenKind::In, BinaryOp::In),
-        ], Self::parse_term)
+        let left = self.parse_term()?;
+        let Some(op) = self.comparison_op() else { return Ok(left) };
+        let line = self.peek().line;
+        self.advance();
+        let right = self.parse_term()?;
+        if self.comparison_op().is_some() {
+            return Err(self.error(
+                "comparison operators cannot be chained; use parentheses to group comparisons",
+            ));
+        }
+        Ok(Expr { line, kind: ExprKind::Binary(op, Box::new(left), Box::new(right)) })
+    }
+    fn comparison_op(&self) -> Option<BinaryOp> {
+        Some(match &self.peek().kind {
+            TokenKind::EqEq => BinaryOp::Eq,
+            TokenKind::NotEq => BinaryOp::NotEq,
+            TokenKind::Lt => BinaryOp::Lt,
+            TokenKind::LtEq => BinaryOp::LtEq,
+            TokenKind::Gt => BinaryOp::Gt,
+            TokenKind::GtEq => BinaryOp::GtEq,
+            TokenKind::In => BinaryOp::In,
+            _ => return None,
+        })
     }
     fn parse_term(&mut self) -> PResult<Expr> {
         self.binary(&[(TokenKind::Plus, BinaryOp::Add), (TokenKind::Minus, BinaryOp::Sub)], Self::parse_factor)
@@ -442,15 +498,20 @@ impl Parser {
         }
     }
 
-    /// if-expression: `if cond { expr } else if cond { expr } else { expr }`
-    /// (the `else` part is optional and yields `none` when absent).
+    /// if-expression: `if cond { expr } (elif cond { expr })* (else if_expr | else { expr })?`
+    /// `elif` is `else if` sugar: an elif branch becomes a nested if-expression
+    /// in `else_expr` (the `else` part is optional and yields `none` when absent).
+    /// The current token must be `if` or `elif`; each branch is exactly one
+    /// expression (a following token other than `}` is a parse error).
     fn parse_if_expr(&mut self, line: usize) -> PResult<Expr> {
-        self.advance(); // 'if'
+        self.advance(); // 'if' or 'elif'
         let cond = self.parse_expr()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let then_expr = self.parse_expr()?;
         self.expect(&TokenKind::RBrace, "'}'")?;
-        let else_expr = if self.eat(&TokenKind::Else) {
+        let else_expr = if self.check(&TokenKind::Elif) {
+            self.parse_if_expr(self.peek().line)?
+        } else if self.eat(&TokenKind::Else) {
             if self.check(&TokenKind::If) {
                 self.parse_if_expr(self.peek().line)?
             } else {
@@ -465,12 +526,52 @@ impl Parser {
         Ok(Expr { line, kind: ExprKind::IfExpr { cond: Box::new(cond), then_expr: Box::new(then_expr), else_expr: Box::new(else_expr) } })
     }
 
+    /// Convert a lexed formatted string token into an AST node: literal
+    /// text stays text, and each interpolation body is sub-parsed as one
+    /// complete expression.
+    fn parse_formatted_string(&mut self, parts: Vec<FStrPart>, line: usize) -> PResult<Expr> {
+        let mut out: Vec<FormattedPart> = Vec::new();
+        for part in parts {
+            match part {
+                FStrPart::Text(s) => out.push(FormattedPart::Text(s)),
+                FStrPart::UnmatchedBrace { line, col } => {
+                    return Err(ParseError {
+                        msg: "unmatched '}' in formatted string (use '}}' for a literal brace)".to_string(),
+                        line, col, is_eof: false,
+                    });
+                }
+                FStrPart::Unterminated { line, col, is_eof } => {
+                    return Err(ParseError {
+                        msg: "unterminated interpolation in formatted string".to_string(),
+                        line, col, is_eof,
+                    });
+                }
+                FStrPart::Expr { tokens, line, col, end_line, end_col } => {
+                    if tokens.is_empty() {
+                        return Err(ParseError {
+                            msg: "empty interpolation in formatted string".to_string(),
+                            line, col, is_eof: false,
+                        });
+                    }
+                    let mut sub_tokens = tokens;
+                    sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col });
+                    let mut sub = Parser { tokens: sub_tokens, pos: 0 };
+                    let expr = sub.parse_expr()?;
+                    sub.expect(&TokenKind::Eof, "end of input")?;
+                    out.push(FormattedPart::Expr(expr));
+                }
+            }
+        }
+        Ok(Expr { line, kind: ExprKind::FormattedString(out) })
+    }
+
     fn parse_primary(&mut self) -> PResult<Expr> {
         let tok = self.peek().clone();
         let line = tok.line;
         match tok.kind {
             TokenKind::Number(n) => { self.advance(); Ok(Expr { line, kind: ExprKind::NumberLit(n) }) }
             TokenKind::Str(s) => { self.advance(); Ok(Expr { line, kind: ExprKind::StrLit(s) }) }
+            TokenKind::FStr(parts) => { self.advance(); self.parse_formatted_string(parts, line) }
             TokenKind::TrueLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(true) }) }
             TokenKind::FalseLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(false) }) }
             TokenKind::NoneLit => { self.advance(); Ok(Expr { line, kind: ExprKind::NoneLit }) }
@@ -532,5 +633,383 @@ impl Parser {
                 line, col: tok.col, is_eof: matches!(other, TokenKind::Eof),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer;
+
+    fn parse_source(source: &str) -> Result<Vec<Stmt>, String> {
+        let tokens = lexer::lex(source).expect("lex");
+        parse(tokens).map_err(|e| e.to_string())
+    }
+
+    fn err_of(source: &str) -> String {
+        parse_source(source).expect_err("expected parse error")
+    }
+
+    #[test]
+    fn stray_elif_is_a_parse_error() {
+        assert_eq!(err_of("elif true {\n  print(\"x\")\n}"), "1:1: expected expression, found 'elif'");
+        assert_eq!(
+            err_of("if true {\n  elif true {\n    print(\"x\")\n  }\n}"),
+            "2:3: expected expression, found 'elif'"
+        );
+    }
+
+    #[test]
+    fn elif_cannot_be_used_as_an_identifier() {
+        assert_eq!(err_of("elif = 1"), "1:1: expected expression, found 'elif'");
+        assert_eq!(err_of("x = elif"), "1:5: expected expression, found 'elif'");
+        assert_eq!(
+            err_of("function f(elif) {\n  return 1\n}"),
+            "1:16: expected parameter name, found 'elif'"
+        );
+        assert_eq!(
+            err_of("function elif() {\n  return 1\n}"),
+            "1:10: expected '(', found 'elif'"
+        );
+        assert_eq!(
+            err_of("for elif in [1] {\n  print(\"x\")\n}"),
+            "1:10: expected loop variable after 'for', found 'elif'"
+        );
+        assert_eq!(
+            err_of("m = {\"a\": 1}\nprint(m.elif)"),
+            "2:13: expected name after '.', found 'elif'"
+        );
+    }
+
+    #[test]
+    fn elif_after_else_and_else_elif_are_rejected() {
+        assert_eq!(
+            err_of("if true {\n  print(\"a\")\n} else elif true {\n  print(\"b\")\n}"),
+            "3:8: expected '{', found 'elif'"
+        );
+        assert_eq!(
+            err_of("y = if false { 1 } else elif false { 2 }"),
+            "1:25: expected '{', found 'elif'"
+        );
+        assert_eq!(
+            err_of("if true {\n  print(\"a\")\n} else {\n  print(\"b\")\n} elif true {\n  print(\"c\")\n}"),
+            "5:3: expected expression, found 'elif'"
+        );
+    }
+
+    #[test]
+    fn if_expression_branch_is_exactly_one_expression() {
+        assert_eq!(
+            err_of("y = if true { 1; 2 } else { 3 }"),
+            "1:16: expected '}', found Semi"
+        );
+        assert_eq!(
+            err_of("y = if true { z = 1 } else { 3 }"),
+            "1:17: expected '}', found Assign"
+        );
+        assert_eq!(
+            err_of("y = if true { } else { 2 }"),
+            "1:15: expected expression, found RBrace"
+        );
+    }
+
+    #[test]
+    fn elif_requires_a_block_or_braced_expression() {
+        assert_eq!(
+            err_of("if true {\n  print(\"a\")\n} elif true print(\"b\")"),
+            "3:13: expected '{', found identifier 'print'"
+        );
+        assert_eq!(
+            err_of("y = if false { 1 } elif true 2"),
+            "1:30: expected '{', found number '2'"
+        );
+    }
+
+    #[test]
+    fn return_does_not_take_elif_as_a_value() {
+        // `can_start_expr` excludes `elif`, so `return elif` leaves a stray
+        // `elif` which is then a parse error in statement position.
+        assert_eq!(
+            err_of("function f() {\n  return elif\n}"),
+            "2:10: expected expression, found 'elif'"
+        );
+    }
+
+    #[test]
+    fn elif_statement_desugars_to_nested_if() {
+        let stmts = parse_source(
+            "if a {\n  x = 1\n} elif b {\n  x = 2\n} else {\n  x = 3\n}",
+        )
+        .expect("parse");
+        assert_eq!(stmts.len(), 1);
+        let StmtKind::If { cond, else_body, .. } = &stmts[0].kind else { panic!("expected if statement") };
+        assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "a"));
+        assert_eq!(else_body.len(), 1);
+        assert_eq!(else_body[0].line, 3);
+        let StmtKind::If { cond, else_body, .. } = &else_body[0].kind else { panic!("expected nested if for elif") };
+        assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "b"));
+        assert_eq!(else_body.len(), 1);
+        let StmtKind::Assign { target, .. } = &else_body[0].kind else { panic!("expected else assignment") };
+        assert!(matches!(&target.kind, ExprKind::Var(name) if name == "x"));
+        assert_eq!(stmts[0].line, 1);
+        assert_eq!(else_body[0].line, 6);
+    }
+
+    #[test]
+    fn mixed_elif_and_else_if_share_the_nested_shape() {
+        let via_elif = parse_source("if a {\n} elif b {\n} else if c {\n} elif d {\n} else {\n}").expect("parse");
+        let via_else_if = parse_source("if a {\n} else if b {\n} else if c {\n} else if d {\n} else {\n}").expect("parse");
+        assert_eq!(format!("{:?}", via_elif), format!("{:?}", via_else_if));
+    }
+
+    #[test]
+    fn elif_expression_desugars_to_nested_if_expr() {
+        let stmts = parse_source("y = if a { 1 } elif b { 2 } else { 3 }").expect("parse");
+        let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assignment") };
+        let ExprKind::IfExpr { else_expr, .. } = &value.kind else { panic!("expected if expression") };
+        let ExprKind::IfExpr { cond, else_expr, .. } = &else_expr.kind else { panic!("expected nested if expression for elif") };
+        assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "b"));
+        assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == 3.0));
+    }
+
+    #[test]
+    fn newline_before_elif_and_else_parses() {
+        parse_source("if a {\n}\nelif b {\n}\nelse {\n}").expect("statement chain across lines");
+        parse_source("y = if a { 1 }\nelif b { 2 }\nelse { 3 }").expect("expression chain across lines");
+    }
+
+    use crate::lexer::lex;
+
+    const CHAINED_MSG: &str =
+        "comparison operators cannot be chained; use parentheses to group comparisons";
+
+    fn parse_first_expr(source: &str) -> Expr {
+        let tokens = lex(source).expect("lexing should succeed");
+        let stmts = match parse(tokens) {
+            Ok(stmts) => stmts,
+            Err(e) => panic!("expected successful parse of {:?}, got {}:{}: {}", source, e.line, e.col, e.msg),
+        };
+        match &stmts[0].kind {
+            StmtKind::Expr(expr) => expr.clone(),
+            _ => panic!("expected expression statement for {:?}", source),
+        }
+    }
+
+    fn parse_err(source: &str) -> ParseError {
+        let tokens = lex(source).expect("lexing should succeed");
+        match parse(tokens) {
+            Ok(_) => panic!("expected parse error for {:?}", source),
+            Err(e) => e,
+        }
+    }
+
+    fn as_binary(expr: &Expr) -> (BinaryOp, &Expr, &Expr) {
+        match &expr.kind {
+            ExprKind::Binary(op, left, right) => (*op, left, right),
+            _ => panic!("expected binary expression"),
+        }
+    }
+
+    fn as_not(expr: &Expr) -> &Expr {
+        match &expr.kind {
+            ExprKind::Unary(UnaryOp::Not, operand) => operand,
+            _ => panic!("expected not expression"),
+        }
+    }
+
+    fn as_var(expr: &Expr) -> &str {
+        match &expr.kind {
+            ExprKind::Var(name) => name,
+            _ => panic!("expected variable expression"),
+        }
+    }
+
+    #[test]
+    fn chained_comparisons_are_parse_errors() {
+        let cases: &[(&str, usize, usize)] = &[
+            ("1 < 2 < 3", 1, 7),
+            ("a == b == c", 1, 8),
+            ("a < b == c", 1, 7),
+            ("a == b < c", 1, 8),
+            ("x in ys in zs", 1, 9),
+            ("a != b != c", 1, 8),
+            ("a <= b >= c", 1, 8),
+            ("a > b < c", 1, 7),
+            ("a >= b <= c", 1, 8),
+            ("a in b == c", 1, 8),
+            ("a == b in c", 1, 8),
+            ("1 < 2 <= 3", 1, 7),
+            ("a == b == c == d", 1, 8),
+            ("1 + 2 < 3 + 4 < 5", 1, 15),
+            ("not a == b == c", 1, 12),
+            ("a == b == c and d", 1, 8),
+            ("a and b == c == d", 1, 14),
+            ("a == b or c == d == e", 1, 18),
+            ("not (a == b) == c == d", 1, 19),
+            ("(a == b == c)", 1, 9),
+            ("[a == b == c]", 1, 9),
+            ("x = a == b == c", 1, 12),
+            ("if a == b == c { d }", 1, 11),
+        ];
+        for &(source, line, col) in cases {
+            let err = parse_err(source);
+            assert_eq!(err.msg, CHAINED_MSG, "source: {:?}", source);
+            assert_eq!((err.line, err.col), (line, col), "source: {:?}", source);
+            assert!(!err.is_eof, "source: {:?}", source);
+            assert_eq!(
+                err.to_string(),
+                format!("{}:{}: {}", line, col, CHAINED_MSG),
+                "source: {:?}",
+                source
+            );
+        }
+    }
+
+    #[test]
+    fn chained_comparison_error_points_at_second_operator_on_later_line() {
+        let err = parse_err("a == b\n  == c");
+        assert_eq!(err.msg, CHAINED_MSG);
+        assert_eq!((err.line, err.col), (2, 3));
+        assert!(!err.is_eof);
+    }
+
+    #[test]
+    fn single_comparison_operators_still_parse() {
+        let cases: &[(&str, BinaryOp)] = &[
+            ("a == b", BinaryOp::Eq),
+            ("a != b", BinaryOp::NotEq),
+            ("a < b", BinaryOp::Lt),
+            ("a <= b", BinaryOp::LtEq),
+            ("a > b", BinaryOp::Gt),
+            ("a >= b", BinaryOp::GtEq),
+            ("x in ys", BinaryOp::In),
+        ];
+        for &(source, expected_op) in cases {
+            let expr = parse_first_expr(source);
+            let (op, left, right) = as_binary(&expr);
+            assert_eq!(op, expected_op, "source: {:?}", source);
+            assert!(matches!(left.kind, ExprKind::Var(_)), "source: {:?}", source);
+            assert!(matches!(right.kind, ExprKind::Var(_)), "source: {:?}", source);
+        }
+    }
+
+    #[test]
+    fn parenthesized_comparisons_remain_valid_and_group() {
+        let expr = parse_first_expr("(1 < 2) == true");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        let (left_op, _, _) = as_binary(left);
+        assert_eq!(left_op, BinaryOp::Lt);
+        assert!(matches!(right.kind, ExprKind::BoolLit(true)));
+
+        let expr = parse_first_expr("(a == b) == c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        let (left_op, ll, lr) = as_binary(left);
+        assert_eq!(left_op, BinaryOp::Eq);
+        assert_eq!(as_var(ll), "a");
+        assert_eq!(as_var(lr), "b");
+        assert_eq!(as_var(right), "c");
+
+        let expr = parse_first_expr("not (a == b) == c");
+        let operand = as_not(&expr);
+        let (op, left, right) = as_binary(operand);
+        assert_eq!(op, BinaryOp::Eq);
+        let (left_op, _, _) = as_binary(left);
+        assert_eq!(left_op, BinaryOp::Eq);
+        assert_eq!(as_var(right), "c");
+
+        let expr = parse_first_expr("((a == b)) == c");
+        let (op, left, _) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        let (left_op, _, _) = as_binary(left);
+        assert_eq!(left_op, BinaryOp::Eq);
+
+        let expr = parse_first_expr("(a < b) == (c < d)");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        assert_eq!(as_binary(left).0, BinaryOp::Lt);
+        assert_eq!(as_binary(right).0, BinaryOp::Lt);
+
+        let expr = parse_first_expr("x in ys and z in ws");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::And);
+        assert_eq!(as_binary(left).0, BinaryOp::In);
+        assert_eq!(as_binary(right).0, BinaryOp::In);
+    }
+
+    #[test]
+    fn comparison_precedence_relative_to_not_and_or_and_arithmetic() {
+        let expr = parse_first_expr("not a == b");
+        let operand = as_not(&expr);
+        let (op, left, right) = as_binary(operand);
+        assert_eq!(op, BinaryOp::Eq);
+        assert_eq!(as_var(left), "a");
+        assert_eq!(as_var(right), "b");
+
+        let expr = parse_first_expr("not a in b");
+        let (op, _, _) = as_binary(as_not(&expr));
+        assert_eq!(op, BinaryOp::In);
+
+        let expr = parse_first_expr("a == b and c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::And);
+        assert_eq!(as_binary(left).0, BinaryOp::Eq);
+        assert_eq!(as_var(right), "c");
+
+        let expr = parse_first_expr("a and b == c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::And);
+        assert_eq!(as_var(left), "a");
+        assert_eq!(as_binary(right).0, BinaryOp::Eq);
+
+        let expr = parse_first_expr("a or b == c and not d < e");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Or);
+        assert_eq!(as_var(left), "a");
+        let (and_op, and_left, and_right) = as_binary(right);
+        assert_eq!(and_op, BinaryOp::And);
+        assert_eq!(as_binary(and_left).0, BinaryOp::Eq);
+        let (not_operand_op, _, _) = as_binary(as_not(and_right));
+        assert_eq!(not_operand_op, BinaryOp::Lt);
+
+        let expr = parse_first_expr("a + b == c * d");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        assert_eq!(as_binary(left).0, BinaryOp::Add);
+        assert_eq!(as_binary(right).0, BinaryOp::Mul);
+
+        let expr = parse_first_expr("a < b + 1");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Lt);
+        assert_eq!(as_var(left), "a");
+        assert_eq!(as_binary(right).0, BinaryOp::Add);
+
+        let expr = parse_first_expr("1 + 2 < 3 + 4");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Lt);
+        assert_eq!(as_binary(left).0, BinaryOp::Add);
+        assert_eq!(as_binary(right).0, BinaryOp::Add);
+    }
+
+    #[test]
+    fn arithmetic_precedence_and_associativity_unchanged() {
+        let expr = parse_first_expr("a - b - c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Sub);
+        assert_eq!(as_binary(left).0, BinaryOp::Sub);
+        assert_eq!(as_var(right), "c");
+
+        let expr = parse_first_expr("a + b * c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Add);
+        assert_eq!(as_var(left), "a");
+        assert_eq!(as_binary(right).0, BinaryOp::Mul);
+
+        let expr = parse_first_expr("2 ** 3 ** 2");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Pow);
+        assert!(matches!(left.kind, ExprKind::NumberLit(_)));
+        assert_eq!(as_binary(right).0, BinaryOp::Pow);
     }
 }
