@@ -63,7 +63,7 @@ fn run() -> i32 {
             usage_error();
             2
         }
-        first => run_file(Path::new(first), args[1..].to_vec()),
+        first => run_file(Path::new(first), args[1..].to_vec(), None),
     }
 }
 
@@ -105,7 +105,7 @@ fn parse_source(source: &str) -> Result<Vec<Stmt>, String> {
     celeris_core::parser::parse(tokens).map_err(|e| e.to_string())
 }
 
-fn run_file(path: &Path, script_args: Vec<String>) -> i32 {
+fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf>) -> i32 {
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
@@ -122,7 +122,16 @@ fn run_file(path: &Path, script_args: Vec<String>) -> i32 {
     };
     let mut interp = Interpreter::new();
     interp.set_script_args(script_args);
-    match interp.run(&stmts) {
+    if let Some(root) = root_override {
+        interp.set_project_root(root);
+    }
+    let has_imports = stmts.iter().any(|s| matches!(s.kind, celeris_core::ast::StmtKind::Import { .. } | celeris_core::ast::StmtKind::FromImport { .. }));
+    let result = if has_imports {
+        interp.run_parsed_entry(path, &stmts)
+    } else {
+        interp.run(&stmts)
+    };
+    match result {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("Error: {}", e);
@@ -134,6 +143,7 @@ fn run_file(path: &Path, script_args: Vec<String>) -> i32 {
 fn cmd_run(rest: &[String]) -> i32 {
     let mut file: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
+    let mut root: Option<PathBuf> = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -142,6 +152,7 @@ fn cmd_run(rest: &[String]) -> i32 {
                 if i >= rest.len() {
                     return missing_value("--root");
                 }
+                root = Some(PathBuf::from(&rest[i]));
             }
             "--" => {
                 i += 1;
@@ -166,10 +177,11 @@ fn cmd_run(rest: &[String]) -> i32 {
         usage_error();
         return 2;
     };
-    run_file(Path::new(&file), script_args)
+    run_file(Path::new(&file), script_args, root)
 }
 
 fn cmd_repl(rest: &[String]) -> i32 {
+    let mut root: Option<PathBuf> = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -178,12 +190,13 @@ fn cmd_repl(rest: &[String]) -> i32 {
                 if i >= rest.len() {
                     return missing_value("--root");
                 }
+                root = Some(PathBuf::from(&rest[i]));
             }
             arg => return unknown_option(arg),
         }
         i += 1;
     }
-    celeris_repl::run(VERSION)
+    celeris_repl::run_with_root(VERSION, root)
 }
 
 fn resolve_root(explicit: Option<PathBuf>) -> PathBuf {

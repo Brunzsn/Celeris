@@ -123,6 +123,7 @@ impl Parser {
         let result = self.expect(&TokenKind::RBrace, "'}'");
         self.suppress_newlines = saved_newlines;
         result?;
+
         Ok(body)
     }
 
@@ -131,18 +132,19 @@ impl Parser {
     /// statement in `else_body`, so mixed elif/else-if chains share one
     /// evaluation path (conditions run only while all previous were falsy).
     /// The current token must be `if` or `elif`.
-    fn parse_if_statement(&mut self) -> PResult<Stmt> {
+    fn parse_if_statement(&mut self, top_level: bool) -> PResult<Stmt> {
         let line = self.peek().line;
         self.advance(); // 'if' or 'elif'
         self.skip_newlines();
         let cond = self.parse_block_header_expr()?;
         let then_body = self.parse_braced_block()?;
         let else_body = if self.probe_after_newlines(&TokenKind::Elif) {
-            vec![self.parse_if_statement()?]
+            vec![self.parse_if_statement(top_level)?]
         } else if self.eat_else() {
             self.skip_newlines();
+
             if self.check(&TokenKind::If) {
-                vec![self.parse_statement(false)?]
+                vec![self.parse_statement(top_level)?]
             } else {
                 self.parse_braced_block()?
             }
@@ -174,7 +176,7 @@ impl Parser {
                 }
                 self.parse_record_decl(line)
             }
-            TokenKind::If => self.parse_if_statement(),
+            TokenKind::If => self.parse_if_statement(top_level),
             TokenKind::While => {
                 self.advance();
         self.skip_newlines();
@@ -205,6 +207,41 @@ impl Parser {
                 let iter = self.parse_block_header_expr()?;
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::For { pattern, iter, body } })
+            }
+            TokenKind::ImportKw => {
+                let tok = self.peek().clone();
+                if !top_level {
+                    return Err(ParseError { msg: "'import' is only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                }
+                self.advance();
+                let module = self.parse_dotted_name()?;
+                let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
+                if self.check(&TokenKind::Comma) {
+                    let t = self.peek().clone();
+                    return Err(ParseError { msg: "expected end of import declaration, found ','".to_string(), line: t.line, col: t.col, is_eof: false });
+                }
+                Ok(Stmt { line, kind: StmtKind::Import { module, alias } })
+            }
+            TokenKind::FromKw => {
+                let tok = self.peek().clone();
+                if !top_level {
+                    return Err(ParseError { msg: "'from' is only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                }
+                self.advance();
+                let module = self.parse_dotted_name()?;
+                // The import clause is required: a newline here does not end
+                // the (still incomplete) declaration.
+                self.skip_newlines();
+                self.expect(&TokenKind::ImportKw, "'import'")?;
+                let mut items = Vec::new();
+                loop {
+                    let name = self.parse_import_ident("imported name")?;
+                    let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
+                    items.push((name, alias));
+                    if !self.eat(&TokenKind::Comma) { break; }
+                    if !self.import_item_continues() { break; }
+                }
+                Ok(Stmt { line, kind: StmtKind::FromImport { module, items } })
             }
             TokenKind::Return => {
                 self.advance();
@@ -274,6 +311,66 @@ impl Parser {
         }
     }
 
+    fn parse_dotted_name(&mut self) -> PResult<Vec<String>> {
+        let mut segments = vec![self.parse_import_ident("module name")?];
+        while self.eat(&TokenKind::Dot) {
+            segments.push(self.parse_import_ident("module name segment")?);
+        }
+        Ok(segments)
+    }
+
+    /// After a ',' in a from-import list, decide whether the next identifier
+    /// is another import item or the start of the next statement (skipping
+    /// newline tokens): a trailing comma followed by a call/assignment/
+    /// postfix statement must not swallow that statement, while a following
+    /// item (possibly on the next line, since ',' continues a statement)
+    /// is still consumed.
+    fn import_item_continues(&self) -> bool {
+        let skip_newlines_from = |mut i: usize| {
+            while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) { i += 1; }
+            i
+        };
+        let item = skip_newlines_from(self.pos);
+        if !matches!(self.tokens.get(item).map(|t| &t.kind), Some(TokenKind::Ident(_))) { return false; }
+        let after = skip_newlines_from(item + 1);
+        match self.tokens.get(after).map(|t| &t.kind) {
+            Some(TokenKind::LParen)
+            | Some(TokenKind::LBracket)
+            | Some(TokenKind::Dot)
+            | Some(TokenKind::Assign)
+            | Some(TokenKind::PlusEq)
+            | Some(TokenKind::MinusEq)
+            | Some(TokenKind::StarEq)
+            | Some(TokenKind::SlashEq)
+            | Some(TokenKind::PercentEq)
+            | Some(TokenKind::StarStarEq)
+            | Some(TokenKind::Plus)
+            | Some(TokenKind::Minus)
+            | Some(TokenKind::Star)
+            | Some(TokenKind::Slash)
+            | Some(TokenKind::Percent)
+            | Some(TokenKind::EqEq)
+            | Some(TokenKind::NotEq)
+            | Some(TokenKind::Lt)
+            | Some(TokenKind::LtEq)
+            | Some(TokenKind::Gt)
+            | Some(TokenKind::GtEq)
+            | Some(TokenKind::Arrow)
+            | Some(TokenKind::Colon) => false,
+            _ => true,
+        }
+    }
+
+    fn parse_import_ident(&mut self, what: &str) -> PResult<String> {
+        // Called only where a token is required (after 'import'/'from'/'as'/
+        // '.'/','), so a newline here continues the incomplete declaration.
+        self.skip_newlines();
+        let tok = self.peek().clone();
+        match tok.kind.clone() {
+            TokenKind::Ident(name) => { self.advance(); Ok(name) }
+            other => Err(ParseError { msg: format!("expected {}, found {}", what, describe(&other)), line: tok.line, col: tok.col, is_eof: matches!(other, TokenKind::Eof) }),
+        }
+    }
 
     /// Parse a block-header expression (if/while condition, for iterable,
     /// if-expression condition): construction literals are not recognized
@@ -497,7 +594,8 @@ impl Parser {
             TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Elif | TokenKind::Semi | TokenKind::Newline => false,
             // `if` and `function` are allowed here: `return if cond { a } else { b }`
             // is an if-expression and `return function() { ... }` a function value.
-            TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Try | TokenKind::Catch | TokenKind::Finally | TokenKind::Throw => false,
+            TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Try | TokenKind::Catch | TokenKind::Finally | TokenKind::Throw | TokenKind::ImportKw | TokenKind::FromKw | TokenKind::AsKw => false,
+
             _ => true,
         }
     }

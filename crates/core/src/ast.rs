@@ -82,6 +82,8 @@ pub enum StmtKind {
     Continue,
     Try { try_body: Vec<Stmt>, catch_binding: Option<String>, catch_body: Option<Vec<Stmt>>, finally_body: Option<Vec<Stmt>> },
     Throw(Expr),
+    Import { module: Vec<String>, alias: Option<String> },
+    FromImport { module: Vec<String>, items: Vec<(String, Option<String>)> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

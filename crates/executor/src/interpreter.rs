@@ -1,10 +1,11 @@
 use celeris_core::ast::*;
 use celeris_core::error::{err_kind, IResult, RuntimeError};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
-use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, FunctionVal, RecordTypeVal, RecordVal, Value};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 enum Flow { Normal, Break, Continue, Return(Value) }
@@ -18,6 +19,7 @@ struct Frame {
     // Captured names suppressed because an outer local was uninitialized at
     // definition time; reading one is the uninitialized-local error.
     captured_uninitialized: HashSet<String>,
+    module_id: usize,
 }
 
 /// Arguments of a call after caller-side evaluation: positional values plus
@@ -34,8 +36,56 @@ enum RootKind {
     Captured,
     CapturedUninitialized,
     Global,
+    Imported,
     BuiltinOnly,
     Undefined,
+}
+
+struct ModuleEnv {
+    display: String,
+    identity: String,
+    #[allow(dead_code)]
+    canonical: Option<PathBuf>,
+    globals: HashMap<String, Value>,
+    imports: HashMap<String, Value>,
+    exports: HashMap<String, Value>,
+    initialized: bool,
+}
+
+#[derive(Clone)]
+enum ImportKind {
+    Import { binding: String },
+    From { items: Vec<(String, String)> },
+}
+
+#[derive(Clone)]
+struct ImportDeclInfo {
+    dotted: String,
+    kind: ImportKind,
+    dep_id: Option<usize>,
+}
+
+impl ImportDeclInfo {
+    fn bindings(&self) -> Vec<String> {
+        match &self.kind {
+            ImportKind::Import { binding } => vec![binding.clone()],
+            ImportKind::From { items } => items.iter().map(|(_, b)| b.clone()).collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LoadedModule {
+    id: usize,
+    stmts: Vec<Stmt>,
+    decls: Vec<ImportDeclInfo>,
+}
+
+#[allow(dead_code)]
+struct LoadFrame {
+    id: usize,
+    identity: String,
+    display: String,
 }
 
 fn uninitialized_error(line: usize, name: &str) -> RuntimeError {
@@ -94,7 +144,10 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
                     collect_block_bindings(body, bound);
                 }
             }
-            StmtKind::RecordDecl { .. } => {}
+            StmtKind::RecordDecl { name, .. } => {
+                bound.insert(name.clone());
+            }
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
             StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue | StmtKind::Throw(_) => {}
         }
     }
@@ -120,17 +173,89 @@ fn collect_function_locals(name: Option<&str>, params: &[Param], body: &[Stmt]) 
 enum Segment { Index(Value), Key(String) }
 
 pub struct Interpreter {
-    globals: HashMap<String, Value>,
+    modules: Vec<ModuleEnv>,
     frames: Vec<Frame>,
     script_args: Vec<String>,
+    current_module: usize,
+    project_root: PathBuf,
+    project_root_override: Option<PathBuf>,
+    module_cache: HashMap<String, usize>,
+    native_modules: HashMap<String, HashMap<String, Value>>,
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
 
 impl Interpreter {
-    pub fn new() -> Self { Interpreter { globals: HashMap::new(), frames: Vec::new(), script_args: Vec::new() } }
+    pub fn new() -> Self {
+        let root = ModuleEnv {
+            display: "main".to_string(),
+            identity: "repl:root".to_string(),
+            canonical: None,
+            globals: HashMap::new(),
+            imports: HashMap::new(),
+            exports: HashMap::new(),
+            initialized: false,
+        };
+        Interpreter {
+            modules: vec![root],
+            frames: Vec::new(),
+            script_args: Vec::new(),
+            current_module: 0,
+            project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            project_root_override: None,
+            module_cache: HashMap::new(),
+            native_modules: HashMap::new(),
+        }
+    }
 
     pub fn set_script_args(&mut self, args: Vec<String>) { self.script_args = args; }
+    pub fn set_project_root(&mut self, root: PathBuf) {
+        let root = absolutize_path(&root);
+        self.project_root_override = Some(root.clone());
+        self.project_root = root;
+    }
+
+    pub fn set_project_root_override(&mut self, root: Option<PathBuf>) {
+        if let Some(root) = root { self.set_project_root(root); }
+    }
+
+    pub fn project_root(&self) -> &Path { &self.project_root }
+
+    /// Register a native module by dotted name (extension point; no bundled
+    /// native modules are registered by default, so `std.*` lookups fail
+    /// with module-not-found). Registration is rejected for the reserved
+    /// `std` namespace and for duplicate names (\u00a710.2).
+    pub fn register_native_module(&mut self, name: &str, exports: HashMap<String, Value>) -> Result<(), String> {
+        if name == "std" || name.starts_with("std.") {
+            return Err(format!("cannot register native module '{}': 'std' is reserved", name));
+        }
+        if self.native_modules.contains_key(name) {
+            return Err(format!("cannot register native module '{}': already registered", name));
+        }
+        self.native_modules.insert(name.to_string(), exports);
+        Ok(())
+    }
+
+    fn active_module_id(&self) -> usize {
+        if let Some(frame) = self.frames.last() { frame.module_id } else { self.current_module }
+    }
+
+    fn module_export_value(&self, mv: &ModuleVal, name: &str, line: usize) -> IResult<Value> {
+        if let Some(env) = self.modules.get(mv.id) {
+            if let Some(v) = env.exports.get(name) { return Ok(v.clone()); }
+        }
+        if name.starts_with('_') {
+            Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
+        } else {
+            Err(err_kind(line, "key", format!("module '{}' has no exported name '{}'", mv.display, name)))
+        }
+    }
+
+    fn namespace_value(&self, module_id: usize) -> Value {
+        let env = &self.modules[module_id];
+        Value::Module(ModuleVal { id: module_id, display: env.display.clone(), identity: env.identity.clone() })
+    }
+
 
     pub fn run(&mut self, stmts: &[Stmt]) -> IResult<()> {
         match self.exec_block(stmts)? {
@@ -143,6 +268,10 @@ impl Interpreter {
 
     /// REPL execution: returns the value of a trailing expression statement, if any.
     pub fn run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
+        let decls = extract_import_decls(stmts);
+        if !decls.is_empty() {
+            self.load_repl_imports(stmts, &decls)?;
+        }
         let mut last = None;
         for stmt in stmts {
             if let StmtKind::Expr(expr) = &stmt.kind {
@@ -176,7 +305,11 @@ impl Interpreter {
                 return Err(uninitialized_error(line, name));
             }
         }
-        if let Some(v) = self.globals.get(name) { return Ok(v.clone()); }
+        let module_id = self.active_module_id();
+        if let Some(env) = self.modules.get(module_id) {
+            if let Some(v) = env.globals.get(name) { return Ok(v.clone()); }
+            if let Some(v) = env.imports.get(name) { return Ok(v.clone()); }
+        }
         if is_builtin(name) { return Ok(Value::Builtin(name.to_string())); }
         Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)))
     }
@@ -189,7 +322,11 @@ impl Interpreter {
             if frame.captured.contains_key(name) { return RootKind::Captured; }
             if frame.captured_uninitialized.contains(name) { return RootKind::CapturedUninitialized; }
         }
-        if self.globals.contains_key(name) { return RootKind::Global; }
+        let module_id = self.active_module_id();
+        if let Some(env) = self.modules.get(module_id) {
+            if env.globals.contains_key(name) { return RootKind::Global; }
+            if env.imports.contains_key(name) { return RootKind::Imported; }
+        }
         if is_builtin(name) { return RootKind::BuiltinOnly; }
         RootKind::Undefined
     }
@@ -217,13 +354,20 @@ impl Interpreter {
         (captured, uninitialized)
     }
 
-    // Bare assignment (SPEC 6.4): local slot in a function, global at top level.
-    fn assign_var(&mut self, name: &str, value: Value) {
+    // Bare assignment (SPEC 6.4/9.6): local slot in a function, own-module
+    // global at top level. Top-level assignment to a read-only imported
+    // binding is an error; inside a function it is a function-wide local.
+    fn assign_var(&mut self, name: &str, value: Value, line: usize) -> IResult<()> {
         if let Some(frame) = self.frames.last_mut() {
             frame.locals.insert(name.to_string(), Some(value));
-        } else {
-            self.globals.insert(name.to_string(), value);
+            return Ok(());
         }
+        let module_id = self.current_module;
+        if self.modules[module_id].imports.contains_key(name) {
+            return Err(err_kind(line, "immutable", format!("cannot assign to imported binding '{}'", name)));
+        }
+        self.modules[module_id].globals.insert(name.to_string(), value);
+        Ok(())
     }
 
     fn exec_block(&mut self, stmts: &[Stmt]) -> IResult<Flow> {
@@ -245,6 +389,7 @@ impl Interpreter {
         catch_binding: &Option<String>,
         catch_body: &Option<Vec<Stmt>>,
         finally_body: &Option<Vec<Stmt>>,
+        line: usize,
     ) -> IResult<Flow> {
         enum Pending {
             Flow(Flow),
@@ -254,13 +399,20 @@ impl Interpreter {
             Ok(flow) => Pending::Flow(flow),
             Err(error) => match catch_body {
                 Some(body) => {
-                    if let Some(name) = catch_binding {
-                        let value = error.to_value();
-                        self.assign_var(name, value);
-                    }
-                    match self.exec_block(body) {
-                        Ok(flow) => Pending::Flow(flow),
-                        Err(e) => Pending::Error(e),
+                    // Binding the caught error can itself fail at module top
+                    // level (e.g. the catch name is a read-only import in the
+                    // REPL root); that failure becomes the pending error and
+                    // the finally body below still runs.
+                    let bind_error = match catch_binding {
+                        Some(name) => self.assign_var(name, error.to_value(), line).err(),
+                        None => None,
+                    };
+                    match bind_error {
+                        Some(e) => Pending::Error(e),
+                        None => match self.exec_block(body) {
+                            Ok(flow) => Pending::Flow(flow),
+                            Err(e) => Pending::Error(e),
+                        },
                     }
                 }
                 None => Pending::Error(error),
@@ -312,7 +464,7 @@ impl Interpreter {
             }
             StmtKind::RecordDecl { name, fields } => {
                 let typ = Rc::new(RecordTypeVal { name: name.clone(), fields: fields.clone() });
-                self.assign_var(name, Value::RecordType(typ));
+                self.assign_var(name, Value::RecordType(typ), stmt.line)?;
                 Ok(Flow::Normal)
             }
             StmtKind::FnDef { name, params, body } => {
@@ -323,10 +475,12 @@ impl Interpreter {
                     body: Rc::new(body.clone()),
                     captured,
                     captured_uninitialized,
+                    module_id: self.active_module_id(),
                 };
-                self.assign_var(name, Value::Function(Rc::new(func)));
+                self.assign_var(name, Value::Function(Rc::new(func)), stmt.line)?;
                 Ok(Flow::Normal)
             }
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => Ok(Flow::Normal),
             StmtKind::Return(expr) => {
                 let value = match expr { Some(e) => self.eval(e)?, None => Value::None };
                 Ok(Flow::Return(value))
@@ -334,7 +488,7 @@ impl Interpreter {
             StmtKind::Break => Ok(Flow::Break),
             StmtKind::Continue => Ok(Flow::Continue),
             StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
-                self.exec_try(try_body, catch_binding, catch_body, finally_body)
+                self.exec_try(try_body, catch_binding, catch_body, finally_body, stmt.line)
             }
             StmtKind::Throw(expr) => {
                 let value = self.eval(expr)?;
@@ -389,6 +543,7 @@ impl Interpreter {
         // or a module global is a mutable place; a captured binding is
         // read-only; an uninitialized local is an error; a builtin-only or
         // undefined root is not a place at all.
+        let module_id = self.active_module_id();
         let mut cur: &mut Value = match self.root_kind(root) {
             RootKind::Local => {
                 let frame = self.frames.last_mut().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", root)))?;
@@ -399,8 +554,29 @@ impl Interpreter {
                 }
             }
             RootKind::LocalUninitialized | RootKind::CapturedUninitialized => return Err(uninitialized_error(line, root)),
-            RootKind::Captured => return Err(captured_mutation_error(line, root)),
-            RootKind::Global => match self.globals.get_mut(root) {
+            RootKind::Captured => {
+                // A captured namespace still reports the module read-only
+                // error (via descend_mut/set_final) rather than captured.
+                let is_module = matches!(self.frames.last().and_then(|f| f.captured.get(root)), Some(Value::Module(_)));
+                if !is_module { return Err(captured_mutation_error(line, root)); }
+                let frame = self.frames.last_mut().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", root)))?;
+                match frame.captured.get_mut(root) {
+                    Some(v) => v,
+                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
+                }
+            }
+            RootKind::Imported => {
+                let module_id = self.active_module_id();
+                let is_module = matches!(self.modules[module_id].imports.get(root), Some(Value::Module(_)));
+                if !is_module {
+                    return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", root)));
+                }
+                match self.modules[module_id].imports.get_mut(root) {
+                    Some(v) => v,
+                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
+                }
+            }
+            RootKind::Global => match self.modules[module_id].globals.get_mut(root) {
                 Some(v) => v,
                 None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
             },
@@ -417,7 +593,10 @@ impl Interpreter {
         for seg in segments {
             cur = match seg {
                 Segment::Index(v) => index_value(&cur, v, line)?,
-                Segment::Key(k) => get_attribute(&cur, k, line)?,
+                Segment::Key(k) => match &cur {
+                    Value::Module(mv) => self.module_export_value(mv, k, line)?,
+                    _ => get_attribute(&cur, k, line)?,
+                },
             };
         }
         Ok(cur)
@@ -430,7 +609,10 @@ impl Interpreter {
         for seg in segments {
             cur = match seg {
                 Segment::Index(v) => index_value(&cur, v, line)?,
-                Segment::Key(k) => get_attribute(&cur, k, line)?,
+                Segment::Key(k) => match &cur {
+                    Value::Module(mv) => self.module_export_value(mv, k, line)?,
+                    _ => get_attribute(&cur, k, line)?,
+                },
             };
         }
         Ok(cur)
@@ -440,7 +622,7 @@ impl Interpreter {
     fn bind_pattern(&mut self, pattern: &Expr, value: &Value, line: usize) -> IResult<()> {
         match &pattern.kind {
             ExprKind::Paren(inner) => self.bind_pattern(inner, value, line),
-            ExprKind::Var(name) => { self.assign_var(name, value.clone()); Ok(()) }
+            ExprKind::Var(name) => { self.assign_var(name, value.clone(), line)?; Ok(()) }
             ExprKind::List(elems) => {
                 let items = match value {
                     Value::List(items) => items,
@@ -470,7 +652,7 @@ impl Interpreter {
                     apply_binary(bop, &old, &new_value, line)?
                 }
             };
-            self.assign_var(name, computed);
+            self.assign_var(name, computed, line)?;
             return Ok(());
         }
         let Some((root, segments)) = self.place_parts(target)? else {
@@ -541,6 +723,7 @@ impl Interpreter {
                     body: Rc::new(body.clone()),
                     captured,
                     captured_uninitialized,
+                    module_id: self.active_module_id(),
                 };
                 Ok(Value::Function(Rc::new(func)))
             }
@@ -550,7 +733,10 @@ impl Interpreter {
             ExprKind::Construct { head, fields } => self.eval_construct(head, fields, expr.line),
             ExprKind::Get(obj, name) => {
                 let base = self.eval(obj)?;
-                get_attribute(&base, name, expr.line)
+                match &base {
+                    Value::Module(mv) => self.module_export_value(mv, name, expr.line),
+                    _ => get_attribute(&base, name, expr.line),
+                }
             }
             ExprKind::Unary(op, operand) => {
                 let v = self.eval(operand)?;
@@ -701,12 +887,23 @@ impl Interpreter {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
                 }
                 let mut receiver_value = self.read_place_by_value(&root, &segments, line)?;
+                if matches!(receiver_value, Value::Module(_)) && method != "copy" {
+                    return self.call_module_export_value(&receiver_value, method, args, line);
+                }
                 reject_keywords(&args)?;
                 if !Self::is_mutating_method(&receiver_value, method) {
                     return call_method_on_value(&mut receiver_value, method, &args.positional, line);
                 }
+                if let Ok(root_value) = self.lookup(&root, line) {
+                    if let Value::Module(mv) = &root_value {
+                        if let Some(Segment::Key(k)) = segments.first() {
+                            return Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k)));
+                        }
+                    }
+                }
                 return match kind {
                     RootKind::Captured => Err(captured_mutation_error(line, &root)),
+                    RootKind::Imported => Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", root))),
                     RootKind::Local | RootKind::Global => {
                         let target = self.place_mut(&root, &segments, line)?;
                         call_method_on_value(target, method, &args.positional, line)
@@ -717,8 +914,29 @@ impl Interpreter {
             }
         }
         let mut owned = self.eval(receiver)?;
+        if matches!(owned, Value::Module(_)) && method != "copy" {
+            return self.call_module_export_value(&owned, method, args, line);
+        }
         reject_keywords(&args)?;
         call_method_on_value(&mut owned, method, &args.positional, line)
+    }
+
+    fn call_module_export_value(&mut self, receiver: &Value, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
+        let mv = match receiver {
+            Value::Module(mv) => mv.clone(),
+            _ => unreachable!("call_module_export_value on non-module"),
+        };
+        if let Some(env) = self.modules.get(mv.id) {
+            if let Some(v) = env.exports.get(name) {
+                let v = v.clone();
+                return self.call_value_with_args(&v, args, line);
+            }
+        }
+        if name.starts_with('_') {
+            Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
+        } else {
+            Err(err_kind(line, "key", format!("module '{}' has no exported name '{}': module has no method '{}'", mv.display, name, name)))
+        }
     }
 
     fn sorted_items(&mut self, items: &[Value], args: &[Value], line: usize) -> IResult<Vec<Value>> {
@@ -769,10 +987,23 @@ impl Interpreter {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
                 }
                 let base = self.read_place_by_value(&root, &segments, line)?;
+                if matches!(base, Value::Module(_)) {
+                    return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args, keywords: Vec::new() }, line);
+                }
                 let items: Vec<Value> = match &base {
                     Value::List(items) => (**items).clone(),
                     other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
                 };
+                if let Ok(root_value) = self.lookup(&root, line) {
+                    if let Value::Module(mv) = &root_value {
+                        if let Some(Segment::Key(k)) = segments.first() {
+                            return Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k)));
+                        }
+                    }
+                }
+                if kind == RootKind::Imported {
+                    return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", root)));
+                }
                 if kind == RootKind::Captured {
                     return Err(captured_mutation_error(line, &root));
                 }
@@ -784,6 +1015,9 @@ impl Interpreter {
 
         }
         let base = self.eval(receiver)?;
+        if matches!(base, Value::Module(_)) {
+            return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args, keywords: Vec::new() }, line);
+        }
         let items: Vec<Value> = match &base {
             Value::List(items) => (**items).clone(),
             other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
@@ -792,6 +1026,266 @@ impl Interpreter {
         let mut owned = base;
         *owned.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
         Ok(Value::None)
+    }
+
+    fn exec_top_block(&mut self, stmts: &[Stmt]) -> IResult<()> {
+        for stmt in stmts {
+            match self.exec_stmt(stmt)? {
+                Flow::Normal => {}
+                Flow::Break => return Err(err_kind(stmt.line, "value", "'break' outside a loop")),
+                Flow::Continue => return Err(err_kind(stmt.line, "value", "'continue' outside a loop")),
+                Flow::Return(_) => return Err(err_kind(stmt.line, "value", "'return' outside a function")),
+            }
+        }
+        Ok(())
+    }
+
+    fn freeze_exports(&mut self, module_id: usize) {
+        let env = &mut self.modules[module_id];
+        env.exports = env.globals.iter()
+            .filter(|(name, _)| !name.starts_with('_'))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        env.initialized = true;
+    }
+
+    fn bind_import_decl(&mut self, importer_id: usize, decl: &ImportDeclInfo) -> IResult<()> {
+        let dep_id = decl.dep_id.ok_or_else(|| err_kind(0, "value", "internal error: unresolved import"))?;
+        match &decl.kind {
+            ImportKind::Import { binding } => {
+                let value = self.namespace_value(dep_id);
+                self.modules[importer_id].imports.insert(binding.clone(), value);
+                Ok(())
+            }
+            ImportKind::From { items } => {
+                let dep_display = self.modules[dep_id].display.clone();
+                for (export_name, binding) in items {
+                    let value = match self.modules[dep_id].exports.get(export_name) {
+                        Some(v) => v.clone(),
+                        None => {
+                            if export_name.starts_with('_') {
+                                return Err(err_kind(0, "value", format!("name '{}' in module '{}' is private", export_name, dep_display)));
+                            }
+                            return Err(err_kind(0, "key", format!("module '{}' has no exported name '{}'", dep_display, export_name)));
+                        }
+                    };
+                    self.modules[importer_id].imports.insert(binding.clone(), value);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn init_module(&mut self, loaded: &[LoadedModule], module_id: usize) -> IResult<()> {
+        if self.modules[module_id].initialized { return Ok(()); }
+        let lm = loaded.iter().find(|m| m.id == module_id)
+            .ok_or_else(|| err_kind(0, "value", "internal error: module not loaded"))?
+            .clone();
+        let decls = lm.decls.clone();
+        for decl in &decls {
+            let dep_id = decl.dep_id.ok_or_else(|| err_kind(0, "value", "internal error: unresolved import"))?;
+            self.init_module(loaded, dep_id)?;
+            self.bind_import_decl(module_id, decl)?;
+        }
+        let prev = self.current_module;
+        self.current_module = module_id;
+        let result = self.exec_top_block(&lm.stmts);
+        self.current_module = prev;
+        result?;
+        self.freeze_exports(module_id);
+        Ok(())
+    }
+
+    fn load_module_graph(&mut self, loaded: &mut Vec<LoadedModule>, stack: &mut Vec<LoadFrame>, dotted: &str, root: &Path) -> IResult<usize> {
+        let segments: Vec<&str> = dotted.split('.').collect();
+        let is_native_name = segments.first() == Some(&"std") || self.native_modules.contains_key(dotted);
+        if is_native_name {
+            let identity = format!("native:{}", dotted);
+            if let Some(pos) = stack.iter().position(|f| f.identity == identity) {
+                let mut names: Vec<String> = stack[pos..].iter().map(|f| f.display.clone()).collect();
+                names.push(stack[pos].display.clone());
+                return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
+            }
+            if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
+            let mapped = mapped_module_path(root, &segments);
+            let Some(exports) = self.native_modules.get(dotted).cloned() else {
+                return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
+            };
+            let id = self.modules.len();
+            self.modules.push(ModuleEnv {
+                display: dotted.to_string(),
+                identity: identity.clone(),
+                canonical: None,
+                globals: HashMap::new(),
+                imports: HashMap::new(),
+                exports: exports.into_iter().filter(|(name, _)| !name.starts_with('_')).collect(),
+                initialized: true,
+            });
+            loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
+            self.module_cache.insert(identity, id);
+            return Ok(id);
+        }
+        let mapped = mapped_module_path(root, &segments);
+        let canonical = match std::fs::canonicalize(&mapped) {
+            Ok(p) => p,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound || !mapped.exists() {
+                    return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
+                }
+                return Err(err_kind(0, "io", format!("cannot read module '{}' ({}): {}", dotted, mapped.display(), e)));
+            }
+        };
+        let identity = canonical_identity(&canonical);
+        if let Some(pos) = stack.iter().position(|f| f.identity == identity) {
+            let mut names: Vec<String> = stack[pos..].iter().map(|f| f.display.clone()).collect();
+            names.push(stack[pos].display.clone());
+            return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
+        }
+        if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
+        let source = match std::fs::read_to_string(&mapped) {
+            Ok(s) => s,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
+                }
+                return Err(err_kind(0, "io", format!("cannot read module '{}' ({}): {}", dotted, mapped.display(), e)));
+            }
+        };
+        let stmts = (|| -> IResult<Vec<Stmt>> {
+            let tokens = celeris_core::lexer::lex(&source)
+                .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.msg)))?;
+            celeris_core::parser::parse(tokens)
+                .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.msg)))
+        })()?;
+        let id = self.modules.len();
+        self.modules.push(ModuleEnv {
+            display: dotted.to_string(),
+            identity: identity.clone(),
+            canonical: Some(canonical.clone()),
+            globals: HashMap::new(),
+            imports: HashMap::new(),
+            exports: HashMap::new(),
+            initialized: false,
+        });
+        let pos = loaded.len();
+        loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
+        let decls = extract_import_decls(&loaded[pos].stmts);
+        loaded[pos].decls = decls;
+        stack.push(LoadFrame { id, identity: identity.clone(), display: dotted.to_string() });
+        let dotted_list: Vec<String> = loaded[pos].decls.iter().map(|d| d.dotted.clone()).collect();
+        for (i, dep_dotted) in dotted_list.iter().enumerate() {
+            let dep_id = self.load_module_graph(loaded, stack, dep_dotted, root)?;
+            loaded[pos].decls[i].dep_id = Some(dep_id);
+        }
+        stack.pop();
+        self.module_cache.insert(identity, id);
+        Ok(id)
+    }
+
+    fn load_repl_imports(&mut self, stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<()> {
+        validate_import_decls(stmts, decls)?;
+        let mut loaded: Vec<LoadedModule> = Vec::new();
+        let result = self.load_repl_imports_inner(decls, &mut loaded);
+        if result.is_err() {
+            // Do not leave failed (never-initialized) modules in the session
+            // cache: their statements live only in this call's `loaded` vec,
+            // so a retry must reload them rather than find a cached id with
+            // no program to initialize. Modules that did finish initializing
+            // stay cached (initialized at most once, \u00a79.7).
+            for lm in &loaded {
+                if !self.modules[lm.id].initialized {
+                    let stale: Vec<String> = self.module_cache.iter()
+                        .filter(|(_, v)| **v == lm.id)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in stale {
+                        self.module_cache.remove(&key);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn load_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>) -> IResult<()> {
+        let root = self.project_root.clone();
+        let mut stack: Vec<LoadFrame> = vec![LoadFrame { id: 0, identity: "repl:root".to_string(), display: "main".to_string() }];
+        let mut resolved: Vec<ImportDeclInfo> = decls.to_vec();
+        for decl in resolved.iter_mut() {
+            let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root)?;
+            decl.dep_id = Some(dep_id);
+        }
+        for lm in loaded.iter() {
+            validate_import_decls(&lm.stmts, &lm.decls)?;
+        }
+        // The REPL root is one persistent module: an import binding that
+        // already exists there (from an earlier input) cannot be rebound,
+        // whether by the same or a different module (\u00a79.7).
+        for binding in decls.iter().flat_map(|d| d.bindings()) {
+            if self.modules[0].imports.contains_key(&binding) {
+                return Err(err_kind(0, "value", format!("duplicate import binding '{}'", binding)));
+            }
+            if self.modules[0].globals.contains_key(&binding) {
+                return Err(err_kind(0, "value", format!("cannot bind import name '{}': already defined in this module", binding)));
+            }
+        }
+        for decl in &resolved {
+            let dep_id = decl.dep_id.ok_or_else(|| err_kind(0, "value", "internal error: unresolved import"))?;
+            self.init_module(loaded, dep_id)?;
+            self.bind_import_decl(0, decl)?;
+        }
+        Ok(())
+    }
+
+    pub fn run_entry_file(&mut self, path: &Path) -> IResult<()> {
+        let source = std::fs::read_to_string(path)
+            .map_err(|e| err_kind(0, "io", format!("cannot read '{}': {}", path.display(), e)))?;
+        let tokens = celeris_core::lexer::lex(&source)
+            .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", path.display(), e.line, e.col, e.msg)))?;
+        let stmts = celeris_core::parser::parse(tokens)
+            .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", path.display(), e.line, e.col, e.msg)))?;
+        self.run_parsed_entry(path, &stmts)
+    }
+
+    pub fn run_parsed_entry(&mut self, entry_path: &Path, stmts: &[Stmt]) -> IResult<()> {
+        let entry_abs = absolutize_path(entry_path);
+        let canonical = std::fs::canonicalize(&entry_abs).unwrap_or_else(|_| entry_abs.clone());
+        let entry_dir = canonical.parent().map(|p| strip_verbatim_prefix(p)).unwrap_or_else(|| PathBuf::from("."));
+        let stem = canonical.file_stem().and_then(|s| s.to_str()).unwrap_or("main").to_string();
+        let decls = extract_import_decls(stmts);
+        let root = if let Some(ov) = self.project_root_override.clone() {
+            ov
+        } else if decls.is_empty() {
+            // Lazy (§9.2): no celeris.toml probes for single-file programs.
+            entry_dir.clone()
+        } else {
+            find_project_root_from(&entry_dir)
+        };
+        self.project_root = root.clone();
+        let identity = canonical_identity(&canonical);
+        {
+            let env = &mut self.modules[0];
+            env.display = stem.clone();
+            env.identity = identity.clone();
+            env.canonical = Some(canonical.clone());
+            env.globals.clear();
+            env.imports.clear();
+            env.exports.clear();
+            env.initialized = false;
+        }
+        self.current_module = 0;
+        self.module_cache.insert(identity.clone(), 0);
+        let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls: decls.clone() }];
+        let mut stack: Vec<LoadFrame> = vec![LoadFrame { id: 0, identity: identity.clone(), display: stem.clone() }];
+        let dotted_list: Vec<String> = decls.iter().map(|d| d.dotted.clone()).collect();
+        for (i, dotted) in dotted_list.iter().enumerate() {
+            let dep_id = self.load_module_graph(&mut loaded, &mut stack, dotted, &root)?;
+            loaded[0].decls[i].dep_id = Some(dep_id);
+        }
+        for lm in loaded.iter() {
+            validate_import_decls(&lm.stmts, &lm.decls)?;
+        }
+        self.init_module(&loaded, 0)
     }
 
     /// Positional-only internal call (e.g. a `sort` key function): omitted
@@ -847,7 +1341,7 @@ impl Interpreter {
                 if !missing.is_empty() {
                     return Err(err_kind(line, "arity", format!("function '{}' missing required argument(s): {}", display_name, missing.join(", "))));
                 }
-                let frame = Frame { locals, captured: f.captured.clone(), captured_uninitialized: f.captured_uninitialized.clone() };
+                let frame = Frame { locals, captured: f.captured.clone(), captured_uninitialized: f.captured_uninitialized.clone(), module_id: f.module_id };
                 self.frames.push(frame);
                 let mut defaults_result: IResult<()> = Ok(());
                 for param in &f.params {
@@ -887,6 +1381,94 @@ impl Interpreter {
             other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
     }
+}
+
+fn canonical_identity(p: &Path) -> String {
+    let text = p.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let text = p.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => p.to_path_buf(),
+    }
+}
+
+fn absolutize_path(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+    }
+}
+
+fn find_project_root_from(start_dir: &Path) -> PathBuf {
+    let mut dir = Some(start_dir);
+    while let Some(d) = dir {
+        if d.join("celeris.toml").is_file() {
+            return d.to_path_buf();
+        }
+        dir = d.parent();
+    }
+    start_dir.to_path_buf()
+}
+
+fn mapped_module_path(root: &Path, segments: &[&str]) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        out.push(seg);
+    }
+    if let Some(last) = segments.last() {
+        out.push(format!("{}.cel", last));
+    }
+    out
+}
+
+fn extract_import_decls(stmts: &[Stmt]) -> Vec<ImportDeclInfo> {
+    let mut out = Vec::new();
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Import { module, alias } => {
+                let dotted = module.join(".");
+                let binding = alias.clone().unwrap_or_else(|| module.last().cloned().unwrap_or_default());
+                out.push(ImportDeclInfo { dotted, kind: ImportKind::Import { binding }, dep_id: None });
+            }
+            StmtKind::FromImport { module, items } => {
+                let dotted = module.join(".");
+                let items = items.iter().map(|(name, alias)| (name.clone(), alias.clone().unwrap_or_else(|| name.clone()))).collect();
+                out.push(ImportDeclInfo { dotted, kind: ImportKind::From { items }, dep_id: None });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn validate_import_decls(stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<()> {
+    let mut seen: HashSet<String> = HashSet::new();
+    for decl in decls {
+        for binding in decl.bindings() {
+            if !seen.insert(binding.clone()) {
+                return Err(err_kind(0, "value", format!("duplicate import binding '{}'", binding)));
+            }
+        }
+    }
+    let mut own: HashSet<String> = HashSet::new();
+    collect_block_bindings(stmts, &mut own);
+    for decl in decls {
+        for binding in decl.bindings() {
+            if own.contains(&binding) {
+                return Err(err_kind(0, "value", format!("cannot bind import name '{}': already defined in this module", binding)));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn short(v: &Value) -> String {
@@ -932,6 +1514,7 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
             other => Err(err_kind(line, "type", format!("cannot index {} (type {})", other.repr(), other.type_name()))),
         },
         Segment::Key(name) => match cur {
+            Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, name))),
             Value::Map(_) => {
                 let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
                 let key = Value::str(name.clone());
@@ -981,6 +1564,7 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
             other => Err(err_kind(line, "type", format!("cannot assign index on {} (type {})", other.repr(), other.type_name()))),
         },
         Segment::Key(name) => match parent {
+            Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot assign '.{}'", mv.display, name))),
             Value::Map(_) => {
                 let pairs = parent.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
                 map_insert(pairs, Value::str(name.clone()), value);
