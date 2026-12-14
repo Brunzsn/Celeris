@@ -23,10 +23,18 @@ type PResult<T> = Result<T, ParseError>;
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
-    // True in a block-header expression (if/while condition, for iterable,
-    // match scrutinee, if-expression condition): a `{` after a dotted name
-    // opens the block, so construction literals are not recognized there.
-    construct_blocked: bool,
+    // True only at the very start of a block-header expression (if/while
+    // condition, for iterable, match scrutinee, if-expression condition):
+    // a `{` there opens the block, so a map literal or a construction
+    // literal at the start must be parenthesized (spec 3.1). Cleared by
+    // the first primary; nested positions (after an operator, inside
+    // delimiters) are unaffected.
+    header_start: bool,
+    // True anywhere inside a block-header expression (even after the
+    // first primary): a dotted name followed by a brace there usually
+    // opens the block, so a construction literal is only recognized
+    // when the brace contents look like fields (see parse_primary).
+    in_header: bool,
     // True while parsing a match guard: an identifier there cannot start
     // a lambda, because the following arrow belongs to the arm. Reset
     // inside delimiters, where a lambda is unambiguous.
@@ -41,7 +49,7 @@ pub struct Parser {
 }
 
 pub fn parse(tokens: Vec<Token>) -> PResult<Vec<Stmt>> {
-    let mut parser = Parser { tokens, pos: 0, construct_blocked: false, line_strict: false, guard_no_lambda: false, block_depth: 0 };
+    let mut parser = Parser { tokens, pos: 0, header_start: false, in_header: false, line_strict: false, guard_no_lambda: false, block_depth: 0 };
     parser.parse_program()
 }
 
@@ -76,25 +84,28 @@ impl Parser {
         self.line_strict && self.peek().line != self.prev_token_line()
     }
 
-    fn swap_modes(&mut self, construct_blocked: bool, line_strict: bool) -> (bool, bool, bool) {
-        let saved = (self.construct_blocked, self.line_strict, self.guard_no_lambda);
-        self.construct_blocked = construct_blocked;
+    fn swap_modes(&mut self, header_start: bool, in_header: bool, line_strict: bool) -> (bool, bool, bool, bool) {
+        let saved = (self.header_start, self.in_header, self.line_strict, self.guard_no_lambda);
+        self.header_start = header_start;
+        self.in_header = in_header;
         self.line_strict = line_strict;
         self.guard_no_lambda = false;
         saved
     }
 
-    fn restore_modes(&mut self, saved: (bool, bool, bool)) {
-        self.construct_blocked = saved.0;
-        self.line_strict = saved.1;
-        self.guard_no_lambda = saved.2;
+    fn restore_modes(&mut self, saved: (bool, bool, bool, bool)) {
+        self.header_start = saved.0;
+        self.in_header = saved.1;
+        self.line_strict = saved.2;
+        self.guard_no_lambda = saved.3;
     }
 
     // Parse a block-header expression (if/while conditions, for iterable,
-    // match scrutinee, if-expression conditions): construction literals
-    // are not recognized there.
+    // match scrutinee, if-expression conditions): a map or construction
+    // literal at its very start is not recognized there (parenthesize it);
+    // after the first primary the usual literal rules apply.
     fn parse_header_expr(&mut self) -> PResult<Expr> {
-        let saved = self.swap_modes(true, self.line_strict);
+        let saved = self.swap_modes(true, true, self.line_strict);
         let expr = self.parse_expr();
         self.restore_modes(saved);
         expr
@@ -104,7 +115,7 @@ impl Parser {
     // construction braces, call arguments), where newlines are ignored and
     // construction literals are recognized.
     fn parse_delimited_expr(&mut self) -> PResult<Expr> {
-        let saved = self.swap_modes(false, false);
+        let saved = self.swap_modes(false, false, false);
         let expr = self.parse_expr();
         self.restore_modes(saved);
         expr
@@ -132,7 +143,7 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "'{'")?;
         // Statements in a block are a fresh context: construction literals
         // are recognized again and arm line-strictness does not leak in.
-        let saved = self.swap_modes(false, false);
+        let saved = self.swap_modes(false, false, false);
         self.block_depth += 1;
         let body = self.parse_block(&[TokenKind::RBrace]);
         self.block_depth -= 1;
@@ -515,15 +526,33 @@ impl Parser {
     /// Whether a construction literal starts at the current identifier:
     /// a dotted name path immediately followed by a brace.
     fn construct_ahead(&self) -> bool {
-        if self.construct_blocked { return false; }
-        if !matches!(self.peek().kind, TokenKind::Ident(_)) { return false; }
+        self.construct_brace_index().is_some()
+    }
+
+    /// Token index of the `{` ending a dotted-name construction head at
+    /// the current identifier, if one is present.
+    fn construct_brace_index(&self) -> Option<usize> {
+        if !matches!(self.peek().kind, TokenKind::Ident(_)) { return None; }
         let mut i = self.pos + 1;
         while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Dot))
             && matches!(self.tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(_)))
         {
             i += 2;
         }
-        matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::LBrace))
+        if matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::LBrace)) { Some(i) } else { None }
+    }
+
+    /// Whether the construct brace contents look like fields (`{}` or
+    /// `name: ...`). Inside a header expression this distinguishes a
+    /// construction literal after an operator from the block brace
+    /// following a bare/trailing name (`if a == b { ... }`).
+    fn construct_fields_ahead(&self) -> bool {
+        let Some(i) = self.construct_brace_index() else { return false };
+        match self.tokens.get(i + 1).map(|t| &t.kind) {
+            Some(TokenKind::RBrace) => true,
+            Some(TokenKind::Ident(_)) => matches!(self.tokens.get(i + 2).map(|t| &t.kind), Some(TokenKind::Colon)),
+            _ => false,
+        }
     }
 
     /// Construction literal with its dotted head, in source order fields.
@@ -573,7 +602,7 @@ impl Parser {
             let mut bindings: Vec<String> = Vec::new();
             let pattern = self.parse_pattern(&mut bindings)?;
             let guard = if self.eat(&TokenKind::If) {
-                let saved = self.swap_modes(false, true);
+                let saved = self.swap_modes(false, false, true);
                 self.guard_no_lambda = true;
                 let guard = self.parse_expr();
                 self.restore_modes(saved);
@@ -585,7 +614,7 @@ impl Parser {
             let body = if self.check(&TokenKind::LBrace) {
                 MatchBody::Block(self.parse_braced_block()?)
             } else {
-                let saved = self.swap_modes(false, true);
+                let saved = self.swap_modes(false, false, true);
                 let body = self.parse_expr();
                 self.restore_modes(saved);
                 MatchBody::Expr(body?)
@@ -677,6 +706,9 @@ impl Parser {
     fn parse_primary(&mut self) -> PResult<Expr> {
         let tok = self.peek().clone();
         let line = tok.line;
+        // Only the first primary of a header expression is at its start.
+        let at_header_start = self.header_start;
+        self.header_start = false;
         match tok.kind {
             TokenKind::Number(n) => { self.advance(); Ok(Expr { line, kind: ExprKind::NumberLit(n) }) }
             TokenKind::Str(s) => { self.advance(); Ok(Expr { line, kind: ExprKind::StrLit(s) }) }
@@ -689,7 +721,7 @@ impl Parser {
                     self.advance(); // parameter name
                     self.advance(); // =>
                     self.parse_arrow_function(line, vec![name])
-                } else if self.construct_ahead() {
+                } else if !at_header_start && self.construct_ahead() && (!self.in_header || self.construct_fields_ahead()) {
                     self.parse_construct_literal(line)
                 } else {
                     self.advance();
@@ -698,7 +730,9 @@ impl Parser {
             }
             TokenKind::MatchKw => self.parse_match_expr(line),
             TokenKind::LParen => {
-                if self.is_arrow_ahead() {
+                // In a guard, a parenthesized expression followed by the
+                // arm's arrow is not a lambda parameter list (D1).
+                if !self.guard_no_lambda && self.is_arrow_ahead() {
                     let params = self.parse_params()?;
                     self.expect(&TokenKind::Arrow, "'=>'")?;
                     self.parse_arrow_function(line, params)
@@ -723,6 +757,11 @@ impl Parser {
                 Ok(Expr { line, kind: ExprKind::List(items) })
             }
             TokenKind::LBrace => {
+                // A map literal at the very start of a block-header
+                // expression opens the block instead; parenthesize it.
+                if at_header_start {
+                    return Err(self.error("expected expression, found '{'"));
+                }
                 self.advance();
                 let mut pairs = Vec::new();
                 if !self.check(&TokenKind::RBrace) {

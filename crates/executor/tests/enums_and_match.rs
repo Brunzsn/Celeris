@@ -377,4 +377,44 @@ fn enum_binding_is_an_ordinary_reassignable_binding() {
     // Existing values keep the declaration they were constructed with.
     assert_eq!(string("enum Color { Red }\nc = Color.Red\nColor = 5\ntype(c)"), "Color");
 }
+#[test]
+fn parenthesized_guards_parse() {
+    // D1: a parenthesized guard expression is not a lambda parameter list.
+    assert_eq!(string("match 5 { x if (x > 1) => 'big' _ => 'small' }"), "big");
+    assert_eq!(string("match 5 { x if (x) => 'yes' _ => 'no' }"), "yes");
+    assert_eq!(string("match false { b if (b) => 'yes' _ => 'no' }"), "no");
+    assert_eq!(string("match 1 { _ if (true) => 'yes' _ => 'no' }"), "yes");
+    assert_eq!(string("match 1 { _ if (false) => 'yes' _ => 'no' }"), "no");
+    assert_eq!(string("match 5 { _ if (y => true) => 'yes' _ => 'no' }"), "yes");
+    assert_eq!(string("match 5 { x if ((y => y > 0)(x)) => 'yes' _ => 'no' }"), "yes");
+    assert_eq!(string("match 0 { x if ((y => y > 0)(x)) => 'yes' _ => 'no' }"), "no");
+    // Unparenthesized lambda-call guard still parses (params not followed by =>).
+    assert_eq!(string("match 5 { x if (y => y > 0)(x) => 'yes' _ => 'no' }"), "yes");
+}
+
+#[test]
+fn map_literal_at_block_header_start_rejected() {
+    // D2: a map literal at the very start of a header expression opens
+    // the block instead, so it is a parse error in every header position.
+    assert!(err("match {'a': 1} { m => type(m) }").contains("expected expression, found '{'"));
+    assert!(err("if {'a': 1} { print('yes') }").contains("expected expression, found '{'"));
+    assert!(err("while {'a': 1} { print('yes') }").contains("expected expression, found '{'"));
+    assert!(err("for k in {'a': 1} { print(k) }").contains("expected expression, found '{'"));
+    assert!(err("r = if {'a': 1} { 'y' } else { 'n' }").contains("expected expression, found '{'"));
+    // Parenthesized forms work in every position.
+    assert_eq!(string("match ({'a': 1}) { m => type(m) }").as_str(), "map");
+    assert_eq!(string("r = '?'\nif ({'a': 1}) { r = 'y' } else { r = 'n' }\nr"), "y");
+    assert_eq!(num("n = 0\nwhile (match n { 3 => false _ => true }) { n = n + 1 }\nn"), 3.0);
+    assert_eq!(string("last = ''\nfor k in ({'a': 1}) { last = k }\nlast"), "a");
+    assert_eq!(string("r = if ({'a': 1}) { 'y' } else { 'n' }\nr"), "y");
+}
+
+#[test]
+fn literals_after_operator_in_header_are_allowed() {
+    // Only the very start is suppressed: after an operator, map and
+    // construction literals are ordinary primaries in header position.
+    assert_eq!(string("m = {'a': 1}\nr = if m == {'a': 1} { 'y' } else { 'n' }\nr"), "y");
+    assert_eq!(string(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = if s == Shape.Circle {{ radius: 1 }} {{ 'y' }} else {{ 'n' }}\nr")), "y");
+    assert_eq!(string("m = {'a': 1}\nmatch m == {'a': 1} { true => 'y' _ => 'n' }"), "y");
+}
 
