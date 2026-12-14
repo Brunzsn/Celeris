@@ -92,7 +92,8 @@ fn catch_covers_many_runtime_kinds_with_exact_messages() {
         ("xs = [1, 2]\ny = xs[5]", "index", "index out of bounds: 5 (length 2)"),
         ("m = {}\ny = m[\"k\"]", "key", "key not found: \"k\""),
         ("y = 1 + \"a\"", "type", "cannot add number and string"),
-        ("function f(a, b) { return a }\ny = f(1)", "arity", "function 'f' expects 2 argument(s), got 1"),
+        // §6.3: too few arguments is now the missing-required message (kind stays "arity").
+        ("function f(a, b) { return a }\ny = f(1)", "arity", "function 'f' missing required argument(s): 'b'"),
         ("s2 = \"abc\"\ns2[0] = \"x\"", "immutable", "strings are immutable: cannot assign to a string index"),
         ("y = -\"a\"", "type", "operand of '-' must be a number, got string"),
         ("y = \"a\" - 1", "type", "left operand must be a number, got string"),

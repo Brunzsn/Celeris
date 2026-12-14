@@ -1,4 +1,4 @@
-use celeris_core::ast::{AssignOp, Expr, ExprKind, FormattedPart, Stmt, StmtKind};
+use celeris_core::ast::{AssignOp, Expr, ExprKind, FormattedPart, Param, Stmt, StmtKind};
 use std::collections::HashSet;
 
 /// A variable reference that can never resolve at runtime (it is not a local,
@@ -98,7 +98,7 @@ fn walk_block(
 
 fn walk_function(
     name: Option<&str>,
-    params: &[String],
+    params: &[Param],
     body: &[Stmt],
     globals: &HashSet<String>,
     scopes: &mut Vec<HashSet<String>>,
@@ -106,11 +106,18 @@ fn walk_function(
     out: &mut Vec<UndefinedVar>,
 ) {
     let mut locals = collect_bindings(body);
-    locals.extend(params.iter().cloned());
+    locals.extend(params.iter().map(|p| p.name.clone()));
     if let Some(name) = name {
         locals.insert(name.to_string());
     }
     scopes.push(locals);
+    // Defaults are evaluated in the function's own frame (SPEC §6.3), so
+    // their references resolve against these locals, captures, and globals.
+    for param in params {
+        if let Some(default) = &param.default {
+            walk_expr(default, globals, scopes, is_builtin, out);
+        }
+    }
     walk_block(body, globals, scopes, is_builtin, out);
     scopes.pop();
 }
@@ -200,7 +207,7 @@ fn walk_expr(
         ExprKind::Call(callee, args) => {
             walk_expr(callee, globals, scopes, is_builtin, out);
             for arg in args {
-                walk_expr(arg, globals, scopes, is_builtin, out);
+                walk_expr(&arg.expr, globals, scopes, is_builtin, out);
             }
         }
         ExprKind::Index(object, index) => {
@@ -269,6 +276,20 @@ mod tests {
         let undefined = analyze("print(missing)");
         assert_eq!(undefined.len(), 1);
         assert_eq!(undefined[0].name, "missing");
+    }
+
+    #[test]
+    fn defaults_resolve_in_the_function_frame() {
+        // Earlier parameters, the function's own name, globals, and
+        // builtins are all visible from default expressions.
+        let source = "g = 1\nfunction f(a=g, b=a, c=f) { return [a, b, c] }\nf()";
+        assert!(analyze(source).is_empty(), "{:?}", analyze(source));
+        // A genuinely undefined name in a default is still reported.
+        let undefined = analyze("function f(a=missing) { return a }\nf()");
+        assert!(undefined.iter().any(|u| u.name == "missing"), "{:?}", undefined);
+        // Keyword argument values are walked too.
+        let undefined = analyze("function f(a=1) { return a }\nf(a=missing)");
+        assert!(undefined.iter().any(|u| u.name == "missing"), "{:?}", undefined);
     }
 
     #[test]

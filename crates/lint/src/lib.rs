@@ -73,7 +73,10 @@ fn lint_block(stmts: &[Stmt], out: &mut Vec<Diagnostic>) {
             StmtKind::FnDef { name, params, body } => {
                 check_binding_name(name, stmt.line, out);
                 for param in params {
-                    check_binding_name(param, stmt.line, out);
+                    check_binding_name(&param.name, stmt.line, out);
+                    if let Some(default) = &param.default {
+                        lint_expr(default, out);
+                    }
                 }
                 if body.is_empty() {
                     out.push(Diagnostic::warning(
@@ -136,7 +139,7 @@ fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
         ExprKind::Call(callee, args) => {
             lint_expr(callee, out);
             for arg in args {
-                lint_expr(arg, out);
+                lint_expr(&arg.expr, out);
             }
         }
         ExprKind::Index(object, index) => {
@@ -160,7 +163,10 @@ fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
                 check_binding_name(name, expr.line, out);
             }
             for param in params {
-                check_binding_name(param, expr.line, out);
+                check_binding_name(&param.name, expr.line, out);
+                if let Some(default) = &param.default {
+                    lint_expr(default, out);
+                }
             }
             if body.is_empty() {
                 out.push(Diagnostic::warning(Some("empty-block"), expr.line, 1, "function has an empty body"));

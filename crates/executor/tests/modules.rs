@@ -857,3 +857,49 @@ fn bytes_exports_and_imported_mutation_rules() {
     );
     assert!(err.contains("cannot mutate imported binding 'data' (read-only)"), "{}", err);
 }
+#[test]
+fn namespaced_and_from_imported_functions_accept_defaults_and_kwargs() {
+    let value = entry_result(
+        "kwargs-in-modules",
+        &[
+            ("b.cel", "suffix = \"!!\"\n"),
+            (
+                "a.cel",
+                "from b import suffix\nfunction greet(name, punct = suffix) { return \"hi \" + name + punct }\nfunction named(first, last = \"L\", age = 0) { return [first, last, age] }\n",
+            ),
+            (
+                "main.cel",
+                "import a\nfrom a import greet, named\nsuffix = \"ENTRY\"\nresult = [a.greet(\"bob\"), a.greet(\"ada\", punct = \"?\"), greet(\"cy\"), greet(name = \"di\", punct = \".\"), a.named(\"x\", age = 3), named(last = \"Z\", first = \"y\"), named(\"solo\")]\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        value.repr(),
+        "[\"hi bob!!\", \"hi ada?\", \"hi cy!!\", \"hi di.\", [\"x\", \"L\", 3], [\"y\", \"Z\", 0], [\"solo\", \"L\", 0]]"
+    );
+}
+
+#[test]
+fn builtin_export_via_namespace_is_positional_only() {
+    let (_p, err) = run_project_err(
+        "builtin-ns-kwarg",
+        &[
+            ("a.cel", "p = print\n"),
+            ("main.cel", "import a\na.p(\"x\", bogus = 1)\n"),
+        ],
+    );
+    assert!(err.contains("does not accept keyword arguments"), "{}", err);
+    assert!(err.to_string().contains("arity") || err.contains("print()"), "{}", err);
+}
+
+#[test]
+fn namespaced_function_unexpected_keyword_is_arity_error() {
+    let (_p, err) = run_project_err(
+        "ns-unexpected-kwarg",
+        &[
+            ("a.cel", "function f(x) { return x }\n"),
+            ("main.cel", "import a\nresult = a.f(1, bogus = 2)\n"),
+        ],
+    );
+    assert!(err.contains("unexpected keyword"), "{}", err);
+}
