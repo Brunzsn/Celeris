@@ -79,7 +79,10 @@ impl Interpreter {
     }
 
     fn lookup(&self, name: &str, line: usize) -> IResult<Value> {
-        for frame in self.frames.iter().rev() {
+        // Lexical scoping: only the current call frame is visible. Captured
+        // variables were already flattened from the defining scope at function
+        // creation time, so caller frames must never be consulted.
+        if let Some(frame) = self.frames.last() {
             if let Some(v) = frame.locals.get(name) { return Ok(v.clone()); }
             if let Some(v) = frame.captured.get(name) { return Ok(v.clone()); }
         }
@@ -89,20 +92,20 @@ impl Interpreter {
     }
 
     fn find_binding_mut(&mut self, name: &str) -> Option<&mut Value> {
-        for frame in self.frames.iter_mut().rev() {
+        if let Some(frame) = self.frames.last_mut() {
             if let Some(v) = frame.locals.get_mut(name) { return Some(v); }
             if let Some(v) = frame.captured.get_mut(name) { return Some(v); }
         }
         self.globals.get_mut(name)
     }
 
-    /// Snapshot of currently visible locals, captured by value into a function.
+    /// Snapshot of the defining frame's visible bindings (its flattened
+    /// captures plus its locals), captured by value into a new function.
+    /// Caller frames are never included.
     fn snapshot_captured(&self) -> HashMap<String, Value> {
-        let mut captured: HashMap<String, Value> = HashMap::new();
-        for frame in self.frames.iter() {
-            for (k, v) in &frame.captured { captured.insert(k.clone(), v.clone()); }
-            for (k, v) in &frame.locals { captured.insert(k.clone(), v.clone()); }
-        }
+        let Some(frame) = self.frames.last() else { return HashMap::new(); };
+        let mut captured = frame.captured.clone();
+        for (k, v) in &frame.locals { captured.insert(k.clone(), v.clone()); }
         captured
     }
 
@@ -414,6 +417,9 @@ impl Interpreter {
             && !keys.iter().all(|k| matches!(k, Value::Str(_)))
         {
             return Err(err(line, "sort() keys must be all numbers or all strings"));
+        }
+        if keys.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
+            return Err(err(line, "cannot compare NaN"));
         }
 
         let mut order: Vec<usize> = (0..items.len()).collect();
@@ -1016,5 +1022,58 @@ fn to_float(value: &Value, line: usize) -> IResult<f64> {
             Err(_) => Err(err(line, format!("invalid float: {:?}", &**s))),
         },
         other => Err(err(line, format!("cannot convert {} to float", other.type_name()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lexer, parser};
+
+    fn run_source(source: &str) -> IResult<Option<Value>> {
+        let tokens = lexer::lex(source).map_err(|e| RuntimeError::new(0, e.to_string()))?;
+        let stmts = parser::parse(tokens).map_err(|e| RuntimeError::new(0, e.to_string()))?;
+        let mut interp = Interpreter::new();
+        interp.run_repl(&stmts)
+    }
+
+    #[test]
+    fn caller_locals_are_not_visible_in_callee() {
+        let err = run_source(
+            "function helper() { return x }\nfunction outer() {\n  x = 41\n  return helper()\n}\nouter()",
+        )
+        .unwrap_err();
+        assert!(err.msg.contains("undefined variable 'x'"), "{}", err.msg);
+    }
+
+    #[test]
+    fn closure_does_not_capture_caller_locals() {
+        let err = run_source(
+            "function make() { return () => x }\nfunction caller() {\n  x = 7\n  return make()()\n}\ncaller()",
+        )
+        .unwrap_err();
+        assert!(err.msg.contains("undefined variable 'x'"), "{}", err.msg);
+    }
+
+    #[test]
+    fn lexical_closure_capture_still_works() {
+        let value = run_source(
+            "function make() {\n  n = 10\n  return (d) => n + d\n}\nmake()(5)",
+        )
+        .unwrap()
+        .expect("value");
+        assert!(matches!(value, Value::Number(n) if n == 15.0), "{}", value.repr());
+    }
+
+    #[test]
+    fn globals_are_visible_inside_functions() {
+        let value = run_source("g = 3\nfunction f() { return g }\nf()").unwrap().expect("value");
+        assert!(matches!(value, Value::Number(n) if n == 3.0), "{}", value.repr());
+    }
+
+    #[test]
+    fn sort_rejects_nan_keys() {
+        let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
+        assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
     }
 }
