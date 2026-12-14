@@ -329,6 +329,19 @@ impl Interpreter {
             ExprKind::BoolLit(b) => Ok(Value::Bool(*b)),
             ExprKind::NumberLit(n) => Ok(Value::Number(*n)),
             ExprKind::StrLit(s) => Ok(Value::str(s.clone())),
+            ExprKind::FormattedString(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        FormattedPart::Text(s) => out.push_str(s),
+                        FormattedPart::Expr(e) => {
+                            let v = self.eval(e)?;
+                            out.push_str(&format!("{}", v));
+                        }
+                    }
+                }
+                Ok(Value::str(out))
+            },
             ExprKind::Var(name) => self.lookup(name, expr.line),
             ExprKind::List(items) => {
                 let mut values = Vec::with_capacity(items.len());

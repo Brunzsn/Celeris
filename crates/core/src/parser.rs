@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::lexer::{describe, Token, TokenKind};
+use crate::lexer::{describe, FStrPart, Token, TokenKind};
 use std::fmt;
 use std::mem::discriminant;
 
@@ -444,12 +444,52 @@ impl Parser {
         Ok(Expr { line, kind: ExprKind::IfExpr { cond: Box::new(cond), then_expr: Box::new(then_expr), else_expr: Box::new(else_expr) } })
     }
 
+    /// Convert a lexed formatted string token into an AST node: literal
+    /// text stays text, and each interpolation body is sub-parsed as one
+    /// complete expression.
+    fn parse_formatted_string(&mut self, parts: Vec<FStrPart>, line: usize) -> PResult<Expr> {
+        let mut out: Vec<FormattedPart> = Vec::new();
+        for part in parts {
+            match part {
+                FStrPart::Text(s) => out.push(FormattedPart::Text(s)),
+                FStrPart::UnmatchedBrace { line, col } => {
+                    return Err(ParseError {
+                        msg: "unmatched '}' in formatted string (use '}}' for a literal brace)".to_string(),
+                        line, col, is_eof: false,
+                    });
+                }
+                FStrPart::Unterminated { line, col, is_eof } => {
+                    return Err(ParseError {
+                        msg: "unterminated interpolation in formatted string".to_string(),
+                        line, col, is_eof,
+                    });
+                }
+                FStrPart::Expr { tokens, line, col, end_line, end_col } => {
+                    if tokens.is_empty() {
+                        return Err(ParseError {
+                            msg: "empty interpolation in formatted string".to_string(),
+                            line, col, is_eof: false,
+                        });
+                    }
+                    let mut sub_tokens = tokens;
+                    sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col });
+                    let mut sub = Parser { tokens: sub_tokens, pos: 0 };
+                    let expr = sub.parse_expr()?;
+                    sub.expect(&TokenKind::Eof, "end of input")?;
+                    out.push(FormattedPart::Expr(expr));
+                }
+            }
+        }
+        Ok(Expr { line, kind: ExprKind::FormattedString(out) })
+    }
+
     fn parse_primary(&mut self) -> PResult<Expr> {
         let tok = self.peek().clone();
         let line = tok.line;
         match tok.kind {
             TokenKind::Number(n) => { self.advance(); Ok(Expr { line, kind: ExprKind::NumberLit(n) }) }
             TokenKind::Str(s) => { self.advance(); Ok(Expr { line, kind: ExprKind::StrLit(s) }) }
+            TokenKind::FStr(parts) => { self.advance(); self.parse_formatted_string(parts, line) }
             TokenKind::TrueLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(true) }) }
             TokenKind::FalseLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(false) }) }
             TokenKind::NoneLit => { self.advance(); Ok(Expr { line, kind: ExprKind::NoneLit }) }

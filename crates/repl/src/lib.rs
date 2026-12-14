@@ -61,3 +61,30 @@ fn parse_source_full(source: &str) -> Result<Vec<Stmt>, (String, bool)> {
     let tokens = lexer::lex(source).map_err(|e| (e.to_string(), e.is_eof))?;
     parser::parse(tokens).map_err(|e| (e.to_string(), e.is_eof))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_source_full;
+
+    /// The REPL prompts for continuation (`... `) exactly when the lex/parse
+    /// error is flagged `is_eof`, so these assertions pin that behavior for
+    /// formatted strings (deficiency D1).
+    #[test]
+    fn unterminated_interpolation_at_eof_requests_continuation() {
+        let (_, is_eof) = parse_source_full("x = f\"{1 + 2").unwrap_err();
+        assert!(is_eof, "EOF inside an interpolation must request continuation");
+        let (_, is_eof) = parse_source_full("x = f\"abc").unwrap_err();
+        assert!(is_eof, "EOF in literal text must request continuation");
+        // EOF inside a nested plain string is also an EOF continuation case.
+        let (_, is_eof) = parse_source_full("x = f\"{ \"abc").unwrap_err();
+        assert!(is_eof);
+    }
+
+    #[test]
+    fn unterminated_interpolation_at_closing_quote_does_not_continue() {
+        let (_, is_eof) = parse_source_full("x = f\"{1 + 2\"").unwrap_err();
+        assert!(!is_eof, "a closing quote is a definite error, not continuation");
+        // A complete formatted string parses (no continuation either way).
+        assert!(parse_source_full("x = f\"{1 + 2}\"").is_ok());
+    }
+}
