@@ -1,6 +1,6 @@
 use celeris_core::error::{err, IResult};
 use celeris_core::ops::{arity, compare_values, expect_number, to_i64};
-use celeris_core::value::Value;
+use celeris_core::value::{Number, Value};
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -24,14 +24,20 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
                 Value::Map(pairs) => pairs.len(),
                 other => return Err(err(line, format!("length() of {} (type {})", other.repr(), other.type_name()))),
             };
-            Ok(Value::Number(n as f64))
+            Ok(Value::int(n as i64))
         }
         "type" => { arity("type()", args, &[1], line)?; Ok(Value::str(args[0].type_name())) }
         "string" => { arity("string()", args, &[1], line)?; Ok(Value::str(format!("{}", args[0]))) }
         "boolean" => { arity("boolean()", args, &[1], line)?; Ok(Value::Bool(args[0].truthy())) }
-        "integer" => { arity("integer()", args, &[1], line)?; Ok(Value::Number(to_int(&args[0], line)? as f64)) }
-        "float" => { arity("float()", args, &[1], line)?; Ok(Value::Number(to_float(&args[0], line)?)) }
-        "abs" => { arity("abs()", args, &[1], line)?; Ok(Value::Number(expect_number(&args[0], line, "abs() argument")?.abs())) }
+        "integer" => { arity("integer()", args, &[1], line)?; Ok(Value::int(to_int(&args[0], line)?)) }
+        "float" => { arity("float()", args, &[1], line)?; Ok(Value::float(to_float(&args[0], line)?)) }
+        "abs" => {
+            arity("abs()", args, &[1], line)?;
+            match expect_number(&args[0], line, "abs() argument")? {
+                Number::Int(i) => i.checked_abs().map(Value::int).ok_or_else(|| err(line, "integer overflow")),
+                Number::Float(f) => Ok(Value::float(f.abs())),
+            }
+        }
         "min" | "max" => {
             if args.is_empty() { return Err(err(line, format!("{}() expects at least 1 argument, got 0", name))); }
             let mut best = args[0].clone();
@@ -49,19 +55,25 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
                 Value::Map(pairs) => pairs.iter().map(|(k, _)| k.clone()).collect(),
                 other => return Err(err(line, format!("enumerate() expects a list, string or map, got {}", other.type_name()))),
             };
-            Ok(Value::list(items.into_iter().enumerate().map(|(i, v)| Value::list(vec![Value::Number(i as f64), v])).collect()))
+            Ok(Value::list(items.into_iter().enumerate().map(|(i, v)| Value::list(vec![Value::int(i as i64), v])).collect()))
         }
         "range" => {
             arity("range()", args, &[1, 2, 3], line)?;
             let nums: Vec<i64> = args.iter().map(|a| to_i64(a, line, "range() argument")).collect::<Result<_, _>>()?;
             let (start, stop, step) = match nums.len() { 1 => (0, nums[0], 1), 2 => (nums[0], nums[1], 1), _ => (nums[0], nums[1], nums[2]) };
             if step == 0 { return Err(err(line, "range() step must not be zero")); }
-            if (stop - start).saturating_mul(step) < 0 { return Ok(Value::list(vec![])); }
-            let estimate = ((stop - start) / step).abs();
-            if estimate > 10_000_000 { return Err(err(line, "range() is too large")); }
-            let mut out = Vec::new();
-            let mut i = start;
-            while (step > 0 && i < stop) || (step < 0 && i > stop) { out.push(Value::Number(i as f64)); i += step; }
+            if (step > 0 && start >= stop) || (step < 0 && start <= stop) { return Ok(Value::list(vec![])); }
+            // Overflow-safe count in i128: ceil(|stop - start| / |step|).
+            let diff = (stop as i128 - start as i128).unsigned_abs();
+            let step_abs = (step as i128).unsigned_abs();
+            let count = (diff + step_abs - 1) / step_abs;
+            if count > 10_000_000 { return Err(err(line, "range() is too large")); }
+            let mut out = Vec::with_capacity(count as usize);
+            let mut cur = start as i128;
+            for _ in 0..count {
+                out.push(Value::int(cur as i64));
+                cur += step as i128;
+            }
             Ok(Value::list(out))
         }
         "input" => {
@@ -77,7 +89,7 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
                 Err(e) => Err(err(line, format!("input() failed: {}", e))),
             }
         }
-        "now" => { arity("now()", args, &[0], line)?; Ok(Value::Number(now_ms())) }
+        "now" => { arity("now()", args, &[0], line)?; Ok(Value::float(now_ms())) }
         "args" => { arity("args()", args, &[0], line)?; Ok(Value::list(script_args.iter().cloned().map(Value::str).collect())) }
         "exit" => {
             arity("exit()", args, &[0, 1], line)?;
@@ -93,15 +105,23 @@ fn now_ms() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
+fn trunc_to_i64(f: f64) -> Option<i64> {
+    if !f.is_finite() { return None; }
+    let t = f.trunc();
+    if t >= -9223372036854775808.0 && t < 9223372036854775808.0 { Some(t as i64) } else { None }
+}
+
 fn to_int(value: &Value, line: usize) -> IResult<i64> {
     match value {
-        Value::Number(n) if n.is_finite() => Ok(n.trunc() as i64),
+        Value::Number(Number::Int(i)) => Ok(*i),
+        Value::Number(Number::Float(f)) => trunc_to_i64(*f).ok_or_else(|| err(line, "cannot convert number to integer")),
         Value::Bool(b) => Ok(i64::from(*b)),
         Value::Str(s) => {
             let trimmed = s.trim();
+            if let Ok(i) = trimmed.parse::<i64>() { return Ok(i); }
             match trimmed.parse::<f64>() {
-                Ok(n) if n.is_finite() => Ok(n.trunc() as i64),
-                _ => Err(err(line, format!("invalid integer: {:?}", &**s))),
+                Ok(n) => trunc_to_i64(n).ok_or_else(|| err(line, format!("invalid integer: {:?}", &**s))),
+                Err(_) => Err(err(line, format!("invalid integer: {:?}", &**s))),
             }
         }
         other => Err(err(line, format!("cannot convert {} to integer", other.type_name()))),
@@ -110,7 +130,7 @@ fn to_int(value: &Value, line: usize) -> IResult<i64> {
 
 fn to_float(value: &Value, line: usize) -> IResult<f64> {
     match value {
-        Value::Number(n) => Ok(*n),
+        Value::Number(n) => Ok(n.as_f64()),
         Value::Bool(b) => Ok(f64::from(*b as u8)),
         Value::Str(s) => match s.trim().parse::<f64>() {
             Ok(n) => Ok(n),

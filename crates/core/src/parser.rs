@@ -282,7 +282,19 @@ impl Parser {
         self.binary(&[
             (TokenKind::Lt, BinaryOp::Lt), (TokenKind::LtEq, BinaryOp::LtEq),
             (TokenKind::Gt, BinaryOp::Gt), (TokenKind::GtEq, BinaryOp::GtEq), (TokenKind::In, BinaryOp::In),
-        ], Self::parse_term)
+        ], Self::parse_bitor)
+    }
+    fn parse_bitor(&mut self) -> PResult<Expr> {
+        self.binary(&[(TokenKind::Pipe, BinaryOp::BitOr)], Self::parse_bitxor)
+    }
+    fn parse_bitxor(&mut self) -> PResult<Expr> {
+        self.binary(&[(TokenKind::Caret, BinaryOp::BitXor)], Self::parse_bitand)
+    }
+    fn parse_bitand(&mut self) -> PResult<Expr> {
+        self.binary(&[(TokenKind::Amp, BinaryOp::BitAnd)], Self::parse_shift)
+    }
+    fn parse_shift(&mut self) -> PResult<Expr> {
+        self.binary(&[(TokenKind::Shl, BinaryOp::Shl), (TokenKind::Shr, BinaryOp::Shr)], Self::parse_term)
     }
     fn parse_term(&mut self) -> PResult<Expr> {
         self.binary(&[(TokenKind::Plus, BinaryOp::Add), (TokenKind::Minus, BinaryOp::Sub)], Self::parse_factor)
@@ -297,6 +309,11 @@ impl Parser {
                 let line = self.advance().line;
                 let operand = self.parse_unary()?;
                 Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Neg, Box::new(operand)) })
+            }
+            TokenKind::Tilde => {
+                let line = self.advance().line;
+                let operand = self.parse_unary()?;
+                Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::BitNot, Box::new(operand)) })
             }
 
             _ => self.parse_power(),

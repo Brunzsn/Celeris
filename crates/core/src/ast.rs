@@ -1,3 +1,5 @@
+use crate::value::Number;
+
 #[derive(Debug, Clone)]
 pub struct Expr {
     pub line: usize,
@@ -8,7 +10,7 @@ pub struct Expr {
 pub enum ExprKind {
     NoneLit,
     BoolLit(bool),
-    NumberLit(f64),
+    NumberLit(Number),
     StrLit(String),
     Var(String),
     List(Vec<Expr>),
@@ -24,11 +26,12 @@ pub enum ExprKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp { Neg, Not }
+pub enum UnaryOp { Neg, Not, BitNot }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
     Add, Sub, Mul, Div, Rem, Pow,
+    BitAnd, BitOr, BitXor, Shl, Shr,
     Eq, NotEq, Lt, LtEq, Gt, GtEq, In,
     And, Or,
 }

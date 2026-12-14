@@ -1,5 +1,5 @@
 use celeris_core::error::{err, IResult};
-use celeris_core::ops::{arity, resolve_index, to_i64};
+use celeris_core::ops::{arity, check_map_key, resolve_index, to_i64};
 use celeris_core::value::{map_get, map_insert, map_position, Value};
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
@@ -17,7 +17,7 @@ pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], 
 
 fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     match method {
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(receiver.list_items().unwrap().len() as f64)) }
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.list_items().unwrap().len() as i64)) }
         "append" | "push" => {
             arity(&format!("{}()", method), args, &[1], line)?;
             receiver.make_list_mut().map_err(|e| err(line, e))?.push(args[0].clone());
@@ -57,14 +57,14 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
             arity("index()", args, &[1], line)?;
             let items = receiver.list_items().unwrap();
             match items.iter().position(|v| v == &args[0]) {
-                Some(pos) => Ok(Value::Number(pos as f64)),
+                Some(pos) => Ok(Value::int(pos as i64)),
                 None => Err(err(line, format!("index: value not in list: {}", args[0].repr()))),
             }
         }
         "count" => {
             arity("count()", args, &[1], line)?;
             let items = receiver.list_items().unwrap();
-            Ok(Value::Number(items.iter().filter(|v| *v == &args[0]).count() as f64))
+            Ok(Value::int(items.iter().filter(|v| *v == &args[0]).count() as i64))
         }
         "get" => {
             arity("get()", args, &[1], line)?;
@@ -78,7 +78,7 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
 
 fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     match method {
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(receiver.map_pairs().unwrap().len() as f64)) }
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.map_pairs().unwrap().len() as i64)) }
         "keys" => { arity("keys()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(k, _)| k.clone()).collect())) }
         "values" => { arity("values()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(_, v)| v.clone()).collect())) }
         "items" => {
@@ -87,6 +87,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "get" => {
             arity("get()", args, &[1, 2], line)?;
+            check_map_key(&args[0], line)?;
             match map_get(receiver.map_pairs().unwrap(), &args[0]) {
                 Some(v) => Ok(v.clone()),
                 None => Ok(if args.len() == 2 { args[1].clone() } else { Value::None }),
@@ -94,6 +95,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "pop" | "remove" => {
             arity(&format!("{}()", method), args, &[1, 2], line)?;
+            check_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut().map_err(|e| err(line, e))?;
             match map_position(pairs, &args[0]) {
                 Some(pos) => Ok(pairs.remove(pos).1),
@@ -103,12 +105,14 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         }
         "set" => {
             arity("set()", args, &[2], line)?;
+            check_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut().map_err(|e| err(line, e))?;
             map_insert(pairs, args[0].clone(), args[1].clone());
             Ok(Value::None)
         }
         "contains" | "has" => {
             arity(&format!("{}()", method), args, &[1], line)?;
+            check_map_key(&args[0], line)?;
             Ok(Value::Bool(map_get(receiver.map_pairs().unwrap(), &args[0]).is_some()))
         }
         "clear" => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err(line, e))?.clear(); Ok(Value::None) }
@@ -127,7 +131,7 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
         "strip" | "trim" => { arity(&format!("{}()", method), args, &[0], line)?; Ok(Value::str(text.trim().to_string())) }
         "lstrip" => { arity("lstrip()", args, &[0], line)?; Ok(Value::str(text.trim_start().to_string())) }
         "rstrip" => { arity("rstrip()", args, &[0], line)?; Ok(Value::str(text.trim_end().to_string())) }
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(text.chars().count() as f64)) }
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(text.chars().count() as i64)) }
         "split" => {
             arity("split()", args, &[0, 1], line)?;
             if args.is_empty() {
@@ -161,8 +165,8 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
             arity("find()", args, &[1], line)?;
             let needle = need_str(&args[0], "find() argument")?;
             match text.find(&needle) {
-                Some(byte) => Ok(Value::Number(text[..byte].chars().count() as f64)),
-                None => Ok(Value::Number(-1.0)),
+                Some(byte) => Ok(Value::int(text[..byte].chars().count() as i64)),
+                None => Ok(Value::int(-1)),
             }
         }
         _ => Err(err(line, format!("string has no method '{}'", method))),

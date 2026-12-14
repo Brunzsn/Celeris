@@ -1,6 +1,6 @@
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::{err, IResult};
-use crate::value::{map_get, Value};
+use crate::value::{map_get, numbers_cmp, Number, Value};
 use std::cmp::Ordering;
 
 pub fn arity(what: &str, args: &[Value], allowed: &[usize], line: usize) -> IResult<()> {
@@ -52,28 +52,22 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
     };
     if matches!(base, Value::List(_)) {
         let mut out = Vec::new();
-        if step > 0 {
-            let mut i = lo;
-            while i < hi { out.push(pick(i as usize, &elems)); i += step; }
-        } else {
-            let mut i = lo;
-            while i > hi { out.push(pick(i as usize, &elems)); i += step; }
+        let mut i = lo;
+        loop {
+            let cont = if step > 0 { i < hi } else { i > hi };
+            if !cont { break; }
+            out.push(pick(i as usize, &elems));
+            match i.checked_add(step) { Some(next) => i = next, None => break }
         }
         Ok(Value::list(out))
     } else {
         let mut out = String::new();
-        if step > 0 {
-            let mut i = lo;
-            while i < hi {
-                if let Elems::Chars(chars) = &elems { out.push(chars[i as usize]); }
-                i += step;
-            }
-        } else {
-            let mut i = lo;
-            while i > hi {
-                if let Elems::Chars(chars) = &elems { out.push(chars[i as usize]); }
-                i += step;
-            }
+        let mut i = lo;
+        loop {
+            let cont = if step > 0 { i < hi } else { i > hi };
+            if !cont { break; }
+            if let Elems::Chars(chars) = &elems { out.push(chars[i as usize]); }
+            match i.checked_add(step) { Some(next) => i = next, None => break }
         }
         Ok(Value::str(out))
     }
@@ -90,10 +84,10 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             let pos = resolve_index(key, chars.len(), line)?;
             Ok(Value::str(chars[pos].to_string()))
         }
-        Value::Map(pairs) => match map_get(pairs, key) {
+        Value::Map(pairs) => { check_map_key(key, line)?; match map_get(pairs, key) {
             Some(v) => Ok(v.clone()),
             None => Err(err(line, format!("key not found: {}", key.repr()))),
-        },
+            } }
         other => Err(err(line, format!("cannot index {} (type {})", other.repr(), other.type_name()))),
     }
 }
@@ -109,27 +103,39 @@ pub fn resolve_index(key: &Value, len: usize, line: usize) -> IResult<usize> {
 
 pub fn to_i64(value: &Value, line: usize, what: &str) -> IResult<i64> {
     match value {
-        Value::Number(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 => Ok(*n as i64),
-        Value::Number(_) => Err(err(line, format!("{} must be an integer", what))),
+        Value::Number(n) => n.to_i64().ok_or_else(|| err(line, format!("{} must be an integer", what))),
         other => Err(err(line, format!("{} must be a number, got {}", what, other.type_name()))),
     }
 }
 
-pub fn expect_number(value: &Value, line: usize, what: &str) -> IResult<f64> {
+pub fn expect_number(value: &Value, line: usize, what: &str) -> IResult<Number> {
     match value { Value::Number(n) => Ok(*n), other => Err(err(line, format!("{} must be a number, got {}", what, other.type_name()))) }
+}
+
+/// Reject map keys that are or contain NaN (SPEC 4.8).
+pub fn check_map_key(key: &Value, line: usize) -> IResult<()> {
+    if key.contains_nan() { Err(err(line, "cannot use NaN as a map key")) } else { Ok(()) }
 }
 
 pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.partial_cmp(y).ok_or_else(|| err(line, "cannot compare NaN")),
+        (Value::Number(x), Value::Number(y)) => numbers_cmp(*x, *y).ok_or_else(|| err(line, "cannot compare NaN")),
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
         _ => Err(err(line, format!("cannot compare {} and {}", a.type_name(), b.type_name()))),
     }
 }
 
+fn integer_overflow(line: usize) -> crate::error::RuntimeError {
+    err(line, "integer overflow")
+}
+
 pub fn apply_unary(op: UnaryOp, v: &Value, line: usize) -> IResult<Value> {
     match op {
-        UnaryOp::Neg => Ok(Value::Number(-expect_number(v, line, "operand of '-'")?)),
+        UnaryOp::Neg => match expect_number(v, line, "operand of '-'")? {
+            Number::Int(i) => i.checked_neg().map(Value::int).ok_or_else(|| integer_overflow(line)),
+            Number::Float(f) => Ok(Value::float(-f)),
+        },
+        UnaryOp::BitNot => Ok(Value::int(!to_i64(v, line, "bitwise operand")?)),
         UnaryOp::Not => Ok(Value::Bool(!v.truthy())),
     }
 }
@@ -155,7 +161,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
         BinaryOp::In => match r {
             Value::List(items) => Ok(Value::Bool(items.iter().any(|v| v == l))),
-            Value::Map(pairs) => Ok(Value::Bool(map_get(pairs, l).is_some())),
+            Value::Map(pairs) => { check_map_key(l, line)?; Ok(Value::Bool(map_get(pairs, l).is_some())) }
             Value::Str(haystack) => match l {
                 Value::Str(needle) => Ok(Value::Bool(haystack.contains(needle.as_str()))),
                 other => Err(err(line, format!("left side of 'in' for a string must be a string, got {}", other.type_name()))),
@@ -173,7 +179,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
             }))
         }
         BinaryOp::Add => match (l, r) {
-            (Value::Number(_), Value::Number(_)) => Ok(Value::Number(expect_number(l, line, "operand")? + expect_number(r, line, "operand")?)),
+            (Value::Number(a), Value::Number(b)) => add_numbers(*a, *b, line),
             (Value::Str(a), Value::Str(b)) => Ok(Value::str(format!("{}{}", a, b))),
             (Value::List(a), Value::List(b)) => {
                 let mut out: Vec<Value> = (**a).clone();
@@ -183,8 +189,8 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
             _ => Err(err(line, format!("cannot add {} and {}", l.type_name(), r.type_name()))),
         },
         BinaryOp::Mul => {
-            if matches!(l, Value::Number(_)) && matches!(r, Value::Number(_)) {
-                return Ok(Value::Number(expect_number(l, line, "operand")? * expect_number(r, line, "operand")?));
+            if let (Value::Number(a), Value::Number(b)) = (l, r) {
+                return mul_numbers(*a, *b, line);
             }
             match (l, r) {
                 (Value::Str(_), Value::Number(_)) | (Value::List(_), Value::Number(_)) => repeat(l, to_i64(r, line, "repeat count")?, line),
@@ -195,13 +201,81 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Sub | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
             let x = expect_number(l, line, "left operand")?;
             let y = expect_number(r, line, "right operand")?;
-            Ok(Value::Number(match op {
-                BinaryOp::Sub => x - y,
-                BinaryOp::Div => if y == 0.0 { return Err(err(line, "division by zero")); } else { x / y },
-                BinaryOp::Rem => if y == 0.0 { return Err(err(line, "division by zero (in '%')")); } else { x % y },
-                _ => x.powf(y),
+            numeric_binary(op, x, y, line)
+        }
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+            let x = to_i64(l, line, "bitwise operand")?;
+            let y = to_i64(r, line, "bitwise operand")?;
+            Ok(Value::int(match op {
+                BinaryOp::BitAnd => x & y,
+                BinaryOp::BitOr => x | y,
+                _ => x ^ y,
             }))
         }
+        BinaryOp::Shl | BinaryOp::Shr => {
+            let x = to_i64(l, line, "bitwise operand")?;
+            let n = to_i64(r, line, "bitwise operand")?;
+            if !(0..64).contains(&n) { return Err(err(line, "shift count out of range")); }
+            let n = n as u32;
+            Ok(Value::int(if op == BinaryOp::Shl { x.wrapping_shl(n) } else { x.wrapping_shr(n) }))
+        }
         BinaryOp::And | BinaryOp::Or => unreachable!("handled with short-circuiting in eval"),
+    }
+}
+
+fn add_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => x.checked_add(y).map(Value::int).ok_or_else(|| integer_overflow(line)),
+        _ => Ok(Value::float(a.as_f64() + b.as_f64())),
+    }
+}
+
+fn mul_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => x.checked_mul(y).map(Value::int).ok_or_else(|| integer_overflow(line)),
+        _ => Ok(Value::float(a.as_f64() * b.as_f64())),
+    }
+}
+
+fn pow_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
+    if let (Number::Int(base), Number::Int(exp)) = (a, b) {
+        if exp >= 0 {
+            if exp <= u32::MAX as i64 {
+                return base.checked_pow(exp as u32).map(Value::int).ok_or_else(|| integer_overflow(line));
+            }
+            // Exponent does not fit u32: only bases -1, 0, 1 avoid overflow.
+            return match base {
+                0 => Ok(Value::int(0)),
+                1 => Ok(Value::int(1)),
+                -1 => Ok(Value::int(if exp % 2 == 0 { 1 } else { -1 })),
+                _ => Err(integer_overflow(line)),
+            };
+        }
+    }
+    Ok(Value::float(a.as_f64().powf(b.as_f64())))
+}
+
+fn numeric_binary(op: BinaryOp, a: Number, b: Number, line: usize) -> IResult<Value> {
+    match op {
+        BinaryOp::Sub => match (a, b) {
+            (Number::Int(x), Number::Int(y)) => x.checked_sub(y).map(Value::int).ok_or_else(|| integer_overflow(line)),
+            _ => Ok(Value::float(a.as_f64() - b.as_f64())),
+        },
+        BinaryOp::Div => {
+            if b.as_f64() == 0.0 { return Err(err(line, "division by zero")); }
+            Ok(Value::float(a.as_f64() / b.as_f64()))
+        }
+        BinaryOp::Rem => match (a, b) {
+            (Number::Int(x), Number::Int(y)) => {
+                if y == 0 { return Err(err(line, "division by zero (in '%')")); }
+                if x == i64::MIN && y == -1 { Ok(Value::int(0)) } else { Ok(Value::int(x % y)) }
+            }
+            _ => {
+                if b.as_f64() == 0.0 { return Err(err(line, "division by zero (in '%')")); }
+                Ok(Value::float(a.as_f64() % b.as_f64()))
+            }
+        },
+        BinaryOp::Pow => pow_numbers(a, b, line),
+        _ => unreachable!("numeric_binary called only for Sub/Div/Rem/Pow"),
     }
 }

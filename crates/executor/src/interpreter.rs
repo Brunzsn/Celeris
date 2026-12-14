@@ -1,6 +1,6 @@
 use celeris_core::ast::*;
 use celeris_core::error::{err, IResult};
-use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index};
+use celeris_core::ops::{apply_binary, apply_unary, arity, check_map_key, compare_values, index_slice, index_value, resolve_index};
 use celeris_core::value::{map_get, map_insert, map_position, FunctionVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
@@ -283,6 +283,7 @@ impl Interpreter {
                 let mut built: Vec<(Value, Value)> = Vec::new();
                 for (k, v) in pairs {
                     let key = self.eval(k)?;
+                    check_map_key(&key, expr.line)?;
                     let value = self.eval(v)?;
                     map_insert(&mut built, key, value);
                 }
@@ -470,6 +471,7 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
                 items.get_mut(pos).ok_or_else(|| err(line, "index out of bounds"))
             }
             Value::Map(_) => {
+                check_map_key(key, line)?;
                 let pairs = cur.make_map_mut().map_err(|e| err(line, e))?;
                 let pos = map_position(pairs, key).ok_or_else(|| err(line, format!("key not found: {}", key.repr())))?;
                 Ok(&mut pairs[pos].1)
@@ -499,6 +501,7 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
                 Ok(())
             }
             Value::Map(_) => {
+                check_map_key(key, line)?;
                 let pairs = parent.make_map_mut().map_err(|e| err(line, e))?;
                 map_insert(pairs, key.clone(), value);
                 Ok(())
@@ -520,6 +523,7 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use celeris_core::value::Number;
     use celeris_core::{lexer, parser, RuntimeError};
 
     fn run_source(source: &str) -> IResult<Option<Value>> {
@@ -554,18 +558,390 @@ mod tests {
         )
         .unwrap()
         .expect("value");
-        assert!(matches!(value, Value::Number(n) if n == 15.0), "{}", value.repr());
+        assert!(matches!(value, Value::Number(Number::Int(15))), "{}", value.repr());
     }
 
     #[test]
     fn globals_are_visible_inside_functions() {
         let value = run_source("g = 3\nfunction f() { return g }\nf()").unwrap().expect("value");
-        assert!(matches!(value, Value::Number(n) if n == 3.0), "{}", value.repr());
+        assert!(matches!(value, Value::Number(Number::Int(3))), "{}", value.repr());
     }
 
     #[test]
     fn sort_rejects_nan_keys() {
         let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
         assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
+    }
+
+    fn eval_value(source: &str) -> Value {
+        match run_source(source) {
+            Ok(Some(v)) => v,
+            Ok(None) => panic!("no trailing value for source: {}", source),
+            Err(e) => panic!("source failed: {} (error: {})", source, e.msg),
+        }
+    }
+
+    fn eval_display(source: &str) -> String { format!("{}", eval_value(source)) }
+
+    fn eval_repr(source: &str) -> String { eval_value(source).repr() }
+
+    fn eval_error(source: &str) -> String {
+        match run_source(source) {
+            Ok(v) => panic!("expected error for source {}, got {:?}", source, v),
+            Err(e) => e.msg,
+        }
+    }
+
+    fn assert_display(source: &str, expected: &str) {
+        assert_eq!(eval_display(source), expected, "source: {}", source);
+    }
+
+    fn assert_error(source: &str, expected: &str) {
+        let msg = eval_error(source);
+        assert!(msg.contains(expected), "source {} error {:?} should contain {:?}", source, msg, expected);
+    }
+
+    fn assert_int(source: &str, expected: i64) {
+        let v = eval_value(source);
+        assert!(matches!(v, Value::Number(Number::Int(n)) if n == expected), "source {} got {}", source, v.repr());
+    }
+
+    fn assert_float(source: &str, expected: f64) {
+        let v = eval_value(source);
+        assert!(matches!(v, Value::Number(Number::Float(f)) if f == expected), "source {} got {}", source, v.repr());
+    }
+
+    #[test]
+    fn number_literals_have_exact_subtypes() {
+        assert_int("9223372036854775807", i64::MAX);
+        assert_int("42", 42);
+        assert_float("1.0", 1.0);
+        assert_float(".5", 0.5);
+        assert_float("1e3", 1000.0);
+        assert_float("1e+3", 1000.0);
+        assert_float("1e-2", 0.01);
+        assert_display("type(1)", "number");
+        assert_display("type(1.0)", "number");
+        assert_error("9223372036854775808", "integer literal out of range");
+        assert_error("99999999999999999999999999", "integer literal out of range");
+        assert_error("-9223372036854775808", "integer literal out of range");
+    }
+
+    #[test]
+    fn number_formatting() {
+        for (src, expected) in [
+            ("0.0", "0"), ("-0.0", "0"), ("4 / 2", "2"), ("string(1.0)", "1"),
+            ("1.5", "1.5"), ("0.5 + 0.25", "0.75"), ("1e20", "100000000000000000000"),
+            ("float(\"inf\")", "inf"), ("float(\"-inf\")", "-inf"), ("float(\"NaN\")", "NaN"),
+            ("9223372036854775807", "9223372036854775807"),
+            ("-9223372036854775807 - 1", "-9223372036854775808"),
+        ] {
+            assert_display(src, expected);
+        }
+        assert_float("4 / 2", 2.0);
+    }
+
+    #[test]
+    fn exact_mixed_equality() {
+        for (src, expected) in [
+            ("9007199254740993 == 9007199254740992.0", "false"),
+            ("9007199254740993 != 9007199254740992.0", "true"),
+            ("9007199254740993 == 9007199254740993", "true"),
+            ("1 == 1.0", "true"),
+            ("1.0 == 1", "true"),
+            ("-0.0 == 0", "true"),
+            ("0.0 == -0.0", "true"),
+            ("float(\"NaN\") == float(\"NaN\")", "false"),
+            ("float(\"NaN\") != float(\"NaN\")", "true"),
+            ("[9007199254740993] == [9007199254740992.0]", "false"),
+            ("[1] == [1.0]", "true"),
+            ("{1: \"a\"} == {1.0: \"a\"}", "true"),
+            ("9223372036854775807 == 9223372036854775808.0", "false"),
+            ("(-9223372036854775807 - 1) == -9223372036854775808.0", "true"),
+            ("1 == 1.5", "false"),
+        ] {
+            assert_display(src, expected);
+        }
+    }
+
+    #[test]
+    fn exact_mixed_ordering_and_min_max() {
+        for (src, expected) in [
+            ("9007199254740993 > 9007199254740992.0", "true"),
+            ("9007199254740993 < 9007199254740992.0", "false"),
+            ("9007199254740993 <= 9007199254740992.0", "false"),
+            ("9007199254740992.0 < 9007199254740993", "true"),
+            ("1 < 1.5", "true"),
+            ("-1 > -1.5", "true"),
+            ("-1 < -1.5", "false"),
+            ("1 <= 1.0", "true"),
+            ("1 >= 1.0", "true"),
+            ("9223372036854775807 < 9223372036854775808.0", "true"),
+            ("max(9007199254740992.0, 9007199254740993)", "9007199254740993"),
+            ("min(3, 1, 2)", "1"),
+            ("max(\"a\", \"b\")", "b"),
+        ] {
+            assert_display(src, expected);
+        }
+        // Ties keep the earlier argument, preserving its subtype.
+        assert_int("max(1, 1.0)", 1);
+        assert_float("max(1.0, 1)", 1.0);
+        assert_float("min(2.0, 2)", 2.0);
+        assert_int("min(1, 2.5)", 1);
+        assert_error("float(\"NaN\") < 1", "cannot compare NaN");
+        assert_error("1 < float(\"NaN\")", "cannot compare NaN");
+        assert_error("min(float(\"NaN\"), 1)", "cannot compare NaN");
+        assert_error("1 < \"a\"", "cannot compare number and string");
+        assert_error("\"a\" < 1", "cannot compare string and number");
+        assert_error("min(1, \"a\")", "cannot compare");
+        assert_error("min()", "min() expects at least 1 argument, got 0");
+        assert_error("max()", "max() expects at least 1 argument, got 0");
+    }
+
+    #[test]
+    fn map_keys_exact_across_subtypes() {
+        assert_display("m = {1: \"a\"}\nm[1.0]", "a");
+        assert_display("m = {1.0: \"a\"}\nm[1]", "a");
+        assert_display("length({1: \"a\", 1.0: \"b\"})", "1");
+        assert_display("{1: \"a\", 1.0: \"b\"}[1]", "b");
+        assert_display("1.0 in {1: \"a\"}", "true");
+        assert_display("9007199254740992.0 in {9007199254740993: \"a\"}", "false");
+        assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm[1.0] = \"c\"\nm"), "{1: \"c\", 2: \"b\"}");
+        assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm[1.0] = \"c\"\nm.keys()"), "[1, 2]");
+        assert_display("m = {1: \"a\"}\nm.get(1.0)", "a");
+        assert_display("m = {}\nm.get(1.0, \"d\")", "d");
+        assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm.set(1.0, \"c\")\nm"), "{1: \"c\", 2: \"b\"}");
+        assert_display("m = {1: \"a\"}\nm.contains(1.0)", "true");
+        assert_display("m = {1: \"a\"}\nm.has(1.0)", "true");
+        assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nx = m.pop(1.0); [x, m]"), "[\"a\", {2: \"b\"}]");
+        assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nx = m.remove(1.0); [x, m]"), "[\"a\", {2: \"b\"}]");
+        assert_error("{9007199254740993: \"a\"}[9007199254740992.0]", "key not found");
+        // NaN keys are rejected everywhere a key is used.
+        assert_error("{float(\"NaN\"): 1}", "cannot use NaN as a map key");
+        assert_error("{[float(\"NaN\")]: 1}", "cannot use NaN as a map key");
+        assert_error("m = {}\nm[float(\"NaN\")] = 1", "cannot use NaN as a map key");
+        assert_error("float(\"NaN\") in {1: 2}", "cannot use NaN as a map key");
+        assert_error("m = {1: 2}\nm.get(float(\"NaN\"))", "cannot use NaN as a map key");
+        assert_error("m = {1: 2}\nm.set(float(\"NaN\"), 3)", "cannot use NaN as a map key");
+    }
+    #[test]
+    fn checked_exact_arithmetic() {
+        assert_int("9223372036854775807 - 1", 9223372036854775806);
+        assert_display("9007199254740993 * 3", "27021597764222979");
+        assert_int("2 ** 62", 4611686018427387904);
+        assert_int("2 ** 10", 1024);
+        assert_int("(-2) ** 3", -8);
+        assert_int("0 ** 0", 1);
+        assert_int("5 % 3", 2);
+        assert_int("-5 % 3", -2);
+        assert_int("5 % -3", 2);
+        assert_display("5.5 % 2", "1.5");
+        assert_int("x = -9223372036854775807 - 1\nx % -1", 0);
+        assert_float("x = -9223372036854775807 - 1\nx / -1", 9223372036854775808.0);
+        assert_float("5 / 2", 2.5);
+        assert_float("2 ** -1", 0.5);
+        assert_float("4 ** 0.5", 2.0);
+        assert_float("2.0 ** 3", 8.0);
+        assert_float("1 + 0.5", 1.5);
+        assert_float("2 * 1.5", 3.0);
+        assert_float("9223372036854775807 + 1.0", 9223372036854775808.0);
+        assert_float("x = 4\nx /= 2\nx", 2.0);
+        assert_int("x = 2\nx **= 10\nx", 1024);
+        assert_error("9223372036854775807 + 1", "integer overflow");
+        assert_error("9223372036854775807 * 2", "integer overflow");
+        assert_error("4611686018427387904 * 2", "integer overflow");
+        assert_error("(-9223372036854775807 - 1) - 1", "integer overflow");
+        assert_error("x = -9223372036854775807 - 1; -x", "integer overflow");
+        assert_error("x = 9223372036854775807\nx += 1", "integer overflow");
+        assert_error("2 ** 63", "integer overflow");
+        assert_error("10 ** 19", "integer overflow");
+        assert_error("1 / 0", "division by zero");
+        assert_error("1 / 0.0", "division by zero");
+        assert_error("1 / -0.0", "division by zero");
+        assert_error("5 % 0", "division by zero (in '%')");
+        assert_error("5.5 % 0.0", "division by zero (in '%')");
+    }
+
+    #[test]
+    fn arithmetic_type_errors() {
+        assert_error("\"a\" + 1", "cannot add string and number");
+        assert_error("1 + \"a\"", "cannot add number and string");
+        assert_error("\"a\" * \"b\"", "cannot multiply string and string");
+        assert_error("[1] * \"b\"", "cannot multiply list and string");
+        assert_error("\"a\" - 1", "left operand must be a number, got string");
+        assert_error("1 - \"a\"", "right operand must be a number, got string");
+        assert_error("\"a\" / 2", "left operand must be a number, got string");
+        assert_error("1 / \"a\"", "right operand must be a number, got string");
+        assert_error("\"a\" ** 2", "left operand must be a number, got string");
+        assert_error("1 ** \"a\"", "right operand must be a number, got string");
+        assert_error("-\"a\"", "operand of '-' must be a number, got string");
+        assert_error("-[1]", "operand of '-' must be a number, got list");
+    }
+
+    #[test]
+    fn repetition_counts() {
+        assert_display("\"ab\" * 3", "ababab");
+        assert_display("3 * \"ab\"", "ababab");
+        assert_eq!(eval_repr("[1, 2] * 2"), "[1, 2, 1, 2]");
+        assert_display("\"a\" * 0", "");
+        assert_display("\"a\" * -3", "");
+        assert_eq!(eval_repr("[1] * 0"), "[]");
+        assert_display("\"a\" * 2.0", "aa");
+        assert_error("\"a\" * 2.5", "repeat count must be an integer");
+        assert_int("length(\"a\" * 1000000)", 1000000);
+        assert_error("\"a\" * 1000001", "repeat count is too large");
+        assert_error("9223372036854775807 * \"a\"", "repeat count is too large");
+    }
+
+    #[test]
+    fn integer_requirement_applications() {
+        assert_int("[10, 20, 30][1.0]", 20);
+        assert_display("\"abc\"[1.0]", "b");
+        assert_int("[10, 20, 30].get(1.0)", 20);
+        assert_int("l = [10, 20, 30]\nl.pop(1.0)", 20);
+        assert_eq!(eval_repr("l = [1, 3]\nl.insert(1.0, 2)\nl"), "[1, 2, 3]");
+        assert_eq!(eval_repr("[1, 2, 3, 4][1.0:3.0]"), "[2, 3]");
+        assert_eq!(eval_repr("[1, 2, 3, 4, 5][::2.0]"), "[1, 3, 5]");
+        assert_display("\"abcd\"[1.0:3.0]", "bc");
+        assert_eq!(eval_repr("l = [1, 2]\nl[1.0] = 99\nl"), "[1, 99]");
+        assert_eq!(eval_repr("[0, 1, 2][::9223372036854775807]"), "[0]");
+        assert_eq!(eval_repr("s = -9223372036854775807 - 1; [0, 1, 2][::s]"), "[2]");
+        assert_error("[1][1.5]", "index must be an integer");
+        assert_error("[1][\"a\"]", "index must be a number, got string");
+        assert_error("[1][9007199254740993]", "index out of bounds: 9007199254740993 (length 1)");
+        assert_error("[1][9007199254740992.0]", "index out of bounds: 9007199254740992 (length 1)");
+        assert_error("[1, 2, 3][::1.5]", "slice step must be an integer");
+        assert_error("[1, 2, 3][\"a\":]", "slice index must be a number, got string");
+        assert_error("l = [1]\nl.insert(1.5, 9)", "insert index must be an integer");
+        assert_error("exit(1.5)", "exit() argument must be an integer");
+        assert_error("exit(\"a\")", "exit() argument must be a number, got string");
+    }
+
+    #[test]
+    fn bitwise_operators_and_precedence() {
+        for (src, expected) in [
+            ("5 & 3", "1"), ("5 | 3", "7"), ("5 ^ 3", "6"), ("~5", "-6"), ("~0", "-1"),
+            ("~~5", "5"), ("1 << 4", "16"), ("256 >> 4", "16"), ("-8 >> 2", "-2"),
+            ("-1 >> 1", "-1"), ("1 << 62", "4611686018427387904"), ("255 & 15", "15"),
+            ("1 << 63", "-9223372036854775808"),
+            // precedence: | loosest here, then ^, then &, then shifts, then +;
+            // unary ~ applies after ** on its operand; comparisons are loosest.
+            ("1 | 2 & 3", "3"), ("1 ^ 3 & 1", "0"), ("1 | 2 ^ 3", "1"),
+            ("4 & 1 << 2", "4"), ("1 << 2 + 1", "8"), ("1 + 2 << 1", "6"),
+            ("1 | 2 == 3", "true"), ("1 & 3 == 1", "true"),
+            ("~2 ** 2", "-5"), ("-2 ** 2", "-4"), ("2 ** -1", "0.5"), ("2 ** ~0", "0.5"),
+            ("--5", "5"), ("~1 + 1", "-1"),
+        ] {
+            assert_display(src, expected);
+        }
+        assert_int("5 & 3", 1);
+        assert_int("1 << 4", 16);
+        assert_int("~0", -1);
+        // Integral floats satisfy the integer rule for bitwise operands.
+        assert_display("5.0 & 3", "1");
+        assert_display("5 & 3.0", "1");
+        assert_display("~1.0", "-2");
+        assert_display("1 << 4.0", "16");
+        assert_error("1.5 & 1", "bitwise operand must be an integer");
+        assert_error("1 & 1.5", "bitwise operand must be an integer");
+        assert_error("~1.5", "bitwise operand must be an integer");
+        assert_error("\"a\" & 1", "bitwise operand must be a number, got string");
+        assert_error("1 | \"a\"", "bitwise operand must be a number, got string");
+        assert_error("~\"a\"", "bitwise operand must be a number, got string");
+        assert_error("1.5 << 1", "bitwise operand must be an integer");
+        assert_error("1 << 1.5", "bitwise operand must be an integer");
+        assert_error("1 << 64", "shift count out of range");
+        assert_error("1 << -1", "shift count out of range");
+        assert_error("1 >> 64.0", "shift count out of range");
+        assert_error("1 << 9223372036854775807", "shift count out of range");
+    }
+    #[test]
+    fn builtin_numeric_conversions() {
+        assert_int("integer(1.9)", 1);
+        assert_int("integer(-1.9)", -1);
+        assert_int("integer(1.0)", 1);
+        assert_int("integer(42)", 42);
+        assert_int("integer(true)", 1);
+        assert_int("integer(false)", 0);
+        assert_int("integer(9223372036854775807)", i64::MAX);
+        assert_int("integer(\" 42 \")", 42);
+        assert_int("integer(\"42.9\")", 42);
+        assert_int("integer(\"-42.9\")", -42);
+        assert_int("integer(\"4e2\")", 400);
+        assert_int("integer(\"+7\")", 7);
+        assert_error("integer(1e30)", "cannot convert number to integer");
+        assert_error("integer(float(\"inf\"))", "cannot convert number to integer");
+        assert_error("integer(float(\"NaN\"))", "cannot convert number to integer");
+        assert_error("integer(9223372036854775808.0)", "cannot convert number to integer");
+        assert_error("integer(\"abc\")", "invalid integer: \"abc\"");
+        assert_error("integer(\"9999999999999999999\")", "invalid integer: \"9999999999999999999\"");
+        assert_error("integer(none)", "cannot convert none to integer");
+        assert_error("integer([1])", "cannot convert list to integer");
+
+        assert_float("float(1)", 1.0);
+        assert_float("float(1.5)", 1.5);
+        assert_float("float(true)", 1.0);
+        assert_float("float(false)", 0.0);
+        assert_float("float(\" 1.5 \")", 1.5);
+        assert_display("float(\"inf\")", "inf");
+        assert_float("float(9223372036854775807)", 9223372036854775808.0);
+        assert_error("float(\"abc\")", "invalid float: \"abc\"");
+        assert_error("float(none)", "cannot convert none to float");
+        assert_error("float([1])", "cannot convert list to float");
+
+        assert_int("abs(-5)", 5);
+        assert_float("abs(-5.5)", 5.5);
+        assert_int("abs(5)", 5);
+        assert_display("abs(-0.0)", "0");
+        assert_error("abs(-9223372036854775807 - 1)", "integer overflow");
+        assert_error("abs(\"a\")", "abs() argument must be a number, got string");
+    }
+
+    #[test]
+    fn range_length_enumerate_and_indices_are_exact() {
+        assert_eq!(eval_repr("range(3)"), "[0, 1, 2]");
+        assert_eq!(eval_repr("range(1, 4)"), "[1, 2, 3]");
+        assert_eq!(eval_repr("range(5, 0, -2)"), "[5, 3, 1]");
+        assert_eq!(eval_repr("range(0)"), "[]");
+        assert_eq!(eval_repr("range(5, 0)"), "[]");
+        assert_eq!(eval_repr("range(0, 10, 3)"), "[0, 3, 6, 9]");
+        assert_eq!(eval_repr("range(1.0, 4.0)"), "[1, 2, 3]");
+        assert_eq!(eval_repr("range(9007199254740993, 9007199254740996)"), "[9007199254740993, 9007199254740994, 9007199254740995]");
+        match eval_value("range(9007199254740993, 9007199254740996)") {
+            Value::List(items) => assert!(matches!(items[0], Value::Number(Number::Int(9007199254740993))), "{:?}", items[0]),
+            other => panic!("expected list, got {}", other.repr()),
+        }
+        assert_error("range(1.5)", "range() argument must be an integer");
+        assert_error("range(\"a\")", "range() argument must be a number, got string");
+        assert_error("range(0, 10, 0)", "range() step must not be zero");
+        assert_error("range(0, 10000001)", "range() is too large");
+        assert_error("range(9223372036854775807, -9223372036854775807, -1)", "range() is too large");
+
+        assert_int("length([1, 2])", 2);
+        assert_int("length(\"abc\")", 3);
+        assert_int("length({1: \"a\"})", 1);
+        assert_eq!(eval_repr("enumerate([10, 20])"), "[[0, 10], [1, 20]]");
+        match eval_value("enumerate([10, 20])") {
+            Value::List(items) => match &items[0] {
+                Value::List(pair) => assert!(matches!(pair[0], Value::Number(Number::Int(0))), "{:?}", pair[0]),
+                other => panic!("expected pair list, got {}", other.repr()),
+            },
+            other => panic!("expected list, got {}", other.repr()),
+        }
+        assert_error("enumerate(1)", "enumerate() expects a list, string or map, got number");
+        assert_int("[10, 20].index(20)", 1);
+        assert_int("[1, 1, 2].count(1)", 2);
+        assert_int("\"abc\".find(\"b\")", 1);
+        assert_int("\"abc\".find(\"z\")", -1);
+        assert_int("[1, 2].length()", 2);
+        assert_int("\"abc\".length()", 3);
+    }
+
+    #[test]
+    fn sort_uses_exact_mixed_ordering() {
+        assert_eq!(
+            eval_repr("l = [9007199254740993, 9007199254740992.0]\nl.sort()\nl"),
+            "[9007199254740992, 9007199254740993]"
+        );
     }
 }

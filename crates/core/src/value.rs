@@ -16,11 +16,91 @@ pub struct FunctionVal {
     pub captured: HashMap<String, Value>,
 }
 
+/// One number value: an exact i64 integer or an IEEE-754 f64 float
+/// (Lua-style subtypes under a single number type, SPEC 4.1).
+#[derive(Debug, Clone, Copy)]
+pub enum Number {
+    Int(i64),
+    Float(f64),
+}
+
+impl Number {
+    pub fn int(n: i64) -> Number { Number::Int(n) }
+    pub fn float(n: f64) -> Number { Number::Float(n) }
+    /// Convert to f64 (rounding an Int), for float arithmetic/conversion only.
+    /// Never used for equality or ordering comparisons (SPEC 4.4/4.5).
+    pub fn as_f64(self) -> f64 {
+        match self { Number::Int(i) => i as f64, Number::Float(f) => f }
+    }
+    pub fn is_nan(self) -> bool { matches!(self, Number::Float(f) if f.is_nan()) }
+    /// The 5.7 integer rule: exact integers, or finite integral floats in
+    /// [-2^63, 2^63), convert to the exact i64 they represent.
+    pub fn to_i64(self) -> Option<i64> {
+        match self {
+            Number::Int(i) => Some(i),
+            Number::Float(f) => float_to_i64(f),
+        }
+    }
+}
+
+impl PartialEq for Number {
+    fn eq(&self, other: &Number) -> bool { numbers_eq(*self, *other) }
+}
+
+/// Exact float-to-integer conversion under the 5.7 integer rule.
+pub fn float_to_i64(f: f64) -> Option<i64> {
+    if f.is_finite() && f.fract() == 0.0 && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+/// Exact mixed integer/float equality (SPEC 4.4). Never casts i64 to f64.
+pub fn numbers_eq(a: Number, b: Number) -> bool {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => x == y,
+        (Number::Float(x), Number::Float(y)) => x == y,
+        (Number::Int(i), Number::Float(f)) | (Number::Float(f), Number::Int(i)) => float_to_i64(f) == Some(i),
+    }
+}
+
+/// Compare an exact integer against a float without rounding the integer (SPEC 4.5).
+fn int_float_cmp(i: i64, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() { return None; }
+    if f == f64::INFINITY { return Some(Ordering::Less); }
+    if f == f64::NEG_INFINITY { return Some(Ordering::Greater); }
+    if f >= 9223372036854775808.0 { return Some(Ordering::Less); }
+    if f < -9223372036854775808.0 { return Some(Ordering::Greater); }
+    let trunc = f.trunc();
+    let fj = trunc as i64;
+    match i.cmp(&fj) {
+        Ordering::Less => Some(Ordering::Less),
+        Ordering::Greater => Some(Ordering::Greater),
+        Ordering::Equal => {
+            if f == trunc { Some(Ordering::Equal) }
+            else if f > trunc { Some(Ordering::Less) }
+            else { Some(Ordering::Greater) }
+        }
+    }
+}
+
+/// Exact mixed integer/float ordering (SPEC 4.5); None iff a NaN is involved.
+pub fn numbers_cmp(a: Number, b: Number) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => Some(x.cmp(&y)),
+        (Number::Float(x), Number::Float(y)) => x.partial_cmp(&y),
+        (Number::Int(i), Number::Float(f)) => int_float_cmp(i, f),
+        (Number::Float(f), Number::Int(i)) => int_float_cmp(i, f).map(|o| o.reverse()),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
     Bool(bool),
-    Number(f64),
+    Number(Number),
     Str(Rc<String>),
     List(Rc<Vec<Value>>),
     /// Insertion-ordered map: pairs stay in first-insertion order, and that
@@ -32,6 +112,9 @@ pub enum Value {
 }
 
 impl Value {
+    pub fn number(n: Number) -> Value { Value::Number(n) }
+    pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
+    pub fn float(n: f64) -> Value { Value::Number(Number::Float(n)) }
     pub fn str(s: impl Into<String>) -> Value { Value::Str(Rc::new(s.into())) }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
@@ -75,6 +158,16 @@ impl Value {
         }
     }
 
+    /// Whether this value is, or recursively contains, a NaN number (SPEC 4.8).
+    pub fn contains_nan(&self) -> bool {
+        match self {
+            Value::Number(n) => n.is_nan(),
+            Value::List(items) => items.iter().any(|v| v.contains_nan()),
+            Value::Map(pairs) => pairs.iter().any(|(k, v)| k.contains_nan() || v.contains_nan()),
+            _ => false,
+        }
+    }
+
     /// Nested (repr) rendering used inside containers and by the REPL: strings are quoted.
     pub fn repr(&self) -> String {
         match self {
@@ -109,12 +202,16 @@ impl fmt::Display for Value {
     }
 }
 
-pub fn format_number(n: f64) -> String {
-    if n == 0.0 { return "0".to_string(); }
-    if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 {
-        return format!("{}", n as i64);
+/// SPEC 4.6: exact integers as decimal; float 0.0/-0.0 as "0"; finite
+/// integral floats without a trailing .0 (Rust Display already does this);
+/// other floats via Rust Display (inf, -inf, NaN).
+pub fn format_number(n: Number) -> String {
+    match n {
+        Number::Int(i) => format!("{}", i),
+        Number::Float(f) => {
+            if f == 0.0 { "0".to_string() } else { format!("{}", f) }
+        }
     }
-    format!("{}", n)
 }
 
 impl PartialEq for Value {
@@ -122,7 +219,7 @@ impl PartialEq for Value {
         match (self, other) {
             (Value::None, Value::None) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::Number(a), Value::Number(b)) => numbers_eq(*a, *b),
             (Value::Str(a), Value::Str(b)) => **a == **b,
             (Value::List(a), Value::List(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
@@ -151,5 +248,92 @@ pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
         pairs[pos].1 = value;
     } else {
         pairs.push((key, value));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn format_number_exact_and_float_cases() {
+        assert_eq!(format_number(Number::Int(i64::MAX)), "9223372036854775807");
+        assert_eq!(format_number(Number::Int(i64::MIN)), "-9223372036854775808");
+        assert_eq!(format_number(Number::Int(0)), "0");
+        assert_eq!(format_number(Number::Float(0.0)), "0");
+        assert_eq!(format_number(Number::Float(-0.0)), "0");
+        assert_eq!(format_number(Number::Float(2.0)), "2");
+        assert_eq!(format_number(Number::Float(-3.0)), "-3");
+        assert_eq!(format_number(Number::Float(1.5)), "1.5");
+        assert_eq!(format_number(Number::Float(1e20)), "100000000000000000000");
+        assert_eq!(format_number(Number::Float(f64::INFINITY)), "inf");
+        assert_eq!(format_number(Number::Float(f64::NEG_INFINITY)), "-inf");
+        assert_eq!(format_number(Number::Float(f64::NAN)), "NaN");
+    }
+
+    #[test]
+    fn exact_mixed_equality() {
+        let big = Number::Int(9007199254740993);
+        let big_f = Number::Float(9007199254740992.0);
+        assert!(!numbers_eq(big, big_f));
+        assert!(numbers_eq(big, big));
+        assert!(numbers_eq(Number::Int(1), Number::Float(1.0)));
+        assert!(numbers_eq(Number::Float(1.0), Number::Int(1)));
+        assert!(numbers_eq(Number::Float(-0.0), Number::Int(0)));
+        assert!(numbers_eq(Number::Float(-0.0), Number::Float(0.0)));
+        assert!(!numbers_eq(Number::Float(f64::NAN), Number::Float(f64::NAN)));
+        assert!(!numbers_eq(Number::Int(i64::MAX), Number::Float(9223372036854775808.0)));
+        assert!(numbers_eq(Number::Int(i64::MIN), Number::Float(-9223372036854775808.0)));
+        assert!(!numbers_eq(Number::Int(1), Number::Float(1.5)));
+        assert!(!numbers_eq(Number::Int(1), Number::Float(f64::INFINITY)));
+    }
+
+    #[test]
+    fn exact_mixed_ordering() {
+        let big = Number::Int(9007199254740993);
+        let big_f = Number::Float(9007199254740992.0);
+        assert_eq!(numbers_cmp(big, big_f), Some(Ordering::Greater));
+        assert_eq!(numbers_cmp(big_f, big), Some(Ordering::Less));
+        assert_eq!(numbers_cmp(Number::Int(1), Number::Float(1.5)), Some(Ordering::Less));
+        assert_eq!(numbers_cmp(Number::Int(-1), Number::Float(-1.5)), Some(Ordering::Greater));
+        assert_eq!(numbers_cmp(Number::Float(-1.5), Number::Int(-1)), Some(Ordering::Less));
+        assert_eq!(numbers_cmp(Number::Int(1), Number::Float(1.0)), Some(Ordering::Equal));
+        assert_eq!(numbers_cmp(Number::Int(i64::MAX), Number::Float(9223372036854775808.0)), Some(Ordering::Less));
+        assert_eq!(numbers_cmp(Number::Int(i64::MIN), Number::Float(-9223372036854775808.0)), Some(Ordering::Equal));
+        assert_eq!(numbers_cmp(Number::Int(i64::MAX), Number::Float(f64::INFINITY)), Some(Ordering::Less));
+        assert_eq!(numbers_cmp(Number::Float(f64::NEG_INFINITY), Number::Int(i64::MIN)), Some(Ordering::Less));
+        assert_eq!(numbers_cmp(Number::Int(0), Number::Float(f64::NAN)), None);
+        assert_eq!(numbers_cmp(Number::Float(f64::NAN), Number::Float(1.0)), None);
+    }
+
+    #[test]
+    fn float_to_i64_bounds() {
+        assert_eq!(float_to_i64(-9223372036854775808.0), Some(i64::MIN));
+        assert_eq!(float_to_i64(9223372036854775808.0), None);
+        assert_eq!(float_to_i64(1.5), None);
+        assert_eq!(float_to_i64(f64::INFINITY), None);
+        assert_eq!(float_to_i64(f64::NAN), None);
+        assert_eq!(float_to_i64(-0.0), Some(0));
+        assert_eq!(Number::Int(i64::MIN).to_i64(), Some(i64::MIN));
+    }
+
+    #[test]
+    fn contains_nan_deep() {
+        assert!(Value::float(f64::NAN).contains_nan());
+        assert!(Value::list(vec![Value::int(1), Value::float(f64::NAN)]).contains_nan());
+        assert!(Value::map(vec![(Value::str("k"), Value::list(vec![Value::float(f64::NAN)]))]).contains_nan());
+        assert!(!Value::list(vec![Value::int(1), Value::float(1.5)]).contains_nan());
+    }
+
+    #[test]
+    fn map_keys_match_exactly_across_subtypes() {
+        let mut pairs: Vec<(Value, Value)> = Vec::new();
+        map_insert(&mut pairs, Value::int(1), Value::str("a"));
+        map_insert(&mut pairs, Value::float(1.0), Value::str("b"));
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(map_get(&pairs, &Value::float(1.0)), Some(&Value::str("b")));
+        let mut big: Vec<(Value, Value)> = Vec::new();
+        map_insert(&mut big, Value::int(9007199254740993), Value::str("a"));
+        assert_eq!(map_get(&big, &Value::float(9007199254740992.0)), None);
     }
 }
