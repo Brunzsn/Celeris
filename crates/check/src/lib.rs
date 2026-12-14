@@ -1,4 +1,4 @@
-use celeris_core::ast::{Expr, ExprKind, Stmt, StmtKind};
+use celeris_core::ast::{Expr, ExprKind, FormattedPart, Stmt, StmtKind};
 use celeris_core::lexer;
 use celeris_core::parser;
 use celeris_diagnostics::Diagnostic;
@@ -56,6 +56,13 @@ mod tests {
     fn accepts_lexical_closures() {
         let source = "function make() {\n  n = 10\n  return (d) => n + d\n}\nprint(make()(5))";
         assert!(check_source(source).is_empty());
+    }
+
+    #[test]
+    fn checks_interpolation_expressions() {
+        let diagnostics = check_source("print(f\"{missing}\")");
+        assert!(diagnostics.iter().any(|d| d.code == Some("undefined-variable")), "{:?}", diagnostics);
+        assert!(check_source("x = 1\nprint(f\"{x}\")").is_empty());
     }
 }
 
@@ -187,6 +194,13 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
                 }
             }
             check_control_flow(body, function_depth + 1, 0, out);
+        }
+        ExprKind::FormattedString(parts) => {
+            for part in parts {
+                if let FormattedPart::Expr(e) = part {
+                    check_expr_control_flow(e, function_depth, loop_depth, out);
+                }
+            }
         }
         ExprKind::NoneLit
         | ExprKind::BoolLit(_)
