@@ -76,6 +76,30 @@ impl Parser {
         Ok(body)
     }
 
+    /// `if cond block (elif cond block)* (else if_stmt | else block)?`
+    /// `elif` is `else if` sugar: an elif branch becomes a nested `if`
+    /// statement in `else_body`, so mixed elif/else-if chains share one
+    /// evaluation path (conditions run only while all previous were falsy).
+    /// The current token must be `if` or `elif`.
+    fn parse_if_statement(&mut self) -> PResult<Stmt> {
+        let line = self.peek().line;
+        self.advance(); // 'if' or 'elif'
+        let cond = self.parse_expr()?;
+        let then_body = self.parse_braced_block()?;
+        let else_body = if self.check(&TokenKind::Elif) {
+            vec![self.parse_if_statement()?]
+        } else if self.eat(&TokenKind::Else) {
+            if self.check(&TokenKind::If) {
+                vec![self.parse_statement()?]
+            } else {
+                self.parse_braced_block()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt { line, kind: StmtKind::If { cond, then_body, else_body } })
+    }
+
     fn parse_statement(&mut self) -> PResult<Stmt> {
         let line = self.peek().line;
         match self.peek().kind.clone() {
@@ -90,21 +114,7 @@ impl Parser {
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::FnDef { name, params, body } })
             }
-            TokenKind::If => {
-                self.advance();
-                let cond = self.parse_expr()?;
-                let then_body = self.parse_braced_block()?;
-                let mut else_body = Vec::new();
-                if self.eat(&TokenKind::Else) {
-                    // `else if` chains share the final `}` (C/JS-style), unlike a nested block.
-                    if self.check(&TokenKind::If) {
-                        else_body = vec![self.parse_statement()?];
-                        return Ok(Stmt { line, kind: StmtKind::If { cond, then_body, else_body } });
-                    }
-                    else_body = self.parse_braced_block()?;
-                }
-                Ok(Stmt { line, kind: StmtKind::If { cond, then_body, else_body } })
-            }
+            TokenKind::If => self.parse_if_statement(),
             TokenKind::While => {
                 self.advance();
                 let cond = self.parse_expr()?;
@@ -266,7 +276,7 @@ impl Parser {
 
     fn can_start_expr(&self) -> bool {
         match &self.peek().kind {
-            TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Semi => false,
+            TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Elif | TokenKind::Semi => false,
             // `if` is allowed here: `return if cond { a } else { b }` is an if-expression.
             TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Try | TokenKind::Catch | TokenKind::Finally | TokenKind::Throw => false,
             _ => true,
@@ -406,15 +416,20 @@ impl Parser {
         }
     }
 
-    /// if-expression: `if cond { expr } else if cond { expr } else { expr }`
-    /// (the `else` part is optional and yields `none` when absent).
+    /// if-expression: `if cond { expr } (elif cond { expr })* (else if_expr | else { expr })?`
+    /// `elif` is `else if` sugar: an elif branch becomes a nested if-expression
+    /// in `else_expr` (the `else` part is optional and yields `none` when absent).
+    /// The current token must be `if` or `elif`; each branch is exactly one
+    /// expression (a following token other than `}` is a parse error).
     fn parse_if_expr(&mut self, line: usize) -> PResult<Expr> {
-        self.advance(); // 'if'
+        self.advance(); // 'if' or 'elif'
         let cond = self.parse_expr()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let then_expr = self.parse_expr()?;
         self.expect(&TokenKind::RBrace, "'}'")?;
-        let else_expr = if self.eat(&TokenKind::Else) {
+        let else_expr = if self.check(&TokenKind::Elif) {
+            self.parse_if_expr(self.peek().line)?
+        } else if self.eat(&TokenKind::Else) {
             if self.check(&TokenKind::If) {
                 self.parse_if_expr(self.peek().line)?
             } else {
@@ -502,6 +517,145 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexer;
+
+    fn parse_source(source: &str) -> Result<Vec<Stmt>, String> {
+        let tokens = lexer::lex(source).expect("lex");
+        parse(tokens).map_err(|e| e.to_string())
+    }
+
+    fn err_of(source: &str) -> String {
+        parse_source(source).expect_err("expected parse error")
+    }
+
+    #[test]
+    fn stray_elif_is_a_parse_error() {
+        assert_eq!(err_of("elif true {\n  print(\"x\")\n}"), "1:1: expected expression, found 'elif'");
+        assert_eq!(
+            err_of("if true {\n  elif true {\n    print(\"x\")\n  }\n}"),
+            "2:3: expected expression, found 'elif'"
+        );
+    }
+
+    #[test]
+    fn elif_cannot_be_used_as_an_identifier() {
+        assert_eq!(err_of("elif = 1"), "1:1: expected expression, found 'elif'");
+        assert_eq!(err_of("x = elif"), "1:5: expected expression, found 'elif'");
+        assert_eq!(
+            err_of("function f(elif) {\n  return 1\n}"),
+            "1:16: expected parameter name, found 'elif'"
+        );
+        assert_eq!(
+            err_of("function elif() {\n  return 1\n}"),
+            "1:10: expected '(', found 'elif'"
+        );
+        assert_eq!(
+            err_of("for elif in [1] {\n  print(\"x\")\n}"),
+            "1:10: expected loop variable after 'for', found 'elif'"
+        );
+        assert_eq!(
+            err_of("m = {\"a\": 1}\nprint(m.elif)"),
+            "2:13: expected name after '.', found 'elif'"
+        );
+    }
+
+    #[test]
+    fn elif_after_else_and_else_elif_are_rejected() {
+        assert_eq!(
+            err_of("if true {\n  print(\"a\")\n} else elif true {\n  print(\"b\")\n}"),
+            "3:8: expected '{', found 'elif'"
+        );
+        assert_eq!(
+            err_of("y = if false { 1 } else elif false { 2 }"),
+            "1:25: expected '{', found 'elif'"
+        );
+        assert_eq!(
+            err_of("if true {\n  print(\"a\")\n} else {\n  print(\"b\")\n} elif true {\n  print(\"c\")\n}"),
+            "5:3: expected expression, found 'elif'"
+        );
+    }
+
+    #[test]
+    fn if_expression_branch_is_exactly_one_expression() {
+        assert_eq!(
+            err_of("y = if true { 1; 2 } else { 3 }"),
+            "1:16: expected '}', found Semi"
+        );
+        assert_eq!(
+            err_of("y = if true { z = 1 } else { 3 }"),
+            "1:17: expected '}', found Assign"
+        );
+        assert_eq!(
+            err_of("y = if true { } else { 2 }"),
+            "1:15: expected expression, found RBrace"
+        );
+    }
+
+    #[test]
+    fn elif_requires_a_block_or_braced_expression() {
+        assert_eq!(
+            err_of("if true {\n  print(\"a\")\n} elif true print(\"b\")"),
+            "3:13: expected '{', found identifier 'print'"
+        );
+        assert_eq!(
+            err_of("y = if false { 1 } elif true 2"),
+            "1:30: expected '{', found number '2'"
+        );
+    }
+
+    #[test]
+    fn return_does_not_take_elif_as_a_value() {
+        // `can_start_expr` excludes `elif`, so `return elif` leaves a stray
+        // `elif` which is then a parse error in statement position.
+        assert_eq!(
+            err_of("function f() {\n  return elif\n}"),
+            "2:10: expected expression, found 'elif'"
+        );
+    }
+
+    #[test]
+    fn elif_statement_desugars_to_nested_if() {
+        let stmts = parse_source(
+            "if a {\n  x = 1\n} elif b {\n  x = 2\n} else {\n  x = 3\n}",
+        )
+        .expect("parse");
+        assert_eq!(stmts.len(), 1);
+        let StmtKind::If { cond, else_body, .. } = &stmts[0].kind else { panic!("expected if statement") };
+        assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "a"));
+        assert_eq!(else_body.len(), 1);
+        assert_eq!(else_body[0].line, 3);
+        let StmtKind::If { cond, else_body, .. } = &else_body[0].kind else { panic!("expected nested if for elif") };
+        assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "b"));
+        assert_eq!(else_body.len(), 1);
+        let StmtKind::Assign { target, .. } = &else_body[0].kind else { panic!("expected else assignment") };
+        assert!(matches!(&target.kind, ExprKind::Var(name) if name == "x"));
+        assert_eq!(stmts[0].line, 1);
+        assert_eq!(else_body[0].line, 6);
+    }
+
+    #[test]
+    fn mixed_elif_and_else_if_share_the_nested_shape() {
+        let via_elif = parse_source("if a {\n} elif b {\n} else if c {\n} elif d {\n} else {\n}").expect("parse");
+        let via_else_if = parse_source("if a {\n} else if b {\n} else if c {\n} else if d {\n} else {\n}").expect("parse");
+        assert_eq!(format!("{:?}", via_elif), format!("{:?}", via_else_if));
+    }
+
+    #[test]
+    fn elif_expression_desugars_to_nested_if_expr() {
+        let stmts = parse_source("y = if a { 1 } elif b { 2 } else { 3 }").expect("parse");
+        let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assignment") };
+        let ExprKind::IfExpr { else_expr, .. } = &value.kind else { panic!("expected if expression") };
+        let ExprKind::IfExpr { cond, else_expr, .. } = &else_expr.kind else { panic!("expected nested if expression for elif") };
+        assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "b"));
+        assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == 3.0));
+    }
+
+    #[test]
+    fn newline_before_elif_and_else_parses() {
+        parse_source("if a {\n}\nelif b {\n}\nelse {\n}").expect("statement chain across lines");
+        parse_source("y = if a { 1 }\nelif b { 2 }\nelse { 3 }").expect("expression chain across lines");
+    }
+
     use crate::lexer::lex;
 
     const CHAINED_MSG: &str =
