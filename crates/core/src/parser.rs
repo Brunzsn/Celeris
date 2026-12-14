@@ -458,10 +458,10 @@ impl Parser {
                         line, col, is_eof: false,
                     });
                 }
-                FStrPart::Unterminated { line, col } => {
+                FStrPart::Unterminated { line, col, is_eof } => {
                     return Err(ParseError {
                         msg: "unterminated interpolation in formatted string".to_string(),
-                        line, col, is_eof: false,
+                        line, col, is_eof,
                     });
                 }
                 FStrPart::Expr { tokens, line, col, end_line, end_col } => {

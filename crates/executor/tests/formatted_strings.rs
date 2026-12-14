@@ -375,7 +375,9 @@ fn parse_unterminated_interpolation_at_eof() {
     let e = parse_error("x = f\"{1 + 2");
     assert_eq!(e.msg, "unterminated interpolation in formatted string");
     assert_eq!((e.line, e.col), (1, 7));
-    assert!(!e.is_eof);
+    // D1: EOF inside the interpolation is an EOF error (SPEC §2.8/§11.3),
+    // which is also the REPL continuation predicate.
+    assert!(e.is_eof);
 }
 
 #[test]
@@ -385,6 +387,7 @@ fn parse_unterminated_nested_interpolation() {
     let e = parse_error("x = f\"{f\"{1\"}\"");
     assert_eq!(e.msg, "unterminated interpolation in formatted string");
     assert_eq!((e.line, e.col), (1, 10));
+    assert!(!e.is_eof); // reached via the closing quote, not EOF
 }
 
 #[test]
@@ -395,4 +398,73 @@ fn parse_incomplete_and_extra_interpolation_expressions() {
     let e = parse_error("x = f\"{1 2}\"");
     assert_eq!(e.msg, "expected end of input, found number '2'");
     assert_eq!((e.line, e.col), (1, 10));
+}
+#[test]
+fn parse_adjacent_same_quote_strings_is_expression_error() {
+    // D3: adjacent same-quote strings inside an interpolation are an inner
+    // string literal followed by junk, not the outer closing quote.
+    let e = parse_error("x = f\"{ \"a\" \"b\" }\"");
+    assert_eq!(e.msg, "expected end of input, found string");
+    assert_eq!((e.line, e.col), (1, 13));
+    assert!(!e.is_eof);
+    // The different-quote equivalent reports the identical error.
+    let e = parse_error("x = f\"{ 'a' 'b' }\"");
+    assert_eq!(e.msg, "expected end of input, found string");
+    assert_eq!((e.line, e.col), (1, 13));
+    assert!(!e.is_eof);
+}
+
+#[test]
+fn lex_nested_plain_string_newline_reports_formatted() {
+    // D2: a raw newline inside a plain string nested in an interpolation is
+    // a newline in the formatted string.
+    let e = lex_error("x = f\"{ \"abc\ndef\" }\"");
+    assert_eq!(e.msg, "unterminated formatted string (newline in formatted string)");
+    assert!(!e.is_eof);
+    assert_eq!((e.line, e.col), (2, 1));
+    // Same through a nested formatted string's interpolation.
+    let e = lex_error("x = f\"{f\"{ \"abc\ndef\" }\"}\"");
+    assert_eq!(e.msg, "unterminated formatted string (newline in formatted string)");
+    assert!(!e.is_eof);
+    assert_eq!((e.line, e.col), (2, 1));
+}
+
+#[test]
+fn lex_nested_plain_string_eof_reports_formatted() {
+    // D2: EOF inside a plain string nested in an interpolation is EOF in
+    // the formatted string.
+    let e = lex_error("x = f\"{ \"abc");
+    assert_eq!(e.msg, "unterminated formatted string");
+    assert!(e.is_eof);
+    assert_eq!((e.line, e.col), (1, 13));
+    // Trailing backslash at EOF inside the nested string.
+    let e = lex_error("x = f\"{ \"abc\\");
+    assert_eq!(e.msg, "unterminated formatted string");
+    assert!(e.is_eof);
+}
+
+#[test]
+fn parse_nested_unterminated_interpolation_at_eof_reports_innermost() {
+    // D4: at EOF the innermost unterminated interpolation is reported,
+    // matching the nested closing-quote case (both at the inner '{').
+    let e = parse_error("x = f\"{f\"{1");
+    assert_eq!(e.msg, "unterminated interpolation in formatted string");
+    assert_eq!((e.line, e.col), (1, 10));
+    assert!(e.is_eof);
+    // Three levels deep: innermost '{' at column 13.
+    let e = parse_error("x = f\"{f\"{f\"{1");
+    assert_eq!(e.msg, "unterminated interpolation in formatted string");
+    assert_eq!((e.line, e.col), (1, 13));
+    assert!(e.is_eof);
+}
+
+#[test]
+fn elif_and_nonassociative_comparisons_inside_interpolation() {
+    // Upstream dev features work inside interpolations (merged in).
+    assert_eq!(
+        eval_str("f\"{ if false { 1 } elif true { 2 } else { 3 } }\""),
+        "2"
+    );
+    let e = parse_error("x = f\"{1 < 2 < 3}\"");
+    assert_eq!(e.msg, "comparison operators cannot be chained; use parentheses to group comparisons");
 }

@@ -64,7 +64,7 @@ pub enum FStrPart {
     Text(String),
     Expr { tokens: Vec<Token>, line: usize, col: usize, end_line: usize, end_col: usize },
     UnmatchedBrace { line: usize, col: usize },
-    Unterminated { line: usize, col: usize },
+    Unterminated { line: usize, col: usize, is_eof: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,8 +124,36 @@ pub fn describe(kind: &TokenKind) -> String {
 
 enum InterpOutcome {
     Closed { tokens: Vec<Token>, end_line: usize, end_col: usize },
-    UnterminatedQuote,
-    UnterminatedEof,
+    UnterminatedQuote { tokens: Vec<Token> },
+    UnterminatedEof { tokens: Vec<Token> },
+}
+/// Find the innermost unterminated-interpolation marker inside already-lexed
+/// interpolation tokens (from nested formatted strings), if any. Used so an
+/// outer interpolation that hits EOF/quote reports the innermost `{`.
+fn find_unterminated_in_tokens(tokens: &[Token]) -> Option<(usize, usize, bool)> {
+    for tok in tokens {
+        if let TokenKind::FStr(parts) = &tok.kind {
+            if let Some(found) = find_unterminated_in_parts(parts) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_unterminated_in_parts(parts: &[FStrPart]) -> Option<(usize, usize, bool)> {
+    for part in parts {
+        match part {
+            FStrPart::Unterminated { line, col, is_eof } => return Some((*line, *col, *is_eof)),
+            FStrPart::Expr { tokens, .. } => {
+                if let Some(found) = find_unterminated_in_tokens(tokens) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 struct Lexer {
@@ -238,6 +266,56 @@ impl Lexer {
         }
     }
 
+    /// Whether the quote at the current position starts an inner string
+    /// literal (rather than being the outer formatted string's closing
+    /// quote). True only if that string closes on this line and a matching
+    /// interpolation-closing `}` still follows it; otherwise the quote is
+    /// the outer closer reached before the interpolation's `}`.
+    fn quote_starts_inner_string(&self, quote: char) -> bool {
+        // Phase 1: find the candidate string's closing quote.
+        let mut i = self.pos + 1;
+        loop {
+            match self.chars.get(i).copied() {
+                None | Some('\n') => return false,
+                Some('\\') => { i += 2; }
+                Some(c) if c == quote => { i += 1; break; }
+                Some(_) => { i += 1; }
+            }
+        }
+        // Phase 2: scan the rest of the line (skipping nested strings and
+        // tracking brackets) for the interpolation's closing `}`.
+        let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
+        while let Some(c) = self.chars.get(i).copied() {
+            match c {
+                '\n' => return false,
+                '"' | '\'' => {
+                    // Skip a nested string literal.
+                    let q = c;
+                    i += 1;
+                    loop {
+                        match self.chars.get(i).copied() {
+                            None | Some('\n') => return false,
+                            Some('\\') => { i += 2; }
+                            Some(c2) if c2 == q => { i += 1; break; }
+                            Some(_) => { i += 1; }
+                        }
+                    }
+                }
+                '(' => { paren += 1; i += 1; }
+                ')' => { if paren > 0 { paren -= 1; } i += 1; }
+                '[' => { bracket += 1; i += 1; }
+                ']' => { if bracket > 0 { bracket -= 1; } i += 1; }
+                '{' => { brace += 1; i += 1; }
+                '}' => {
+                    if paren == 0 && bracket == 0 && brace == 0 { return true; }
+                    if brace > 0 { brace -= 1; }
+                    i += 1;
+                }
+                _ => { i += 1; }
+            }
+        }
+        false
+    }
     /// Lex the tokens of one interpolation body (the text after `{`).
     /// Stops at the matching top-level `}`, the closing outer quote, or EOF.
     fn lex_interp_tokens(&mut self, outer_quote: char) -> Result<InterpOutcome, LexError> {
@@ -247,21 +325,41 @@ impl Lexer {
         loop {
             self.skip_ws_interp()?;
             let Some(ch) = self.peek() else {
-                return Ok(InterpOutcome::UnterminatedEof);
+                return Ok(InterpOutcome::UnterminatedEof { tokens });
             };
-            // A same-quote character where an operand just ended cannot start
-            // a new string literal in a valid expression; it is the outer
-            // closing quote reached before the interpolation's `}`.
-            if ch == outer_quote && prev_operand_end {
+            // A same-quote character where an operand just ended is the
+            // outer closing quote reached before the interpolation's `}`
+            // only when it does not start a (closed) inner string literal;
+            // an inner string is matched as a string so that e.g. adjacent
+            // string literals produce the normal expression parse error.
+            if ch == outer_quote && prev_operand_end && !self.quote_starts_inner_string(ch) {
                 self.bump();
-                return Ok(InterpOutcome::UnterminatedQuote);
+                return Ok(InterpOutcome::UnterminatedQuote { tokens });
             }
             if ch == '}' && paren == 0 && bracket == 0 && brace == 0 {
                 let (end_line, end_col) = (self.line, self.col);
                 self.bump();
                 return Ok(InterpOutcome::Closed { tokens, end_line, end_col });
             }
-            let tok = self.lex_one_token()?;
+            let tok = match self.lex_one_token() {
+                Ok(tok) => tok,
+                Err(e) => {
+                    // A newline/EOF inside a nested plain string is still
+                    // inside the formatted string: report the formatted
+                    // string's own error (keeping the position).
+                    return Err(match e.msg.as_str() {
+                        "unterminated string (newline in string)" => LexError {
+                            msg: "unterminated formatted string (newline in formatted string)".to_string(),
+                            line: e.line, col: e.col, is_eof: false,
+                        },
+                        "unterminated string" => LexError {
+                            msg: "unterminated formatted string".to_string(),
+                            line: e.line, col: e.col, is_eof: true,
+                        },
+                        _ => e,
+                    });
+                }
+            };
             match &tok.kind {
                 TokenKind::LParen => paren += 1,
                 TokenKind::RParen => { if paren > 0 { paren -= 1; } }
@@ -323,8 +421,15 @@ impl Lexer {
                         InterpOutcome::Closed { tokens, end_line, end_col } => {
                             parts.push(FStrPart::Expr { tokens, line, col, end_line, end_col });
                         }
-                        InterpOutcome::UnterminatedQuote | InterpOutcome::UnterminatedEof => {
-                            parts.push(FStrPart::Unterminated { line, col });
+                        InterpOutcome::UnterminatedQuote { tokens } => {
+                            // Surface the innermost unterminated interpolation, if any.
+                            let (line, col, is_eof) = find_unterminated_in_tokens(&tokens).unwrap_or((line, col, false));
+                            parts.push(FStrPart::Unterminated { line, col, is_eof });
+                            return Ok(parts);
+                        }
+                        InterpOutcome::UnterminatedEof { tokens } => {
+                            let (line, col, is_eof) = find_unterminated_in_tokens(&tokens).unwrap_or((line, col, true));
+                            parts.push(FStrPart::Unterminated { line, col, is_eof });
                             return Ok(parts);
                         }
                     }
