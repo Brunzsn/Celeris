@@ -213,7 +213,10 @@ fn check_pattern_names(pattern: &Expr, out: &mut Vec<Diagnostic>) {
 }
 
 fn is_fractional_literal(expr: &Expr) -> bool {
-    matches!(expr.kind, ExprKind::NumberLit(n) if n.is_finite() && n.fract() != 0.0)
+    match &expr.kind {
+        ExprKind::NumberLit(celeris_core::value::Number::Float(f)) => f.is_finite() && f.fract() != 0.0,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -413,7 +413,7 @@ impl Parser {
     /// and its right operand, a second such operator without parentheses is
     /// a parse error (no chaining, e.g. 1 < 2 < 3 or x in ys in zs).
     fn parse_comparison(&mut self) -> PResult<Expr> {
-        let left = self.parse_term()?;
+        let left = self.parse_bitor()?;
         if self.suppress_newlines > 0 {
             self.skip_newlines();
         } else if self.at_newline() {
@@ -424,7 +424,7 @@ impl Parser {
         let line = self.peek().line;
         self.advance();
         self.skip_newlines();
-        let right = self.parse_term()?;
+        let right = self.parse_bitor()?;
         if self.chained_comparison_ahead() {
             return Err(self.error(
                 "comparison operators cannot be chained; use parentheses to group comparisons",
@@ -462,6 +462,18 @@ impl Parser {
             _ => return None,
         })
     }
+    fn parse_bitor(&mut self) -> PResult<Expr> {
+        self.binary(&[(TokenKind::Pipe, BinaryOp::BitOr)], Self::parse_bitxor)
+    }
+    fn parse_bitxor(&mut self) -> PResult<Expr> {
+        self.binary(&[(TokenKind::Caret, BinaryOp::BitXor)], Self::parse_bitand)
+    }
+    fn parse_bitand(&mut self) -> PResult<Expr> {
+        self.binary(&[(TokenKind::Amp, BinaryOp::BitAnd)], Self::parse_shift)
+    }
+    fn parse_shift(&mut self) -> PResult<Expr> {
+        self.binary(&[(TokenKind::Shl, BinaryOp::Shl), (TokenKind::Shr, BinaryOp::Shr)], Self::parse_term)
+    }
     fn parse_term(&mut self) -> PResult<Expr> {
         self.binary(&[(TokenKind::Plus, BinaryOp::Add), (TokenKind::Minus, BinaryOp::Sub)], Self::parse_factor)
     }
@@ -476,6 +488,12 @@ impl Parser {
                 self.skip_newlines();
                 let operand = self.parse_unary()?;
                 Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Neg, Box::new(operand)) })
+            }
+            TokenKind::Tilde => {
+                let line = self.advance().line;
+                self.skip_newlines();
+                let operand = self.parse_unary()?;
+                Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::BitNot, Box::new(operand)) })
             }
 
             _ => self.parse_power(),
@@ -897,7 +915,7 @@ mod tests {
         let ExprKind::IfExpr { else_expr, .. } = &value.kind else { panic!("expected if expression") };
         let ExprKind::IfExpr { cond, else_expr, .. } = &else_expr.kind else { panic!("expected nested if expression for elif") };
         assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "b"));
-        assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == 3.0));
+        assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == crate::value::Number::Float(3.0)));
     }
 
     #[test]
@@ -1260,7 +1278,7 @@ mod tests {
         let stmts = parse_ok("x = (10\n+ 5)\n");
         assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::Binary(BinaryOp::Add, _, _)));
         let stmts = parse_ok("x = (\n\n5\n)\n");
-        assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::NumberLit(n) if n == 5.0));
+        assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::NumberLit(crate::value::Number::Int(5))));
         let stmts = parse_ok("x = (\nnot false)\n");
         assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::Unary(UnaryOp::Not, _)));
         // Inside parens a call postfix on the next line still continues.
@@ -1307,7 +1325,7 @@ mod tests {
         // A bare .5 is a number literal starting a new statement, not a fluent Get.
         let stmts = parse_ok("x = 1\n.5\ny = 2\n");
         assert_eq!(stmts.len(), 3);
-        assert!(matches!(expr_stmt(&stmts[1]).kind, ExprKind::NumberLit(n) if n == 0.5));
+        assert!(matches!(expr_stmt(&stmts[1]).kind, ExprKind::NumberLit(crate::value::Number::Float(0.5))));
     }
 
     #[test]
@@ -1337,7 +1355,7 @@ mod tests {
         }
         // if-expression else on the next line
         let stmts = parse_ok("x = if true { 1 }\nelse { 2 }\n");
-        assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { else_expr, .. } if matches!(else_expr.kind, ExprKind::NumberLit(n) if n == 2.0)));
+        assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { else_expr, .. } if matches!(else_expr.kind, ExprKind::NumberLit(crate::value::Number::Int(2)))));
     }
 
     #[test]
@@ -1389,7 +1407,7 @@ mod tests {
         let body = first_fn_body(&stmts);
         assert_eq!(body.len(), 2);
         assert!(return_value(&body[0]).is_none());
-        assert!(matches!(expr_stmt(&body[1]).kind, ExprKind::NumberLit(n) if n == 5.0));
+        assert!(matches!(expr_stmt(&body[1]).kind, ExprKind::NumberLit(crate::value::Number::Int(5))));
         // Blank lines after return still mean no value.
         let stmts = parse_ok("function f() {\n return\n\n 5\n}\n");
         assert!(return_value(&first_fn_body(&stmts)[0]).is_none());
@@ -1493,8 +1511,8 @@ mod tests {
     fn if_expression_line_breaks() {
         let stmts = parse_ok("x = if true {\n 10\n}\nelse {\n 20\n}\n");
         assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { then_expr, else_expr, .. }
-            if matches!(then_expr.kind, ExprKind::NumberLit(n) if n == 10.0)
-            && matches!(else_expr.kind, ExprKind::NumberLit(n) if n == 20.0)));
+            if matches!(then_expr.kind, ExprKind::NumberLit(crate::value::Number::Int(10)))
+            && matches!(else_expr.kind, ExprKind::NumberLit(crate::value::Number::Int(20)))));
         // Trailing operator inside a branch continues the branch expression.
         let stmts = parse_ok("x = if true { 1 +\n2 } else { 3 }\n");
         assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { then_expr, .. }

@@ -1,9 +1,10 @@
+use crate::value::Number;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Ident(String),
-    Number(f64),
+    Number(Number),
     Str(String),
     Bytes(Vec<u8>),
     FunctionKw,
@@ -29,6 +30,12 @@ pub enum TokenKind {
     StarStar,
     Slash,
     Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
     EqEq,
     NotEq,
     Lt,
@@ -508,14 +515,16 @@ impl Lexer {
         }
     }
 
-    fn lex_number(&mut self) -> f64 {
+    fn lex_number(&mut self) -> Result<Number, String> {
         let mut text = String::new();
+        let mut is_float = false;
         while let Some(c) = self.peek() { if c.is_ascii_digit() { text.push(c); self.bump(); } else { break; } }
         if self.peek() == Some('.') && self.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            is_float = true;
             text.push(self.bump().unwrap());
             while let Some(c) = self.peek() { if c.is_ascii_digit() { text.push(c); self.bump(); } else { break; } }
         }
-        // Exponent is only consumed when digits actually follow (so `1e` stays `1` + ident `e`).
+        // Exponent is only consumed when digits actually follow (so 1e stays 1 + ident e).
         let exp_start = self.pos;
         let has_exp_digits = {
             let mut i = exp_start + 1;
@@ -523,11 +532,16 @@ impl Lexer {
             self.chars.get(i).map(|c| c.is_ascii_digit()).unwrap_or(false)
         };
         if matches!(self.peek(), Some('e') | Some('E')) && has_exp_digits {
+            is_float = true;
             text.push(self.bump().unwrap());
             if matches!(self.peek(), Some('+') | Some('-')) { text.push(self.bump().unwrap()); }
             while let Some(c) = self.peek() { if c.is_ascii_digit() { text.push(c); self.bump(); } else { break; } }
         }
-        text.parse::<f64>().unwrap_or(0.0)
+        if is_float {
+            Ok(Number::Float(text.parse::<f64>().unwrap_or(0.0)))
+        } else {
+            text.parse::<i64>().map(Number::Int).map_err(|_| "integer literal out of range".to_string())
+        }
     }
 }
 
@@ -559,7 +573,7 @@ impl Lexer {
             ',' => { self.bump(); TokenKind::Comma }
             ':' => { self.bump(); TokenKind::Colon }
             ';' => { self.bump(); TokenKind::Semi }
-            '.' if self.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false) => TokenKind::Number(self.lex_number()),
+            '.' if self.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false) => TokenKind::Number(self.lex_number().map_err(|msg| LexError { msg, line, col, is_eof: false })?),
             '.' => { self.bump(); TokenKind::Dot }
             '+' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::PlusEq } else { TokenKind::Plus } }
             '-' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::MinusEq } else { TokenKind::Minus } }
@@ -585,14 +599,16 @@ impl Lexer {
                 if self.peek_next() == Some('=') { self.bump(); self.bump(); TokenKind::NotEq }
                 else { return Err(LexError { msg: "unexpected character '!' (use 'not' for negation, '!=' still works)".to_string(), line, col, is_eof: false }); }
             }
-            '<' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::LtEq } else { TokenKind::Lt } }
-            '>' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::GtEq } else { TokenKind::Gt } }
-            '&' => return Err(LexError { msg: "unexpected character '&' (use the word 'and')".to_string(), line, col, is_eof: false }),
-            '|' => return Err(LexError { msg: "unexpected character '|' (use the word 'or')".to_string(), line, col, is_eof: false }),
+            '<' => { self.bump(); if self.peek() == Some('<') { self.bump(); TokenKind::Shl } else if self.peek() == Some('=') { self.bump(); TokenKind::LtEq } else { TokenKind::Lt } }
+            '>' => { self.bump(); if self.peek() == Some('>') { self.bump(); TokenKind::Shr } else if self.peek() == Some('=') { self.bump(); TokenKind::GtEq } else { TokenKind::Gt } }
+            '&' => { self.bump(); TokenKind::Amp }
+            '|' => { self.bump(); TokenKind::Pipe }
+            '^' => { self.bump(); TokenKind::Caret }
+            '~' => { self.bump(); TokenKind::Tilde }
             'b' if matches!(self.peek_next(), Some('"') | Some('\'')) => TokenKind::Bytes(self.lex_bytes()?),
             'f' if matches!(self.peek_next(), Some('"') | Some('\'')) => TokenKind::FStr(self.lex_formatted_string()?),
             '"' | '\'' => TokenKind::Str(self.lex_string(ch)?),
-            c if c.is_ascii_digit() => TokenKind::Number(self.lex_number()),
+            c if c.is_ascii_digit() => TokenKind::Number(self.lex_number().map_err(|msg| LexError { msg, line, col, is_eof: false })?),
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let mut name = String::new();
                 while let Some(c) = self.peek() {
@@ -708,6 +724,61 @@ mod tests {
     }
 
     #[test]
+    fn integer_and_float_literals() {
+        assert_eq!(kinds("42"), vec![TokenKind::Number(Number::Int(42)), TokenKind::Eof]);
+        assert_eq!(kinds("9223372036854775807"), vec![TokenKind::Number(Number::Int(i64::MAX)), TokenKind::Eof]);
+        assert_eq!(kinds("42.0"), vec![TokenKind::Number(Number::Float(42.0)), TokenKind::Eof]);
+        assert_eq!(kinds(".5"), vec![TokenKind::Number(Number::Float(0.5)), TokenKind::Eof]);
+        assert_eq!(kinds("1.5"), vec![TokenKind::Number(Number::Float(1.5)), TokenKind::Eof]);
+        assert_eq!(kinds("1e3"), vec![TokenKind::Number(Number::Float(1000.0)), TokenKind::Eof]);
+        assert_eq!(kinds("1e+3"), vec![TokenKind::Number(Number::Float(1000.0)), TokenKind::Eof]);
+        assert_eq!(kinds("1e-2"), vec![TokenKind::Number(Number::Float(0.01)), TokenKind::Eof]);
+        assert_eq!(kinds("1E2"), vec![TokenKind::Number(Number::Float(100.0)), TokenKind::Eof]);
+        assert_eq!(kinds("1.5e2"), vec![TokenKind::Number(Number::Float(150.0)), TokenKind::Eof]);
+    }
+
+    #[test]
+    fn number_literal_edge_lexing() {
+        // 1. lexes as integer 1 followed by Dot (fraction needs a digit after the dot).
+        assert_eq!(kinds("1."), vec![TokenKind::Number(Number::Int(1)), TokenKind::Dot, TokenKind::Eof]);
+        // Exponent without digits is not consumed: 1e is 1 then identifier e.
+        assert_eq!(kinds("1e"), vec![TokenKind::Number(Number::Int(1)), TokenKind::Ident("e".to_string()), TokenKind::Eof]);
+        assert_eq!(kinds("1e+"), vec![TokenKind::Number(Number::Int(1)), TokenKind::Ident("e".to_string()), TokenKind::Plus, TokenKind::Eof]);
+        // No separators: 1_000 is 1 then identifier _000.
+        assert_eq!(kinds("1_000"), vec![TokenKind::Number(Number::Int(1)), TokenKind::Ident("_000".to_string()), TokenKind::Eof]);
+    }
+
+    #[test]
+    fn integer_literal_out_of_range() {
+        let err = lex("9223372036854775808").unwrap_err();
+        assert_eq!(err.msg, "integer literal out of range");
+        assert_eq!(err.line, 1);
+        let err = lex("99999999999999999999999999").unwrap_err();
+        assert_eq!(err.msg, "integer literal out of range");
+        // Largest float literal is fine.
+        assert_eq!(kinds("9223372036854775808.0"), vec![TokenKind::Number(Number::Float(9223372036854775808.0)), TokenKind::Eof]);
+    }
+
+    #[test]
+    fn bitwise_operator_tokens() {
+        assert_eq!(
+            kinds("1 & 2 | 3 ^ 4 ~ 5 << 6 >> 7"),
+            vec![
+                TokenKind::Number(Number::Int(1)), TokenKind::Amp,
+                TokenKind::Number(Number::Int(2)), TokenKind::Pipe,
+                TokenKind::Number(Number::Int(3)), TokenKind::Caret,
+                TokenKind::Number(Number::Int(4)), TokenKind::Tilde,
+                TokenKind::Number(Number::Int(5)), TokenKind::Shl,
+                TokenKind::Number(Number::Int(6)), TokenKind::Shr,
+                TokenKind::Number(Number::Int(7)), TokenKind::Eof,
+            ]
+        );
+        assert_eq!(kinds("a != b"), vec![TokenKind::Ident("a".to_string()), TokenKind::NotEq, TokenKind::Ident("b".to_string()), TokenKind::Eof]);
+        let err = lex("a ! b").unwrap_err();
+        assert!(err.msg.contains("use 'not' for negation"), "{}", err.msg);
+    }
+
+    #[test]
     fn real_newlines_emit_newline_tokens() {
         assert_eq!(
             kinds("a\n\n\r\nb"),
@@ -754,7 +825,7 @@ mod tests {
             vec![
                 TokenKind::Ident("a".to_string()),
                 TokenKind::Newline,
-                TokenKind::Number(0.5),
+                TokenKind::Number(Number::Float(0.5)),
                 TokenKind::Newline,
                 TokenKind::Ident("b".to_string()),
                 TokenKind::Dot,
