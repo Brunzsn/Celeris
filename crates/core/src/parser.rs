@@ -23,10 +23,14 @@ type PResult<T> = Result<T, ParseError>;
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Delimiter nesting depth. Newlines inside delimiters are ignored
+    /// (SPEC 3.1), so the no-postfix-continuation-across-lines rule
+    /// only applies at depth 0.
+    depth: usize,
 }
 
 pub fn parse(tokens: Vec<Token>) -> PResult<Vec<Stmt>> {
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser { tokens, pos: 0, depth: 0 };
     parser.parse_program()
 }
 
@@ -314,13 +318,22 @@ impl Parser {
         Ok(left)
     }
 
+    /// SPEC 3.1: a '(' or '[' starting a new line does not continue the
+    /// previous expression at statement level (depth 0); a leading '.'
+    /// fluent chain does continue. Inside delimiters, newlines are ignored.
+    fn postfix_breaks_at_newline(&self, line: usize) -> bool {
+        self.depth == 0 && self.pos > 0 && line != self.tokens[self.pos - 1].line
+    }
+
     fn parse_postfix(&mut self) -> PResult<Expr> {
         let mut expr = self.parse_primary()?;
         loop {
             let line = self.peek().line;
             match self.peek().kind.clone() {
                 TokenKind::LParen => {
+                    if self.postfix_breaks_at_newline(line) { return Ok(expr); }
                     self.advance();
+                    self.depth += 1;
                     let mut args = Vec::new();
                     if !self.check(&TokenKind::RParen) {
                         loop {
@@ -330,10 +343,13 @@ impl Parser {
                         }
                     }
                     self.expect(&TokenKind::RParen, "')'")?;
+                    self.depth -= 1;
                     expr = Expr { line, kind: ExprKind::Call(Box::new(expr), args) };
                 }
                 TokenKind::LBracket => {
+                    if self.postfix_breaks_at_newline(line) { return Ok(expr); }
                     self.advance();
+                    self.depth += 1;
                     let start = if self.check(&TokenKind::Colon) { None } else { Some(Box::new(self.parse_expr()?)) };
                     if self.eat(&TokenKind::Colon) {
                         let stop = if self.check(&TokenKind::Colon) || self.check(&TokenKind::RBracket) { None } else { Some(Box::new(self.parse_expr()?)) };
@@ -341,9 +357,11 @@ impl Parser {
                             if self.check(&TokenKind::RBracket) { None } else { Some(Box::new(self.parse_expr()?)) }
                         } else { None };
                         self.expect(&TokenKind::RBracket, "']'")?;
+                        self.depth -= 1;
                         expr = Expr { line, kind: ExprKind::Slice { object: Box::new(expr), start, stop, step } };
                     } else {
                         self.expect(&TokenKind::RBracket, "']'")?;
+                        self.depth -= 1;
                         let index = start.expect("index checked above");
                         expr = Expr { line, kind: ExprKind::Index(Box::new(expr), index) };
                     }
@@ -410,13 +428,16 @@ impl Parser {
                     self.parse_arrow_function(line, params)
                 } else {
                     self.advance();
+                    self.depth += 1;
                     let inner = self.parse_expr()?;
                     self.expect(&TokenKind::RParen, "')'")?;
-                    Ok(inner)
+                    self.depth -= 1;
+                    Ok(Expr { line, kind: ExprKind::Paren(Box::new(inner)) })
                 }
             }
             TokenKind::LBracket => {
                 self.advance();
+                self.depth += 1;
                 let mut items = Vec::new();
                 if !self.check(&TokenKind::RBracket) {
                     loop {
@@ -426,10 +447,12 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::RBracket, "']'")?;
+                self.depth -= 1;
                 Ok(Expr { line, kind: ExprKind::List(items) })
             }
             TokenKind::LBrace => {
                 self.advance();
+                self.depth += 1;
                 let mut pairs = Vec::new();
                 if !self.check(&TokenKind::RBrace) {
                     loop {
@@ -442,6 +465,7 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::RBrace, "'}'")?;
+                self.depth -= 1;
                 Ok(Expr { line, kind: ExprKind::Map(pairs) })
             }
             TokenKind::If => self.parse_if_expr(line),

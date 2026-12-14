@@ -190,6 +190,7 @@ fn walk_expr(
             }
         }
         ExprKind::Get(object, _) => walk_expr(object, globals, scopes, is_builtin, out),
+        ExprKind::Paren(inner) => walk_expr(inner, globals, scopes, is_builtin, out),
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
             walk_expr(cond, globals, scopes, is_builtin, out);
             walk_expr(then_expr, globals, scopes, is_builtin, out);

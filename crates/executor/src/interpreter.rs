@@ -19,6 +19,7 @@ struct Frame {
 enum Segment { Index(Value), Key(String) }
 
 /// Which binding a place root resolves to, in lookup order (SPEC 6.4).
+#[derive(Clone, Copy)]
 enum RootKind { Local, Captured, Global, Missing }
 
 pub struct Interpreter {
@@ -307,6 +308,7 @@ impl Interpreter {
             ExprKind::NumberLit(n) => Ok(Value::Number(*n)),
             ExprKind::StrLit(s) => Ok(Value::str(s.clone())),
             ExprKind::Var(name) => self.lookup(name, expr.line),
+            ExprKind::Paren(inner) => self.eval(inner),
             ExprKind::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items { values.push(self.eval(item)?); }
@@ -410,21 +412,24 @@ impl Interpreter {
             return call_method_on_value(&mut owned, method, &args, line);
         }
         if let Some((root, segments)) = self.place_parts(receiver)? {
-            return match self.root_kind(&root) {
-                RootKind::Missing => Err(err(line, format!("undefined variable '{}'", root))),
-                RootKind::Captured => {
-                    // Surface arity / receiver-type / argument errors from
-                    // dispatching on a by-value clone first, then reject
-                    // the mutation of the captured binding.
-                    let mut clone = self.read_place_value(&root, &segments, line)?;
-                    let _ = call_method_on_value(&mut clone, method, &args, line)?;
-                    Err(err(line, format!("cannot mutate captured binding '{}' (captured by value; use a cell)", root)))
-                }
-                RootKind::Local | RootKind::Global => {
-                    let target = self.place_mut(&root, &segments, line)?;
-                    call_method_on_value(target, method, &args, line)
-                }
-            };
+            let root_kind = self.root_kind(&root);
+            if matches!(root_kind, RootKind::Missing) {
+                return Err(err(line, format!("undefined variable '{}'", root)));
+            }
+            // Read and validate the receiver by value first, with SPEC 5.5
+            // receiver semantics (not assignment place semantics): a Get
+            // segment on a non-map is the attribute error, a string index
+            // yields a string the method then rejects by type, and so on.
+            // This also surfaces arity / receiver-type errors. Only then
+            // is a captured binding rejected, or a local/global place
+            // mutated for real.
+            let mut clone = self.read_place_value(&root, &segments, line)?;
+            let _ = call_method_on_value(&mut clone, method, &args, line)?;
+            if matches!(root_kind, RootKind::Captured) {
+                return Err(err(line, format!("cannot mutate captured binding '{}' (captured by value; use a cell)", root)));
+            }
+            let target = self.place_mut(&root, &segments, line)?;
+            return call_method_on_value(target, method, &args, line);
         }
         let mut owned = self.eval(receiver)?;
         call_method_on_value(&mut owned, method, &args, line)
@@ -439,6 +444,11 @@ impl Interpreter {
         // the caller). Place index sub-expressions are evaluated exactly
         // once here (via place_parts) and reused for the write-back below.
         let place = self.place_parts(receiver)?;
+        if let Some((root, _)) = &place {
+            if matches!(self.root_kind(root), RootKind::Missing) {
+                return Err(err(line, format!("undefined variable '{}'", root)));
+            }
+        }
         let base = match &place {
             Some((root, segments)) => self.read_place_value(root, segments, line)?,
             None => self.eval(receiver)?,
@@ -1167,4 +1177,50 @@ base"),
         assert_eq!(err_msg("\"x\".find(1)"), "find() argument must be a string, got number");
     }
 
+
+    #[test]
+    fn sort_on_builtin_only_root_is_undefined_variable() {
+        assert_eq!(err_msg("print.sort()"), "undefined variable 'print'");
+        assert_eq!(err_msg("nope.sort()"), "undefined variable 'nope'");
+        assert_eq!(err_msg("print.pop()"), "undefined variable 'print'");
+        assert_eq!(err_msg("print.clear()"), "undefined variable 'print'");
+    }
+
+    #[test]
+    fn mutating_method_receiver_uses_attribute_read_semantics() {
+        assert_eq!(err_msg("xs = [1]\nxs.foo.append(1)"), "list has no attribute 'foo' (methods must be called)");
+        assert_eq!(err_msg("xs = [1]\nxs.foo.pop()"), "list has no attribute 'foo' (methods must be called)");
+        assert_eq!(err_msg("m = {\"xs\": [1]}\nm.xs.foo.append(1)"), "list has no attribute 'foo' (methods must be called)");
+        assert_eq!(err_msg("s = \"abc\"\ns[0].append(1)"), "string has no method 'append'");
+        assert_eq!(err_msg("m = {}\nm.foo.append(1)"), "key not found: \"foo\"");
+        assert_eq!(err_msg("n = 5\nn[0].append(1)"), "cannot index 5 (type number)");
+        assert_eq!(
+            val("m = {\"xs\": [1]}\nm.xs.append(2)\nm"),
+            Value::map(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
+        );
+    }
+
+    #[test]
+    fn parenthesized_receiver_is_a_temporary() {
+        assert_eq!(
+            val("xs = [1]\nr = (xs).append(2)\n[r, xs]"),
+            list(vec![Value::None, list(vec![num(1.0)])])
+        );
+        assert_eq!(
+            val("xs = [[1]]\n(xs[0]).append(2)\nxs"),
+            list(vec![list(vec![num(1.0)])])
+        );
+        assert_eq!(val("xs = [10, 20]\n(xs).length()"), num(2.0));
+        assert_eq!(
+            val("xs = [1, 2]\nr = (xs).pop()\n[r, xs]"),
+            list(vec![num(2.0), list(vec![num(1.0), num(2.0)])])
+        );
+        assert_eq!(
+            val("xs = [2, 1]\n(xs).sort()\nxs"),
+            list(vec![num(2.0), num(1.0)])
+        );
+        assert_eq!(val("m = {\"f\": (x) => x + 1}\n(m.f)(41)"), num(42.0));
+        assert_eq!(val("function f(x) { return x + 1 }\n(f)(41)"), num(42.0));
+        assert!(err_msg("xs = [1]\n(xs) = [9]").contains("invalid assignment target"));
+    }
 }
