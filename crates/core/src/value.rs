@@ -29,6 +29,21 @@ pub struct ModuleVal {
     pub identity: String,
 }
 
+/// A record declaration: nominal identity is this allocation (Rc identity),
+/// not the name, so two declarations with the same name/fields differ.
+#[derive(Debug, Clone)]
+pub struct RecordTypeVal {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+/// A record value: `fields` are stored in declaration order.
+#[derive(Debug, Clone)]
+pub struct RecordVal {
+    pub typ: Rc<RecordTypeVal>,
+    pub fields: Vec<Value>,
+}
+
 /// One number value: an exact i64 integer or an IEEE-754 f64 float
 /// (Lua-style subtypes under a single number type, SPEC 4.1).
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +146,8 @@ pub enum Value {
     Function(Rc<FunctionVal>),
     Builtin(String),
     Module(ModuleVal),
+    RecordType(Rc<RecordTypeVal>),
+    Record(Rc<RecordVal>),
     Error(Rc<ErrorVal>),
 }
 
@@ -146,20 +163,41 @@ impl Value {
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
 
-    pub fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> String {
         match self {
-            Value::None => "none",
-            Value::Bool(_) => "bool",
-            Value::Number(_) => "number",
-            Value::Str(_) => "string",
-            Value::Bytes(_) => "bytes",
-            Value::List(_) => "list",
-            Value::Map(_) => "map",
-            Value::Function(_) | Value::Builtin(_) => "function",
-            Value::Module(_) => "module",
-            Value::Error(_) => "error",
+            Value::None => "none".to_string(),
+            Value::Bool(_) => "bool".to_string(),
+            Value::Number(_) => "number".to_string(),
+            Value::Str(_) => "string".to_string(),
+            Value::Bytes(_) => "bytes".to_string(),
+            Value::List(_) => "list".to_string(),
+            Value::Map(_) => "map".to_string(),
+            Value::Function(_) | Value::Builtin(_) => "function".to_string(),
+            Value::Module(_) => "module".to_string(),
+            Value::Error(_) => "error".to_string(),
+            Value::RecordType(_) => "type".to_string(),
+            Value::Record(rec) => rec.typ.name.clone(),
         }
     }
+
+    /// Declaration-order index of a record field, if this is a record declaring it.
+    pub fn record_field_position(&self, name: &str) -> Option<usize> {
+        match self {
+            Value::Record(rec) => rec.typ.fields.iter().position(|f| f == name),
+            _ => None,
+        }
+    }
+
+    pub fn make_record_mut(&mut self) -> Result<&mut RecordVal, String> {
+        match self {
+            Value::Record(rc) => Ok(Rc::make_mut(rc)),
+            other => Err(format!("expected record, got {}", other.type_name())),
+        }
+    }
+
+    /// Deep NaN scan for map-key validation (SPEC 4.8): delegates to
+    /// the free contains_nan below, which covers records as well.
+    pub fn contains_nan(&self) -> bool { contains_nan(self) }
 
     /// Only `false` and `none` are falsy (Lua-like); `0`, `""`, `[]` are truthy.
     pub fn truthy(&self) -> bool {
@@ -211,6 +249,14 @@ impl Value {
                 let parts: Vec<String> = pairs.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
                 format!("{{{}}}", parts.join(", "))
             }
+            Value::Record(rec) => {
+                if rec.fields.is_empty() {
+                    format!("{} {{}}", rec.typ.name)
+                } else {
+                    let parts: Vec<String> = rec.typ.fields.iter().zip(rec.fields.iter()).map(|(name, v)| format!("{}: {}", name, v.repr())).collect();
+                    format!("{} {{ {} }}", rec.typ.name, parts.join(", "))
+                }
+            }
             Value::Error(payload) => format!("error({:?}, {:?})", payload.kind, payload.message),
             other => format!("{}", other),
         }
@@ -225,7 +271,8 @@ impl fmt::Display for Value {
             Value::Number(n) => write!(f, "{}", format_number(*n)),
             Value::Str(s) => write!(f, "{}", s),
             Value::Bytes(data) => write!(f, "{}", bytes_repr(data)),
-            Value::List(_) | Value::Map(_) => write!(f, "{}", self.repr()),
+            Value::List(_) | Value::Map(_) | Value::Record(_) => write!(f, "{}", self.repr()),
+            Value::RecordType(typ) => write!(f, "<record {}>", typ.name),
             Value::Function(func) => match &func.name {
                 Some(name) => write!(f, "<fn {}>", name),
                 None => write!(f, "<function>"),
@@ -285,6 +332,12 @@ impl PartialEq for Value {
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
             (Value::Module(a), Value::Module(b)) => a.identity == b.identity,
+            (Value::RecordType(a), Value::RecordType(b)) => Rc::ptr_eq(a, b),
+            (Value::Record(a), Value::Record(b)) => {
+                Rc::ptr_eq(&a.typ, &b.typ)
+                    && a.fields.len() == b.fields.len()
+                    && a.fields.iter().zip(b.fields.iter()).all(|(x, y)| x == y)
+            }
             (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             _ => false,
         }
@@ -311,6 +364,10 @@ pub fn contains_nan(value: &Value) -> bool {
             Value::Map(pairs) => {
                 if !seen.insert(Rc::as_ptr(pairs) as usize) { return false; }
                 pairs.iter().any(|(k, v)| scan(k, seen) || scan(v, seen))
+            }
+            Value::Record(rec) => {
+                if !seen.insert(Rc::as_ptr(rec) as usize) { return false; }
+                rec.fields.iter().any(|v| scan(v, seen))
             }
             _ => false,
         }

@@ -973,3 +973,115 @@ fn exact_numbers_and_bitwise_across_modules() {
         "[9007199254740993, false, 9007199254740994, 11, 5, \"int\", \"value:integer overflow\"]"
     );
 }
+#[test]
+fn record_type_exported_and_constructed_via_namespace_and_from_import() {
+    let value = entry_result(
+        "record-ns-construct",
+        &[
+            (
+                "a.cel",
+                "record Point { x, y }\norigin = Point { x: 0, y: 0 }\nfunction make(x, y) { return Point { x: x, y: y } }\n",
+            ),
+            (
+                "main.cel",
+                "import a\nfrom a import Point, origin\nresult = [a.Point { x: 1, y: 2 }, Point { x: 1, y: 2 }, origin, a.make(1, 2), a.Point { x: 1, y: 2 } == a.make(1, 2), type(Point { x: 1, y: 2 }), type(a.Point), a.Point == Point]\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        value.repr(),
+        "[Point { x: 1, y: 2 }, Point { x: 1, y: 2 }, Point { x: 0, y: 0 }, Point { x: 1, y: 2 }, true, \"Point\", \"type\", true]"
+    );
+}
+
+#[test]
+fn private_record_type_is_hidden_from_namespace_and_from_imports() {
+    let dep = "record _Point { x }\nrecord Public { x }\nsecret = _Point { x: 1 }\n";
+    let (_p, err) = run_project_err(
+        "record-private-ns",
+        &[("a.cel", dep), ("main.cel", "import a\nresult = a._Point\n")],
+    );
+    assert!(err.contains("name '_Point' in module 'a' is private"), "{}", err);
+
+    let (_p2, err2) = run_project_err(
+        "record-private-from",
+        &[("a.cel", dep), ("main.cel", "from a import _Point\nresult = 1\n")],
+    );
+    assert!(err2.contains("name '_Point' in module 'a' is private"), "{}", err2);
+}
+
+#[test]
+fn exported_record_value_snapshot_is_cow_frozen() {
+    let value = entry_result(
+        "record-cow-snapshot",
+        &[
+            (
+                "a.cel",
+                "record Point { x, y }\np = Point { x: 1, y: 2 }\nfunction bump() { p.x = 99\nreturn p }\n",
+            ),
+            (
+                "main.cel",
+                "import a\nfrom a import p\nlocal_copy = p.copy()\nlocal_copy.x = 5\nbumped = a.bump()\nresult = [local_copy, p, a.p, bumped]\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        value.repr(),
+        "[Point { x: 5, y: 2 }, Point { x: 1, y: 2 }, Point { x: 1, y: 2 }, Point { x: 99, y: 2 }]"
+    );
+}
+
+#[test]
+fn namespace_and_imported_record_mutation_errors() {
+    let dep = "record Point { x, y }\np = Point { x: 1, y: 2 }\n";
+    for (name, main, expected) in [
+        ("rec-ns-field-place", "import a\na.p.x = 99\n", "module 'a' is read-only: cannot mutate '.p'"),
+        ("rec-ns-assign", "import a\na.p = 5\n", "module 'a' is read-only: cannot assign '.p'"),
+        ("rec-ns-type-assign", "import a\na.Point = 5\n", "module 'a' is read-only: cannot assign '.Point'"),
+        ("rec-imported-field-place", "from a import p\np.x = 99\n", "cannot mutate imported binding 'p' (read-only)"),
+        ("rec-imported-compound", "from a import p\np.x += 1\n", "cannot mutate imported binding 'p' (read-only)"),
+    ] {
+        let (_p, err) = run_project_err(name, &[("a.cel", dep), ("main.cel", main)]);
+        assert!(err.contains(expected), "{}: err={} expected={}", name, err, expected);
+    }
+
+    // Record field reads through a namespace export work by value.
+    let value = entry_result(
+        "rec-ns-field-read",
+        &[("a.cel", dep), ("main.cel", "import a\nresult = [a.p.x, a.p.y, type(a.p)]\n")],
+    );
+    assert_eq!(value.repr(), "[1, 2, \"Point\"]");
+}
+
+#[test]
+fn record_decl_collides_with_import_binding_and_construction_errors() {
+    let (_p, err) = run_project_err(
+        "record-collide-import",
+        &[
+            ("a.cel", "record Point { x }\n"),
+            ("main.cel", "from a import Point\nrecord Point { y }\nresult = 1\n"),
+        ],
+    );
+    assert!(err.contains("cannot bind import name 'Point': already defined in this module"), "{}", err);
+
+    let (_p2, err2) = run_project_err(
+        "record-ns-unknown-field",
+        &[
+            ("a.cel", "record Point { x }\n"),
+            ("main.cel", "import a\nresult = a.Point { x: 1, z: 2 }\n"),
+        ],
+    );
+    assert!(err2.contains("record Point has no field 'z'"), "{}", err2);
+
+    // A record declaration inside a dependency function is a load-time
+    // parse error identifying the dependency file.
+    let (_p3, err3) = run_project_err(
+        "record-in-dep-fn",
+        &[
+            ("a.cel", "function f() { record Inner { x }\nreturn 1 }\n"),
+            ("main.cel", "import a\nresult = 1\n"),
+        ],
+    );
+    assert!(err3.contains("a.cel"), "{}", err3);
+    assert!(err3.contains("record declarations are only allowed at the top level"), "{}", err3);
+}
