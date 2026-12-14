@@ -33,8 +33,15 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
         "pop" => {
             arity("pop()", args, &[0, 1], line)?;
             let items = receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
-            if items.is_empty() { return Err(err_kind(line, "value", "pop from empty list")); }
-            let pos = if args.is_empty() { items.len() - 1 } else { resolve_index(&args[0], items.len(), line)? };
+            // With no index, an empty list reports "pop from empty list"
+            // before any index validation (SPEC 7.3); with an index, the
+            // index is validated normally (bounds error on an empty list).
+            let pos = if args.is_empty() {
+                if items.is_empty() { return Err(err_kind(line, "value", "pop from empty list")); }
+                items.len() - 1
+            } else {
+                resolve_index(&args[0], items.len(), line)?
+            };
             Ok(items.remove(pos))
         }
         "insert" => {

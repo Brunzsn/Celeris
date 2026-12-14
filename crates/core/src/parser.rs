@@ -259,7 +259,7 @@ impl Parser {
                 if let Some(op) = op {
                     let assign_line = self.peek().line;
                     self.advance();
-                    match &Self::unwrap_paren(&expr).kind {
+                    match &expr.kind {
                         ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) => {}
                         ExprKind::List(_) if op == AssignOp::Set && Self::valid_pattern(&expr) => {}
                         _ => return Err(ParseError { msg: "invalid assignment target".to_string(), line: assign_line, col: 1, is_eof: false }),
@@ -274,13 +274,6 @@ impl Parser {
         }
     }
 
-
-    fn unwrap_paren(expr: &Expr) -> &Expr {
-        match &expr.kind {
-            ExprKind::Paren(inner) => Self::unwrap_paren(inner),
-            _ => expr,
-        }
-    }
 
     /// Parse a block-header expression (if/while condition, for iterable,
     /// if-expression condition): construction literals are not recognized
@@ -494,7 +487,6 @@ impl Parser {
     fn valid_pattern(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Var(_) => true,
-            ExprKind::Paren(inner) => Self::valid_pattern(inner),
             ExprKind::List(items) => items.iter().all(Self::valid_pattern),
             _ => false,
         }
@@ -883,22 +875,7 @@ impl Parser {
                     self.expect(&TokenKind::RParen, "')'")?;
                     self.allow_construct = saved;
                     self.suppress_newlines -= 1;
-                    // Parentheses are preserved only around place-shaped
-                    // expressions (Var/Index/Get): a parenthesized receiver
-                    // is not a mutable place (SPEC 7.1) and a parenthesized
-                    // field read is not a method call (SPEC 4.10). Other
-                    // parenthesized expressions unwrap as before.
-                    let mut look = self.pos;
-                    while matches!(self.tokens.get(look).map(|t| &t.kind), Some(TokenKind::Newline)) { look += 1; }
-                    let dot_ahead = matches!(self.tokens.get(look).map(|t| &t.kind), Some(TokenKind::Dot));
-                    let immediate_postfix = matches!(self.tokens.get(self.pos).map(|t| &t.kind), Some(TokenKind::LParen) | Some(TokenKind::LBracket));
-                    let place_shaped = matches!(inner.kind, ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _));
-                    let expr = if place_shaped && (dot_ahead || immediate_postfix) {
-                        Expr { line, kind: ExprKind::Paren(Box::new(inner)) }
-                    } else {
-                        inner
-                    };
-                    Ok(expr)
+                    Ok(Expr { line, kind: ExprKind::Paren(Box::new(inner)) })
                 }
             }
             TokenKind::LBracket => {
@@ -1123,6 +1100,9 @@ mod tests {
     fn as_binary(expr: &Expr) -> (BinaryOp, &Expr, &Expr) {
         match &expr.kind {
             ExprKind::Binary(op, left, right) => (*op, left, right),
+            // Grouping parens are recorded in the AST (SPEC 7.1) but are
+            // transparent for precedence/shape assertions here.
+            ExprKind::Paren(inner) => as_binary(inner),
             _ => panic!("expected binary expression"),
         }
     }
@@ -1130,6 +1110,7 @@ mod tests {
     fn as_not(expr: &Expr) -> &Expr {
         match &expr.kind {
             ExprKind::Unary(UnaryOp::Not, operand) => operand,
+            ExprKind::Paren(inner) => as_not(inner),
             _ => panic!("expected not expression"),
         }
     }
@@ -1137,6 +1118,7 @@ mod tests {
     fn as_var(expr: &Expr) -> &str {
         match &expr.kind {
             ExprKind::Var(name) => name,
+            ExprKind::Paren(inner) => as_var(inner),
             _ => panic!("expected variable expression"),
         }
     }
@@ -1334,16 +1316,25 @@ mod tests {
         parse(tokens).expect("parse")
     }
 
+    // Grouping parens are recorded in the AST (SPEC 7.1, non-place
+    // receivers) but are transparent for shape assertions here.
+    fn unwrap_paren(expr: &Expr) -> &Expr {
+        match &expr.kind {
+            ExprKind::Paren(inner) => unwrap_paren(inner),
+            _ => expr,
+        }
+    }
+
     fn assign_parts(stmt: &Stmt) -> (AssignOp, &Expr, &Expr) {
         match &stmt.kind {
-            StmtKind::Assign { target, op, value } => (*op, target, value),
+            StmtKind::Assign { target, op, value } => (*op, unwrap_paren(target), unwrap_paren(value)),
             other => panic!("expected assignment, got {:?}", std::mem::discriminant(other)),
         }
     }
 
     fn expr_stmt(stmt: &Stmt) -> &Expr {
         match &stmt.kind {
-            StmtKind::Expr(expr) => expr,
+            StmtKind::Expr(expr) => unwrap_paren(expr),
             other => panic!("expected expression stmt, got {:?}", std::mem::discriminant(other)),
         }
     }

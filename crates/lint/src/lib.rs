@@ -153,12 +153,12 @@ fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
             }
         }
         ExprKind::Get(object, _) => lint_expr(object, out),
+        ExprKind::Paren(inner) => lint_expr(inner, out),
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
             lint_expr(cond, out);
             lint_expr(then_expr, out);
             lint_expr(else_expr, out);
         }
-        ExprKind::Paren(inner) => lint_expr(inner, out),
         ExprKind::Construct { head, fields } => {
             lint_expr(head, out);
             for (_, value) in fields {

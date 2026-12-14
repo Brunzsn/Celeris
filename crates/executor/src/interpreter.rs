@@ -367,7 +367,6 @@ impl Interpreter {
         let mut cur = expr;
         let root = loop {
             match &cur.kind {
-                ExprKind::Paren(inner) => { cur = inner; }
                 ExprKind::Var(name) => break name.clone(),
                 ExprKind::Index(obj, idx) => { raw.push(Raw::Index(idx)); cur = obj; }
                 ExprKind::Get(obj, name) => { raw.push(Raw::Key(name.clone())); cur = obj; }
@@ -460,17 +459,10 @@ impl Interpreter {
     }
     fn exec_assign(&mut self, target: &Expr, op: AssignOp, value_expr: &Expr, line: usize) -> IResult<()> {
         let new_value = self.eval(value_expr)?;
-        fn unwrap_paren<'a>(expr: &'a Expr) -> &'a Expr {
-            match &expr.kind {
-                ExprKind::Paren(inner) => unwrap_paren(inner),
-                _ => expr,
-            }
-        }
-        let target_kind_expr = unwrap_paren(target);
-        if let ExprKind::List(_) = &target_kind_expr.kind {
+        if let ExprKind::List(_) = &target.kind {
             return self.bind_pattern(target, &new_value, line);
         }
-        if let ExprKind::Var(name) = &target_kind_expr.kind {
+        if let ExprKind::Var(name) = &target.kind {
             let computed = match op.binary() {
                 None => new_value,
                 Some(bop) => {
@@ -525,6 +517,7 @@ impl Interpreter {
                 Ok(Value::str(out))
             },
             ExprKind::Var(name) => self.lookup(name, expr.line),
+            ExprKind::Paren(inner) => self.eval(inner),
             ExprKind::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items { values.push(self.eval(item)?); }
@@ -554,7 +547,6 @@ impl Interpreter {
             ExprKind::IfExpr { cond, then_expr, else_expr } => {
                 if self.eval(cond)?.truthy() { self.eval(then_expr) } else { self.eval(else_expr) }
             }
-            ExprKind::Paren(inner) => self.eval(inner),
             ExprKind::Construct { head, fields } => self.eval_construct(head, fields, expr.line),
             ExprKind::Get(obj, name) => {
                 let base = self.eval(obj)?;
@@ -3463,4 +3455,685 @@ result
 "#, "[\"undefined\", \"undefined variable 'print'\"]");
     }
 
+    // ---- method dispatch tests (SPEC 5.5, 6.3, 6.4, 7.1-7.6) ----
+
+    fn val(source: &str) -> Value {
+        run_source(source).unwrap().expect("trailing value")
+    }
+    fn err_msg(source: &str) -> String {
+        run_source(source).unwrap_err().msg
+    }
+    fn num(n: f64) -> Value { Value::Number(n) }
+    fn list(items: Vec<Value>) -> Value { Value::list(items) }
+    fn s(text: &str) -> Value { Value::str(text.to_string()) }
+
+    #[test]
+    fn readonly_methods_work_on_captured_bindings() {
+        let got = val(r#"
+            function make() {
+                xs = [10, 20, 20]
+                m = {"a": 1}
+                s = " Hi "
+                return () => [xs.length(), xs.count(20), xs.index(20), xs.get(-1), m.length(), m.keys(), m.get("a"), m.has("a"), s.strip(), s.upper(), xs.copy()]
+            }
+            make()()
+        "#);
+        assert_eq!(got, list(vec![
+            num(3.0), num(2.0), num(1.0), num(20.0), num(1.0),
+            list(vec![s("a")]), num(1.0), Value::Bool(true),
+            s("Hi"), s(" HI "), list(vec![num(10.0), num(20.0), num(20.0)]),
+        ]));
+    }
+
+    #[test]
+    fn readonly_methods_work_on_temporaries_locals_and_globals() {
+        assert_eq!(
+            val(r#"[[10, 20].length(), {"a": 1}.get("a", 9), "ab".upper(), "abc"[0].upper(), [1, 2].pop()]"#),
+            list(vec![num(2.0), num(1.0), s("AB"), s("A"), num(2.0)])
+        );
+        assert_eq!(
+            val("g = [1, 2, 3]
+function f(xs) { return [xs.length(), g.length(), xs.get(0)] }
+f([9])"),
+            list(vec![num(1.0), num(3.0), num(9.0)])
+        );
+        assert_eq!(val("[10, 20, 30].get(-1)"), num(30.0));
+    }
+
+    #[test]
+    fn mutating_methods_on_local_places_inside_functions() {
+        assert_eq!(
+            val(r#"
+                function f(xs) {
+                    ys = [1]
+                    ys.append(2)
+                    xs.push(3)
+                    m = {}
+                    m.set("a", 1)
+                    return [xs, ys, m]
+                }
+                f([9])
+            "#),
+            list(vec![
+                list(vec![num(9.0), num(3.0)]),
+                list(vec![num(1.0), num(2.0)]),
+                Value::map(vec![(s("a"), num(1.0))]),
+            ])
+        );
+    }
+
+    #[test]
+    fn mutating_methods_on_global_places_inside_functions_persist() {
+        assert_eq!(
+            val(r#"
+                g = [1]
+                m = {"a": 1}
+                function f() {
+                    g.append(2)
+                    m.set("b", 2)
+                }
+                f();
+                [g, m]
+            "#),
+            list(vec![
+                list(vec![num(1.0), num(2.0)]),
+                Value::map(vec![(s("a"), num(1.0)), (s("b"), num(2.0))]),
+            ])
+        );
+    }
+
+    #[test]
+    fn mutating_nested_place_path_copies_and_isolates_aliases() {
+        assert_eq!(
+            val(r#"
+                xs = [[1], [2]]
+                ys = xs
+                xs[0].append(99)
+                m = {"inner": [1]}
+                n = m
+                m.inner.append(2)
+                bag = [{"v": [1]}]
+                bag2 = bag
+                bag[0]["v"].append(5);
+                [xs, ys, m, n, bag, bag2]
+            "#),
+            list(vec![
+                list(vec![list(vec![num(1.0), num(99.0)]), list(vec![num(2.0)])]),
+                list(vec![list(vec![num(1.0)]), list(vec![num(2.0)])]),
+                Value::map(vec![(s("inner"), list(vec![num(1.0), num(2.0)]))]),
+                Value::map(vec![(s("inner"), list(vec![num(1.0)]))]),
+                list(vec![Value::map(vec![(s("v"), list(vec![num(1.0), num(5.0)]))])]),
+                list(vec![Value::map(vec![(s("v"), list(vec![num(1.0)]))])]),
+            ])
+        );
+    }
+
+    #[test]
+    fn captured_mutating_methods_are_rejected() {
+        assert_eq!(
+            err_msg("function make() { xs = [1, 2]; return () => xs.append(3) }
+make()()"),
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+        assert_eq!(
+            err_msg("function make() { xs = [1, 2]; return () => xs.pop() }
+make()()"),
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+        assert_eq!(
+            err_msg("function make() { m = {}; return () => m.set(\"a\", 1) }
+make()()"),
+            "cannot mutate captured binding 'm' (captured by value; use a cell)"
+        );
+        assert_eq!(
+            err_msg("function make() { xs = [[1]]; return () => xs[0].append(2) }
+make()()"),
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+        assert_eq!(
+            err_msg("function make() { xs = [2, 1]; return () => xs.sort() }
+make()()"),
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+    }
+
+    #[test]
+    fn temp_receiver_mutation_is_discarded_but_return_value_kept() {
+        assert_eq!(val("[1, 2, 3].pop()"), num(3.0));
+        assert_eq!(val("([1, 2, 3]).pop()"), num(3.0));
+        assert_eq!(
+            val("base = [1, 2]\nfunction getbase() { return base }\n(getbase()).append(3)\nbase"),
+            list(vec![num(1.0), num(2.0)])
+        );
+        assert_eq!(val("{\"a\": 1}.pop(\"a\")"), num(1.0));
+        assert_eq!(
+            val("base = [1, 2]
+function getbase() { return base }
+getbase().append(3)
+base"),
+            list(vec![num(1.0), num(2.0)])
+        );
+        assert_eq!(
+            val("base = [1, 2]
+function getbase() { return base }
+getbase().pop()
+base"),
+            list(vec![num(1.0), num(2.0)])
+        );
+        assert_eq!(
+            val("base = [1, 2]
+function getbase() { return base }
+getbase().pop()"),
+            num(2.0)
+        );
+    }
+
+    #[test]
+    fn builtin_only_and_undefined_roots() {
+        assert_eq!(err_msg("print.append(1)"), "undefined variable 'print'");
+        assert_eq!(err_msg("nope.append(1)"), "undefined variable 'nope'");
+        assert_eq!(err_msg("nope.length()"), "undefined variable 'nope'");
+        assert_eq!(err_msg("print.length()"), "function has no method 'length'");
+        assert_eq!(val("print.copy()"), Value::Builtin("print".to_string()));
+    }
+
+    #[test]
+    fn unknown_method_messages_by_receiver_type() {
+        assert_eq!(err_msg("[1].foo()"), "list has no method 'foo'");
+        assert_eq!(err_msg("{\"a\": 1}.foo()"), "map has no method 'foo'");
+        assert_eq!(err_msg("\"x\".foo()"), "string has no method 'foo'");
+        assert_eq!(err_msg("none.foo()"), "none has no method 'foo'");
+        assert_eq!(err_msg("true.foo()"), "bool has no method 'foo'");
+        assert_eq!(err_msg("(5).foo()"), "number has no method 'foo'");
+        assert_eq!(err_msg("function f() { return 1 }
+f.foo()"), "function has no method 'foo'");
+        assert_eq!(err_msg("print.foo()"), "function has no method 'foo'");
+        assert_eq!(err_msg("[1].has(1)"), "list has no method 'has'");
+        // A mutating name on a bound non-container dispatches by type.
+        assert_eq!(err_msg("s = \"x\"\ns.append(1)"), "string has no method 'append'");
+        assert_eq!(err_msg("n = 5\nn.append(1)"), "number has no method 'append'");
+    }
+
+    #[test]
+    fn copy_works_on_any_value_with_arity_check() {
+        assert_eq!(
+            val(r#"[(5).copy(), none.copy(), true.copy(), "x".copy(), [1].copy(), {"a": 1}.copy()]"#),
+            list(vec![
+                num(5.0), Value::None, Value::Bool(true), s("x"),
+                list(vec![num(1.0)]),
+                Value::map(vec![(s("a"), num(1.0))]),
+            ])
+        );
+        assert_eq!(val("function f(x) { return x }
+f.copy() == f"), Value::Bool(true));
+        assert_eq!(
+            val(r#"
+                function make() {
+                    xs = [1, 2]
+                    function inner() { c = xs.copy(); c.append(9); return [c, xs.copy()] }
+                    return inner
+                }
+                make()()
+            "#),
+            list(vec![
+                list(vec![num(1.0), num(2.0), num(9.0)]),
+                list(vec![num(1.0), num(2.0)]),
+            ])
+        );
+        assert_eq!(err_msg("[1].copy(1)"), "copy() expects 0 argument(s), got 1");
+        assert_eq!(err_msg("(5).copy(1, 2)"), "copy() expects 0 argument(s), got 2");
+    }
+
+    #[test]
+    fn map_dot_call_is_always_method_dispatch() {
+        assert_eq!(err_msg("m = {\"f\": (x) => x + 1}
+m.f(1)"), "map has no method 'f'");
+        assert_eq!(val("m = {\"f\": (x) => x + 1}
+m[\"f\"](41)"), num(42.0));
+        assert_eq!(val("m = {\"f\": (x) => x + 1}
+m.get(\"f\")(41)"), num(42.0));
+        assert_eq!(
+            val("m = {\"length\": 99, \"a\": 1};
+[m.length(), m.length, m.a]"),
+            list(vec![num(2.0), num(99.0), num(1.0)])
+        );
+        assert_eq!(err_msg("m = {\"a\": 1}
+m.b"), "key not found: \"b\"");
+        assert_eq!(val("m = {\"f\": (x) => x}\ntype(m.f)"), s("function"));
+    }
+
+    #[test]
+    fn attribute_extraction_is_an_error_for_non_maps() {
+        assert_eq!(err_msg("xs = [1]\nxs.length"), "list has no attribute 'length' (methods must be called)");
+        assert_eq!(err_msg("\"x\".upper"), "string has no attribute 'upper' (methods must be called)");
+        assert_eq!(err_msg("(5).foo"), "number has no attribute 'foo' (methods must be called)");
+        assert_eq!(err_msg("none.foo"), "none has no attribute 'foo' (methods must be called)");
+    }
+
+    #[test]
+    fn sort_is_stable_and_calls_key_in_item_order() {
+        assert_eq!(
+            val("xs = [3, 1, 2]\nxs.sort()\nxs"),
+            list(vec![num(1.0), num(2.0), num(3.0)])
+        );
+        assert_eq!(
+            val("xs = [\"b\", \"a\"]\nxs.sort()\nxs"),
+            list(vec![s("a"), s("b")])
+        );
+        assert_eq!(
+            val(r#"
+                xs = [[1, "a"], [1, "b"], [0, "c"]]
+                function byfirst(p) { return p[0] }
+                xs.sort(byfirst)
+                xs
+            "#),
+            list(vec![
+                list(vec![num(0.0), s("c")]),
+                list(vec![num(1.0), s("a")]),
+                list(vec![num(1.0), s("b")]),
+            ])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function key(x) { log.append(x); return 0 - x }
+                xs = [3, 1, 2]
+                xs.sort(key);
+                [xs, log]
+            "#),
+            list(vec![
+                list(vec![num(3.0), num(2.0), num(1.0)]),
+                list(vec![num(3.0), num(1.0), num(2.0)]),
+            ])
+        );
+        assert_eq!(val("xs = [2, 1]\nxs.sort() == none"), Value::Bool(true));
+        assert_eq!(val("xs = []\nxs.sort()\nxs"), list(vec![]));
+        assert_eq!(val("xs = []\nxs.sort((x) => x.foo)\nxs"), list(vec![]));
+        assert_eq!(val("[2, 1].sort()"), Value::None);
+    }
+
+    #[test]
+    fn sort_errors() {
+        assert_eq!(err_msg("\"abc\".sort()"), "sort() must be called on a list, got string");
+        assert_eq!(err_msg("(5).sort()"), "sort() must be called on a list, got number");
+        assert_eq!(err_msg("m = {}\nm.sort()"), "sort() must be called on a list, got map");
+        assert_eq!(
+            err_msg("xs = [1, \"a\"]\nxs.sort()"),
+            "sort() keys must be all numbers, all strings, or all bytes"
+        );
+        assert_eq!(
+            err_msg("xs = [true, false]\nxs.sort()"),
+            "sort() keys must be all numbers, all strings, or all bytes"
+        );
+        assert_eq!(
+            err_msg("function key(x) { if x == 1 { return \"a\" } return 2 }
+xs = [1, 2]
+xs.sort(key)"),
+            "sort() keys must be all numbers, all strings, or all bytes"
+        );
+        assert_eq!(err_msg("[1, 2].sort((x) => float(\"NaN\"))"), "cannot compare NaN");
+        assert_eq!(
+            err_msg("function key(x) { return x.foo }
+xs = [1]
+xs.sort(key)"),
+            "number has no attribute 'foo' (methods must be called)"
+        );
+        assert_eq!(err_msg("[1].sort(1, 2)"), "sort() expects 0 or 1 argument(s), got 2");
+    }
+
+    #[test]
+    fn sort_mutating_semantics_global_nested_temp() {
+        assert_eq!(
+            val("g = [2, 1]
+function srt() { g.sort() }
+srt()
+g"),
+            list(vec![num(1.0), num(2.0)])
+        );
+        assert_eq!(val("m = [[2, 1]]\nm[0].sort()\nm"), list(vec![list(vec![num(1.0), num(2.0)])]));
+        assert_eq!(
+            val("o = {\"xs\": [2, 1]}\no.xs.sort()\no"),
+            Value::map(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
+        );
+        assert_eq!(
+            val("base = [2, 1]
+function getbase() { return base }
+getbase().sort()
+base"),
+            list(vec![num(2.0), num(1.0)])
+        );
+        assert_eq!(
+            val("xs = [2, 1]\nys = xs\nxs.sort();\n[xs, ys]"),
+            list(vec![
+                list(vec![num(1.0), num(2.0)]),
+                list(vec![num(2.0), num(1.0)]),
+            ])
+        );
+    }
+
+    #[test]
+    fn method_args_evaluate_before_receiver_left_to_right() {
+        assert_eq!(
+            val(r#"
+                log = []
+                function mark(v) { log.append(v); return v }
+                function getlist() { log.append("recv"); return [10, 20] }
+                r = getlist().get(mark(1));
+                [r, log]
+            "#),
+            list(vec![num(20.0), list(vec![num(1.0), s("recv")])])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function idx() { log.append("idx"); return 0 }
+                function argval() { log.append("arg"); return 99 }
+                xs = [[1], [2]]
+                xs[idx()].append(argval());
+                [xs, log]
+            "#),
+            list(vec![
+                list(vec![list(vec![num(1.0), num(99.0)]), list(vec![num(2.0)])]),
+                list(vec![s("arg"), s("idx")]),
+            ])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function idxf() { log.append("index"); return 1 }
+                function valf() { log.append("value"); return 9 }
+                xs = [0, 0]
+                xs.insert(idxf(), valf());
+                [xs, log]
+            "#),
+            list(vec![
+                list(vec![num(0.0), num(9.0), num(0.0)]),
+                list(vec![s("index"), s("value")]),
+            ])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function getlist() { log.append("recv"); return [2, 1] }
+                function getkey() { log.append("keyarg"); return (x) => 0 - x }
+                getlist().sort(getkey())
+                log
+            "#),
+            list(vec![s("keyarg"), s("recv")])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function idx() { log.append("idx"); return 0 }
+                m = [[2, 1], [4, 3]]
+                m[idx()].sort();
+                [m, log]
+            "#),
+            list(vec![
+                list(vec![list(vec![num(1.0), num(2.0)]), list(vec![num(4.0), num(3.0)])]),
+                list(vec![s("idx")]),
+            ])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function idx() { log.append("idx"); return 1 }
+                a = ["x", "yy"]
+                r = a[idx()].length();
+                [r, log]
+            "#),
+            list(vec![num(2.0), list(vec![s("idx")])])
+        );
+    }
+
+    #[test]
+    fn method_arity_errors_are_uniform() {
+        assert_eq!(err_msg("[1].pop(1, 2)"), "pop() expects 0 or 1 argument(s), got 2");
+        assert_eq!(err_msg("[1].get()"), "get() expects 1 argument(s), got 0");
+        assert_eq!(err_msg("[1].append()"), "append() expects 1 argument(s), got 0");
+        assert_eq!(err_msg("[1].length(1)"), "length() expects 0 argument(s), got 1");
+        assert_eq!(err_msg("m = {}\nm.get()"), "get() expects 1 or 2 argument(s), got 0");
+        assert_eq!(err_msg("m = {}\nm.pop(\"a\", 1, 2)"), "pop() expects 1 or 2 argument(s), got 3");
+        assert_eq!(err_msg("\"x\".upper(1)"), "upper() expects 0 argument(s), got 1");
+        assert_eq!(err_msg("\"a b\".split(\"x\", \"y\")"), "split() expects 0 or 1 argument(s), got 2");
+    }
+
+    #[test]
+    fn list_method_semantics_edges() {
+        assert_eq!(err_msg("[].pop()"), "pop from empty list");
+        assert_eq!(err_msg("[].pop(0)"), "index out of bounds: 0 (length 0)");
+        assert_eq!(
+            val("xs = [1, 2]\nxs.insert(-99, 0)\nxs.insert(99, 3)\nxs"),
+            list(vec![num(0.0), num(1.0), num(2.0), num(3.0)])
+        );
+        assert_eq!(err_msg("xs = [1]\nxs.insert(\"a\", 1)"), "insert index must be a number, got string");
+        assert_eq!(err_msg("[1].extend(\"x\")"), "extend() expects a list, got string");
+        assert_eq!(err_msg("xs = [1]\nxs.remove(9)"), "remove: value not in list: 9");
+        assert_eq!(err_msg("xs = [1]\nxs.index(9)"), "index: value not in list: 9");
+        assert_eq!(err_msg("[1].get(5)"), "index out of bounds: 5 (length 1)");
+        assert_eq!(
+            val("xs = [1]\nxs.extend(xs)\nxs"),
+            list(vec![num(1.0), num(1.0)])
+        );
+        assert_eq!(
+            val("xs = [1, 2, 3]\nr = xs.pop();\n[r, xs]"),
+            list(vec![num(3.0), list(vec![num(1.0), num(2.0)])])
+        );
+        assert_eq!(val("xs = [1, 2]\nxs.clear()\nxs"), list(vec![]));
+        assert_eq!(val("xs = []\nxs.append(1) == none"), Value::Bool(true));
+    }
+
+    #[test]
+    fn map_method_semantics_and_nan_keys() {
+        assert_eq!(
+            val("m = {\"a\": 1};\n[m.get(\"x\"), m.get(\"x\", 7), m.get(\"a\"), m.contains(\"a\"), m.has(\"x\")]"),
+            list(vec![Value::None, num(7.0), num(1.0), Value::Bool(true), Value::Bool(false)])
+        );
+        assert_eq!(
+            val("m = {\"a\": 1, \"b\": 2, \"c\": 3}\nm.pop(\"b\")\nm.keys()"),
+            list(vec![s("a"), s("c")])
+        );
+        assert_eq!(err_msg("m = {\"a\": 1}\nm.pop(\"x\")"), "key not found: \"x\"");
+        assert_eq!(val("m = {\"a\": 1}\nm.pop(\"x\", 9)"), num(9.0));
+        assert_eq!(
+            val("m = {\"a\": 1, \"b\": 2}\nm.set(\"a\", 9)\nm.set(\"c\", 3)\nm.items()"),
+            list(vec![
+                list(vec![s("a"), num(9.0)]),
+                list(vec![s("b"), num(2.0)]),
+                list(vec![s("c"), num(3.0)]),
+            ])
+        );
+        assert_eq!(val("m = {\"a\": 1}\nm.values()"), list(vec![num(1.0)]));
+        assert_eq!(err_msg("m = {}\nm.get(float(\"NaN\"))"), "cannot use NaN as a map key");
+        assert_eq!(err_msg("m = {}\nm.pop(float(\"NaN\"), 1)"), "cannot use NaN as a map key");
+        assert_eq!(err_msg("m = {}\nm.set(float(\"NaN\"), 1)"), "cannot use NaN as a map key");
+        assert_eq!(err_msg("m = {}\nm.contains([float(\"NaN\")])"), "cannot use NaN as a map key");
+    }
+
+    #[test]
+    fn string_method_semantics_and_errors() {
+        assert_eq!(
+            val(r#"
+                s = "  Hello World  ";
+                [s.strip(), s.trim(), s.lstrip(), s.rstrip(), s.upper(), s.lower(), s.length()]
+            "#),
+            list(vec![
+                s("Hello World"), s("Hello World"), s("Hello World  "), s("  Hello World"),
+                s("  HELLO WORLD  "), s("  hello world  "), num(15.0),
+            ])
+        );
+        assert_eq!(val("\"a  b c\".split()"), list(vec![s("a"), s("b"), s("c")]));
+        assert_eq!(val("\"a,,b\".split(\",\")"), list(vec![s("a"), s(""), s("b")]));
+        assert_eq!(val("\"-\".join([1, true, none])"), s("1-true-none"));
+        assert_eq!(val("\"aaa\".replace(\"a\", \"b\")"), s("bbb"));
+        assert_eq!(val("\"ab\".replace(\"\", \"-\")"), s("-a-b-"));
+        assert_eq!(
+            val("[\"hello\".contains(\"ell\"), \"hello\".starts_with(\"he\"), \"hello\".ends_with(\"lo\"), \"hello\".find(\"l\"), \"hello\".find(\"z\")]"),
+            list(vec![Value::Bool(true), Value::Bool(true), Value::Bool(true), num(2.0), num(-1.0)])
+        );
+        assert_eq!(err_msg("\"x\".split(1)"), "split() separator must be a string, got number");
+        assert_eq!(err_msg("\"x\".split(\"\")"), "split() separator must not be empty");
+        assert_eq!(err_msg("\"x\".join(\"ab\")"), "join() expects a list, got string");
+        assert_eq!(err_msg("\"x\".replace(1, \"y\")"), "replace() first argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".replace(\"y\", 1)"), "replace() second argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".contains(1)"), "contains() argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".starts_with(1)"), "starts_with() argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".ends_with(1)"), "ends_with() argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".find(1)"), "find() argument must be a string, got number");
+    }
+
+
+    #[test]
+    fn sort_on_builtin_only_root_is_undefined_variable() {
+        assert_eq!(err_msg("print.sort()"), "undefined variable 'print'");
+        assert_eq!(err_msg("nope.sort()"), "undefined variable 'nope'");
+        assert_eq!(err_msg("print.pop()"), "undefined variable 'print'");
+        assert_eq!(err_msg("print.clear()"), "undefined variable 'print'");
+    }
+
+    #[test]
+    fn mutating_method_receiver_uses_attribute_read_semantics() {
+        assert_eq!(err_msg("xs = [1]\nxs.foo.append(1)"), "list has no attribute 'foo' (methods must be called)");
+        assert_eq!(err_msg("xs = [1]\nxs.foo.pop()"), "list has no attribute 'foo' (methods must be called)");
+        assert_eq!(err_msg("m = {\"xs\": [1]}\nm.xs.foo.append(1)"), "list has no attribute 'foo' (methods must be called)");
+        assert_eq!(err_msg("s = \"abc\"\ns[0].append(1)"), "string has no method 'append'");
+        assert_eq!(err_msg("m = {}\nm.foo.append(1)"), "key not found: \"foo\"");
+        assert_eq!(err_msg("n = 5\nn[0].append(1)"), "cannot index 5 (type number)");
+        assert_eq!(
+            val("m = {\"xs\": [1]}\nm.xs.append(2)\nm"),
+            Value::map(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
+        );
+    }
+
+    #[test]
+    fn parenthesized_receiver_is_a_temporary() {
+        assert_eq!(
+            val("xs = [1]\nr = (xs).append(2)\n[r, xs]"),
+            list(vec![Value::None, list(vec![num(1.0)])])
+        );
+        assert_eq!(
+            val("xs = [[1]]\n(xs[0]).append(2)\nxs"),
+            list(vec![list(vec![num(1.0)])])
+        );
+        assert_eq!(val("xs = [10, 20]\n(xs).length()"), num(2.0));
+        assert_eq!(
+            val("xs = [1, 2]\nr = (xs).pop()\n[r, xs]"),
+            list(vec![num(2.0), list(vec![num(1.0), num(2.0)])])
+        );
+        assert_eq!(
+            val("xs = [2, 1]\n(xs).sort()\nxs"),
+            list(vec![num(2.0), num(1.0)])
+        );
+        assert_eq!(val("m = {\"f\": (x) => x + 1}\n(m.f)(41)"), num(42.0));
+        assert_eq!(val("function f(x) { return x + 1 }\n(f)(41)"), num(42.0));
+        assert!(err_msg("xs = [1]\n(xs) = [9]").contains("invalid assignment target"));
+    }
+
+
+    #[test]
+    fn bytes_methods_use_place_dispatch() {
+        // Local/global places mutate in place with COW alias isolation.
+        assert_eq!(
+            val(r#"b = b"hi"
+c = b
+b.append(33)
+[b, c]"#),
+            list(vec![Value::bytes(vec![104, 105, 33]), Value::bytes(vec![104, 105])])
+        );
+        assert_eq!(
+            val(r#"m = {"b": b"a"}
+m.b.extend(b"bc")
+m"#),
+            Value::map(vec![(s("b"), Value::bytes(vec![97, 98, 99]))])
+        );
+        assert_eq!(
+            val("g = b\"ab\"\nfunction f() { g.reverse() }\nf()\ng"),
+            Value::bytes(vec![98, 97])
+        );
+        // Read-only bytes methods work on captured bindings; copy() works.
+        assert_eq!(
+            val(r#"function make() {
+                b = b"hi"
+                return () => [b.length(), b.get(0), b.hex(), b.copy()]
+            }
+            make()()"#),
+            list(vec![num(2.0), num(104.0), s("6869"), Value::bytes(vec![104, 105])])
+        );
+        assert_eq!(val(r#"b"hi".copy()"#), Value::bytes(vec![104, 105]));
+        // Captured bytes mutating methods are rejected.
+        assert_eq!(
+            err_msg(r#"function make() { b = b"hi"; return () => b.append(33) }
+make()()"#),
+            "cannot mutate captured binding 'b' (captured by value; use a cell)"
+        );
+        // Temporary and parenthesized receivers discard mutation, keep returns.
+        assert_eq!(val(r#"b"hi".pop()"#), num(105.0));
+        assert_eq!(
+            val(r#"b = b"hi"
+r = (b).append(33)
+[r, b]"#),
+            list(vec![Value::None, Value::bytes(vec![104, 105])])
+        );
+        assert_eq!(
+            val(r#"b = b"hi"
+r = (b).pop()
+[r, b]"#),
+            list(vec![num(105.0), Value::bytes(vec![104, 105])])
+        );
+        // Unknown-method and builtin-only-root errors for bytes names.
+        assert_eq!(err_msg(r#"b"hi".foo()"#), "bytes has no method 'foo'");
+        assert_eq!(err_msg("print.reverse()"), "undefined variable 'print'");
+        assert_eq!(err_msg("b = b\"hi\"\nb[0].append(33)"), "number has no method 'append'");
+        // sort() with bytes keys (items themselves and via a key function).
+        assert_eq!(
+            val("xs = [b\"b\", b\"a\"]\nxs.sort()\nxs"),
+            list(vec![Value::bytes(vec![97]), Value::bytes(vec![98])])
+        );
+        assert_eq!(
+            val(r#"function key(x) { if x == 1 { return b"b" } return b"a" }
+xs = [1, 2]
+xs.sort(key)
+xs"#),
+            list(vec![num(2.0), num(1.0)])
+        );
+    }
+
+    #[test]
+    fn method_keyword_arguments_are_rejected_before_arity() {
+        assert_eq!(err_msg("xs = []\nxs.append(x=1)"), "append() does not accept keyword arguments");
+        assert_eq!(err_msg("[1].copy(x=1)"), "copy() does not accept keyword arguments");
+        assert_eq!(err_msg("xs = [2, 1]\nxs.sort(1, key=2)"), "sort() does not accept keyword arguments");
+        assert_eq!(err_msg("[10, 20].get(index=0)"), "get() does not accept keyword arguments");
+        assert_eq!(err_msg("m = {}\nm.get(key=\"a\")"), "get() does not accept keyword arguments");
+        assert_eq!(err_msg(r#"b = b"hi"
+b.get(index=0)"#), "get() does not accept keyword arguments");
+        assert_eq!(err_msg("\"x\".upper(y=1)"), "upper() does not accept keyword arguments");
+        assert_eq!(err_msg("xs = [1]\n(xs).append(x=2)"), "append() does not accept keyword arguments");
+        assert_eq!(err_msg("xs = [2, 1]\n(xs).sort(key=1)"), "sort() does not accept keyword arguments");
+        assert_eq!(err_msg("print(x=1)"), "print() does not accept keyword arguments");
+        assert_eq!(err_msg("length(x=[1])"), "length() does not accept keyword arguments");
+        // Keyword rejection carries kind "arity" and is catchable.
+        assert_eq!(
+            val(r#"r = "none"
+try { xs = []
+xs.append(x=1) } catch e { r = [e.kind, e.message] }
+r"#),
+            list(vec![s("arity"), s("append() does not accept keyword arguments")])
+        );
+        // Keyword values evaluate (in source order) before the receiver.
+        assert_eq!(
+            val(r#"log = []
+function mark(v) { log.append(v); return v }
+function getlist() { log.append("recv"); return [1] }
+r = "none"
+try { getlist().append(x=mark(1)) } catch e { r = e.message }
+[r, log]"#),
+            list(vec![s("append() does not accept keyword arguments"), list(vec![num(1.0), s("recv")])])
+        );
+        // User-function keyword arguments and defaults still work.
+        assert_eq!(
+            val("function f(a, b=2) { return [a, b] }\n[f(1, b=5), f(a=9), f(3)]"),
+            list(vec![list(vec![num(1.0), num(5.0)]), list(vec![num(9.0), num(2.0)]), list(vec![num(3.0), num(2.0)])])
+        );
+    }
 }
