@@ -124,17 +124,24 @@ state, and first-class CLI tooling while preserving the properties in §1.3.
 - **Explicit shared state only.** Ordinary bindings, captures, and imports are
   value snapshots or read-only views; shared mutation requires a `cell` or a
   host value.
+- **Nominal data types and runtime pattern matching.** Data modelling uses
+  COW `record` product types and closed `enum` sum types with named fields,
+  qualified variants, and identity-by-declaration typing; `match` is a
+  runtime-checked expression with top-to-bottom arms, guards, bindings, and a
+  catchable no-match error, while static exhaustiveness checking is advisory
+  only (§4.10, §4.11, §6.6).
 - **Memory safety without a general tracing GC.** Safe Rust is the default in
   the interpreter and standard library; `unsafe` code, if any, is isolated at
   audited boundaries. Scripts cannot cause use-after-free, double-free,
   dangling references, or out-of-bounds memory access, and native boundaries
   validate opaque handles before use.
 - **No general garbage collector; zero GC cost for cell-free code.** Normal
-  copy-on-write lists, maps, strings, errors, and by-value closures form a
-  strict DAG and are freed deterministically by reference counting. Every
-  possible cycle must pass through at least one `cell`, so a scoped collector
-  traces only Cell-rooted cycles. Normal values carry zero GC header bytes and
-  scripts that never create a cell pay zero collector cost.
+  copy-on-write lists, maps, records, enums, bytes, strings, errors, and
+  by-value closures form a strict DAG and are freed deterministically by
+  reference counting. Every possible cycle must pass through at least one
+  `cell`, so a scoped collector traces only Cell-rooted cycles. Normal values
+  carry zero GC header bytes and scripts that never create a cell pay zero
+  collector cost.
 - **Leak-freedom is part of correctness.** The scoped cell/closure collector
   reclaims unreachable Cell-rooted cycles; cycles through host callbacks or
   embedder registrations are prevented by ownership rules (§10.4). Memory
@@ -145,6 +152,15 @@ state, and first-class CLI tooling while preserving the properties in §1.3.
 - **Explicit semantics.** No implicit numeric/string coercion, no silent
   truthiness for `0`, `""`, `[]`, or `{}` (only `false` and `none` are falsy),
   and errors are reported rather than ignored.
+- **Explicit text/binary separation.** `string` is an immutable sequence of
+  Unicode scalar values; `bytes` is a COW buffer of octets with integer byte
+  values 0–255. Conversions between them are explicit UTF-8 operations
+  (`bytes(s)`, `b.decode()`), never implicit, and byte values are range-checked
+  rather than silently truncated (§4.12).
+- **Explicit formatting.** Formatted strings are opt-in `f"..."` / `f'...'`
+  literals with `{expr}` Display interpolation and `{{`/`}}` literal braces;
+  ordinary strings never interpolate, and there are no format specifications
+  or printf verbs (§2.6).
 - **No mandatory build step.** Scripts run directly from source and the runner
   is a single self-contained binary.
 - **Didactic diagnostics.** Error messages explain the problem and, where
@@ -172,21 +188,34 @@ to meet first. Each is a consequence of the principles above, not an accident:
   defining scope are not visible to the closure. Shared mutable state between
   closures is explicit through `std.cell`: `from std.cell import cell`,
   `c = cell(0)`, `c.get()`, `c.set(v)` (§10.5).
-- **There is no block scope.** `if`, `while`, and `for` bodies share the
-  enclosing function frame, and a loop variable remains bound after the loop.
+- **There is no block scope.** `if`, `while`, `for`, and `match` bodies/arms
+  share the enclosing function frame; a loop variable or pattern binding
+  remains bound after the construct.
 - **Newlines terminate statements.** A newline ends a statement after a
   complete expression unless inside `()`, `[]`, or an expression `{}`, or
   the line ends with a continuation token (operator, comma, `=`, `=>`, etc.).
-  Leading `.name` continues a fluent chain across lines, and `else` may start
-  a new line after `}`. A `(` or `[` on a new line does not continue the
-  previous expression: `a` then `(b)` is two statements (§3.1).
+  Leading `.name` continues a fluent chain across lines, and `elif` / `else`
+  may start a new line after `}`. A `(` or `[` on a new line does not continue
+  the previous expression: `a` then `(b)` is two statements (§3.1).
+- **Formatted strings are explicit.** Only `f"..."` / `f'...'` interpolate
+  expressions, written `{expr}`; plain strings are never reinterpreted, so
+  braces in JSON or pattern text stay literal. Use `{{` and `}}` for literal
+  braces in a formatted string. Interpolated values use Display formatting
+  (`print` rules) — no format specifications, conversion flags, or printf
+  verbs (§2.6).
 - **One `number` type, with exact integers inside it.** `type(1) == "number"`
   and `1 == 1.0`; integers are exact 64-bit values and floats are IEEE-754
   doubles (Lua-style). `/` always produces a float; integer overflow is an
   error; negative integer exponents produce floats; integral floats print
   without `.0` (`4 / 2` prints `2`). See §4.1, §4.4, §5.2.
-- **Functions have exact arity.** No default, keyword, or variadic parameters
-  exist yet.
+- **Functions have defaults and keyword arguments, but no variadics.**
+  Parameters with default values must follow required parameters; defaults are
+  evaluated at call time, left to right, only for omitted arguments, and may
+  use earlier parameters. Callers may pass keyword arguments (`f(timeout=30)`)
+  after positional arguments, matched by parameter name and allowed in any
+  order; built-in functions, built-in methods, host-value methods, and native
+  functions are positional-only. There is no `*args` / `**kwargs` or
+  keyword-only parameter syntax yet (§6.3).
 - **Failures are catchable.** `try { ... } catch e { ... } finally { ... }`
   and `throw` handle runtime errors as `error` values with `.message` and
   `.kind`; parse/load errors and `exit()` are not catchable (§3.2, §6.2).
@@ -201,6 +230,24 @@ to meet first. Each is a consequence of the principles above, not an accident:
   not bypass this. Records (§4.10) are the named, fixed-field data
   abstraction: `p.x` reads a declared field and unknown fields are errors;
   maps stay pure dictionaries.
+- **Enums are nominal, closed, and matched at runtime.** `enum Shape {
+  Circle { radius }, Empty }` declares a sum type with named payload fields;
+  variants are always qualified (`Shape.Circle { radius: 2 }`), construction
+  requires every field, and there are no positional payloads or methods. A
+  `match` tests arms top to bottom with literal, binding, wildcard (`_`), and
+  nested variant patterns plus optional guards. Because values are dynamically
+  typed, matching is a runtime check: an unmatched value raises a catchable
+  error instead of silently falling through (unlike Python), and a
+  non-exhaustive match is only a `celeris check` warning when the possible
+  variants are statically known. A block arm body evaluates to `none`; use a
+  single-expression arm to produce a value (§4.11, §6.6).
+- **Bytes are not strings.** `bytes` (`b"..."`) is a COW sequence of octets
+  that is mutable through places, distinct from the immutable Unicode
+  `string`. `b[i]` is an integer 0–255 and iteration yields integers;
+  `b"a" != "a"`. Text conversion is explicit UTF-8 (`bytes(s)`, `b.decode()`),
+  encoding errors are raised, and `print(b"hi")` shows the repr `b"hi"`, never
+  raw bytes. Byte values are range-checked and never silently truncated
+  (§4.12).
 - **Iterators are stepped explicitly, and done is not `none`.** An iterator
   host value advances with `it.next()`, which returns a 2-element list:
   `[true, value]` while producing elements and `[false, none]` once exhausted.
@@ -216,8 +263,9 @@ to meet first. Each is a consequence of the principles above, not an accident:
   `cannot use NaN as a map key` (§4.8).
 - **Containers compare structurally; functions compare by identity.** Maps
   iterate in insertion order but compare equal without regard to order.
-  Records compare structurally but only within the same record type (§4.10).
-  Cells, host values, and record type values compare by identity.
+  Records and enum values compare structurally but only within the same
+  declaration (§4.10, §4.11). Cells, host values, and record/enum type values
+  compare by identity.
 
 ### 1.5 Specification and implementation status
 
@@ -256,7 +304,7 @@ These identifiers are reserved and are always keywords:
 ```
 function  if      else    while   for     in      return   break
 continue  true    false   none    and     or      not     record
-try       catch   finally throw
+try       catch   finally throw   enum    match   elif
 ```
 
 Everything else matching the identifier rule is a variable/name.
@@ -264,9 +312,11 @@ Everything else matching the identifier rule is a variable/name.
 Note: `import`, `from`, and `as` are **not** keywords in 0.1.0 (they are
 ordinary identifiers); they become reserved keywords when the module system
 (§9) is implemented. The 0.1.0 interpreter does not yet reserve `try`,
-`catch`, `finally`, `throw`, or `record`; the first four become keywords when
-error handling (§3.2) is implemented, and `record` becomes a keyword when
-records (§4.10) are implemented.
+`catch`, `finally`, `throw`, `record`, `enum`, `match`, or `elif`; the first
+four become keywords when error handling (§3.2) is implemented, `record` and
+`enum` become keywords when records and enums (§4.10, §4.11) are implemented,
+`match` becomes a keyword when pattern matching (§6.6) is implemented, and
+`elif` becomes a keyword when `elif` clauses (§3.2) are implemented.
 
 ### 2.4 Identifiers
 
@@ -302,11 +352,13 @@ representations (§4.1, §4.4, §5.2):
 - No underscores or hex/binary/octal literals are supported (under
   consideration, §14.2).
 
-### 2.6 String literals
+### 2.6 String and bytes literals
 
-Strings are delimited by double quotes `"…"` or single quotes `'…'`. Both
-quote styles behave identically (no interpolation, no raw strings, no
-multi-line strings).
+**String literals**
+
+Ordinary strings are delimited by double quotes `"…"` or single quotes `'…'`.
+Both quote styles behave identically and never interpolate (no raw strings, no
+multi-line strings; formatted strings are separate literals described below).
 
 Supported escape sequences inside a string:
 
@@ -325,6 +377,82 @@ Supported escape sequences inside a string:
   `unterminated string (newline in string)`.
 - Reaching EOF before the closing quote (including after a trailing `\`) is a
   lex error: `unterminated string`, flagged as `is_eof`.
+
+**Bytes literals**
+
+A bytes literal is `b"..."` or `b'...'`: the lowercase letter `b` immediately
+followed by a quote (with no whitespace) starts a bytes literal; identifier
+`b` elsewhere remains an ordinary identifier. It evaluates to a `bytes` value
+(§4.12).
+
+- Raw source characters inside a bytes literal must be printable ASCII
+  (U+0020–U+007E). A raw non-ASCII character is a lex error:
+  `non-ASCII character in bytes literal (use \xNN escapes)`; a raw control
+  character (other than newline) is a lex error:
+  `control character in bytes literal (use an escape)`.
+- Supported escapes are `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'` (same
+  meanings as in string literals) plus `\xNN`, where `NN` is exactly two
+  hexadecimal digits (upper or lower case), denoting the byte with that
+  value.
+- `\x` not followed by two hexadecimal digits is a lex error:
+  `invalid hex escape in bytes literal (expected two hex digits)`. Any other
+  escape is `unknown escape sequence '\X'`.
+- A raw newline inside a bytes literal is a lex error:
+  `unterminated bytes literal (newline in bytes literal)`. Reaching EOF before
+  the closing quote (including after a trailing `\`) is a lex error:
+  `unterminated bytes literal`, flagged as `is_eof`.
+- `\xNN` escapes are not valid in ordinary string literals, and `\u` escapes
+  are not valid in bytes literals.
+
+**Formatted string literals**
+
+A formatted string literal is `f"..."` or `f'...'`: the lowercase letter `f`
+immediately followed by a quote (with no whitespace) starts a formatted
+string; identifier `f` elsewhere remains an ordinary identifier. It evaluates
+to a `string` value by concatenating literal text with the Display formatting
+(§4.7) of each interpolated expression:
+
+```celeris
+name = "ada"
+print(f"Hello, {name}! {1 + 2}")   // Hello, ada! 3
+print(f"{{literal braces}}")       // {literal braces}
+```
+
+- Literal text supports the same escapes as ordinary string literals
+  (`\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`); any other escape is
+  `unknown escape sequence '\X'`. `\xNN` and `\u` escapes are not supported in
+  formatted strings.
+- `{{` and `}}` in literal text produce one literal `{` or `}`. A single `{`
+  starts an interpolation; a single `}` outside an interpolation is a parse
+  error: `unmatched '}' in formatted string (use '}}' for a literal brace)`.
+- An interpolation is `{` expression `}`. The text between the braces is lexed
+  and parsed as one complete Celeris expression using the normal rules
+  (whitespace allowed; strings, bytes literals, nested formatted strings,
+  calls, indexing, map/record/enum construction literals, `if` expressions,
+  `match` expressions, and lambdas are all allowed). Matching the closing `}`
+  respects nested `()`, `[]`, `{}` of expressions and nested string/bytes
+  literals; braces inside the expression are ordinary expression braces and
+  are not doubled. The `{{` / `}}` escapes apply only to literal text outside
+  interpolations. An interpolation with no expression (`{}`) is a parse error:
+  `empty interpolation in formatted string`.
+- A formatted string literal cannot span source lines; a raw newline anywhere
+  before the closing quote is a lex error
+  `unterminated formatted string (newline in formatted string)`, and EOF
+  before the closing quote is `unterminated formatted string` (flagged
+  `is_eof`). An interpolation that reaches the closing quote or EOF before its
+  closing `}` is a parse error: `unterminated interpolation in formatted
+  string`.
+- Expressions are evaluated **left to right, exactly once**, interleaved with
+  the literal text, when the formatted string is evaluated. Each value is
+  converted with Display formatting (`string(value)`): strings are inserted
+  raw without quotes, numbers use §4.6, and containers, bytes, functions,
+  records, enums, and other values use their §4.7 Display text. Errors raised
+  by an interpolated expression propagate normally.
+- There are no format specifications, conversion flags, alignment/width
+  fields, or debug specifiers in formatted strings (§14.2); `{expr}`
+  interpolates Display output only. `b"..."` bytes literals never interpolate.
+- A formatted string literal is not a literal pattern for `match` (§6.6); only
+  plain string and bytes literals are literal patterns.
 
 ### 2.7 Operators and punctuation
 
@@ -353,7 +481,8 @@ Notes:
 
 `LexError` carries `msg`, `line`, `col`, and `is_eof`. Its display form is
 `line:col: msg`. `is_eof` is true only for unterminated block comments and
-unterminated strings (including terminated-by-EOF escapes); false otherwise.
+unterminated string/bytes/formatted-string literals (including
+terminated-by-EOF escapes and interpolations); false otherwise.
 
 ---
 
@@ -370,6 +499,7 @@ block          := '{' ( ';'* statement )* ';'* '}' ;
 
 statement      := fn_def
                 | record_decl
+                | enum_decl
                 | if_stmt
                 | while_stmt
                 | for_stmt
@@ -389,9 +519,19 @@ record_decl    := 'record' IDENT '{' field_list? '}' ;
 ;; Only at the top level of a program or module (not inside blocks/functions).
 field_list     := IDENT ( ',' IDENT )* ','? ;
 
-param_list     := IDENT ( ',' IDENT )* ','? ;
+enum_decl      := 'enum' IDENT '{' enum_variant ( ',' enum_variant )* ','? '}' ;
+;; Only at the top level of a program or module. At least one variant; variant
+;; names unique in the enum; field names unique in a variant.
+enum_variant   := IDENT ( '{' field_list? '}' )? ;
 
-if_stmt        := 'if' expr block ( 'else' if_stmt | 'else' block )? ;
+param_list     := param ( ',' param )* ','? ;
+param          := IDENT ( '=' expr )? ;
+;; Parameters with defaults must follow required parameters (parser error:
+;; `required parameter 'b' cannot follow parameter 'a' with a default value`).
+;; Parameter names must be unique (`duplicate parameter 'a'`).
+
+if_stmt        := 'if' expr block ( 'elif' expr block )* ( 'else' if_stmt | 'else' block )? ;
+;; `elif cond block` is exactly equivalent to `else if cond block`.
 
 while_stmt     := 'while' expr block ;
 
@@ -436,29 +576,57 @@ postfix_op     := '(' arg_list? ')'
                 | '[' expr ']'
                 | '[' slice ']'
                 | '.' IDENT ;
-arg_list       := expr ( ',' expr )* ','? ;
+arg_list       := arg ( ',' arg )* ','? ;
+arg            := expr | IDENT '=' expr ;
+;; A keyword argument is IDENT '=' expr. Positional arguments must precede
+;; keyword arguments; keyword names must be unique in one call.
 slice          := [ expr ] ':' [ expr ] [ ':' [ expr ] ] ;
 
-primary        := NUMBER | STRING | 'true' | 'false' | 'none'
+primary        := NUMBER | STRING | BYTES | FSTRING | 'true' | 'false' | 'none'
                 | function_expr
                 | IDENT '=>' expr
-                | record_literal
+                | construct_literal
+                | match_expr
                 | '(' ( param_list? '=>' expr | expr ) ')'
                 | '[' ( expr ( ',' expr )* ','? )? ']'
                 | '{' ( expr ':' expr ( ',' expr ':' expr )* ','? )? '}'
                 | if_expr ;
 
+;; BYTES is a bytes literal (b"..." / b'...'); FSTRING is a formatted string
+;; literal (f"..." / f'...') (§2.6).
+
 function_expr  := 'function' IDENT? '(' param_list? ')' block ;
 
-record_literal := IDENT ( '.' IDENT )* '{' ( record_field ( ',' record_field )* ','? )? '}' ;
+construct_literal := IDENT ( '.' IDENT )* '{' ( record_field ( ',' record_field )* ','? )? '}' ;
 record_field   := IDENT ':' expr ;
-;; A record literal is not recognized in a block-header expression position
-;; (`if`/`while` condition, `for` iterable, `if`-expression condition); wrap
-;; it in parentheses there (§3.1, §3.3).
+;; Record literal or enum variant literal (§4.10, §4.11): the head is evaluated
+;; first; when the path before the last segment is an enum type value, the
+;; last segment names a variant. Not recognized in a block-header expression
+;; position (`if`/`while` condition, `for` iterable, `match` scrutinee,
+;; `if`-expression condition); wrap it in parentheses there (§3.1, §3.3).
 
-if_expr        := 'if' expr '{' expr '}' ( 'else' 'if' expr '{' expr '}' )*
-                  ( 'else' '{' expr '}' )? ;
-;; The else branch is optional and evaluates to none.
+if_expr        := 'if' expr '{' expr '}' ( 'elif' expr '{' expr '}' )*
+                  ( 'else' if_expr | 'else' '{' expr '}' )? ;
+;; `elif` is `else if` sugar; the else branch is optional and evaluates to none.
+
+match_expr     := 'match' expr '{' match_arm+ '}' ;
+;; At least one arm. The `{` after the scrutinee opens the arm list; a
+;; construction or map literal at the start of the scrutinee needs parentheses.
+match_arm      := pattern ( 'if' expr )? '=>' arm_body ;
+arm_body       := expr | block ;
+;; A block arm body evaluates to none (§6.6). Arms are separated like
+;; statements: a newline (or `;`) ends an arm once its body is complete.
+pattern        := '_'
+                | IDENT
+                | 'none' | 'true' | 'false'
+                | NUMBER | STRING | BYTES
+                | '-' NUMBER
+                | variant_pattern ;
+variant_pattern := IDENT ( '.' IDENT )+ ( '{' pattern_fields? '}' )? ;
+pattern_fields := pattern_field ( ',' pattern_field )* ','? ;
+pattern_field  := IDENT ( ':' pattern )? ;
+;; In `pattern_field`, a bare IDENT is shorthand binding the field of that
+;; name; omitted braces / empty braces on a variant pattern constrain no fields.
 ```
 
 ### 3.1 Statement termination and line sensitivity
@@ -468,9 +636,10 @@ Celeris uses **newline-aware statement termination**.
 - A newline ends a statement once the preceding tokens form a complete
   statement/expression.
 - **Ignored newlines:** newlines inside `(...)`, `[...]`, and expression `{...}`
-  (map literals) are whitespace and do not terminate statements. Newlines inside
-  block comments do not terminate statements. Newlines inside block `{...}`
-  bodies separate statements normally.
+  (map and construction literals) are whitespace and do not terminate
+  statements. Newlines inside block comments do not terminate statements.
+  Newlines inside block `{...}` bodies (and match arm lists) separate
+  statements or arms normally.
 - **Explicit continuation:** a statement continues onto the next line when the
   current line ends with a token that requires a right operand or continuation:
   - binary/bitwise operators: `+`, `-`, `*`, `/`, `%`, `**`, `==`, `!=`, `<`,
@@ -489,18 +658,27 @@ Celeris uses **newline-aware statement termination**.
   ```
   This is unambiguous because a bare `.ident` cannot start a statement (`.5`
   is a number literal).
-- **`else`, `catch`, and `finally`:** `else` / `else if` may begin a new line
-  after the closing `}` of an `if` statement; `catch` and `finally` may begin a
-  new line after the closing `}` of a `try`/`catch` block.
+- **`elif`, `else`, `catch`, and `finally`:** `elif` and `else` / `else if`
+  may begin a new line after the closing `}` of an `if`/`elif` block; `catch`
+  and `finally` may begin a new line after the closing `}` of a `try`/`catch`
+  block.
 - **Block opening:** a construct that expects a block may place its `{` on the
-  next line after the header (`if cond`, `while cond`, `for ...`, `function`
-  headers, `else`, `try`, `catch e`, `finally`).
-- **Record literals and blocks:** in a block-header expression position — the
-  condition of `if` or `while`, the iterable of `for`, or the condition of an
-  `if` expression — a `{` following an identifier or dotted name opens the
-  block, not a record literal. A record literal used at the start of such an
-  expression must be parenthesized: `if (Point { x: 1 }).ok { ... }`.
-  Elsewhere record literals need no parentheses.
+  next line after the header (`if cond`, `elif cond`, `while cond`, `for ...`,
+  `match value`, `function` headers, `else`, `try`, `catch e`, `finally`).
+- **Match arms:** arms are newline-terminated like statements: once an arm's
+  `pattern [if guard] => body` is complete, a newline (or optional `;`) ends
+  the arm and the next pattern begins on the next line. A trailing `=>` at the
+  end of a line continues with the body on the next line. In an arm body, a
+  `{` immediately after `=>` opens a block arm body, not a map literal;
+  parenthesize a map literal arm body: `_ => ({})`.
+- **Construction literals and blocks:** in a block-header expression position
+  — the condition of `if` or `while`, the iterable of `for`, the scrutinee of
+  `match`, or the condition of an `if` expression — a `{` following an
+  identifier or dotted name opens the block, not a construction literal. A
+  construction literal (record or enum variant) or map literal used at the
+  start of such an expression must be parenthesized:
+  `if (Point { x: 1 }).ok { ... }`, `match (Shape.Circle { radius: 1 }) { ... }`.
+  Elsewhere construction literals need no parentheses.
 - **No implicit postfix continuation across lines:** a `(` or `[` starting a
   new line does **not** continue the previous expression.
   - `a` then `(b)` on the next line is two statements (an expression statement
@@ -518,12 +696,13 @@ Celeris uses **newline-aware statement termination**.
 - **`return` value rule:** `return` takes a value only if the next token is on
   the *same line* as `return` and the token can start an expression
   (`can_start_expr`). A value may **not** start with `function`, `while`,
-  `for`, `return`, `break`, `continue`, `else`, `}`, `;`, or EOF.
-  `return if cond { a } else { b }` **is** allowed because `if` can start an
-  expression. `return` followed by a newline returns `none`.
-- `if`, `while`, `for`, `else`, and `function` **statements** always use braced
-  blocks. There is no standalone block statement: `{ ... }` in expression
-  position is a map literal.
+  `for`, `return`, `break`, `continue`, `elif`, `else`, `}`, `;`, or EOF.
+  `return if cond { a } else { b }` and `return match x { ... }` **are**
+  allowed because `if` and `match` can start an expression. `return` followed
+  by a newline returns `none`.
+- `if`, `elif`, `while`, `for`, `else`, and `function` **statements** always use
+  braced blocks. There is no standalone block statement: `{ ... }` in
+  expression position is a map literal.
 
 *Reference detail:* the 0.1.0 interpreter is still newline-insensitive; it will
 be updated to the rules above (§14.4).
@@ -547,8 +726,28 @@ be updated to the rules above (§14.4).
   record type value (§4.10). Like other top-level bindings it is exported
   under the §9.3 visibility rules and may be reassigned or replaced by a later
   top-level declaration.
-- **`if` statement:** `else if` chains share one closing `}` (C/JS style).
-  The condition uses truthiness.
+- **Enum declaration statement** `enum Name { Variant, Variant { field1, field2 } }`:
+  allowed only as a direct top-level statement of a program or module (and in
+  the REPL root module); inside a function or any nested block it is a parse
+  error (`enum declarations are only allowed at the top level`). At least one
+  variant is required (`enum declaration must declare at least one variant`).
+  Variants are comma-separated identifiers with an optional trailing comma;
+  each is either nullary (`Empty`) or carries a field list (`Circle { radius }`,
+  `Rect { width, height }`, `Empty {}`). Variant names must be unique
+  (`duplicate variant 'V' in enum Name`); field names must be unique within a
+  variant (`duplicate field 'f' in variant Name.V`); all are parse errors. The
+  declaration binds `Name` in the module's top-level bindings to a first-class
+  enum type value (§4.11). Like other top-level bindings it is exported under
+  the §9.3 visibility rules and may be reassigned or replaced by a later
+  top-level declaration.
+- **`if` statement:** `elif cond { ... }` is exactly equivalent to
+  `else if cond { ... }`, and both may be mixed in one chain. Each condition is
+  evaluated only when all previous conditions were falsy. Conditions use
+  truthiness. Chained blocks share one closing `}` (C/JS style).
+- **`match` statement:** `match value { ... }` used as a statement is the
+  match expression (§3.3, §6.6) with its result discarded. Arm bodies may be
+  expressions or blocks; a block arm executes statements and evaluates to
+  `none`.
 - **`for` statement:** supports `for x in iterable { }` and destructuring
   patterns `for [a, b] in iterable { }`, including arbitrarily nested list
   patterns `for [a, [b, c]] in iterable { }`. The pattern after `for` is
@@ -614,7 +813,8 @@ be updated to the rules above (§14.4).
       right operand is parsed as unary, so `2 ** -1` is valid)
   13. Postfix: calls, indexing/slicing, `.name` attribute access (left-to-right
       chaining, e.g. `f(x)[0].name.y`)
-  14. Primary literals, grouping, lists, maps, functions/lambdas, if-expressions
+  14. Primary literals, grouping, lists, maps, functions/lambdas, if-expressions,
+      match-expressions
 
   Note: there is **no unary plus** (`+5` is a parse error) and no ternary
   `?:` operator (use `if`-expression). `not` is the only word unary operator.
@@ -622,43 +822,84 @@ be updated to the rules above (§14.4).
   and `x in ys in zs` are syntax errors; write `(a < b) == c` or combine with
   `and`. (0.1.0 reference detail: 0.1.0 chained equality/comparison
   left-associatively; it will be updated to the non-associative rule.)
-- **`if` expression:** `if cond { expr } else if cond { expr } else { expr }`.
-  Each branch contains exactly **one expression** (not a statement block; no
-  semicolons). The `else` chain is optional; a missing `else` evaluates to
-  `none`. Only the selected branch is evaluated.
+- **`if` expression:** `if cond { expr } elif cond { expr } else { expr }`
+  (`elif` is equivalent to `else if`). Each branch contains exactly **one
+  expression** (not a statement block; no semicolons). The `else` chain is
+  optional; a missing `else` evaluates to `none`. Conditions are evaluated in
+  order only until one is truthy; only the selected branch's expression is
+  evaluated.
+- **`match` expression:** `match scrutinee { pattern [if guard] => body ... }`
+  (§6.6). The scrutinee is evaluated once; arms are tested top to bottom and
+  the first matching arm whose guard (if any) is truthy is selected. An arm
+  body is an expression or a `{ ... }` block; a block arm evaluates to `none`
+  (blocks never produce values in Celeris — use an expression arm to produce a
+  value). At least one arm is required (`match requires at least one arm`).
+  A match with no matching arm raises a catchable runtime error. `match` may
+  appear wherever an expression may (`x = match ...`, `return match ...`); the
+  block-header rule of §3.1 applies to its scrutinee.
 - **Function expressions:** `function [name](params) { body }`. The name is
   optional. A named function expression binds its own name inside its call
   frame (usable for recursion) but does **not** define that name in the
   enclosing scope.
 - **Arrow functions (lambdas):** `x => expr` (single parameter) or
-  `(p1, p2) => expr` (zero or more parameters, optional trailing comma).
-  The body is a single expression, desugared to `{ return expr }`. An arrow
-  is recognized after `IDENT` immediately followed by `=>`, or when a
-  parenthesized parameter list is immediately followed by `=>` (matching
-  parentheses are scanned; only the matching `)` followed by `=>` triggers
-  arrow parsing). Arrow parameters must be identifiers.
+  `(p1, p2 = default) => expr` (zero or more parameters, optional trailing
+  comma, optional default values). The body is a single expression, desugared
+  to `{ return expr }`. An arrow is recognized after `IDENT` immediately
+  followed by `=>`, or when a parenthesized parameter list is immediately
+  followed by `=>` (matching parentheses are scanned; only the matching `)`
+  followed by `=>` triggers arrow parsing). Parenthesized arrow parameters
+  follow the parameter rules of §6.3 (identifiers with optional defaults,
+  required before defaulted, unique names); the single-parameter form `x =>
+  expr` has no default.
 - **List literals:** `[a, b, c]`, empty `[]`, optional trailing comma.
 - **Map literals:** `{k: v, ...}`, empty `{}`, optional trailing comma. Keys
   are arbitrary expressions evaluated left-to-right; duplicate equal keys keep
   the first key's position and take the last value.
-- **Call arguments:** `f(a, b)`, optional trailing comma, zero or more args.
+- **Bytes literals:** `b"..."` / `b'...'` produce `bytes` values (§2.6,
+  §4.12).
+- **Formatted string literals:** `f"..."` / `f'...'` evaluate to a `string`
+  (§2.6). They are expressions, not literal patterns.
+- **Call arguments:** `f(a, b)`, zero or more arguments, optional trailing
+  comma. A keyword argument has the form `name = expr` and must follow all
+  positional arguments: `f(1, timeout=30, retries=2)`. Keyword arguments may
+  be listed in any order relative to each other, each keyword name may appear
+  at most once (`duplicate keyword argument 'timeout'`), and no positional
+  argument may follow a keyword argument (`positional argument follows keyword
+  argument`) — both are parse errors. Whether a callee accepts keyword
+  arguments is decided at call time (§6.3).
 - **Slicing:** `obj[start:stop]`, `obj[start:stop:step]`; any part may be
   omitted: `obj[:]`, `obj[start:]`, `obj[:stop]`, `obj[::step]`,
   `obj[start::step]`, `obj[::]`. `obj[expr]` without a colon is indexing.
-- **Record literals:** `Point { x: 1, y: 2 }` or through a dotted name path
-  `shapes.Point { x: 1, y: 2 }` (§4.10). The head (`Point` / `shapes.Point`) is
-  evaluated first and must be a record type value, otherwise `cannot construct
-  record from REPR (type TYPE)`. Field keys are static identifiers; each
-  declared field must appear exactly once, in any order, with an optional
-  trailing comma. Initializer expressions are evaluated left-to-right in
-  source order; the resulting record stores fields in declaration order.
-  Errors: `missing field 'y' for record Point`, `record Point has no field
-  'z'` (unknown field), `duplicate field 'x' in record Point`. Record literals
-  are not recognized directly in block-header expression positions (§3.1);
-  parenthesize them there: `if (Point { x: 1 }).ok { ... }`.
+- **Construction literals:** `Head { field: value, ... }` constructs a record
+  (§4.10) or an enum variant (§4.11). Examples: `Point { x: 1, y: 2 }`,
+  `shapes.Point { x: 1, y: 2 }`, `Shape.Circle { radius: 2 }`,
+  `shapes.Shape.Circle { radius: 2 }`. Keys are static identifiers; initializer
+  expressions are evaluated left-to-right in source order; each required field
+  must appear exactly once, in any order, with an optional trailing comma; the
+  result stores fields in declaration order. Head resolution:
+  - If the dotted head has two or more segments and the path before the last
+    segment evaluates to an **enum type value**, the last segment names a
+    variant and the literal constructs that variant. Errors:
+    `enum Name has no variant 'V'`, `missing field 'f' for variant Name.V`,
+    `variant Name.V has no field 'f'`, `duplicate field 'f' in variant Name.V`.
+    A zero-field variant may be written either as the bare value `Color.Red`
+    or with empty braces `Color.Red {}`.
+  - If that prefix evaluates to a **record type value**, the head is invalid:
+    `record type Name has no variants`.
+  - Otherwise the whole dotted head is evaluated as an ordinary expression and
+    must yield a record type value; an enum type value gives `enum type Name
+    requires a variant name (write Name.Variant { ... })`, and any other value
+    gives `cannot construct record from REPR (type TYPE)`. Record construction
+    errors: `missing field 'y' for record Point`, `record Point has no field
+    'z'`, `duplicate field 'x' in record Point`.
+  Construction literals are not recognized directly in block-header expression
+  positions (§3.1); parenthesize them there:
+  `if (Point { x: 1 }).ok { ... }`,
+  `match (Shape.Circle { radius: 1 }) { ... }`.
 - **Attribute access:** `obj.name` requires `name` to be an identifier.
   `obj.name` as the direct callee of a call (`obj.name(args)`) is dispatched
-  as a method call; otherwise it reads a map key or a record field (§5.5).
+  as a method call; otherwise it reads a map key, a record field, or a nullary
+  enum variant on an enum type value (§5.5).
 
 ---
 
@@ -672,12 +913,15 @@ be updated to the rules above (§14.4).
 | Bool | `"bool"` | `true`, `false` | n/a |
 | Number | `"number"` | numeric literals, arithmetic | n/a (immutable) |
 | String | `"string"` | `"…"`, `'…'` | immutable |
+| Bytes | `"bytes"` | `b"…"`, `b'…'`, `bytes(x)` (§2.6, §4.12) | mutable through places (COW) |
 | List | `"list"` | `[...]` | mutable through places (COW) |
 | Map | `"map"` | `{k: v, ...}` | mutable through places (COW) |
 | Function | `"function"` | `function…`, `… => …` | immutable value |
 | Builtin | `"function"` | resolved identifier | immutable value |
 | Record | declared name, e.g. `"Point"` | `Name { field: value, ... }` (§4.10) | mutable through places (COW) |
 | Record type | `"type"` | binding created by a `record` declaration (§4.10) | immutable value |
+| Enum | declared name, e.g. `"Shape"` | `Type.Variant { field: value, ... }` or `Type.Variant` (§4.11) | immutable value |
+| Enum type | `"type"` | binding created by an `enum` declaration (§4.11) | immutable value |
 
 - Builtin functions are values (`Value::Builtin(name)`) with `type()` equal to
   `"function"`. They print as `<builtin name>`; user functions print as
@@ -685,8 +929,9 @@ be updated to the rules above (§14.4).
 
 Additional value types specified outside the 0.1.0 subset: `error` (type
 `"error"`, §3.2), record values (type = declared record name, §4.10), record
-type values (type `"type"`, §4.10), `cell` (type `"cell"`, §10.5), `host`
-(type `"host"`, §10.3), and `module` (type `"module"`, §9.4).
+type values (type `"type"`, §4.10), enum values (type = declared enum name,
+§4.11), enum type values (type `"type"`, §4.11), `cell` (type `"cell"`, §10.5),
+`host` (type `"host"`, §10.3), and `module` (type `"module"`, §9.4).
 
 **Number subtypes (Lua-style, decided):** `number` unifies exact signed 64-bit
 integers (`i64`) and IEEE-754 doubles (`f64`). `type(1)` and `type(1.0)` both
@@ -703,9 +948,10 @@ Only two values are falsy:
 - `false`
 - `none`
 
-Everything else is truthy, including `0`, `0.0`, `""`, `[]`, `{}`, records,
-record type values, functions, builtins, errors, cells, host values, and
-module namespaces (Lua-like truthiness).
+Everything else is truthy, including `0`, `0.0`, `""`, `[]`, `{}`, bytes,
+records, record type values, enum values, enum type values, functions,
+builtins, errors, cells, host values, and module namespaces (Lua-like
+truthiness).
 
 Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 `boolean()`.
@@ -713,8 +959,8 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 ### 4.3 Value semantics / copy-on-write
 
 - Every value is represented by a cheaply cloned handle; `Rc` makes mutation
-  copy-on-write (`Rc::make_mut`): a list, map, or record is cloned only if its
-  handle is currently shared.
+  copy-on-write (`Rc::make_mut`): a list, map, record, or bytes is cloned only
+  if its handle is currently shared.
 - Assigning a variable, passing an argument, returning a value, storing into a
   container, and capturing a variable all copy the handle. Therefore:
   ```celeris
@@ -729,8 +975,8 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 - `x.copy()` returns a handle clone (same value; later mutation through either
   variable copies due to sharing). There is no structural deep-copy operation
   needed or exposed; equality is structural.
-- Strings and error values are completely immutable; there is no in-place
-  string/error mutation.
+- Strings, error values, and enum values are completely immutable; there is no
+  in-place string/error/enum mutation.
 - **Explicit shared handles:** `cell` values and `host` values are shared
   mutable handles, not copy-on-write containers. Assigning, passing, capturing,
   or calling `copy()` on a cell copies the handle to the same cell; `c.set(v)`
@@ -754,6 +1000,8 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   make `9007199254740993 == 9007199254740992.0` true and break transitivity
   and map keys.
 - `string`: by content.
+- `bytes`: by content — same byte sequence. Bytes are never equal to a
+  string, list, or other type, even with identical-looking content.
 - `list`: same length and element-wise equal (recursively).
 - `map`: same number of pairs and every key of the left map has an equal key in
   the right map with an equal value (**order-insensitive**). Keys that are or
@@ -761,8 +1009,14 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   same numeric equality as above (so `1` and `1.0` are the same key).
 - `record`: structurally — same record type (same declaration, §4.10) and
   field-wise equal values (recursively). A record is never equal to a map,
-  list, or a record of another declaration, even with identical fields.
+  list, enum, or a record of another declaration, even with identical fields.
 - `record type`: handle identity — equal only when both refer to the same
+  declaration (`Rc::ptr_eq`); `copy()` returns the same type value.
+- `enum`: structurally — same enum type (same declaration, §4.11), same
+  variant, and field-wise equal values (recursively). An enum value is never
+  equal to a value of another variant or declaration, a record, a map, or a
+  list, even with identical fields.
+- `enum type`: handle identity — equal only when both refer to the same
   declaration (`Rc::ptr_eq`); `copy()` returns the same type value.
 - `error`: structurally by `(kind, message)` (§3.2).
 - `function`: **reference identity** (`Rc::ptr_eq`). Only aliases/copies of the
@@ -782,13 +1036,13 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 
 ### 4.5 Ordering (`<`, `<=`, `>`, `>=`, `min`, `max`, `sort`)
 
-- Only `number` vs `number` and `string` vs `string` (lexicographic by
-  Unicode scalar order) are comparable. Comparing any NaN raises
-  `cannot compare NaN`.
+- Only `number` vs `number`, `string` vs `string` (lexicographic by Unicode
+  scalar order), and `bytes` vs `bytes` (lexicographic by byte value 0–255)
+  are comparable. Comparing any NaN raises `cannot compare NaN`.
 - Mixed integer/float ordering is exact and does not convert `i64` to `f64`
   (so huge integers order correctly against floats, consistent with §4.4).
-- Any other type combination raises `cannot compare TYPE and TYPE` (records
-  and record type values are not orderable).
+- Any other type combination raises `cannot compare TYPE and TYPE` (records,
+  enums, and record/enum type values are not orderable).
 - Comparison, equality, and membership operators are **non-associative**
   (§3.3): `1 < 2 < 3`, `a == b == c`, `a < b == c`, and `x in ys in zs` are
   syntax errors requiring parentheses. There is no chained-comparison
@@ -809,8 +1063,8 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 
 ### 4.7 Display vs repr
 
-**Display** (`print`, `string()`, string interpolation in `join()`, and
-top-level elements):
+**Display** (used by `print`, `string()`, formatted-string interpolation
+`f"{x}"`, `join()`, and top-level elements):
 
 | Value | Display |
 |---|---|
@@ -818,6 +1072,7 @@ top-level elements):
 | `true` / `false` | `true` / `false` |
 | number | `format_number(n)` |
 | string | raw contents, no quotes |
+| bytes | repr form: `b"hi\n"`, `b"\x00\xff"` |
 | list | repr form: `[elem, elem]` |
 | map | repr form: `{key: value}` |
 | named function | `<fn name>` |
@@ -825,12 +1080,20 @@ top-level elements):
 | builtin | `<builtin name>` |
 | record | repr form: `Point { x: 1, y: 2 }` |
 | record type | `<record Point>` |
+| enum value | repr form: `Shape.Circle { radius: 2 }`, `Color.Red` |
+| enum type | `<enum Shape>` |
 
 **Repr** (used inside containers and for REPL results):
 
 - string: Rust debug quoting, e.g. `"hi"`, with escapes (`\"`, `\\`, `\n`,
   `\r`, `\t`, `\0`, `\u{...}` for other control characters as Rust
   `{:?}` produces);
+- bytes: `b"` followed by each byte in order, then closing `"`: newline
+  (0x0A), carriage return (0x0D), and tab (0x09) as `\n`, `\r`, `\t`;
+  backslash (0x5C) as `\\`; double quote (0x22) as `\"`; other bytes in
+  0x20–0x7E as the ASCII character; every other byte (0x00–0x1F, 0x7F,
+  0x80–0xFF) as lowercase `\xNN`. Examples: `b"hi"`, `b"hi\n"`,
+  `b"\x00\xff"`, `b""`. Display uses the same text;
 - list: `[` + elements' repr joined by `", "` + `]`;
 - map: `{` + `key_repr: value_repr` joined by `", "` + `}` (insertion order);
 - record: `Name {` + `field: field_repr` pairs joined by `", "` in
@@ -838,6 +1101,11 @@ top-level elements):
   zero-field record renders as `Name {}`. Field values use repr, so strings
   are quoted, e.g. `Point { x: 1, y: 2 }`, `User { name: "ada" }`. Display
   uses the same text;
+- enum value: `Name.Variant {` + `field: field_repr` pairs joined by `", "` in
+  declaration order + `}` (with a single space after `{` and before `}`); a
+  zero-field variant renders as `Name.Variant` with no braces. Field values
+  use repr, so strings are quoted, e.g. `Shape.Circle { radius: 2 }`,
+  `Color.Red`. Display uses the same text;
 - all other types use Display.
 - Examples: `[1, "a", none]`, `{"k": [1, 2]}`, `[]`, `{}`.
 - `error`: Display is the message; Repr is a readable `error("KIND", "MESSAGE")`.
@@ -858,14 +1126,17 @@ A map is an ordered list of `(key, value)` pairs.
 - Adding a new key appends it at the end.
 - Duplicate keys in a map literal are folded left-to-right: the first
   occurrence fixes position, later values replace the value.
-- **NaN keys are rejected.** A map key that is NaN, or is a list, map, or
-  record containing NaN recursively, raises `cannot use NaN as a map key`.
-  The check applies to map literals, index lookup/assignment, place mutation,
-  membership (`in`), and every map method taking a key (`get`, `set`,
-  `has`/`contains`, `pop`/`remove`). It is a deep scan performed only on key
-  operations. Rejecting NaN keys keeps lookup deterministic and map equality
-  reflexive. Records are valid keys when they contain no NaN; key equality
-  follows §4.4 (type identity plus field equality).
+- **NaN keys are rejected.** A map key that is NaN, or is a list, map, record,
+  or enum value containing NaN recursively (in any field), raises
+  `cannot use NaN as a map key`. The check applies to map literals, index
+  lookup/assignment, place mutation, membership (`in`), and every map method
+  taking a key (`get`, `set`, `has`/`contains`, `pop`/`remove`). It is a deep
+  scan performed only on key operations. Rejecting NaN keys keeps lookup
+  deterministic and map equality reflexive. Records and enum values are valid
+  keys when they contain no NaN; key equality follows §4.4 (declaration
+  identity, plus variant and field equality for enums).
+- **Bytes keys:** bytes values are always valid map keys; key equality and
+  hashing use byte content (§4.4, §4.12).
 - **Exact number keys:** a whole-number float in the `i64` range compares and
   hashes identically to its equal integer (§4.4), so `m[1]` and `m[1.0]` access
   the same entry.
@@ -932,8 +1203,9 @@ q.x = 3            // p is still Point { x: 1, y: 2 }
   order; the value stores them in declaration order. A field value may be any
   Celeris value, including `none`.
 - A record literal is not recognized directly at the start of a block-header
-  expression (`if`/`while` condition, `for` iterable, `if`-expression
-  condition); parenthesize it there: `if (Point { x: 1 }).ok { ... }` (§3.1).
+  expression (`if`/`while` condition, `for` iterable, `match` scrutinee,
+  `if`-expression condition); parenthesize it there:
+  `if (Point { x: 1 }).ok { ... }` (§3.1).
 
 **Access, mutation, and value semantics**
 
@@ -959,7 +1231,8 @@ q.x = 3            // p is still Point { x: 1, y: 2 }
   `(p.callback)(args)` or through a variable, never as `p.callback(args)`.
 - `==` compares records structurally: same record type (same declaration) and
   field-wise equal values recursively (§4.4). A record is never equal to a
-  map, list, or a record of another declaration, even with identical fields.
+  map, list, enum, or a record of another declaration, even with identical
+  fields.
   Records are valid map keys when they contain no NaN anywhere in their
   fields; key equality and hashing use type identity plus field values
   (§4.8).
@@ -968,6 +1241,242 @@ q.x = 3            // p is still Point { x: 1, y: 2 }
   `Point { x: 1, y: 2 }` and `User { name: "ada" }`; a zero-field record
   renders as `Name {}` (§4.7). `type(p)` returns the declared record name
   (for example `"Point"`); `string(p)` is the display form.
+
+### 4.11 Enums
+
+Enums (sum types) are named, tagged data values with copy-on-write value
+semantics. Like records they are declared at the top level, constructed with a
+brace literal, and are pure data:
+
+```celeris
+enum Shape {
+    Circle { radius },
+    Rect { width, height },
+    Empty,
+}
+
+s = Shape.Circle { radius: 2 }
+```
+
+**Declaration and enum type values**
+
+- `enum Name { a, b { x, y }, ... }` declares an enum type and binds `Name` in
+  the module's top-level bindings to a first-class **enum type value**.
+  Variants are comma-separated identifiers with an optional trailing comma, and
+  at least one variant is required (`enum declaration must declare at least
+  one variant` is a parse error). A variant is either nullary (`Empty`) or
+  carries a field list (`Circle { radius }`; field lists are comma-separated
+  identifiers with an optional trailing comma). Variant names must be unique
+  within the declaration (`duplicate variant 'V' in enum Name`) and field names
+  unique within a variant (`duplicate field 'f' in variant Name.V`); both are
+  parse errors. Declaration order is variant order and field order.
+- An enum type value is an immutable first-class value: `type(Color) ==
+  "type"`, it displays as `<enum Color>`, compares by identity (two
+  declarations are different types even with the same name and variants), is a
+  valid map key, and `copy()` returns the same handle. It can be stored,
+  passed, exported and imported (§9.3), placed in containers, and used to
+  construct and read variants. Record type values and enum type values share
+  the `"type"` type name but remain distinct kinds of type value.
+- The declaration creates an ordinary top-level binding: it is exported from
+  its module under the §9.3 visibility rules (`_Name` is private), and like
+  other top-level bindings it may be reassigned or replaced by a later
+  top-level declaration. Existing enum values keep the type they were
+  constructed with; nominal identity is the declaration, not the name.
+- Enum declarations are allowed only at the top level of a program or module
+  (§3.2). Types are nominal: two enum values have the same type only when
+  constructed from the same declaration. Enums may be recursive (`enum Tree {
+  Leaf { value }, Node { left, right } }`); values are acyclic COW handles and
+  need no forward declarations.
+
+**Variants and construction**
+
+- Variants belong to their enum type and are reached through attribute access
+  on an enum type value: `Color.Red`, `Shape.Circle`. No variant name is added
+  to module scope. Any expression path that yields the enum type value works:
+  `E = Shape; E.Circle { radius: 2 }`, `shapes.Shape.Circle { radius: 2 }`
+  (§9.4).
+- A **nullary variant** is an ordinary enum value: `Color.Red` has type
+  `"Color"` and no fields. A zero-field variant may also be written with empty
+  braces (`Color.Red {}`), which constructs the same value.
+- A **payload variant** is constructed with `Type.Variant { field: value,
+  ... }` (§3.3). The head path before the variant name is evaluated first and
+  must yield an enum type value, then field initializers are evaluated
+  left-to-right in source order. Every declared field must be given exactly
+  once; fields may be listed in any order and are stored in declaration order.
+  Errors: `enum Name has no variant 'V'`, `missing field 'f' for variant
+  Name.V`, `variant Name.V has no field 'f'`, `duplicate field 'f' in variant
+  Name.V`. Fields are never defaulted and never implicitly created; a field
+  value may be any Celeris value, including `none`.
+- Reading a payload variant name without a construction literal
+  (`f = Shape.Circle`) is an error: `variant Shape.Circle has fields;
+  construct it with Shape.Circle { ... }`. Variant constructors are not
+  first-class values; a nullary variant read yields its value.
+- A construction literal whose head is an enum type value directly
+  (`Shape { ... }`) raises `enum type Shape requires a variant name (write
+  Shape.Circle { ... })`; a head whose prefix is a record type value
+  (`Point.Circle { ... }`) raises `record type Point has no variants` (§3.3).
+
+**Immutability and access**
+
+- Enum values are immutable pure data. Direct field reads on an enum value are
+  errors even when the value's variant declares that field:
+  `cannot access '.radius' on enum Shape (match the value to extract its
+  fields)` (§5.5). Payload fields are extracted only by `match` (§6.6).
+- Place assignment through an enum value is rejected:
+  `cannot assign '.radius' on Shape (enum values are immutable; construct a
+  new value)`; an intermediate place path (`e.radius[0] = 1`) raises
+  `cannot access '.radius' on enum Shape (match the value to extract its
+  fields)` (§6.5). To change a field, construct a new enum value.
+- Records and enums hold no interior mutability, so neither can participate in
+  reference cycles and enums add no GC or collector cost (§10.4, §10.5).
+- Enums are always truthy, are not iterable, indexable, or sliceable, have no
+  length, and are not orderable (`cannot iterate over Shape`, `cannot index
+  Shape.Circle { radius: 2 } (type Shape)`, `length() of ... (type Shape)`,
+  `cannot compare Shape and Shape`). `v.copy()` returns a handle to the same
+  immutable value and is the only method enum values accept; any other method
+  raises `Shape has no method 'NAME'` (§7.1). Enum type values accept only
+  `copy()`; any other method raises `type has no method 'NAME'`.
+
+**Equality, map keys, and display**
+
+- `==` compares enum values structurally: same enum type (same declaration),
+  same variant, and field-wise equal values recursively (§4.4). An enum value
+  is never equal to a value of another variant or declaration, or to a record,
+  map, or list, even with identical fields.
+- Enum values are valid map keys when no field is or contains NaN; key
+  equality and hashing use declaration identity, variant, and field values
+  (§4.8). Enum type values compare by identity like record type values.
+- Display and Repr of an enum value are `Name.Variant { field: value, ... }`
+  in declaration order with field values in repr form (strings quoted), for
+  example `Shape.Circle { radius: 2 }`; a nullary variant renders as
+  `Name.Variant` with no braces, for example `Color.Red` (§4.7). Display uses
+  the same text; `string(v)` is the display form. `type(v)` returns the
+  declared enum name (for example `"Shape"`).
+
+### 4.12 Bytes
+
+`bytes` is a sequence of octets (0–255) with copy-on-write value semantics,
+mutable through places like `list`. It is distinct from the immutable Unicode
+`string` (§4.9):
+
+```celeris
+data = b"\x89PNG\r\n\x1a\n"
+print(data[0])                 // 137
+print(data[1:4])               // b"PNG"
+print(data.hex())              // 89504e470d0a1a0a
+print(bytes("héllo").hex())    // 68c3a96c6c6f
+print(b"hi".decode())          // hi
+print(b"\xff".decode())        // error: invalid UTF-8 at byte 0
+```
+
+**Type and value semantics**
+
+- `type(b) == "bytes"`. Bytes values are always truthy. Bytes are a leaf value
+  (they contain no nested Celeris values), so they cannot participate in
+  reference cycles and add no GC or collector cost (§10.4, §10.5).
+- Bytes are COW values like lists: assigning, passing, returning, storing,
+  and capturing copy the handle; mutating a bytes value through a place
+  (`b[0] = v`, `b.append(x)`, ...) path-copies it first so aliases never
+  observe the change (§4.3, §6.5, §7.1).
+- Equality is by content (`b1 == b2` iff both are bytes with identical byte
+  sequences). Bytes are never equal to strings, lists, or other types.
+  Ordering between bytes is lexicographic by byte value 0–255 (§4.5). Bytes
+  are valid map keys with content-based equality and hashing (§4.8) and may be
+  used with `min`/`max`/`sort` (§7.2).
+- Bytes have no Unicode operations and never convert implicitly to or from
+  strings or lists.
+
+**Literals and construction**
+
+- `b"..."` and `b'...'` bytes literals (§2.6) produce bytes values.
+- The builtin `bytes(x)` constructs a bytes value (§8):
+  - `bytes(string)` encodes the string as UTF-8 (always succeeds);
+  - `bytes(list)` requires every list element to satisfy the byte rule below,
+    producing the corresponding bytes in order (an empty list yields empty
+    bytes);
+  - `bytes(bytes)` returns a bytes value with the same content;
+  - any other argument type raises `cannot convert TYPE to bytes`. Numbers are
+    not accepted (there is no zero-filled allocation shorthand).
+
+**Byte values and the byte rule**
+
+- Where a byte value is required — bytes index assignment, `append`/`push`,
+  `bytes(list)` elements, and integer operands of `in`/`contains`/`find` — the
+  value must be a number satisfying the integer rule (§5.7, label `byte`) and
+  lie in `0..=255` inclusive. Errors: `byte must be an integer`,
+  `byte must be a number, got TYPE`, or `byte value must be in 0..255`.
+  Byte values are never silently truncated or wrapped.
+
+**Indexing, slicing, iteration, and length**
+
+- `length(b)` / `b.length()` is the number of bytes (exact integer).
+- `b[i]` returns the byte at integer index `i` as an exact integer in 0–255;
+  negative indices count from the end; out of range raises
+  `index out of bounds: {i} (length {len})` (§5.4). `b.get(i)` is the same as
+  indexing.
+- `b[start:stop:step]` returns a **new bytes value** containing the selected
+  bytes in order (Python-style bounds and step rules exactly as lists/strings,
+  §5.6); slicing copies the selected bytes and never shares mutable storage
+  with the receiver.
+- `for x in b { ... }` iterates a snapshot handle of the bytes, yielding exact
+  integers 0–255 in order (§6.1). `enumerate(b)` returns `[index, byte]` pairs.
+- `x in b` (§5.3): an integer `x` satisfying the byte rule tests whether that
+  byte value occurs in `b`; a bytes value tests whether it occurs as a
+  contiguous subsequence (`b"" in b` is always true). Other left types raise
+  `left side of 'in' for bytes must be a byte integer or bytes, got TYPE`.
+- `b.contains(x)` and `b.find(x)` accept a byte integer or bytes with the same
+  semantics; `find` returns the 0-based byte index of the first occurrence, or
+  `-1` if not found (an empty bytes needle is found at index 0).
+
+**Operators**
+
+- `b1 + b2` concatenates two bytes values into a new bytes value.
+- `b * n` / `n * b` repeats bytes by an integer count under the repetition
+  rules of §5.2 (the repeat-count limit applies).
+- Bytes never concatenate or repeat with strings or lists; ordering comparisons
+  between bytes and other types raise `cannot compare TYPE and TYPE`, and
+  `==` across types is always false.
+
+**Mutation**
+
+- `b[i] = v` and compound forms (`b[i] += v`) are place assignments like list
+  index assignment (§6.5): the RHS is evaluated first, index sub-expressions
+  follow, the root binding's COW rules apply, and the final byte must satisfy
+  the byte rule. `b[i] += 1` reads the byte, applies the numeric operator, and
+  stores the result (which must again be in 0..255).
+- Mutating methods are `append(x)`/`push(x)`, `extend(other_bytes)`,
+  `pop([index])`, `clear()`, and `reverse()` (§7.7). Mutating methods follow
+  the same place/COW and read-only-binding rules as lists (§7.1): captured or
+  imported bytes bindings reject them as read-only, and mutation of a
+  temporary receiver is discarded.
+- There is no place descent through a bytes element: `b[0][0] = v` raises
+  `cannot mutate through a bytes index (bytes elements are numbers)`.
+- Bytes are a single flat buffer; there is no byte-view or shared-slice type.
+
+**Text conversion**
+
+- `bytes(s)` encodes a string to UTF-8 bytes; this is the only string-to-bytes
+  conversion and it cannot fail because Celeris strings are sequences of
+  Unicode scalar values.
+- `b.decode()` strictly validates `b` as UTF-8 and returns a string; a byte
+  sequence that is not valid UTF-8 raises a catchable error of kind `"value"`:
+  `invalid UTF-8 at byte N`, where `N` is the 0-based byte offset of the first
+  invalid byte. No BOM stripping or normalization is performed. No other
+  encodings (UTF-16, Latin-1, ...) are supported in core, and `decode()` has no
+  lossy mode.
+
+**Display and methods**
+
+- Display and Repr are both `b"..."` with the escaping rules of §4.7
+  (printable ASCII literal, `\n`/`\r`/`\t`/`\\`/`\"`, all other bytes as
+  lowercase `\xNN`). `string(b)` returns that text; `print(b)` never writes
+  raw binary to stdout.
+- Read-only methods: `length()`, `get(index)`, `contains(x)`, `find(x)`,
+  `hex()`, `decode()`, `to_list()`, and `copy()`; mutating methods:
+  `append(x)`/`push(x)`, `extend(bytes)`, `pop([index])`, `clear()`,
+  `reverse()` (§7.7). Any other method raises `bytes has no method 'NAME'`.
+- `b.to_list()` returns a new list of exact integers 0–255; `b.hex()` returns
+  a lowercase hexadecimal string with two characters per byte (`b""` → `""`).
 
 ---
 
@@ -1022,10 +1531,12 @@ division produces floats, and overflow is an explicit error.
 | `+` | number + number | int/int exact checked, else float |
 | `+` | string + string | concatenation (new string) |
 | `+` | list + list | new list concatenation (shallow handles) |
+| `+` | bytes + bytes | concatenation (new bytes) |
 | `+` | anything else | `cannot add TYPE and TYPE` |
 | `*` | number * number | int/int exact checked, else float |
 | `*` | string * number, number * string | repetition by integer count |
 | `*` | list * number, number * list | repetition by integer count |
+| `*` | bytes * number, number * bytes | repetition by integer count |
 | `*` | anything else | `cannot multiply TYPE and TYPE` |
 | `/` | number / number | always float division; divisor zero → `division by zero` |
 | `%` | number % number | int/int exact checked remainder (`i64::MIN % -1 == 0`), else `f64 %`; divisor zero → `division by zero (in '%')` |
@@ -1044,9 +1555,9 @@ Repetition rules (`repeat`):
 - The count uses the integer rule (§5.7, label `repeat count`): must be an
   integer; otherwise `repeat count must be an integer` /
   `repeat count must be a number, got TYPE`.
-- `count <= 0` returns empty string / empty list.
+- `count <= 0` returns empty string / empty list / empty bytes.
 - `count > 1_000_000` is an error: `repeat count is too large`.
-- Non-string/list repeats never reach this (error `cannot multiply ...`).
+- Non-string/list/bytes repeats never reach this (error `cannot multiply ...`).
 
 ### 5.3 Membership (`in`)
 
@@ -1059,7 +1570,14 @@ Repetition rules (`repeat`):
 - `right` is a **string**: `x` must be a string (otherwise
   `left side of 'in' for a string must be a string, got TYPE`); returns
   substring test `right.contains(x)`.
-- Otherwise: `right side of 'in' must be a list, map or string, got TYPE`.
+- `right` is **bytes**: if `x` is a number it must satisfy the byte rule
+  (§4.12: integer 0–255; errors `byte must be an integer`, `byte must be a
+  number, got TYPE`, `byte value must be in 0..255`) and tests whether that
+  byte value occurs; if `x` is bytes it tests contiguous subsequence (`b"" in
+  b` is always true); any other type raises
+  `left side of 'in' for bytes must be a byte integer or bytes, got TYPE`.
+- Otherwise: `right side of 'in' must be a list, map, string or bytes, got
+  TYPE`.
 
 ### 5.4 Indexing
 
@@ -1070,6 +1588,9 @@ Repetition rules (`repeat`):
   `index out of bounds: {i} (length {len})` (message shows the original
   possibly-negative `i`).
 - **String:** integer index by Unicode scalar; returns one-character string.
+- **Bytes:** integer index (see §5.7; negative indices count from the end) →
+  byte value as an exact integer 0–255. Out of range:
+  `index out of bounds: {i} (length {len})`.
 - **Map:** key may be any value except one that is or contains NaN
   (`cannot use NaN as a map key`, §4.8); matching uses exact number and
   structural equality as in §4.4. Missing key: `key not found: REPR`.
@@ -1083,6 +1604,16 @@ Repetition rules (`repeat`):
 - On a **record**: reads the declared field `name` (§4.10). Reading an
   undeclared field raises `record Point has no field 'name'`. Dot access on a
   record without a call is always a field read.
+- On an **enum type value**: `E.Variant` names a variant (§4.11). A nullary
+  variant yields that enum value (`Color.Red`); a payload variant read without
+  braces raises `variant Shape.Circle has fields; construct it with
+  Shape.Circle { ... }`; an unknown variant raises `enum Shape has no variant
+  'Circle'`. (Call syntax `E.copy()` is still the any-value method; a variant
+  named `copy` is written with braces in a construction literal or in a
+  pattern.)
+- On an **enum value**: attribute reads are always errors, even when the
+  value's current variant has that field:
+  `cannot access '.radius' on enum Shape (match the value to extract its fields)`.
 - On any **other type**: reading `x.name` is an error even for types with
   methods: `TYPE has no attribute 'name' (methods must be called)`. To invoke a
   method you must call it (`x.name(...)`); extracting it as a value is not
@@ -1096,8 +1627,8 @@ Repetition rules (`repeat`):
 
 ### 5.6 Slicing
 
-`base[start:stop:step]` supports **lists** and **strings** only; otherwise
-`cannot slice REPR (type TYPE)`.
+`base[start:stop:step]` supports **lists**, **strings**, and **bytes** only;
+otherwise `cannot slice REPR (type TYPE)`.
 
 - `start`, `stop`, `step` are evaluated left-to-right when present and must be
   integers under §5.7, with error labels `slice index` / `slice step`
@@ -1112,7 +1643,8 @@ Repetition rules (`repeat`):
   `[-1, len - 1]`; yields elements while `i > stop`.
   Thus `a[::-1]` reverses, `a[-2::-1]` walks from the second-to-last element
   to the first.
-- Result is a new list (elements cloned as handles) or new string.
+- Result is a new list (elements cloned as handles), new string, or new bytes
+  (selected bytes copied).
 
 ### 5.7 Integer requirement (`to_i64`)
 
@@ -1130,7 +1662,10 @@ code accept a `number` under the integer rule:
 If it is a number but fails: `{what} must be an integer`.
 If it is not a number: `{what} must be a number, got TYPE`.
 (`what` is e.g. `index`, `insert index`, `repeat count`, `slice index`,
-`slice step`, `range() argument`, `exit() argument`, `bitwise operand`.)
+`slice step`, `range() argument`, `exit() argument`, `bitwise operand`,
+`byte`.) A byte value (§4.12) additionally requires the resulting integer to
+lie in `0..255`; values outside that range raise
+`byte value must be in 0..255`.
 
 *Reference detail:* the 0.1.0 interpreter still has `f64`-only numbers and uses
 the old `|n| <= 2^53` safe-integer rule (§14.4).
@@ -1153,6 +1688,8 @@ the old `|n| <= 2^53` safe-integer rule (§14.4).
   - **list:** elements of a snapshot of the list, in order;
   - **map:** keys of a snapshot of the map, in insertion order;
   - **string:** one-character strings for each Unicode scalar;
+  - **bytes:** exact byte integers 0–255 in order from a snapshot of the
+    bytes;
   - **iterator host value (§10.3):** elements consumed lazily, one per
     iteration. No snapshot is taken and nothing is prefetched: each iteration
     performs exactly one native next step on the iterator, and the loop ends
@@ -1240,30 +1777,97 @@ in the 0.1.0 interpreter (§14.4).
 
 ### 6.3 Functions and calls
 
-- Calling a user function checks **exact arity**:
-  `function 'NAME' expects N argument(s), got M` (anonymous shown as
-  `<function>`). No defaults, variadics, or keyword arguments.
+**Parameters and defaults**
+
+- A parameter is `name` (required) or `name = expr` (optional, with a default
+  value). Required parameters must precede parameters with defaults; the
+  parser reports `required parameter 'NAME' cannot follow parameter 'PREV'
+  with a default value`. Parameter names must be unique (`duplicate parameter
+  'NAME'` is a parse error). These rules apply to `function` definitions,
+  function expressions, and parenthesized arrow lambdas `(a, b = 1) => expr`;
+  the single-identifier arrow `x => expr` has no default.
+- **Defaults are evaluated at call time, not definition time.** When a call
+  omits an optional parameter (and no keyword argument supplies it), its
+  default expression is evaluated once for that call, left to right in
+  parameter declaration order, in the new call frame after earlier parameters
+  are already bound. Supplying an argument (positionally or by keyword) skips
+  evaluating that parameter's default. Defaults are never cached or shared
+  between calls: `function f(xs = []) { ... }` creates a fresh list for each
+  call that omits `xs`.
+- Default expressions may read earlier parameters (`function f(a, b = a + 1)`),
+  the function's own name (bound at frame entry), captured outer bindings,
+  module globals/imports, and builtins. Reading a later parameter, or a
+  function-wide local assigned only in the body, before it is initialized is
+  the ordinary uninitialized-local error
+  (`local variable 'NAME' is used before assignment`, §6.4). Default
+  expressions are part of the function for scoping: referenced outer locals
+  are captured by value at definition time exactly like body references
+  (§6.4), and names assigned anywhere in the function body are function-wide
+  locals there too.
+- A default expression may be any expression (literals, calls, lambdas,
+  `match`, `if`, container construction, ...) and may raise errors, which
+  propagate from the call site.
+
+**Binding arguments**
+
+- User-defined functions and lambdas (including functions exported from
+  modules) accept **positional arguments** followed by optional **keyword
+  arguments** matched by parameter name. Built-in functions, built-in
+  methods, host-value methods, and native module functions are positional-only:
+  passing any keyword argument to them raises
+  `NAME() does not accept keyword arguments` (kind `"arity"`), where `NAME` is
+  the built-in function or method name; native module functions raise
+  `native function MODULE.NAME() does not accept keyword arguments`.
+- For a call to a user-defined function or lambda, a new frame is pushed with
+  the function's own name bound to the function value (if named) and its
+  `captured` map cloned from the function's captured snapshot. Arguments are
+  then bound as follows (argument expressions were already evaluated by the
+  caller, under evaluation order below):
+  1. Positional arguments bind parameters in declaration order. If there are
+     more positional arguments than parameters:
+     `function 'NAME' expects at most N argument(s), got M` (anonymous shown
+     as `<function>`; N is the number of declared parameters).
+  2. Keyword arguments are processed in source order. A keyword naming no
+     parameter raises `function 'NAME' got an unexpected keyword argument 'K'`.
+     A keyword targeting a parameter already bound by a positional argument or
+     an earlier keyword raises
+     `function 'NAME' got multiple values for argument 'K'`.
+  3. Any required parameter still unbound raises
+     `function 'NAME' missing required argument(s): 'a', 'b'` (names in
+     declaration order, each single-quoted and comma-separated).
+  4. Remaining unbound optional parameters are initialized left to right by
+     evaluating their default expressions in the frame (earlier parameters,
+     including earlier defaults, are visible).
+  Steps 1–3 complete before any default expression is evaluated or the body
+  runs, so a call with too many, unknown, duplicate, or missing required
+  arguments never evaluates defaults and never runs the body. Caller-side
+  argument expressions are still evaluated before the callee's binding checks,
+  as for any call.
+- Keyword arguments may be written in any order relative to each other, and
+  positional arguments cover the leading parameters only: with
+  `function f(a, b = 2, c = 3)`, valid calls include `f(1)`, `f(1, 5)`,
+  `f(1, c=9)`, `f(a=1, c=9)`, and `f(c=9, a=1)`; `f(1, b=5, 6)` is a parse
+  error (positional after keyword).
 - Calling a non-callable value:
   `cannot call value of type TYPE (SHORT)`, where `SHORT` is the value's repr
   truncated to the first 40 characters with `...` appended when longer.
-- On call, a new frame is pushed:
-  - its `locals` gets the function's own name bound to the function value (if
-    named), enabling recursion without self-referential cycles;
-  - parameters are bound left-to-right into `locals` in order (duplicate
-    parameter names are not rejected by the parser; a later duplicate
-    overwrites an earlier one);
-  - its `captured` map is a clone of the function's captured snapshot.
 - The body runs as a block. Falling off the end returns `none`.
   `return expr` returns the value; bare `return` returns `none`.
   `return` inside nested blocks/loops returns from the function.
 - **Evaluation order for calls:** for non-method calls, the callee expression
-  is evaluated first, then arguments left-to-right. For **method calls**
-  (`recv.method(args)`), **arguments are evaluated first (left-to-right), then
-  the receiver** (if it must be evaluated). For `sort`, arguments are evaluated
+  is evaluated first, then all argument expressions (positional arguments and
+  keyword argument values) left to right in source order, before argument
+  binding begins. For **method calls** (`recv.method(args)`), **arguments are
+  evaluated first (left-to-right, including keyword argument values), then the
+  receiver** (if it must be evaluated). For `sort`, arguments are evaluated
   first and the receiver after.
   *Reference detail (non-contractual):* this argument-before-receiver ordering
   for method calls is recorded 0.1.0 behavior only; program logic must not rely
   on it.
+- Calls from native code through `HostContext::call(callee, args)` and the
+  embedding `call_function(value, args)` pass positional arguments only;
+  omitted optional user-function parameters take their defaults normally
+  (§10.6).
 
 ### 6.4 Scoping and closures
 
@@ -1273,16 +1877,22 @@ its local slots and its by-value captures; top-level code uses the defining
 module's top-level bindings.
 
 - **Function-wide local bindings.** A name is a **local** of a function if it is:
-  - a parameter;
+  - a parameter (including a parameter with a default value);
   - the function's own name (for named functions);
   - any name bound anywhere in the function body by a bare assignment
     (`x = ...`), compound assignment (`x += ...`), destructuring assignment,
-    `for` loop pattern, `catch` binding, or nested `function name(...)`
-    definition (including inside nested blocks/loops/try bodies).
+    `for` loop pattern, `catch` binding, `match` pattern binding (§6.6), or
+    nested `function name(...)` definition (including inside nested
+    blocks/loops/try bodies).
   Names bound inside a nested function body belong to the nested function, not
   the enclosing one; the nested function's own name belongs to the enclosing
   function. Local status is determined statically for the whole function,
-  independent of runtime order (Python-like).
+  independent of runtime order (Python-like). Parameter default expressions
+  (§6.3) are part of the function for lookup and locals classification: they
+  are evaluated in the function's frame, so a name assigned anywhere in the
+  body is a function-wide local when read from a default expression, while
+  free names not local to the function follow ordinary capture/global/builtin
+  lookup.
 - **Uninitialized locals.** A local slot exists from function entry but is
   uninitialized until first assigned; parameters and the function's own name are
   initialized at entry. Reading an uninitialized local raises
@@ -1311,7 +1921,9 @@ module's top-level bindings.
   containers share copy-on-write handles, cells/host values share identity. An
   outer local that is still uninitialized when the closure is created is not
   captured; reading that name in the closure raises
-  `local variable 'NAME' is used before assignment`.
+  `local variable 'NAME' is used before assignment`. Free variables referenced
+  in parameter default expressions (§6.3) are captured in the same snapshot as
+  free variables referenced in the body.
 - **Captured bindings are read-only.** A closure's captured bindings are a
   read-only snapshot. Place assignment (`x[0] = v`, `x.a = v`) and mutating
   methods (`x.append(1)`, `x.pop()`, `x.set(...)`, `sort()`, ...) on a captured
@@ -1346,8 +1958,9 @@ module's top-level bindings.
   first-class values (e.g. `p = print; p(1)`). Builtin names alone are not
   mutable places.
 - **Static-resolution note.** Function-wide locals, captures, and read-only
-  flags are statically determined; the bytecode VM resolves locals to frame
-  slots and captures only the free variables actually referenced (§13.4).
+  flags are statically determined across the body and parameter default
+  expressions; the bytecode VM resolves locals to frame slots and captures
+  only the free variables actually referenced (§13.4).
 
 ### 6.5 Assignment and mutation places
 
@@ -1360,7 +1973,8 @@ An assignment target is either a destructuring list pattern or a **place**.
 - The RHS is evaluated first, then `bind_pattern` assigns names recursively
   into the current function's local slots (function-wide local rule, §6.4) or,
   at top level, module globals; read-only imported bindings reject the
-  assignment. Errors as in §6.1.
+  assignment. Errors as in §6.1. Match pattern bindings (§6.6) follow the same
+  assignment rules.
 
 **Place assignment** (`x = v`, `x[i] = v`, `x.a.b[k] = v`, and compound
 forms):
@@ -1403,8 +2017,12 @@ forms):
    - **Key on record** (`.name` intermediate): field `name` must exist on the
      record's type; missing: `record Point has no field 'name'`. Path-copies
      the record and descends into the field value.
+   - **Key on enum** (`.name` intermediate): rejected as immutable:
+     `cannot access '.name' on enum NAME (match the value to extract its fields)`.
    - **Index into string:** `cannot mutate through a string index (strings are
      immutable)`.
+   - **Index into bytes:** `cannot mutate through a bytes index (bytes elements
+     are numbers)`.
    - **Key on other type:** `cannot access '.name' on TYPE`.
    - **Index on other type:** `cannot index REPR (type TYPE)`.
 7. Write the final segment with `set_final`:
@@ -1418,6 +2036,12 @@ forms):
    - **Key on record:** field `name` must exist on the record's type; missing:
      `record Point has no field 'name'`. Replaces the field value. Unknown
      fields are always errors and are never inserted.
+   - **Key on enum:** rejected as immutable:
+     `cannot assign '.name' on NAME (enum values are immutable; construct a new value)`.
+   - **Index on bytes:** integer index (negative allowed), must be in bounds
+     (otherwise `index out of bounds: {i} (length {len})`); the value must
+     satisfy the byte rule (§4.12: `byte must be an integer`, `byte must be a
+     number, got TYPE`, `byte value must be in 0..255`); replaces the byte.
    - **Index on string:** `strings are immutable: cannot assign to a string index`.
    - **Key on other type:** `cannot assign '.name' on TYPE`.
    - **Index on other type:** `cannot assign index on REPR (type TYPE)`.
@@ -1428,7 +2052,10 @@ Notes:
   root value is shared with another variable, the root is copied first
   (copy-on-write), so the other variable is unaffected. Paths may pass through
   record fields (`p.pos.x = 1`, `p.items.append(x)`), which path-copy each
-  shared record like any other container.
+  shared record like any other container. Paths cannot pass through or assign
+  into enum values (enum values are immutable, §4.11). Bytes may be mutated at
+  a final index (`b[0] = 65`) but cannot be traversed as an intermediate place
+  target (§4.12).
 - Place assignment to a local or module-global container is allowed and
   persistent (module global mutations persist in the defining module). Place
   assignment rooted at a captured binding, imported binding, or module
@@ -1436,6 +2063,121 @@ Notes:
 - A root that is only a builtin name (not bound) is not mutable: assignment to
   an unbound builtin place reports `undefined variable 'NAME'`.
 - Assignment itself has no value and cannot be used inside expressions.
+
+### 6.6 Pattern matching (`match`)
+
+`match` is an expression (§3.3). It evaluates its scrutinee once, then tests
+its arms top to bottom and evaluates the body of the first arm whose pattern
+matches and whose optional guard is truthy:
+
+```celeris
+enum Expr {
+    Num { value },
+    Add { left, right },
+    Neg { operand },
+}
+
+function eval(e) {
+    return match e {
+        Expr.Num { value } => value
+        Expr.Add { left, right } => eval(left) + eval(right)
+        Expr.Neg { operand } => -eval(operand)
+    }
+}
+```
+
+**Evaluation**
+
+- The scrutinee is evaluated once, first.
+- **Pattern heads are resolved before any arm is tested**, left to right over
+  the arms. For a variant pattern, the path before the final name is evaluated
+  with ordinary lookup rules (locals, captured bindings, module globals and
+  imports; an undefined name raises `undefined variable 'NAME'`) and must
+  yield an enum type value; otherwise `variant pattern requires an enum type
+  value, got REPR (type TYPE)`. The final name must be a variant of that enum;
+  otherwise `enum Name has no variant 'V'`. Every field named in the pattern
+  must belong to that variant; otherwise `variant Name.V has no field 'f'`.
+  Head resolution errors are raised even if an earlier arm would have matched.
+  (Pattern heads have no side effects: they only read variables, namespaces,
+  and type values.)
+- Arms are then tested in source order. An arm is selected when its pattern
+  matches and its guard (if present) evaluates truthy under the usual
+  truthiness rules (§4.2). Only the selected arm's body executes.
+- A block arm body (`{ ... }`) executes its statements and evaluates to `none`
+  — blocks never produce values in Celeris. An expression arm body yields its
+  expression's value, which is the value of the `match`. `return`, `break`,
+  and `continue` inside a block arm act on the enclosing function or loop.
+- **No match:** if no arm matches (or every matching arm's guard is falsy), the
+  `match` raises a catchable runtime error of kind `"value"`: `no match for
+  value REPR` (for example `no match for value Shape.Circle { radius: -1 }`).
+  It never silently falls through or evaluates to `none` (contrast Python).
+
+**Patterns**
+
+- `_` — wildcard: matches any value and binds nothing. A bare `_` is a
+  wildcard only in patterns; elsewhere it remains an ordinary identifier.
+  `_name` is an ordinary variable binding.
+- `name` — variable binding: matches any value and assigns it to the binding
+  under the same rules as destructuring assignment (§6.5): inside a function to
+  the function-wide local slot (§6.4); at top level to the module's top-level
+  binding; assigning to a read-only imported binding raises `cannot assign to
+  imported binding 'name'` when the pattern binds. A binding pattern is
+  irrefutable: it matches every value.
+- **Literal patterns:** `none`, `true`, `false`, number literals (including a
+  leading `-`, e.g. `-1`, `-2.5`), string literals, and bytes literals
+  (`b"..."`). A literal pattern matches only a value of the same type that is
+  equal to the literal under `==` (§4.4) — so `1` matches `1.0` (exact
+  integer/float equality), `-0.0` matches `0`, `true` never matches `1`, and
+  `b"a"` matches only bytes equal to `b"a"` (never `"a"` or `[97]`). Literal
+  patterns are constants only: no expressions, variables, or dotted constants
+  (use a guard for those).
+- **Variant patterns:** `Type.Variant { field: pattern, ... }` matches only an
+  enum value whose enum type is the resolved declaration and whose variant is
+  `Variant`, with each listed field matching its subpattern. Nullary variants
+  are written `Type.Variant`. Braces are optional: `Shape.Circle` or
+  `Shape.Circle {}` tests the variant without constraining any field, and
+  `Shape.Circle { radius }` constrains only the listed fields (unlisted fields
+  are ignored). Fields may be listed in any order and at most once; a
+  duplicate is a parse error (`duplicate field 'f' in pattern`). Shorthand
+  `{ radius }` is equivalent to `{ radius: radius }` (binds a local named
+  `radius`); `{ radius: r }` binds `r`; `{ radius: _ }` ignores the field;
+  subpatterns nest arbitrarily, e.g. `Expr.Add { left: Expr.Num { value: 0 },
+  right }`.
+- **Guards:** `pattern if expr => body`. The guard is evaluated after the
+  pattern matches, with the pattern's bindings assigned, and selects the arm
+  only when the guard's value is truthy (only `false` and `none` are falsy).
+  A failed guard falls through to the next arm. A guarded arm never counts as
+  covering its patterns for exhaustiveness.
+- **Bindings and scope:** every name bound by any arm pattern is an ordinary
+  function-wide local of the enclosing function (§6.4), or a module top-level
+  binding at top level — there is no per-arm block scope. Duplicate bindings
+  within one pattern are a parse error (`duplicate binding 'x' in pattern`);
+  the same name bound in different arms refers to the same local slot.
+  Bindings are assigned when their pattern matches, before the guard and body
+  run, and may be reassigned like any local. Because bindings are function-wide
+  locals, a value bound in an arm remains in its slot after the `match`: if a
+  later arm is selected, names bound only by earlier tested arms keep the
+  values from those tests (including an arm whose guard failed); names no arm
+  assigned keep their previous value or stay uninitialized.
+- Patterns never mutate or consume the scrutinee; matching reads a handle to
+  the value. Containers match by value semantics (no partial moves, no
+  references).
+
+**Static diagnostics**
+
+- At runtime, `match` accepts a scrutinee of any type and never requires
+  patterns to be exhaustive; dynamic values are governed by the catchable
+  no-match error above.
+- `celeris check` performs best-effort static analysis (§12.4): when the
+  scrutinee's possible shapes are statically known (for example a freshly
+  constructed enum variant, a comparison result, or a literal), it reports
+  **warnings** for arms that leave some variant or value unhandled (listing
+  the missing cases), for unreachable arms (for example arms after an
+  unguarded binding or `_`, or arms naming a variant a known scrutinee cannot
+  have),
+  and **definite errors** for matches that are statically certain to fail.
+  Warnings do not change the exit code; the runtime error remains the actual
+  guarantee for values whose shape is not statically known.
 
 ---
 
@@ -1458,7 +2200,11 @@ imported bindings, module namespaces, and temporary values alike.
 - any value: `copy()`
 - record: only `copy()` (no other methods, §4.10)
 - record type: only `copy()` (no other methods)
+- enum value: only `copy()` (no other methods, no direct field access, §4.11)
+- enum type value: only `copy()` (no other methods)
 - list: `length()`, `index()`, `count()`, `get()`
+- bytes: `length()`, `get()`, `contains()`, `find()`, `hex()`, `decode()`,
+  `to_list()`, `copy()`
 - map: `length()`, `keys()`, `values()`, `items()`, `get()`, `contains()`,
   `has()`
 - string: every string method (strings are immutable)
@@ -1469,6 +2215,7 @@ imported bindings, module namespaces, and temporary values alike.
 
 - list: `append()`, `push()`, `extend()`, `pop()`, `insert()`, `remove()`,
   `clear()`, `sort()`
+- bytes: `append()`, `push()`, `extend()`, `pop()`, `clear()`, `reverse()`
 - map: `pop()`, `remove()`, `set()`, `clear()`
 - cell: `set()` — **exception:** a cell is a shared handle, so `set()` mutates
   the cell's interior through the handle, not the variable binding. It never
@@ -1501,13 +2248,20 @@ Additional rules:
   type-specific dispatch). For ordinary values it returns a handle clone
   (copy-on-write snapshot); for cells and host values it returns the same
   shared handle; for module namespaces it returns the same namespace.
+- Methods are positional-only: a keyword argument in a method call
+  (`recv.method(x=1)`) raises `METHOD() does not accept keyword arguments`
+  (kind `"arity"`), where `METHOD` is the method name. This applies to every
+  built-in and host-value method.
 - Calling a method on a value of type `none`, `bool`, `number`, `error`, or
   `function` (other than `copy`) yields `TYPE has no method 'NAME'`. A record
   value accepts only `copy()`; any other method yields `Point has no method
-  'NAME'` using the declared record name. A record type value accepts only
-  `copy()`; any other method yields `type has no method 'NAME'`.
+  'NAME'` using the declared record name. An enum value accepts only `copy()`;
+  any other method yields `Shape has no method 'NAME'` using the declared enum
+  name. A record type value or enum type value accepts only `copy()`; any
+  other method yields `type has no method 'NAME'`.
 - Unknown methods on a container type yield `list has no method 'NAME'`,
-  `map has no method 'NAME'`, or `string has no method 'NAME'`.
+  `map has no method 'NAME'`, `string has no method 'NAME'`, or
+  `bytes has no method 'NAME'`.
 - Every method checks arity; mismatches give
   `NAME() expects ARITY argument(s), got N`, where ARITY lists allowed counts
   joined by `" or "` (e.g. `pop() expects 0 or 1 argument(s), got 2`).
@@ -1525,12 +2279,14 @@ Additional rules:
   - no argument: keys are the items themselves;
   - with argument: keys are produced by calling the key value with each item
     as its single argument, in item order. Any call error propagates.
-- Non-empty keys must be **all numbers or all strings**; otherwise
-  `sort() keys must be all numbers or all strings` (empty lists sort trivially).
+- Non-empty keys must be **all numbers, all strings, or all bytes**; otherwise
+  `sort() keys must be all numbers, all strings, or all bytes` (empty lists
+  sort trivially).
 - Sorting is **stable ascending** using `compare_values`; ties preserve
   original relative order. Any NaN number key raises `cannot compare NaN`
   during key validation. Because keys are pre-validated, comparison cannot fail
-  during sorting (numbers use `partial_cmp`, strings lexicographic).
+  during sorting (numbers use `partial_cmp`, strings lexicographic by scalar
+  order, bytes lexicographic by byte value).
 - `sort()` is a mutating method (§7.1). The sorted result is written back
   into the receiver if the receiver is a mutable place rooted at a local slot
   or module global; captured bindings, imported bindings, and namespaces reject
@@ -1607,7 +2363,33 @@ the receiver.
 
 | Method | Arity | Semantics |
 |---|---|---|
-| `copy()` | 0 | Returns a clone of the receiver handle. For ordinary COW values (including records) this is a shared immutable snapshot (later mutation copies on write). Works on all value types, including lists, maps, strings, numbers, none, bool, functions, builtins, errors, records, record type values, cells, host values, and namespaces. For cells, host values, and immutable record type values it returns the same shared handle (so `c == c.copy()` for cells, `Point == Point.copy()` for record types); for namespaces the same namespace. Read-only: works on captured/imported receivers. |
+| `copy()` | 0 | Returns a clone of the receiver handle. For ordinary COW values (including records, lists, and bytes) this is a shared snapshot (later mutation copies on write); enum values are immutable, so copying returns a handle to the same value. Works on all value types, including lists, maps, strings, bytes, numbers, none, bool, functions, builtins, errors, records, record type values, enum values, enum type values, cells, host values, and namespaces. For cells, host values, and immutable record/enum type values it returns the same shared handle (so `c == c.copy()` for cells, `Point == Point.copy()`, `Shape == Shape.copy()`); for namespaces the same namespace. Read-only: works on captured/imported receivers. |
+
+### 7.7 Bytes methods
+
+Read-only methods: `length`, `get`, `contains`, `find`, `hex`, `decode`,
+`to_list`, `copy`. Mutating methods: `append`/`push`, `extend`, `pop`,
+`clear`, `reverse` (§7.1). Byte-value arguments follow the byte rule of §4.12
+(integer 0–255: `byte must be an integer`, `byte must be a number, got TYPE`,
+`byte value must be in 0..255`). Mutating methods follow the same place/COW
+and read-only-binding rules as list methods (§7.1); mutating a temporary
+receiver is discarded.
+
+| Method | Arity | Returns | Semantics / errors |
+|---|---|---|---|
+| `length()` | 0 | number | Number of bytes. |
+| `get(index)` | 1 | number | Byte value as an exact integer 0–255; same as indexing: integer index, negative allowed, bounds error. |
+| `contains(x)` | 1 | bool | `x` is a byte integer (tests whether that byte occurs) or bytes (tests contiguous subsequence); other types: `contains() argument must be a byte integer or bytes, got TYPE`. |
+| `find(x)` | 1 | number | 0-based byte index of the first occurrence of byte integer or bytes `x`, or `-1` if absent (an empty bytes needle returns 0). Other types: `find() argument must be a byte integer or bytes, got TYPE`. |
+| `hex()` | 0 | string | Lowercase hexadecimal string, two characters per byte; `b""` → `""`. |
+| `decode()` | 0 | string | Strict UTF-8 decode; invalid input raises kind `"value"` `invalid UTF-8 at byte N` (0-based offset, §4.12). |
+| `to_list()` | 0 | list | New list of exact integers 0–255 in byte order. |
+| `append(x)` / `push(x)` | 1 | none | Appends one byte (byte rule). Mutating method. |
+| `extend(bytes)` | 1 | none | Appends all bytes of the argument; argument must be bytes else `extend() expects bytes, got TYPE`. Mutating method. |
+| `pop([index])` | 0 or 1 | number | Removes and returns last byte by default, or byte at integer index (negative allowed, bounds error). Empty bytes: `pop from empty bytes` (checked before index validation when no index). Mutating method. |
+| `clear()` | 0 | none | Removes all bytes. Mutating method. |
+| `reverse()` | 0 | none | Reverses bytes in place. Mutating method. |
+| `copy()` | 0 | bytes | Handle clone (any-value method; read-only, works on captured/imported receivers). |
 
 ---
 
@@ -1616,7 +2398,7 @@ the receiver.
 Builtin names (resolved when no local/captured/global shadows them):
 
 ```
-print  length  type  string  integer  float  boolean  enumerate
+print  length  type  string  bytes   integer  float  boolean  enumerate
 range  input   args  now   abs     min      max      exit
 ```
 
@@ -1626,15 +2408,16 @@ arguments, compared (by name), and printed (`<builtin name>`).
 | Builtin | Arity | Returns | Semantics / errors |
 |---|---|---|---|
 | `print(...)` | any (0+) | none | Formats each argument with Display, joins with a single space, prints a newline to stdout. |
-| `length(x)` | 1 | number | String char count, list length, or map pair count. Other types: `length() of REPR (type TYPE)`. |
-| `type(x)` | 1 | string | Type name: `none`, `bool`, `number`, `string`, `list`, `map`, `function` (for both user functions and builtins), `error`, `cell`, `host`, or `module`; for a record value the declared record name (for example `"Point"`, §4.10); for a record type value `"type"`. |
-| `string(x)` | 1 | string | Display formatting of `x` (strings unchanged; containers rendered in repr form). |
+| `length(x)` | 1 | number | String char count, bytes byte count, list length, or map pair count. Other types: `length() of REPR (type TYPE)`. |
+| `type(x)` | 1 | string | Type name: `none`, `bool`, `number`, `string`, `bytes`, `list`, `map`, `function` (for both user functions and builtins), `error`, `cell`, `host`, or `module`; for a record value the declared record name (for example `"Point"`, §4.10); for an enum value the declared enum name (for example `"Shape"`, §4.11); for a record type value or enum type value `"type"`. |
+| `string(x)` | 1 | string | Display formatting of `x` (strings unchanged; containers rendered in repr form; bytes rendered as `b"..."`). |
+| `bytes(x)` | 1 | bytes | Binary conversion (§4.12): string → UTF-8 encoded bytes (never fails); list → bytes whose elements satisfy the byte rule (`byte must be an integer`, `byte must be a number, got TYPE`, `byte value must be in 0..255`); bytes → bytes with the same content. Other types: `cannot convert TYPE to bytes`. |
 | `boolean(x)` | 1 | bool | Truthiness of `x` (only `false`/`none` false). |
 | `integer(x)` | 1 | number | Convert to an exact integer `number` (`i64` subtype): integer → itself; float → finite value truncated toward zero, error `cannot convert number to integer` if non-finite or outside `i64` range; bool → 0/1; string → trimmed text parsed as an exact integer if it is a plain decimal integer fitting `i64`, otherwise parsed as `f64` and truncated toward zero (must be finite and in range); parse failure `invalid integer: "TEXT"`. Other types: `cannot convert TYPE to integer`. |
 | `float(x)` | 1 | number | Convert to a float `number` (`f64` subtype): number → same value rounded to `f64` if integer (or itself if float); bool → 0.0/1.0; string → trimmed text parsed directly as `f64` (failure `invalid float: "TEXT"`; Rust's float parser accepts forms like `1e3`, `inf`, `NaN`). Other types: `cannot convert TYPE to float`. |
 | `abs(x)` | 1 | number | Absolute value preserving numeric kind: exact integer (checked; `abs(i64::MIN)` raises `integer overflow`) or float. Non-number: `abs() argument must be a number, got TYPE`. |
-| `min(a, ...)` / `max(a, ...)` | 1+ | value | Returns the smallest/largest argument (original value, not converted) using `compare_values` ordering (numbers with exact mixed integer/float ordering, strings lexicographic; NaN/incomparable error). Zero args: `min() expects at least 1 argument, got 0` / `max() expects at least 1 argument, got 0`. Ties keep the earlier argument. |
-| `enumerate(x)` | 1 | list | Returns list of `[index, value]` pairs (0-based exact integers). `x` may be a list (elements), string (chars), or map (keys in insertion order); otherwise `enumerate() expects a list, string or map, got TYPE`. |
+| `min(a, ...)` / `max(a, ...)` | 1+ | value | Returns the smallest/largest argument (original value, not converted) using `compare_values` ordering (numbers with exact mixed integer/float ordering, strings lexicographic, bytes lexicographic by byte value; NaN/incomparable error). Zero args: `min() expects at least 1 argument, got 0` / `max() expects at least 1 argument, got 0`. Ties keep the earlier argument. |
+| `enumerate(x)` | 1 | list | Returns list of `[index, value]` pairs (0-based exact integers). `x` may be a list (elements), string (chars), bytes (byte integers 0–255), or map (keys in insertion order); otherwise `enumerate() expects a list, string, map or bytes, got TYPE`. |
 | `range(stop)` / `range(start, stop)` / `range(start, stop, step)` | 1–3 | list | All arguments must be integers under §5.7 (label `range() argument`). Defaults: start 0, step 1. `step == 0` → `range() step must not be zero`. Computes the sequence length with checked/overflow-safe arithmetic; if empty returns `[]`. If the count exceeds `10_000_000` → `range() is too large`. Produces half-open arithmetic sequence of exact integers `[start, start+step, ...]` while `step > 0 ? i < stop : i > stop`. |
 | `input([prompt])` | 0 or 1 | string | If prompt given, prints it via Display without newline and flushes stdout. Reads one line from stdin; strips trailing `\n` and `\r` characters (`trim_end_matches(['\n','\r'])`). EOF yields `""`. Read error: `input() failed: OS_ERROR`. |
 | `now()` | 0 | number | Monotonic milliseconds (f64) from a process-local epoch initialized once on the first `now()` call in the process. Not a wall-clock timestamp and not guaranteed to be `0` for any particular caller (a library may call `now()` first); use differences of `now()` values for elapsed time. |
@@ -1643,9 +2426,16 @@ arguments, compared (by name), and printed (`<builtin name>`).
 
 Builtin arity errors use `NAME() expects ARITY argument(s), got N` (for
 `min`/`max` special-cased as above). `length()`, `enumerate()`, and
-`range()` produce exact integer numbers; `length` and list/map indices are
-exact integers up to the `i64` range (implementation resource limits may cap
-allocation sizes, but no `2^53` limit applies to exact integers).
+`range()` produce exact integer numbers; `length`, list/map/bytes indices, and
+bytes byte values are exact integers up to the `i64` range (implementation
+resource limits may cap allocation sizes, but no `2^53` limit applies to exact
+integers).
+
+Built-in functions are **positional-only**: any keyword argument in a call
+raises `NAME() does not accept keyword arguments` (kind `"arity"`), where
+`NAME` is the built-in name, checked before the built-in's own arity check.
+The same applies to built-in methods (§7.1) and native module functions
+(§10.6, `native function MODULE.NAME() does not accept keyword arguments`).
 
 ---
 
@@ -1787,7 +2577,8 @@ function wrap(s, width) {
   whose name does not start with `_`. This includes top-level function
   definitions and top-level variable bindings created during module
   initialization (assignments, destructuring, `for` loop variables at module
-  top level, `record` declarations, etc.). Builtins are never exported.
+  top level, `record` and `enum` declarations, `match` pattern bindings at top
+  level, etc.). Builtins are never exported.
 - **Imported names are not re-exported.** If module `a` does
   `from b import foo`, then `foo` is private to `a` and is not part of `a`'s
   exports; another module must import `foo` from `b` directly. This is the
@@ -1830,13 +2621,17 @@ A module namespace is a read-only first-class value:
   Missing export → `module 'a.b' has no exported name 'name'`; a private
   `_name` → `name '_name' in module 'a.b' is private`. Reading an exported
   record type value is an ordinary read-only attribute read, so
-  `ns.Point { x: 1 }` constructs a record (§4.10).
+  `ns.Point { x: 1 }` constructs a record (§4.10). Reading an exported enum
+  type value likewise yields the enum type value: `ns.Shape.Circle { radius: 1 }`
+  constructs a variant and `ns.Color.Red` reads a nullary variant (§4.11).
 - **Attribute call:** `ns.name(args...)` **calls the exported function value**
   with no receiver/`self` binding — a module namespace is not a method
   receiver. If the export is not callable, the normal non-callable error
   applies. Reading `ns.name` without calling yields the function value
   (functions remain first-class). `from`-imported functions are called as
-  ordinary variable callees.
+  ordinary variable callees. Keyword arguments follow §6.3: an exported
+  user-defined function accepts them according to its parameters, while
+  built-in and native exports are positional-only.
 - **No mutation:** assigning or compound-assigning an attribute
   (`ns.name = v`, `ns.name += v`) raises
   `module 'a.b' is read-only: cannot assign '.name'`. Place-chained mutation
@@ -1875,8 +2670,9 @@ executes. The order is:
      visible top-level declarations
      (`cannot bind import name 'x': already defined in this module`). Because
      Celeris has no block scope, this scan walks top-level `if`, `while`,
-     `for`, and `try`/`catch` bodies recursively (they create module
-     bindings; `catch e` binds `e`) and stops at `function` bodies.
+     `for`, `match`, and `try`/`catch` bodies/arms recursively (they create
+     module bindings; `catch e` binds `e`, match arm patterns bind names) and
+     stops at `function` bodies.
 
    (Checking that a `from` import names an existing exported binding happens
    in step 4, immediately after the dependency's exports are frozen and before
@@ -1934,8 +2730,9 @@ executes. The order is:
   access happens only through explicit imports.
 - **Assignment:**
   - inside a function call, bare/compound/destructuring assignment, loop
-    patterns, catch bindings, and nested function definitions bind function-wide
-    locals (§6.4); they never write a module global or import;
+    patterns, catch bindings, match pattern bindings (§6.6), and nested
+    function definitions bind function-wide locals (§6.4); they never write a
+    module global or import;
   - at module top level, bare assignment writes the module's own top-level
     binding table; attempting to assign/rebind an imported binding is an error
     as described in §9.3;
@@ -2109,8 +2906,8 @@ directly without allocating a pair per element.
 
 Iterators are single-pass and stateful: there is no restart, rewind, length,
 or membership operation. `length(it)` is an ordinary type error and
-`enumerate(it)` rejects host values like any other non-list/string/map
-argument. Language-level generators (`yield`) are not part of the language yet
+`enumerate(it)` rejects host values like any other
+non-list/string/map/bytes argument. Language-level generators (`yield`) are not part of the language yet
 (§14.2); if added, a generator value implements this same protocol, so `for`
 and iterator consumers accept it without new rules. The exact standard-library
 helpers built on top of this protocol (for example collecting an iterator to a
@@ -2279,12 +3076,17 @@ keep their insertion or declaration order.
     its field names as keys in declaration order, recursively serializing
     field values;
   - values with no JSON form — errors, functions/builtins, record type
-    values, cells, host values, module namespaces — are errors; cells and
-    host handles are never traversed.
+    values, enum values, enum type values, bytes, cells, host values, module
+    namespaces — are errors; cells and host handles are never traversed.
+    Enums have no JSON form because JSON has no sum type: pattern-match and
+    build a map or record explicitly to serialize one. Bytes have no JSON
+    form: convert them explicitly (for example with `b.hex()` or
+    `b.decode()`) before serializing.
 - **Errors:** unrepresentable values raise a catchable error of kind
   `"value"` (for example `cannot serialize NaN as JSON`, `cannot serialize
-  map with non-string key as JSON`, `cannot serialize host as JSON`);
-  wording is non-contractual. Arity errors follow the uniform message of §8.
+  map with non-string key as JSON`, `cannot serialize enum as JSON`,
+  `cannot serialize bytes as JSON`, `cannot serialize host as JSON`); wording
+  is non-contractual. Arity errors follow the uniform message of §8.
 - **Nesting limit:** values nested deeper than **256** levels are rejected
   with `JSON nesting is too deep (limit 256)` (kind `"value"`), never a stack
   overflow.
@@ -2292,7 +3094,8 @@ keep their insertion or declaration order.
   built from `none`, bools, strings, exact integers, finite floats, lists,
   and string-keyed maps. Records serialize as objects and therefore parse
   back as maps (JSON has no record type): `stringify(Point { x: 1, y: 2 })`
-  is `{"x":1,"y":2}`, and parsing it yields a map, never a `Point`.
+  is `{"x":1,"y":2}`, and parsing it yields a map, never a `Point`. `parse`
+  never produces enum values or bytes values.
 
 Example:
 
@@ -2312,15 +3115,19 @@ materialized on first import (§10.6); their exact exports are decided module
 by module in later passes and added here as normative sections.
 
 - `std.fs` — filesystem capability: path helpers (`join`, `basename`,
-  `dirname`, extension), text read/write/append, `exists`, `remove`, `rename`,
-  directory listing, file handles, `cwd()`, and streaming line reads as
-  iterator host values (§10.3). Console output/input stays in the builtins
-  `print` and `input`; file streaming belongs here.
+  `dirname`, extension), text read/write/append in strings, binary
+  read/write in `bytes`, `exists`, `remove`, `rename`, directory listing,
+  file handles, `cwd()`, and streaming reads (line reads yielding strings,
+  chunk reads yielding `bytes`) as iterator host values (§10.3). Console
+  output/input stays in the builtins `print` and `input`; file streaming
+  belongs here.
 - `std.env` — environment variables only (for example `get(name[, default])`,
   `vars()`, optionally `set`).
 - `std.process` — running other programs as a separate, stronger capability:
   direct argv with no shell by default, returning a record of exit status,
-  stdout, and stderr; streaming child handles can be added later.
+  stdout, and stderr, with stdout and stderr captured as `bytes` (child
+  output need not be valid UTF-8; scripts call `.decode()` when it is text);
+  streaming child handles can be added later.
 - `std.time` — wall-clock access (`unix`, `unix_ms`) and `sleep(ms)`, because
   the builtin `now()` is monotonic timing only; date formatting/parsing can
   be added later.
@@ -2373,11 +3180,18 @@ constructs or touches engine state directly.
   `Any`. Before invoking the native function, the bridge checks the argument
   count and emits the uniform messages of §7.1 and §8
   (`NAME() expects ARITY argument(s), got N`). Native code can assume the
-  declared count.
+  declared count. Native functions and host-value methods are positional-only;
+  keyword arguments are supported only by user-defined functions and lambdas
+  (§6.3).
 - **`HostContext`** is the only window from native code back into the engine:
-  - `call(callee, args)` invokes a Celeris callable. A runtime error raised by
-    the callee crosses back as `HostError` with the same kind and message;
-    returning it unchanged re-raises an equal error value in the script.
+  - `call(callee, args)` invokes a Celeris callable with positional arguments
+    only. If the callee is a user-defined function or lambda, omitted optional
+    parameters receive their call-time defaults (§6.3); keyword arguments are
+    not part of the native call contract, and native functions, host-value
+    methods, and built-in callables are positional-only. A runtime error
+    raised by the callee crosses back as `HostError` with the same kind and
+    message; returning it unchanged re-raises an equal error value in the
+    script.
   - `callback(callee)` returns a `Callback`: a **weak, scope-owned handle**
     that may be stored inside host objects. It keeps no strong reference to
     the callee or the interpreter, so storing it cannot form an `Rc` cycle
@@ -2387,8 +3201,9 @@ constructs or touches engine state directly.
     not possible through the API.
 - **Explicit, checked conversions.** Converting between `Value` and Rust types
   is explicit and never coerces: `i64` accepts exact integers only, `f64`
-  numbers, `bool` booleans, `String`/`&str` strings; lists and maps go through
-  validating helpers. A failed conversion returns `HostError` of kind
+  numbers, `bool` booleans, `String`/`&str` strings, `Vec<u8>`/`&[u8]` bytes
+  (strings and bytes never convert into each other implicitly); lists and maps
+  go through validating helpers. A failed conversion returns `HostError` of kind
   `"type"` following the wording conventions of builtins. Construction uses
   runtime-checked constructors so value invariants hold (NaN-containing map
   keys are rejected, §4.8; whole-number float keys identify with equal
@@ -2496,9 +3311,10 @@ same contract:
   project-root environment, or load modules by name. Running produces either
   success or an uncaught-error report carrying the error kind, message, and
   source location (rendered as in §11.1).
-- `call_function(value, args)` calls a Celeris function value from Rust and
-  returns `NativeResult`; script errors cross the boundary as `HostError` with
-  their original kind and message.
+- `call_function(value, args)` calls a Celeris function value from Rust with
+  positional arguments only (omitted optional parameters take their defaults,
+  §6.3) and returns `NativeResult`; script errors cross the boundary as
+  `HostError` with their original kind and message.
 - Function values remember the interpreter that defined them. Calling a
   function value through any other interpreter — including after its defining
   interpreter has been dropped — returns a catchable `"host"` error and never
@@ -2539,6 +3355,13 @@ same contract:
 - `unknown escape sequence '\X'`
 - `unterminated string (newline in string)`
 - `unterminated string` (EOF; `is_eof = true`)
+- `unterminated bytes literal (newline in bytes literal)`
+- `unterminated bytes literal` (EOF; `is_eof = true`)
+- `non-ASCII character in bytes literal (use \xNN escapes)`
+- `control character in bytes literal (use an escape)`
+- `invalid hex escape in bytes literal (expected two hex digits)`
+- `unterminated formatted string (newline in formatted string)`
+- `unterminated formatted string` (EOF; `is_eof = true`)
 - `unterminated block comment` (EOF; `is_eof = true`, reported at opening position)
 
 ### 11.3 Parse errors
@@ -2556,6 +3379,22 @@ same contract:
 - `expected field name, found ...`
 - `duplicate field 'NAME' in record NAME`
 - `record declarations are only allowed at the top level`
+- `duplicate variant 'NAME' in enum ENUM`
+- `duplicate field 'NAME' in variant ENUM.VARIANT`
+- `enum declarations are only allowed at the top level`
+- `enum declaration must declare at least one variant`
+- `expected variant name, found ...`
+- `expected pattern, found ...`
+- `duplicate binding 'NAME' in pattern`
+- `duplicate field 'NAME' in pattern`
+- `match requires at least one arm`
+- `empty interpolation in formatted string`
+- `unmatched '}' in formatted string (use '}}' for a literal brace)`
+- `unterminated interpolation in formatted string`
+- `duplicate parameter 'NAME'`
+- `required parameter 'NAME' cannot follow parameter 'PREV' with a default value`
+- `duplicate keyword argument 'NAME'`
+- `positional argument follows keyword argument`
 - `expected loop variable after 'for', found ...`
 - `invalid loop pattern (expected a name or [names])`
 - `invalid assignment target` (target not Var/Index/Get, or list literal with
@@ -2571,7 +3410,12 @@ same contract:
 
 - `undefined variable 'NAME'`
 - `cannot call value of type TYPE (SHORT)`
-- `function 'NAME' expects N argument(s), got M`
+- `function 'NAME' expects at most N argument(s), got M` (too many positional arguments; N is the declared parameter count)
+- `function 'NAME' missing required argument(s): 'a', 'b'` (kind `"arity"`)
+- `function 'NAME' got an unexpected keyword argument 'K'` (kind `"arity"`)
+- `function 'NAME' got multiple values for argument 'K'` (kind `"arity"`)
+- `NAME() does not accept keyword arguments` (kind `"arity"`; built-in functions and built-in/host methods)
+- `native function MODULE.NAME() does not accept keyword arguments` (kind `"arity"`; native module functions)
 - `cannot call value of type ...` (builtin unknown builtin internal:
   `unknown builtin 'NAME'` — unreachable via normal lookup)
 - `'return' outside a function`
@@ -2599,7 +3443,7 @@ same contract:
 - `repeat count must be a number, got TYPE`
 - `repeat count is too large`
 - `left side of 'in' for a string must be a string, got TYPE`
-- `right side of 'in' must be a list, map or string, got TYPE`
+- `right side of 'in' must be a list, map, string or bytes, got TYPE`
 - `index must be an integer` / `index must be a number, got TYPE`
 - `index out of bounds: I (length LEN)`
 - `key not found: REPR`
@@ -2620,12 +3464,13 @@ same contract:
 - `invalid assignment target`
 - `undefined variable 'NAME'` (root missing, including unbound builtin place)
 - `cannot mutate through a string index (strings are immutable)`
+- `cannot mutate through a bytes index (bytes elements are numbers)`
 - `cannot index REPR (type TYPE)`
 - `key not found: REPR` (missing intermediate map key)
 - `key not found: "NAME"` (missing intermediate attribute key)
 - `cannot access '.NAME' on TYPE`
 - `index out of bounds` (intermediate descent)
-- `index out of bounds: I (length LEN)` (final list assignment)
+- `index out of bounds: I (length LEN)` (final list/bytes assignment)
 - `strings are immutable: cannot assign to a string index`
 - `cannot assign index on REPR (type TYPE)`
 - `cannot assign '.NAME' on TYPE`
@@ -2638,14 +3483,42 @@ same contract:
 - `record NAME has no field 'FIELD'` (read, place path, final assignment, or unknown literal field)
 - `NAME has no method 'M'` (record value; `NAME` is the declared record name, e.g. `Point has no method 'foo'`) and `type has no method 'M'` (record type value; only `copy()` exists, §7.1)
 
+**Enums and match**
+
+- `record type NAME has no variants` (construction-literal prefix is a record type value)
+- `enum type NAME requires a variant name (write NAME.Variant { ... })` (brace literal head is an enum type value)
+- `enum NAME has no variant 'V'` (construction, attribute read, or pattern head)
+- `missing field 'FIELD' for variant NAME.V`
+- `variant NAME.V has no field 'FIELD'` (construction or pattern)
+- `duplicate field 'FIELD' in variant NAME.V` (construction)
+- `variant NAME.V has fields; construct it with NAME.V { ... }` (payload variant read without braces)
+- `variant pattern requires an enum type value, got REPR (type TYPE)` (pattern head prefix is not an enum type value)
+- `cannot access '.FIELD' on enum NAME (match the value to extract its fields)` (attribute read or intermediate place path)
+- `cannot assign '.FIELD' on NAME (enum values are immutable; construct a new value)` (final place assignment)
+- `no match for value REPR` (kind `"value"`; no arm matched the scrutinee)
+- `NAME has no method 'M'` (enum value; `NAME` is the declared enum name) and `type has no method 'M'` (enum type value; only `copy()` exists, §7.1)
+
+**Bytes**
+
+- `cannot convert TYPE to bytes` (`bytes()` builtin)
+- `byte must be an integer` / `byte must be a number, got TYPE` / `byte value must be in 0..255` (byte rule, §4.12 — index assignment, `bytes(list)` elements, `append`/`push`, and integer operands of `in`/`contains`/`find`)
+- `invalid UTF-8 at byte N` (kind `"value"`; `decode()`, `N` is the 0-based byte offset)
+- `left side of 'in' for bytes must be a byte integer or bytes, got TYPE`
+- `contains() argument must be a byte integer or bytes, got TYPE`
+- `find() argument must be a byte integer or bytes, got TYPE`
+- `extend() expects bytes, got TYPE`
+- `pop from empty bytes`
+- `cannot mutate through a bytes index (bytes elements are numbers)` (intermediate place target)
+- `bytes has no method 'NAME'`
+
 **Methods**
 
 - `TYPE has no method 'NAME'` (non-container receiver, or function/bool/number/none)
-- `list has no method 'NAME'` / `map has no method 'NAME'` / `string has no method 'NAME'`
+- `list has no method 'NAME'` / `map has no method 'NAME'` / `string has no method 'NAME'` / `bytes has no method 'NAME'`
 - `NAME() expects ARITY argument(s), got N`
 - sort-specific:
   - `sort() must be called on a list, got TYPE`
-  - `sort() keys must be all numbers or all strings`
+  - `sort() keys must be all numbers, all strings, or all bytes`
 - list-specific:
   - `extend() expects a list, got TYPE`
   - `pop from empty list`
@@ -2673,7 +3546,7 @@ same contract:
 - `abs() argument must be a number, got TYPE`
 - `min() expects at least 1 argument, got 0` / `max() expects at least 1 argument, got 0`
 - `cannot compare ...` from min/max
-- `enumerate() expects a list, string or map, got TYPE`
+- `enumerate() expects a list, string, map or bytes, got TYPE`
 - `range() argument must be an integer` / `range() argument must be a number, got TYPE`
 - `range() step must not be zero`
 - `range() is too large`
@@ -2858,12 +3731,25 @@ Started by `celeris` with no arguments or by `celeris repl`.
   undefined variable references where resolution is definite, reads of
   uninitialized function-wide locals, invalid assignment targets, place or
   mutating-method writes to captured/imported/read-only bindings, unresolvable
-  or circular imports, and import-name conflicts under §9.
+  or circular imports, import-name conflicts under §9, and variant pattern
+  heads that statically resolve to an unknown enum variant or field.
 - Respects dynamic language semantics: because functions can refer to module
   globals and dynamically dispatched values, it reports only diagnostics that
   are certain to fail; it never rejects a program that would run.
+- **Match analysis (advisory):** when the scrutinee's possible shapes are
+  statically known (for example a freshly constructed enum variant, a boolean
+  expression, or `none`), `check` warns about non-exhaustive matches, naming
+  the missing variants or values (guarded arms never count as coverage), and
+  about arms that can never be reached (for example arms after an unguarded
+  binding or `_`, or arms naming a variant a known scrutinee cannot have).
+  These warnings carry stable diagnostic codes, print with a severity
+  prefix, and do not change the exit code. A match that is statically certain
+  to fail (a known scrutinee no arm can match, with no wildcard or binding
+  arm) is a definite error. Runtime failure remains governed by §6.6.
 - Builds the same static resolver and slot information the bytecode VM uses
-  (§13.4), so checker and runtime agree on names and captures.
+  (§13.4), so checker and runtime agree on names and captures; parameter
+  default expressions are included in function-wide local analysis and
+  free-variable capture sets (§6.3, §6.4).
 
 ### 12.5 `lint` — style and quality warnings
 
@@ -2898,15 +3784,17 @@ Started by `celeris` with no arguments or by `celeris repl`.
 ### 12.7 `fmt` — canonical formatter
 
 - Built on a full-fidelity syntax tree that preserves comments, blank-line
-  structure, and literal spellings (including quote style of strings and number
-  literal spelling). Formatting is deterministic, idempotent, and
-  semantics-preserving: formatted output must parse to the same abstract syntax
-  tree and newline-aware statement structure.
+  structure, and literal spellings (including quote style of strings and bytes
+  literals and number literal spelling). Formatted-string literals are
+  preserved verbatim (literal text and embedded expression spelling).
+  Formatting is deterministic, idempotent, and semantics-preserving: formatted
+  output must parse to the same abstract syntax tree and newline-aware
+  statement structure.
 - **Canonical style (single style, no option matrix):**
   - 2-space indentation per nesting level; no tabs.
   - K&R braces: block-opening `{` on the same line as its header, closing `}`
-    on its own line; `} else {`, `} else if ... {`, `} catch e {`, and
-    `} finally {` on one line.
+    on its own line; `} elif cond {`, `} else {`, `} else if ... {`,
+    `} catch e {`, and `} finally {` on one line.
   - One statement per line; optional semicolons are omitted.
   - Target line width 100 columns; overlong expressions break after operators
     or commas with continuation indentation, while string literals and comments
@@ -2917,6 +3805,17 @@ Started by `celeris` with no arguments or by `celeris repl`.
     colons; no padding inside parentheses/brackets. Unary `-` and `~` bind
     directly to their operand with no space; `not` takes one space (`not x`);
     lambdas use `x => expr`.
+  - `enum` declarations put each variant on its own line with a trailing comma
+    when multiline; variant field lists use the comma-separated record style
+    and `{ field: value }` construction literals keep single spaces inside
+    braces. `match` puts one arm per line as `pattern [if guard] => body`; a
+    block arm's `{` stays on the arm line (`pattern => {`), and a zero-field
+    variant is formatted without braces (`Color.Red`).
+  - `elif` clauses follow the closing-brace style (`} elif cond {`,
+    `} else {`). `else if` chains are written canonically with `elif`;
+    reformatting the result reproduces the same text.
+  - Parameter defaults and keyword arguments use single spaces around `=`:
+    `function f(a, b = 10) {`, `f(1, timeout = 30)`.
   - Runs of blank lines collapse to at most one; comments keep their text and
     are placed on their own line or remain at end of line.
 - `celeris fmt <paths...>` rewrites files in place; `celeris fmt --check
@@ -3025,10 +3924,11 @@ are the semantic oracle for the VM; where the 0.1.0 tree-walker diverges from
 this specification (§14.4), the specification is authoritative.
 
 - **Pipeline:** lexer → parser → static resolver → bytecode compiler → VM.
-  The resolver implements function-wide locals and frame slots, free-variable
-  capture sets, read-only binding flags for captured/imported bindings,
-  uninitialized-local checks, and `try`/`catch`/`finally` targets. It is
-  shared with `celeris check` (§12.4).
+  The resolver implements function-wide locals and frame slots (including free
+  variables in parameter default expressions), free-variable capture sets,
+  read-only binding flags for captured/imported bindings, uninitialized-local
+  checks, and `try`/`catch`/`finally` targets. It is shared with
+  `celeris check` (§12.4).
 - **VM architecture:** a compact bytecode VM (stack-based or register-based,
   chosen by measurement). Values remain copy-on-write `Rc` handles for normal
   containers; cells and host values are shared handles; captures are read-only.
@@ -3039,12 +3939,37 @@ this specification (§14.4), the specification is authoritative.
   example `Rc<[Value]>`), eliminating full-frame `HashMap` cloning at
   definition time and on every call; captured bindings are read-only, so no
   per-capture copy-on-write map is needed.
+- **Calls, defaults, and keyword arguments:** a compiled function value carries
+  its parameter names (for keyword lookup), required/optional slot metadata,
+  and compiled default expressions. When the callee is statically known,
+  keyword argument names resolve to parameter slots at compile time; otherwise
+  they are checked at runtime against the function's parameter table. Omitted
+  optional parameters evaluate their default expressions left to right in the
+  callee frame before the body runs; checks for too many, unknown, duplicate,
+  or missing required arguments happen before any default expression is
+  evaluated. Formatted strings compile to a sequence of literal string parts
+  and Display conversions of embedded expressions, evaluated left to right.
 - **Container representation:** small maps use linear scan; large maps switch
   to an auxiliary hash index while preserving insertion order. Because
-  copy-on-write keys are immutable while stored, key hashes are stable; cells
-  and identity host values hash by handle identity; whole-number floats in the
-  `i64` range hash like the equal integer; NaN-containing keys are rejected
-  (§4.8).
+  copy-on-write keys are immutable while stored, key hashes are stable; bytes
+  hash by content; cells and identity host values hash by handle identity;
+  whole-number floats in the `i64` range hash like the equal integer;
+  NaN-containing keys are rejected (§4.8).
+- **Enums and matching:** an enum type value is a shared nominal definition
+  (declaration identity by handle); an enum value is a compact handle carrying
+  the type handle, a variant index, and an immutable field array, so a variant
+  test is a type-handle identity check plus an integer tag comparison and a
+  `match` compiles to ordered tests or a tag jump table. Pattern field names
+  resolve to field indices when the enum type is statically known and by name
+  otherwise; pattern heads are resolved once at match entry. Enum values are
+  pure immutable data with no interior mutability and add no GC cost.
+- **Bytes:** bytes values use a compact `Rc<Vec<u8>>` handle (no external
+  byte-buffer crate is required): cloning copies the handle, and mutating
+  methods or index assignment use `Rc::make_mut` for copy-on-write growth when
+  uniquely owned. Slicing, concatenation, and repetition allocate new buffers;
+  there are no shared byte views. Indexing and iteration yield exact integers
+  0–255; hashing and equality use byte content; bytes are leaves with no
+  nested `Value`s, so they add no GC cost.
 - **Exceptions and unwinding:** `try`/`catch`/`finally` and `throw` are
   compiled as structured handlers; every runtime error is catchable (§6.2), and
   unwinding deterministically drops frame locals and host handles.
@@ -3090,9 +4015,17 @@ implementation currently lags the specification.
 
 The following are not expected to change as Celeris grows:
 
-- Copy-on-write value semantics by default for containers, structural equality
-  for containers and errors, and explicit shared mutation only through
-  `std.cell` handles and native host values.
+- Copy-on-write value semantics by default for containers and bytes,
+  structural equality for containers, bytes, and errors, and explicit shared
+  mutation only through `std.cell` handles and native host values.
+- Nominal data types with value semantics: `record` product types and closed
+  `enum` sum types with named fields and qualified variants; runtime-checked
+  `match` expressions with guards, bindings, and a catchable no-match error,
+  with static exhaustiveness advice only (§4.10, §4.11, §6.6).
+- Explicit text/binary separation: `string` is an immutable Unicode scalar
+  sequence, `bytes` is a COW byte buffer with integer byte values 0–255;
+  conversions are explicit UTF-8 (`bytes(s)`, `b.decode()`), never implicit,
+  and byte values are range-checked rather than truncated (§4.12).
 - Memory safety without a general tracing garbage collector: Rust-enforced
   safety, validated host boundaries, deterministic reference counting for
   normal values, and a scoped collector only for Cell-rooted cycles (zero cost
@@ -3103,6 +4036,11 @@ The following are not expected to change as Celeris grows:
 - Explicit truthiness (only `false` and `none`) and explicit type rules with no
   silent coercion; exact integer/float equality without lossy `i64`-to-`f64`
   casts.
+- Explicit formatting and call ergonomics: opt-in `f"..."` formatted strings
+  with `{expr}` Display interpolation; `elif` as `else if` sugar; default
+  parameter values evaluated at call time and keyword arguments for
+  user-defined functions, with positional-only built-in/method/native
+  callables (§2.6, §3.2, §6.3).
 - Catchable runtime errors as structured `error` values with deterministic
   unwinding and `finally` execution on every exit path.
 - Single-binary, no-build-step execution with fast cold start and small peak
@@ -3116,11 +4054,13 @@ The following are not expected to change as Celeris grows:
 These are candidate ergonomics and features that may be adopted after
 evaluation against §1.2 and §1.3. Appearance here is not a promise:
 
-- String interpolation / format strings, raw strings, triple-quoted strings,
-  `\u{...}` escapes.
-- `elif`, `match`/`switch`, ternary expressions, and `do` blocks.
-- Default, keyword, and variadic parameters; destructuring parameters; richer
-  destructuring assignment and loop patterns.
+- String literal extensions: raw strings, triple-quoted/multi-line strings,
+  `\u{...}` and `\xNN` escapes in string literals, and format specifications
+  or conversion flags inside formatted-string interpolations.
+- Ternary expressions and `do` blocks.
+- Variadic parameters (`*args` / `**kwargs`), keyword-only parameters, a
+  positional-only parameter marker for user functions, destructuring
+  parameters, and richer destructuring assignment and loop patterns.
 - Block-scoped declarations (`let`/`const`) and per-iteration loop variable
   scoping; syntactic sugar over cells.
 - Bound method values (`f = obj.method`).
@@ -3128,10 +4068,17 @@ evaluation against §1.2 and §1.3. Appearance here is not a promise:
 - Compound bitwise assignment operators (`&=`, `|=`, `^=`, `<<=`, `>>=`);
   numeric literal separators, hex/binary/octal literals, and `inf`/`nan`
   literals.
-- Enums/tagged unions (to be designed together with `match`/pattern
-  matching), record destructuring patterns, default field values, field type
-  annotations, and methods on records. Record types themselves are settled
-  (§4.10).
+- Richer patterns beyond §6.6: record destructuring patterns, list/map
+  patterns, or-patterns, binding patterns with `@`, range patterns, and
+  pattern tests in `if`/`while` conditions (`if`-`let`-style).
+- Additional enum and record ergonomics: first-class variant constructors,
+  positional payloads, default field values, field type annotations, methods
+  on records or enums, and open/extensible enums. Records and enums
+  themselves are settled (§4.10, §4.11, §6.6).
+- Binary ergonomics beyond §4.12: zero-copy byte views/slices, bit-level
+  `<<...>>`-style construction and binary pattern matching, split/join/replace
+  and other byte-string methods, base64 helpers, additional text encodings
+  (for example a `std.encoding` module), and typed numeric views over bytes.
 - A `set` type, comprehensions, generators. If language-level generators are
   added, a generator value implements the iterator protocol of §10.3 so `for`
   and iterator consumers need no new rules.
@@ -3168,8 +4115,12 @@ requires an explicit spec revision; they are not merely unimplemented:
   `and`, `or`, `not` are the readable spelling (`!=` remains valid; symbolic
   `&`, `|`, `^`, `~`, `<<`, `>>` are separate integer bitwise operators).
 - **Class-based inheritance as a core abstraction.** Data modelling uses
-  records (§4.10) and, if added, enums with composition; records have no
-  methods, prototypes, or inheritance.
+  nominal records (§4.10), closed enums (§4.11) with `match` (§6.6), and
+  composition; records and enums have no methods, prototypes, or inheritance.
+- **Implicit text/binary coercion, implicit encodings, and silent byte
+  truncation.** Strings and bytes never convert automatically; UTF-8 is the
+  only core text encoding (other encodings are library concerns), and byte
+  values outside 0–255 are errors (§4.12).
 
 ### 14.4 Current 0.1.0 implementation status and temporary differences
 
@@ -3211,9 +4162,17 @@ authoritative.
   mixed comparison/hashing, checked integer overflow errors, or bitwise
   operators. The specification's Lua-style integer model (§2.5, §4.1, §4.4,
   §5.2, §5.7) supersedes it.
-- **Records:** 0.1.0 has no `record` declarations, record literals, or record
-  type values; the `record` keyword is not reserved yet. (Specified in §3.2,
-  §4.10.)
+- **Records, enums, and pattern matching:** 0.1.0 has no `record` or `enum`
+  declarations, construction literals, type values, or `match`; the `record`,
+  `enum`, and `match` keywords are not reserved yet. (Specified in §§3.2, 3.3,
+  4.10, 4.11, 6.6.)
+- **Bytes:** 0.1.0 has no `bytes` type, bytes literals, `bytes()` builtin,
+  bytes methods, or binary I/O. (Specified in §2.6, §4.12, §7.7, §8.)
+- **`elif`, formatted strings, defaults, and keyword arguments:** 0.1.0 does
+  not parse `elif` clauses or `f"..."` formatted strings; functions accept
+  only exact positional arity (no default parameter values or keyword
+  arguments), and duplicate parameter names are not rejected yet. (Specified
+  in §2.6, §3.1–3.3, §6.3.)
 - **Shared-state cycle collector:** 0.1.0 has no `std.cell` and no cycle
   collector; the specified scoped Cell-rooted collector (§10.5) costs nothing
   when no cells are created. 0.1.0 also has no general GC or cyclic data
@@ -3273,10 +4232,11 @@ deprecation period where feasible.
 All previously tracked language-design questions (binding/mutation rules,
 cells and cycle collection, newline termination, operator chaining, NaN keys,
 map dot-calls, error handling, integers, host values, the iterator protocol,
-records, the Rust host API, module root and imports, namespace/import mutation,
-test API, and formatter style) are settled and integrated into the relevant
-sections. The remaining choices are implementation details that do not change
-the language contract:
+records, enums and pattern matching, bytes, formatted strings, `elif`, default
+and keyword parameters, the Rust host API, module root and imports,
+namespace/import mutation, test API, and formatter style) are settled and
+integrated into the relevant sections. The remaining choices are implementation
+details that do not change the language contract:
 
 - **Bytecode VM architecture:** stack-based versus register-based, chosen by
   measurement (§13.4).
