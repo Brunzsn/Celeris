@@ -5,6 +5,7 @@ pub enum TokenKind {
     Ident(String),
     Number(f64),
     Str(String),
+    Bytes(Vec<u8>),
     FunctionKw,
     If,
     Elif,
@@ -95,6 +96,7 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Ident(name) => format!("identifier '{}'", name),
         TokenKind::Number(n) => format!("number '{}'", crate::value::format_number(*n)),
         TokenKind::Str(_) => "string".to_string(),
+        TokenKind::Bytes(_) => "bytes".to_string(),
         TokenKind::FStr(_) => "formatted string".to_string(),
         TokenKind::FunctionKw => "'function'".to_string(),
         TokenKind::If => "'if'".to_string(),
@@ -233,6 +235,54 @@ impl Lexer {
                     }
                 }
                 Some(c) => out.push(c),
+            }
+        }
+    }
+
+    fn lex_bytes(&mut self) -> Result<Vec<u8>, LexError> {
+        self.bump(); // leading 'b'
+        let quote = self.bump().expect("quote after b checked by caller");
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            match self.bump() {
+                None => return Err(LexError { msg: "unterminated bytes literal".to_string(), line: self.line, col: self.col, is_eof: true }),
+                Some(c) if c == quote => return Ok(out),
+                Some('\n') => return Err(self.error("unterminated bytes literal (newline in bytes literal)")),
+                Some('\\') => {
+                    match self.bump() {
+                        None => return Err(LexError { msg: "unterminated bytes literal".to_string(), line: self.line, col: self.col, is_eof: true }),
+                        Some('n') => out.push(b'\n'),
+                        Some('t') => out.push(b'\t'),
+                        Some('r') => out.push(b'\r'),
+                        Some('0') => out.push(0),
+                        Some('\\') => out.push(92),
+                        Some('"') => out.push(b'"'),
+                        Some('\'') => out.push(b'\''),
+                        Some('x') => {
+                            let hi = match self.bump() {
+                                None => return Err(LexError { msg: "unterminated bytes literal".to_string(), line: self.line, col: self.col, is_eof: true }),
+                                Some(c) if c.is_ascii_hexdigit() => c,
+                                Some(_) => return Err(self.error("invalid hex escape in bytes literal (expected two hex digits)")),
+                            };
+                            let lo = match self.bump() {
+                                None => return Err(LexError { msg: "unterminated bytes literal".to_string(), line: self.line, col: self.col, is_eof: true }),
+                                Some(c) if c.is_ascii_hexdigit() => c,
+                                Some(_) => return Err(self.error("invalid hex escape in bytes literal (expected two hex digits)")),
+                            };
+                            out.push((hi.to_digit(16).unwrap() * 16 + lo.to_digit(16).unwrap()) as u8);
+                        }
+                        Some(other) => return Err(self.error(format!("unknown escape sequence '\\{}'", other))),
+                    }
+                }
+                Some(c) => {
+                    if !c.is_ascii() {
+                        return Err(self.error("non-ASCII character in bytes literal (use \\xNN escapes)"));
+                    } else if !(' '..='~').contains(&c) {
+                        return Err(self.error("control character in bytes literal (use an escape)"));
+                    } else {
+                        out.push(c as u8);
+                    }
+                }
             }
         }
     }
@@ -380,7 +430,7 @@ impl Lexer {
             }
             prev_operand_end = matches!(
                 tok.kind,
-                TokenKind::Ident(_) | TokenKind::Number(_) | TokenKind::Str(_) | TokenKind::FStr(_)
+                TokenKind::Ident(_) | TokenKind::Number(_) | TokenKind::Str(_) | TokenKind::Bytes(_) | TokenKind::FStr(_)
                     | TokenKind::TrueLit | TokenKind::FalseLit | TokenKind::NoneLit
                     | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
             );
@@ -539,6 +589,7 @@ impl Lexer {
             '>' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::GtEq } else { TokenKind::Gt } }
             '&' => return Err(LexError { msg: "unexpected character '&' (use the word 'and')".to_string(), line, col, is_eof: false }),
             '|' => return Err(LexError { msg: "unexpected character '|' (use the word 'or')".to_string(), line, col, is_eof: false }),
+            'b' if matches!(self.peek_next(), Some('"') | Some('\'')) => TokenKind::Bytes(self.lex_bytes()?),
             'f' if matches!(self.peek_next(), Some('"') | Some('\'')) => TokenKind::FStr(self.lex_formatted_string()?),
             '"' | '\'' => TokenKind::Str(self.lex_string(ch)?),
             c if c.is_ascii_digit() => TokenKind::Number(self.lex_number()),
@@ -581,6 +632,77 @@ impl Lexer {
 mod tests {
     use super::*;
 
+    fn first_token(source: &str) -> TokenKind {
+        lex(source).expect("lex ok")[0].kind.clone()
+    }
+
+    #[test]
+    fn bytes_literal_double_and_single_quotes() {
+        assert_eq!(first_token(r#"b"hi""#), TokenKind::Bytes(b"hi".to_vec()));
+        assert_eq!(first_token(r"b'hi'"), TokenKind::Bytes(b"hi".to_vec()));
+        assert_eq!(first_token(r#"b"""#), TokenKind::Bytes(vec![]));
+    }
+
+    #[test]
+    fn bytes_literal_escapes_and_hex() {
+        assert_eq!(
+            first_token(r#"b"\n\t\r\0\\\"\'\x41\x7a\xFF\x00""#),
+            TokenKind::Bytes(vec![10, 9, 13, 0, 92, 34, 39, 65, 122, 255, 0])
+        );
+        // Upper- and lower-case hex digits both work; \' and \" work in either quote style.
+        assert_eq!(first_token(r#"b'\x4A\x6b\'"'"#), TokenKind::Bytes(vec![0x4A, 0x6B, 39, 34]));
+    }
+
+    #[test]
+    fn identifier_b_is_ordinary_elsewhere() {
+        assert_eq!(first_token("b"), TokenKind::Ident("b".to_string()));
+        assert_eq!(first_token("b = 1"), TokenKind::Ident("b".to_string()));
+        assert_eq!(first_token("bytes"), TokenKind::Ident("bytes".to_string()));
+        let toks = lex("b \"hi\"").expect("lex ok");
+        assert_eq!(toks[0].kind, TokenKind::Ident("b".to_string()));
+        assert_eq!(toks[1].kind, TokenKind::Str("hi".to_string()));
+    }
+
+    #[test]
+    fn bytes_literal_non_ascii_error() {
+        let e = lex("b\"héllo\"").unwrap_err();
+        assert_eq!(e.msg, "non-ASCII character in bytes literal (use \\xNN escapes)");
+        assert!(!e.is_eof);
+    }
+
+    #[test]
+    fn bytes_literal_control_error() {
+        let e = lex("b\"a\tb\"").unwrap_err();
+        assert_eq!(e.msg, "control character in bytes literal (use an escape)");
+        assert!(!e.is_eof);
+        let e = lex("b\"a\u{7f}b\"").unwrap_err();
+        assert_eq!(e.msg, "control character in bytes literal (use an escape)");
+    }
+
+    #[test]
+    fn bytes_literal_invalid_hex_and_unknown_escape() {
+        for src in [r#"b"\xZZ""#, r#"b"\x4""#, r#"b"\x""#, r#"b"\xg1""#] {
+            let e = lex(src).unwrap_err();
+            assert_eq!(e.msg, "invalid hex escape in bytes literal (expected two hex digits)", "src={src}");
+            assert!(!e.is_eof);
+        }
+        let e = lex(r#"b"\q""#).unwrap_err();
+        assert_eq!(e.msg, "unknown escape sequence '\\q'");
+        let e = lex(r#"b"\u1234""#).unwrap_err();
+        assert_eq!(e.msg, "unknown escape sequence '\\u'");
+    }
+
+    #[test]
+    fn bytes_literal_newline_and_eof_errors() {
+        let e = lex("b\"abc\nprint(1)").unwrap_err();
+        assert_eq!(e.msg, "unterminated bytes literal (newline in bytes literal)");
+        assert!(!e.is_eof);
+        for src in [r#"b"abc"#, r#"b"abc\"#] {
+            let e = lex(src).unwrap_err();
+            assert_eq!(e.msg, "unterminated bytes literal", "src={src}");
+            assert!(e.is_eof, "src={src}");
+        }
+    }
     fn kinds(source: &str) -> Vec<TokenKind> {
         lex(source).expect("lex").into_iter().map(|t| t.kind).collect()
     }
