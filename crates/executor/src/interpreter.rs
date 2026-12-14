@@ -511,6 +511,13 @@ impl Interpreter {
     // (future cells/host values) are deliberately not listed: their methods
     // act on the shared interior through the cloned handle, even when the
     // binding is captured.
+    // Mutating method names regardless of receiver type, used to reject
+    // mutating calls on a builtin-only root (an unbound builtin is not a
+    // mutable place, SPEC 6.5, so such a call reports the root undefined).
+    fn is_mutating_method_name(method: &str) -> bool {
+        matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "set" | "sort")
+    }
+
     fn is_mutating_method(receiver: &Value, method: &str) -> bool {
         match receiver {
             Value::List(_) => matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear"),
@@ -528,6 +535,9 @@ impl Interpreter {
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
                 let kind = self.root_kind(&root);
+                if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(method) {
+                    return Err(err(line, format!("undefined variable '{}'", root)));
+                }
                 let mut receiver_value = self.read_place_by_value(&root, &segments, line)?;
                 if !Self::is_mutating_method(&receiver_value, method) {
                     return call_method_on_value(&mut receiver_value, method, &args, line);
@@ -582,6 +592,9 @@ impl Interpreter {
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
                 let kind = self.root_kind(&root);
+                if kind == RootKind::BuiltinOnly {
+                    return Err(err(line, format!("undefined variable '{}'", root)));
+                }
                 let base = self.read_place_by_value(&root, &segments, line)?;
                 let items: Vec<Value> = match &base {
                     Value::List(items) => (**items).clone(),
@@ -1554,6 +1567,48 @@ f()
 p = print
 p
 "#, "<builtin print>");
+    }
+
+
+    #[test]
+    fn builtin_only_root_mutating_method_calls_are_undefined() {
+        for source in [
+            "print.append(1)",
+            "print.push(1)",
+            "print.extend([1])",
+            "print.pop()",
+            "print.insert(0, 1)",
+            "print.remove(1)",
+            "print.clear()",
+            "print.set(\"k\", 1)",
+            "print.sort()",
+        ] {
+            assert_error(source, "undefined variable 'print'");
+        }
+    }
+
+    #[test]
+    fn bound_builtin_name_mutating_methods_work() {
+        assert_repr(r#"
+print = [1]
+print.append(2)
+print
+"#, "[1, 2]");
+        assert_repr(r#"
+function f(print) {
+  print.append(2)
+  return print
+}
+f([1])
+"#, "[1, 2]");
+        assert_repr(r#"
+function f() {
+  print = [1]
+  print.append(2)
+  return print
+}
+f()
+"#, "[1, 2]");
     }
 
 }
