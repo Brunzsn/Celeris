@@ -1,0 +1,10 @@
+[package]
+name = "celeris-check"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+celeris-core.workspace = true
+celeris-diagnostics.workspace = true
+celeris-resolver.workspace = true
+celeris-stdlib.workspace = true

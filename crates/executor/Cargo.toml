@@ -1,0 +1,8 @@
+[package]
+name = "celeris-executor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+celeris-core.workspace = true
+celeris-stdlib.workspace = true

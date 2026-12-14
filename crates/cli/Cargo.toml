@@ -1,0 +1,18 @@
+[package]
+name = "celeris-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "celeris"
+path = "src/main.rs"
+
+[dependencies]
+celeris-core.workspace = true
+celeris-diagnostics.workspace = true
+celeris-executor.workspace = true
+celeris-check.workspace = true
+celeris-lint.workspace = true
+celeris-fmt.workspace = true
+celeris-test.workspace = true
+celeris-repl.workspace = true

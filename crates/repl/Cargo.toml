@@ -1,0 +1,8 @@
+[package]
+name = "celeris-repl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+celeris-core.workspace = true
+celeris-executor.workspace = true

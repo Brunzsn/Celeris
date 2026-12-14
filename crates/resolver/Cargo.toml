@@ -1,0 +1,7 @@
+[package]
+name = "celeris-resolver"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+celeris-core.workspace = true

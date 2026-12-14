@@ -5,7 +5,7 @@ Version: **0.1.0** (`celeris 0.1.0`)
 Status: **Living specification.** This document is the design source of truth
 for Celeris and is kept ahead of the reference implementation: design decisions
 are recorded here first, then implemented accordingly. The 0.1.0 interpreter in
-`src/` implements a subset of this specification; §14.4 tracks implementation
+`crates/executor/` implements a subset of this specification; §14.4 tracks implementation
 status and known lags.
 
 Celeris is a general-purpose, dynamically typed scripting language implemented
@@ -2420,7 +2420,7 @@ Celeris aims at the opposite end of the spectrum from heavyweight runtimes:
 
 ### 13.2 Reference benchmark snapshot (non-contractual)
 
-Measurement: December 2026, `celeris-bench` in `bench/`. The same seven
+Measurement: December 2026, `celeris-bench` in `crates/bench/`. The same seven
 algorithms are implemented in Celeris, Python, and TypeScript (Bun); five timed
 repetitions after two warm-up process runs; medians reported. All seven
 outputs agreed across runtimes.
@@ -2524,7 +2524,7 @@ this specification (§14.4), the specification is authoritative.
 
 ### 13.5 Measurement and regression gate
 
-- `celeris-bench` (`bench/`) is the reference harness: it compares the same
+- `celeris-bench` (`crates/bench/`) is the reference harness: it compares the same
   algorithms across runtimes, verifies identical stdout and exit status, and
   reports medians for cold start, total time, warm time, and peak memory.
 - A change that regresses cold start or peak memory beyond measurement noise
@@ -2661,8 +2661,11 @@ authoritative.
   collector; the specified scoped Cell-rooted collector (§10.5) costs nothing
   when no cells are created. 0.1.0 also has no general GC or cyclic data
   structures.
-- **Tooling:** only the runner and REPL subset of §12 exists; no `check`,
-  `lint`, `test`, or `fmt` subcommands. (Specified in §12.)
+- **Tooling:** the runner and REPL are complete for the 0.1.0 subset, and
+  initial `check`, `lint`, `test`, and `fmt` subcommands exist with a small
+  rule/format subset; deeper static resolution, lint configuration,
+  full-fidelity formatting, and `std.test` integration remain to be built.
+  (Specified in §12.)
 - **Execution engine:** tree-walking AST interpreter, not a bytecode VM.
   (Specified in §13.4.)
 

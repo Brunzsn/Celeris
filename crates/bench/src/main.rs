@@ -464,12 +464,10 @@ fn resolve_celeris(config: &Config, bench_dir: &Path) -> Option<PathBuf> {
     }
     let exe_name = if cfg!(windows) { "celeris.exe" } else { "celeris" };
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(repo) = bench_dir.parent() {
-        candidates.push(repo.join("target").join("release").join(exe_name));
-        candidates.push(repo.join("target").join("debug").join(exe_name));
+    for dir in bench_dir.ancestors() {
+        candidates.push(dir.join("target").join("release").join(exe_name));
+        candidates.push(dir.join("target").join("debug").join(exe_name));
     }
-    candidates.push(bench_dir.join("target").join("release").join(exe_name));
-    candidates.push(bench_dir.join("target").join("debug").join(exe_name));
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(found);
     }
@@ -573,7 +571,7 @@ mod platform {
     }
 
     #[link(name = "psapi")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetProcessMemoryInfo(process: *mut c_void, counters: *mut ProcessMemoryCountersEx, size: u32) -> i32;
     }
 

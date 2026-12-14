@@ -3,9 +3,92 @@
 version = 4
 
 [[package]]
-name = "celeris"
+name = "celeris-bench"
 version = "0.1.0"
 
 [[package]]
-name = "celeris-bench"
+name = "celeris-check"
 version = "0.1.0"
+dependencies = [
+ "celeris-core",
+ "celeris-diagnostics",
+ "celeris-resolver",
+ "celeris-stdlib",
+]
+
+[[package]]
+name = "celeris-cli"
+version = "0.1.0"
+dependencies = [
+ "celeris-check",
+ "celeris-core",
+ "celeris-diagnostics",
+ "celeris-executor",
+ "celeris-fmt",
+ "celeris-lint",
+ "celeris-repl",
+ "celeris-test",
+]
+
+[[package]]
+name = "celeris-core"
+version = "0.1.0"
+
+[[package]]
+name = "celeris-diagnostics"
+version = "0.1.0"
+
+[[package]]
+name = "celeris-executor"
+version = "0.1.0"
+dependencies = [
+ "celeris-core",
+ "celeris-stdlib",
+]
+
+[[package]]
+name = "celeris-fmt"
+version = "0.1.0"
+dependencies = [
+ "celeris-core",
+ "celeris-diagnostics",
+]
+
+[[package]]
+name = "celeris-lint"
+version = "0.1.0"
+dependencies = [
+ "celeris-core",
+ "celeris-diagnostics",
+ "celeris-stdlib",
+]
+
+[[package]]
+name = "celeris-repl"
+version = "0.1.0"
+dependencies = [
+ "celeris-core",
+ "celeris-executor",
+]
+
+[[package]]
+name = "celeris-resolver"
+version = "0.1.0"
+dependencies = [
+ "celeris-core",
+]
+
+[[package]]
+name = "celeris-stdlib"
+version = "0.1.0"
+dependencies = [
+ "celeris-core",
+]
+
+[[package]]
+name = "celeris-test"
+version = "0.1.0"
+dependencies = [
+ "celeris-core",
+ "celeris-executor",
+]

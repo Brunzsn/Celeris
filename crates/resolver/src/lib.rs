@@ -1,0 +1,249 @@
+use celeris_core::ast::{AssignOp, Expr, ExprKind, Stmt, StmtKind};
+use std::collections::HashSet;
+
+/// A variable reference that can never resolve at runtime (it is not a local,
+/// a capture, a global, or a builtin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndefinedVar {
+    pub name: String,
+    pub line: usize,
+}
+
+/// Find references to variables that are definitely undefined.
+///
+/// The analysis is deliberately conservative: any name bound anywhere in the
+/// current function (or an enclosing function, or at top level) counts as
+/// potentially defined. It never rejects a program that could run.
+pub fn find_undefined(stmts: &[Stmt], is_builtin: impl Fn(&str) -> bool) -> Vec<UndefinedVar> {
+    let globals = collect_bindings(stmts);
+    let mut out = Vec::new();
+    let mut scopes: Vec<HashSet<String>> = Vec::new();
+    walk_block(stmts, &globals, &mut scopes, &is_builtin, &mut out);
+    out
+}
+
+/// Collect names bound in the current frame by `stmts` (including nested
+/// control-flow blocks, but not nested function bodies).
+fn collect_bindings(stmts: &[Stmt]) -> HashSet<String> {
+    let mut bound = HashSet::new();
+    collect_block_bindings(stmts, &mut bound);
+    bound
+}
+
+fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign { target, op, .. } => match &target.kind {
+                ExprKind::Var(name) => {
+                    bound.insert(name.clone());
+                }
+                ExprKind::List(_) if *op == AssignOp::Set => collect_pattern_bindings(target, bound),
+                _ => {}
+            },
+            StmtKind::If { then_body, else_body, .. } => {
+                collect_block_bindings(then_body, bound);
+                collect_block_bindings(else_body, bound);
+            }
+            StmtKind::While { body, .. } => collect_block_bindings(body, bound),
+            StmtKind::For { pattern, body, .. } => {
+                collect_pattern_bindings(pattern, bound);
+                collect_block_bindings(body, bound);
+            }
+            StmtKind::FnDef { name, .. } => {
+                bound.insert(name.clone());
+            }
+            StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+}
+
+fn collect_pattern_bindings(pattern: &Expr, bound: &mut HashSet<String>) {
+    match &pattern.kind {
+        ExprKind::Var(name) => {
+            bound.insert(name.clone());
+        }
+        ExprKind::List(items) => {
+            for item in items {
+                collect_pattern_bindings(item, bound);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_block(
+    stmts: &[Stmt],
+    globals: &HashSet<String>,
+    scopes: &mut Vec<HashSet<String>>,
+    is_builtin: &impl Fn(&str) -> bool,
+    out: &mut Vec<UndefinedVar>,
+) {
+    for stmt in stmts {
+        walk_stmt(stmt, globals, scopes, is_builtin, out);
+    }
+}
+
+fn walk_function(
+    name: Option<&str>,
+    params: &[String],
+    body: &[Stmt],
+    globals: &HashSet<String>,
+    scopes: &mut Vec<HashSet<String>>,
+    is_builtin: &impl Fn(&str) -> bool,
+    out: &mut Vec<UndefinedVar>,
+) {
+    let mut locals = collect_bindings(body);
+    locals.extend(params.iter().cloned());
+    if let Some(name) = name {
+        locals.insert(name.to_string());
+    }
+    scopes.push(locals);
+    walk_block(body, globals, scopes, is_builtin, out);
+    scopes.pop();
+}
+
+fn walk_stmt(
+    stmt: &Stmt,
+    globals: &HashSet<String>,
+    scopes: &mut Vec<HashSet<String>>,
+    is_builtin: &impl Fn(&str) -> bool,
+    out: &mut Vec<UndefinedVar>,
+) {
+    match &stmt.kind {
+        StmtKind::Expr(expr) => walk_expr(expr, globals, scopes, is_builtin, out),
+        StmtKind::Assign { target, op, value } => {
+            match &target.kind {
+                ExprKind::List(_) if *op == AssignOp::Set => {}
+                ExprKind::Var(name) => {
+                    if *op != AssignOp::Set {
+                        check_reference(name, target.line, globals, scopes, is_builtin, out);
+                    }
+                }
+                _ => walk_expr(target, globals, scopes, is_builtin, out),
+            }
+            walk_expr(value, globals, scopes, is_builtin, out);
+        }
+        StmtKind::If { cond, then_body, else_body } => {
+            walk_expr(cond, globals, scopes, is_builtin, out);
+            walk_block(then_body, globals, scopes, is_builtin, out);
+            walk_block(else_body, globals, scopes, is_builtin, out);
+        }
+        StmtKind::While { cond, body } => {
+            walk_expr(cond, globals, scopes, is_builtin, out);
+            walk_block(body, globals, scopes, is_builtin, out);
+        }
+        StmtKind::For { iter, body, .. } => {
+            walk_expr(iter, globals, scopes, is_builtin, out);
+            walk_block(body, globals, scopes, is_builtin, out);
+        }
+        StmtKind::FnDef { name, params, body } => {
+            walk_function(Some(name), params, body, globals, scopes, is_builtin, out);
+        }
+        StmtKind::Return(expr) => {
+            if let Some(expr) = expr {
+                walk_expr(expr, globals, scopes, is_builtin, out);
+            }
+        }
+        StmtKind::Break | StmtKind::Continue => {}
+    }
+}
+
+fn walk_expr(
+    expr: &Expr,
+    globals: &HashSet<String>,
+    scopes: &mut Vec<HashSet<String>>,
+    is_builtin: &impl Fn(&str) -> bool,
+    out: &mut Vec<UndefinedVar>,
+) {
+    match &expr.kind {
+        ExprKind::Var(name) => check_reference(name, expr.line, globals, scopes, is_builtin, out),
+        ExprKind::List(items) => {
+            for item in items {
+                walk_expr(item, globals, scopes, is_builtin, out);
+            }
+        }
+        ExprKind::Map(pairs) => {
+            for (key, value) in pairs {
+                walk_expr(key, globals, scopes, is_builtin, out);
+                walk_expr(value, globals, scopes, is_builtin, out);
+            }
+        }
+        ExprKind::Unary(_, operand) => walk_expr(operand, globals, scopes, is_builtin, out),
+        ExprKind::Binary(_, left, right) => {
+            walk_expr(left, globals, scopes, is_builtin, out);
+            walk_expr(right, globals, scopes, is_builtin, out);
+        }
+        ExprKind::Call(callee, args) => {
+            walk_expr(callee, globals, scopes, is_builtin, out);
+            for arg in args {
+                walk_expr(arg, globals, scopes, is_builtin, out);
+            }
+        }
+        ExprKind::Index(object, index) => {
+            walk_expr(object, globals, scopes, is_builtin, out);
+            walk_expr(index, globals, scopes, is_builtin, out);
+        }
+        ExprKind::Slice { object, start, stop, step } => {
+            walk_expr(object, globals, scopes, is_builtin, out);
+            for part in [start, stop, step].into_iter().flatten() {
+                walk_expr(part, globals, scopes, is_builtin, out);
+            }
+        }
+        ExprKind::Get(object, _) => walk_expr(object, globals, scopes, is_builtin, out),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            walk_expr(cond, globals, scopes, is_builtin, out);
+            walk_expr(then_expr, globals, scopes, is_builtin, out);
+            walk_expr(else_expr, globals, scopes, is_builtin, out);
+        }
+        ExprKind::Function { name, params, body } => {
+            walk_function(name.as_deref(), params, body, globals, scopes, is_builtin, out);
+        }
+        ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) => {}
+    }
+}
+
+fn check_reference(
+    name: &str,
+    line: usize,
+    globals: &HashSet<String>,
+    scopes: &[HashSet<String>],
+    is_builtin: &impl Fn(&str) -> bool,
+    out: &mut Vec<UndefinedVar>,
+) {
+    if scopes.iter().rev().any(|scope| scope.contains(name)) {
+        return;
+    }
+    if globals.contains(name) || is_builtin(name) {
+        return;
+    }
+    if out.iter().any(|u| u.name == name && u.line == line) {
+        return;
+    }
+    out.push(UndefinedVar { name: name.to_string(), line });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use celeris_core::{lexer, parser};
+
+    fn analyze(source: &str) -> Vec<UndefinedVar> {
+        let tokens = lexer::lex(source).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        find_undefined(&stmts, |name| matches!(name, "print" | "length"))
+    }
+
+    #[test]
+    fn reports_definitely_undefined_references() {
+        let undefined = analyze("print(missing)");
+        assert_eq!(undefined.len(), 1);
+        assert_eq!(undefined[0].name, "missing");
+    }
+
+    #[test]
+    fn allows_closures_globals_and_builtins() {
+        let source = "g = 1\nfunction make() {\n  n = 1\n  return (d) => n + d + g + length(\"x\")\n}\nmake()";
+        assert!(analyze(source).is_empty());
+        assert!(!analyze("function f() { return g }\nf()").is_empty());
+    }
+}

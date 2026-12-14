@@ -1,0 +1,8 @@
+[package]
+name = "celeris-bench"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "celeris-bench"
+path = "src/main.rs"

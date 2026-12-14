@@ -1,0 +1,4 @@
+[package]
+name = "celeris-core"
+version.workspace = true
+edition.workspace = true

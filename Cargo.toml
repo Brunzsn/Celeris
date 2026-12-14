@@ -1,13 +1,20 @@
-[package]
-name = "celeris"
-version = "0.1.0"
-edition = "2021"
-
-[[bin]]
-name = "celeris"
-path = "src/main.rs"
-
 [workspace]
-members = ["bench"]
-default-members = [".", "bench"]
-resolver = "2"
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+celeris-core = { path = "crates/core" }
+celeris-diagnostics = { path = "crates/diagnostics" }
+celeris-stdlib = { path = "crates/stdlib" }
+celeris-executor = { path = "crates/executor" }
+celeris-resolver = { path = "crates/resolver" }
+celeris-check = { path = "crates/check" }
+celeris-lint = { path = "crates/lint" }
+celeris-fmt = { path = "crates/fmt" }
+celeris-test = { path = "crates/test" }
+celeris-repl = { path = "crates/repl" }

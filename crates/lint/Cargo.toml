@@ -1,0 +1,9 @@
+[package]
+name = "celeris-lint"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+celeris-core.workspace = true
+celeris-diagnostics.workspace = true
+celeris-stdlib.workspace = true

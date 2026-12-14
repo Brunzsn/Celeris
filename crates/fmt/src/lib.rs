@@ -1,0 +1,62 @@
+use celeris_core::{lexer, parser};
+use celeris_diagnostics::Diagnostic;
+
+/// Format one Celeris source file.
+///
+/// The initial formatter is conservative and semantics-preserving: it
+/// validates the syntax, normalizes line endings to LF, strips trailing
+/// whitespace, collapses runs of blank lines, and ensures a single trailing
+/// newline. Full canonical layout is incremental future work.
+pub fn format_source(source: &str) -> Result<String, Diagnostic> {
+    let tokens = lexer::lex(source).map_err(|e| Diagnostic::error(Some("syntax"), e.line, e.col, e.msg))?;
+    parser::parse(tokens).map_err(|e| Diagnostic::error(Some("syntax"), e.line, e.col, e.msg))?;
+    Ok(normalize(source))
+}
+
+fn normalize(source: &str) -> String {
+    let lf = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
+    for line in lf.split('\n') {
+        let stripped = line.trim_end_matches([' ', '\t']).to_string();
+        if stripped.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 {
+                lines.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            lines.push(stripped);
+        }
+    }
+    while lines.first().is_some_and(|line| line.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_whitespace_and_is_idempotent() {
+        let source = "\r\n\r\nx = 1   \r\n\r\n\r\nprint(x)\t\r\n\r\n";
+        let formatted = format_source(source).expect("format");
+        assert_eq!(formatted, "x = 1\n\nprint(x)\n");
+        assert_eq!(format_source(&formatted).expect("format again"), formatted);
+    }
+
+    #[test]
+    fn rejects_invalid_syntax() {
+        assert!(format_source("function {").is_err());
+    }
+}
