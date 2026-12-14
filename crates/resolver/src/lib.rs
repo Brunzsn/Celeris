@@ -1,4 +1,4 @@
-use celeris_core::ast::{AssignOp, Expr, ExprKind, MatchBody, Pattern, Stmt, StmtKind};
+use celeris_core::ast::{AssignOp, Expr, ExprKind, FormattedPart, MatchBody, Pattern, Stmt, StmtKind};
 use std::collections::HashSet;
 
 /// A variable reference that can never resolve at runtime (it is not a local,
@@ -65,7 +65,19 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
             }
             StmtKind::Expr(expr) => collect_match_bindings_in_expr(expr, bound),
             StmtKind::Return(Some(expr)) => collect_match_bindings_in_expr(expr, bound),
-            StmtKind::Break | StmtKind::Continue | StmtKind::Return(None) => {}
+            StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
+                if let Some(name) = catch_binding {
+                    bound.insert(name.clone());
+                }
+                collect_block_bindings(try_body, bound);
+                if let Some(body) = catch_body {
+                    collect_block_bindings(body, bound);
+                }
+                if let Some(body) = finally_body {
+                    collect_block_bindings(body, bound);
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Return(None) | StmtKind::Throw(_) => {}
         }
     }
 }
@@ -137,6 +149,13 @@ fn collect_match_bindings_in_expr(expr: &Expr, bound: &mut HashSet<String>) {
         }
         ExprKind::Construct { fields, .. } => {
             for (_, value) in fields { collect_match_bindings_in_expr(value, bound); }
+        }
+        ExprKind::FormattedString(parts) => {
+            for part in parts {
+                if let FormattedPart::Expr(e) = part {
+                    collect_match_bindings_in_expr(e, bound);
+                }
+            }
         }
         ExprKind::Var(_) | ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) | ExprKind::Function { .. } => {}
     }
@@ -246,6 +265,16 @@ fn walk_stmt(
             }
         }
         StmtKind::EnumDecl { .. } => {}
+        StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+            walk_block(try_body, globals, scopes, is_builtin, out);
+            if let Some(body) = catch_body {
+                walk_block(body, globals, scopes, is_builtin, out);
+            }
+            if let Some(body) = finally_body {
+                walk_block(body, globals, scopes, is_builtin, out);
+            }
+        }
+        StmtKind::Throw(expr) => walk_expr(expr, globals, scopes, is_builtin, out),
         StmtKind::Break | StmtKind::Continue => {}
     }
 }
@@ -321,6 +350,13 @@ fn walk_expr(
                 }
             }
         }
+        ExprKind::FormattedString(parts) => {
+            for part in parts {
+                if let FormattedPart::Expr(e) = part {
+                    walk_expr(e, globals, scopes, is_builtin, out);
+                }
+            }
+        }
         ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) => {}
     }
 }
@@ -368,5 +404,13 @@ mod tests {
         let source = "g = 1\nfunction make() {\n  n = 1\n  return (d) => n + d + g + length(\"x\")\n}\nmake()";
         assert!(analyze(source).is_empty());
         assert!(!analyze("function f() { return g }\nf()").is_empty());
+    }
+
+    #[test]
+    fn reports_undefined_inside_interpolations() {
+        let undefined = analyze("print(f\"{missing}\")");
+        assert_eq!(undefined.len(), 1);
+        assert_eq!(undefined[0].name, "missing");
+        assert!(analyze("x = 1\nprint(f\"{x}\")").is_empty());
     }
 }

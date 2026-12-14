@@ -1,4 +1,4 @@
-use celeris_core::ast::{Expr, ExprKind, Stmt, StmtKind};
+use celeris_core::ast::{Expr, ExprKind, FormattedPart, Stmt, StmtKind};
 use celeris_core::lexer;
 use celeris_core::parser;
 use celeris_diagnostics::Diagnostic;
@@ -57,6 +57,13 @@ mod tests {
         let source = "function make() {\n  n = 10\n  return (d) => n + d\n}\nprint(make()(5))";
         assert!(check_source(source).is_empty());
     }
+
+    #[test]
+    fn checks_interpolation_expressions() {
+        let diagnostics = check_source("print(f\"{missing}\")");
+        assert!(diagnostics.iter().any(|d| d.code == Some("undefined-variable")), "{:?}", diagnostics);
+        assert!(check_source("x = 1\nprint(f\"{x}\")").is_empty());
+    }
 }
 
 fn check_control_flow(stmts: &[Stmt], function_depth: usize, loop_depth: usize, out: &mut Vec<Diagnostic>) {
@@ -88,6 +95,16 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
         StmtKind::FnDef { body, .. } => {
             check_control_flow(body, function_depth + 1, 0, out);
         }
+        StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+            check_control_flow(try_body, function_depth, loop_depth, out);
+            if let Some(body) = catch_body {
+                check_control_flow(body, function_depth, loop_depth, out);
+            }
+            if let Some(body) = finally_body {
+                check_control_flow(body, function_depth, loop_depth, out);
+            }
+        }
+        StmtKind::Throw(expr) => check_expr_control_flow(expr, function_depth, loop_depth, out),
         StmtKind::Return(expr) => {
             if function_depth == 0 {
                 out.push(Diagnostic::error(
@@ -182,6 +199,13 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
                 match &arm.body {
                     celeris_core::ast::MatchBody::Expr(e) => check_expr_control_flow(e, function_depth, loop_depth, out),
                     celeris_core::ast::MatchBody::Block(stmts) => check_control_flow(stmts, function_depth, loop_depth, out),
+                }
+            }
+        }
+        ExprKind::FormattedString(parts) => {
+            for part in parts {
+                if let FormattedPart::Expr(e) = part {
+                    check_expr_control_flow(e, function_depth, loop_depth, out);
                 }
             }
         }

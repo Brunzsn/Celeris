@@ -417,4 +417,49 @@ fn literals_after_operator_in_header_are_allowed() {
     assert_eq!(string(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = if s == Shape.Circle {{ radius: 1 }} {{ 'y' }} else {{ 'n' }}\nr")), "y");
     assert_eq!(string("m = {'a': 1}\nmatch m == {'a': 1} { true => 'y' _ => 'n' }"), "y");
 }
+#[test]
+fn match_bindings_are_function_wide_locals() {
+    // Reading a match-bound name before its match assigns it is the
+    // uninitialized-local error, not a fall-back to a global (SPEC 6.4/6.6).
+    assert!(err("g = 99\nfunction f() { r = y match 3 { y => y } return r }\nf()").contains("local variable 'y' is used before assignment"));
+    // A match binding in a nested block is still the function-wide slot.
+    assert_eq!(num("function f() { if true { match 4 { y => y } } return y }\nf()"), 4.0);
+    // Closures capture the match-bound local by value at definition time.
+    assert_eq!(num("function f() { match 7 { y => y } return () => y }\nf()()"), 7.0);
+    // A closure defined before the match assigns the name sees it uninitialized.
+    assert!(err("function f() { g = () => y match 7 { y => y } return g() }\nf()").contains("local variable 'y' is used before assignment"));
+    // A later assignment to the same slot is visible to later reads.
+    assert_eq!(num("function f() { match 7 { y => y } y = y + 1 return y }\nf()"), 8.0);
+}
+
+#[test]
+fn upstream_error_kinds_and_try_catch() {
+    // No-match is catchable with kind value (SPEC 6.6/11.4).
+    assert_eq!(string("r = ''\ntry { match 1 { 2 => 'x' } } catch e { r = e.kind }\nr"), "value");
+    assert_eq!(string("r = ''\ntry { match 1 { 2 => 'x' } } catch e { r = e.message }\nr"), "no match for value 1");
+    // Enum immutability errors carry kind immutable (reads and final writes).
+    assert_eq!(string(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = ''\ntry {{ x = s.radius }} catch e {{ r = e.kind }}\nr")), "immutable");
+    assert_eq!(string(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = ''\ntry {{ s.radius = 2 }} catch e {{ r = e.kind }}\nr")), "immutable");
+    assert_eq!(string(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = ''\ntry {{ s.radius[0] = 2 }} catch e {{ r = e.kind }}\nr")), "immutable");
+    // Type-shape errors carry kind type; undefined head roots carry undefined.
+    assert_eq!(string("x = 5\nr = ''\ntry { match 1 { x.Variant => 1 _ => 2 } } catch e { r = e.kind }\nr"), "type");
+    assert_eq!(string("r = ''\ntry { match 1 { Nope.Variant => 1 _ => 2 } } catch e { r = e.kind }\nr"), "undefined");
+    assert_eq!(string(&format!("{SHAPE}r = ''\ntry {{ x = Shape.Circle {{}} }} catch e {{ r = e.kind }}\nr")), "value");
+    // finally runs around a no-match error; execution continues after.
+    assert_eq!(ok("log = []\ntry { match 1 { 2 => 'x' } } catch e { log.append('caught') } finally { log.append('fin') }\nlog").repr(), "[\"caught\", \"fin\"]");
+}
+
+#[test]
+fn fstrings_elif_and_nonassoc_in_match() {
+    // Formatted strings interpolate enum values with Display.
+    assert_eq!(string(&format!("{SHAPE}{}", "f\"{Shape.Circle { radius: 2 }}\"")), "Shape.Circle { radius: 2 }");
+    assert_eq!(string("enum Color { Red }\nf\"got {Color.Red}!\""), "got Color.Red!");
+    // elif chains work inside match block arms and as arm expressions.
+    assert_eq!(string("function f(v) { return match v { _ => { if v == 1 { return 'one' } elif v == 2 { return 'two' } else { return 'other' } } } }\nf(2)"), "two");
+    assert_eq!(string("match 2 { _ => if 1 == 1 { 'a' } elif 2 == 2 { 'b' } else { 'c' } }"), "a");
+    assert_eq!(string("match 3 { _ => if 1 == 2 { 'a' } elif 3 == 3 { 'b' } else { 'c' } }"), "b");
+    // Comparisons do not chain, including in guards (upstream nonassoc rule).
+    assert!(err("match 5 { x if 1 < x < 10 => 'y' _ => 'n' }").contains("cannot be chained"));
+    assert!(err("match 1 { _ => 1 < 2 < 3 }").contains("cannot be chained"));
+}
 

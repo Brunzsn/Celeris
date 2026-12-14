@@ -1,4 +1,10 @@
 #[derive(Debug, Clone)]
+pub enum FormattedPart {
+    Text(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
 pub struct Expr {
     pub line: usize,
     pub kind: ExprKind,
@@ -10,6 +16,7 @@ pub enum ExprKind {
     BoolLit(bool),
     NumberLit(f64),
     StrLit(String),
+    FormattedString(Vec<FormattedPart>),
     Var(String),
     List(Vec<Expr>),
     Map(Vec<(Expr, Expr)>),
@@ -82,6 +89,8 @@ pub enum StmtKind {
     Return(Option<Expr>),
     Break,
     Continue,
+    Try { try_body: Vec<Stmt>, catch_binding: Option<String>, catch_body: Option<Vec<Stmt>>, finally_body: Option<Vec<Stmt>> },
+    Throw(Expr),
 }
 
 #[derive(Debug, Clone)]

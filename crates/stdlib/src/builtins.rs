@@ -1,4 +1,4 @@
-use celeris_core::error::{err, IResult};
+use celeris_core::error::{err_kind, IResult};
 use celeris_core::ops::{arity, compare_values, expect_number, to_i64};
 use celeris_core::value::Value;
 use std::cmp::Ordering;
@@ -22,7 +22,7 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
                 Value::Str(s) => s.chars().count(),
                 Value::List(items) => items.len(),
                 Value::Map(pairs) => pairs.len(),
-                other => return Err(err(line, format!("length() of {} (type {})", other.repr(), other.type_name()))),
+                other => return Err(err_kind(line, "type", format!("length() of {} (type {})", other.repr(), other.type_name()))),
             };
             Ok(Value::Number(n as f64))
         }
@@ -33,7 +33,7 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
         "float" => { arity("float()", args, &[1], line)?; Ok(Value::Number(to_float(&args[0], line)?)) }
         "abs" => { arity("abs()", args, &[1], line)?; Ok(Value::Number(expect_number(&args[0], line, "abs() argument")?.abs())) }
         "min" | "max" => {
-            if args.is_empty() { return Err(err(line, format!("{}() expects at least 1 argument, got 0", name))); }
+            if args.is_empty() { return Err(err_kind(line, "arity", format!("{}() expects at least 1 argument, got 0", name))); }
             let mut best = args[0].clone();
             for cand in &args[1..] {
                 let ord = compare_values(cand, &best, line)?;
@@ -47,7 +47,7 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
                 Value::List(items) => (**items).clone(),
                 Value::Str(s) => s.chars().map(|c| Value::str(c.to_string())).collect(),
                 Value::Map(pairs) => pairs.iter().map(|(k, _)| k.clone()).collect(),
-                other => return Err(err(line, format!("enumerate() expects a list, string or map, got {}", other.type_name()))),
+                other => return Err(err_kind(line, "type", format!("enumerate() expects a list, string or map, got {}", other.type_name()))),
             };
             Ok(Value::list(items.into_iter().enumerate().map(|(i, v)| Value::list(vec![Value::Number(i as f64), v])).collect()))
         }
@@ -55,10 +55,10 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
             arity("range()", args, &[1, 2, 3], line)?;
             let nums: Vec<i64> = args.iter().map(|a| to_i64(a, line, "range() argument")).collect::<Result<_, _>>()?;
             let (start, stop, step) = match nums.len() { 1 => (0, nums[0], 1), 2 => (nums[0], nums[1], 1), _ => (nums[0], nums[1], nums[2]) };
-            if step == 0 { return Err(err(line, "range() step must not be zero")); }
+            if step == 0 { return Err(err_kind(line, "value", "range() step must not be zero")); }
             if (stop - start).saturating_mul(step) < 0 { return Ok(Value::list(vec![])); }
             let estimate = ((stop - start) / step).abs();
-            if estimate > 10_000_000 { return Err(err(line, "range() is too large")); }
+            if estimate > 10_000_000 { return Err(err_kind(line, "value", "range() is too large")); }
             let mut out = Vec::new();
             let mut i = start;
             while (step > 0 && i < stop) || (step < 0 && i > stop) { out.push(Value::Number(i as f64)); i += step; }
@@ -74,7 +74,7 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
             let mut buf = String::new();
             match std::io::stdin().read_line(&mut buf) {
                 Ok(_) => Ok(Value::str(buf.trim_end_matches(['\n', '\r']).to_string())),
-                Err(e) => Err(err(line, format!("input() failed: {}", e))),
+                Err(e) => Err(err_kind(line, "io", format!("input() failed: {}", e))),
             }
         }
         "now" => { arity("now()", args, &[0], line)?; Ok(Value::Number(now_ms())) }
@@ -84,7 +84,7 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
             let code = if args.is_empty() { 0 } else { to_i64(&args[0], line, "exit() argument")? as i32 };
             std::process::exit(code);
         }
-        _ => Err(err(line, format!("unknown builtin '{}'", name))),
+        _ => Err(err_kind(line, "value", format!("unknown builtin '{}'", name))),
     }
 }
 
@@ -101,10 +101,10 @@ fn to_int(value: &Value, line: usize) -> IResult<i64> {
             let trimmed = s.trim();
             match trimmed.parse::<f64>() {
                 Ok(n) if n.is_finite() => Ok(n.trunc() as i64),
-                _ => Err(err(line, format!("invalid integer: {:?}", &**s))),
+                _ => Err(err_kind(line, "value", format!("invalid integer: {:?}", &**s))),
             }
         }
-        other => Err(err(line, format!("cannot convert {} to integer", other.type_name()))),
+        other => Err(err_kind(line, "type", format!("cannot convert {} to integer", other.type_name()))),
     }
 }
 
@@ -114,8 +114,8 @@ fn to_float(value: &Value, line: usize) -> IResult<f64> {
         Value::Bool(b) => Ok(f64::from(*b as u8)),
         Value::Str(s) => match s.trim().parse::<f64>() {
             Ok(n) => Ok(n),
-            Err(_) => Err(err(line, format!("invalid float: {:?}", &**s))),
+            Err(_) => Err(err_kind(line, "value", format!("invalid float: {:?}", &**s))),
         },
-        other => Err(err(line, format!("cannot convert {} to float", other.type_name()))),
+        other => Err(err_kind(line, "type", format!("cannot convert {} to float", other.type_name()))),
     }
 }
