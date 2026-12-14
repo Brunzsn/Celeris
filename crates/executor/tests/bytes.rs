@@ -544,3 +544,19 @@ fn bytes_captured_bindings_are_read_only_for_mutation() {
         "local variable 'b' is used before assignment",
     );
 }
+#[test]
+fn bytes_newline_termination_and_continuations() {
+    // A trailing binary operator continues the statement on the next line.
+    assert_eq!(repr_of("x = b\"a\" +\n  b\"b\"\nx"), "b\"ab\"");
+    assert_eq!(repr_of("x = b\"a\" +\n  b\"b\" *\n  2\nx"), "b\"abb\"");
+    // A fluent method chain on the next line continues the expression.
+    assert_eq!(repr_of("x = b\"hi\"\n  .hex()\nx"), "\"6869\"");
+    assert_eq!(repr_of("r = b\"hi\"\n  .decode()\nr"), "\"hi\"");
+    // A newline terminates a statement: a bracket on the next line is a new
+    // list statement, not an index into the previous bytes value.
+    assert_eq!(repr_of("x = b\"hi\"\n[0]\nx"), "b\"hi\"");
+    // Multi-line containers / index / slice expressions with bytes.
+    assert_eq!(repr_of("lst = [\n  b\"a\",\n  b\"b\",\n]\nlst"), "[b\"a\", b\"b\"]");
+    assert_eq!(repr_of("b\"abcdef\"[\n  1:\n  4\n]"), "b\"bcd\"");
+    assert_eq!(repr_of("b\"abc\"[\n  -1\n]"), "99");
+}
