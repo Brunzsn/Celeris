@@ -1,6 +1,12 @@
 use crate::value::Number;
 
 #[derive(Debug, Clone)]
+pub enum FormattedPart {
+    Text(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
 pub struct Expr {
     pub line: usize,
     pub kind: ExprKind,
@@ -12,6 +18,7 @@ pub enum ExprKind {
     BoolLit(bool),
     NumberLit(Number),
     StrLit(String),
+    FormattedString(Vec<FormattedPart>),
     Var(String),
     List(Vec<Expr>),
     Map(Vec<(Expr, Expr)>),
