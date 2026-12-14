@@ -140,6 +140,32 @@ impl Parser {
             }
             TokenKind::Break => { self.advance(); Ok(Stmt { line, kind: StmtKind::Break }) }
             TokenKind::Continue => { self.advance(); Ok(Stmt { line, kind: StmtKind::Continue }) }
+            TokenKind::Try => {
+                self.advance();
+                let try_body = self.parse_braced_block()?;
+                let mut catch_binding = None;
+                let mut catch_body = None;
+                let mut finally_body = None;
+                if self.eat(&TokenKind::Catch) {
+                    if let TokenKind::Ident(name) = self.peek().kind.clone() {
+                        self.advance();
+                        catch_binding = Some(name);
+                    }
+                    catch_body = Some(self.parse_braced_block()?);
+                }
+                if self.eat(&TokenKind::Finally) {
+                    finally_body = Some(self.parse_braced_block()?);
+                }
+                if catch_body.is_none() && finally_body.is_none() {
+                    return Err(self.error("expected 'catch' or 'finally' after try block"));
+                }
+                Ok(Stmt { line, kind: StmtKind::Try { try_body, catch_binding, catch_body, finally_body } })
+            }
+            TokenKind::Throw => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                Ok(Stmt { line, kind: StmtKind::Throw(expr) })
+            }
             _ => {
                 let expr = self.parse_expr()?;
                 let op = match self.peek().kind {
@@ -242,7 +268,7 @@ impl Parser {
         match &self.peek().kind {
             TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Semi => false,
             // `if` is allowed here: `return if cond { a } else { b }` is an if-expression.
-            TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue => false,
+            TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Try | TokenKind::Catch | TokenKind::Finally | TokenKind::Throw => false,
             _ => true,
         }
     }
