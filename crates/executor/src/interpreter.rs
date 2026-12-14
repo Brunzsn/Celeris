@@ -2,7 +2,7 @@ use celeris_core::ast::*;
 use celeris_core::error::{err, IResult};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index};
 use celeris_core::value::{map_get, map_insert, map_position, FunctionVal, Value};
-use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
+use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin, is_mutating_method_name};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -17,6 +17,9 @@ struct Frame {
 
 #[derive(Clone)]
 enum Segment { Index(Value), Key(String) }
+
+/// Which binding a place root resolves to, in lookup order (SPEC 6.4).
+enum RootKind { Local, Captured, Global, Missing }
 
 pub struct Interpreter {
     globals: HashMap<String, Value>,
@@ -214,6 +217,36 @@ impl Interpreter {
         Ok(cur)
     }
 
+    /// Resolve a place root to its binding source (locals, then captured
+    /// snapshot, then module globals), mirroring `lookup` order.
+    fn root_kind(&self, root: &str) -> RootKind {
+        if let Some(frame) = self.frames.last() {
+            if frame.locals.contains_key(root) { return RootKind::Local; }
+            if frame.captured.contains_key(root) { return RootKind::Captured; }
+        }
+        if self.globals.contains_key(root) { RootKind::Global } else { RootKind::Missing }
+    }
+
+    /// Read a place's value from pre-evaluated segments, with the same
+    /// errors as evaluating the receiver expression: a `Key` segment on a
+    /// non-map is the SPEC 5.5 attribute error, not an indexing error.
+    fn read_place_value(&self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
+        let mut cur = self.lookup(root, line)?;
+        for seg in segments {
+            cur = match seg {
+                Segment::Index(v) => index_value(&cur, v, line)?,
+                Segment::Key(k) => match &cur {
+                    Value::Map(pairs) => match map_get(pairs, &Value::str(k.clone())) {
+                        Some(v) => v.clone(),
+                        None => return Err(err(line, format!("key not found: {:?}", k))),
+                    },
+                    other => return Err(err(line, format!("{} has no attribute '{}' (methods must be called)", other.type_name(), k))),
+                },
+            };
+        }
+        Ok(cur)
+    }
+
     /// Bind a destructuring pattern (a name, or a list of names, possibly nested) to a value.
     fn bind_pattern(&mut self, pattern: &Expr, value: &Value, line: usize) -> IResult<()> {
         match &pattern.kind {
@@ -355,18 +388,43 @@ impl Interpreter {
         }
     }
 
+    /// Method dispatch (SPEC 7.1): arguments are evaluated first, left to
+    /// right, then the receiver. `copy()` and every read-only (or unknown)
+    /// method evaluate the receiver by value and never require a mutable
+    /// place. Mutating copy-on-write methods resolve a place-rooted
+    /// receiver (Var / Index / Get rooted at a Var) to its root binding:
+    /// a local slot or module global is mutated in place (each container
+    /// level path-copies via `Rc::make_mut`), a captured binding is
+    /// rejected, and a builtin-only root is an undefined variable. A
+    /// non-place receiver is evaluated to an owned temporary; the method
+    /// is applied to it, its return value is kept, and the mutation is
+    /// discarded.
     fn eval_method_call(&mut self, receiver: &Expr, method: &str, arg_exprs: &[Expr], line: usize) -> IResult<Value> {
         let mut args = Vec::with_capacity(arg_exprs.len());
         for arg in arg_exprs { args.push(self.eval(arg)?); }
         if method == "sort" {
             return self.eval_sort_call(receiver, args, line);
         }
-        if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
-            if let Some((root, segments)) = self.place_parts(receiver)? {
-                // Mutate the actual binding in place; each level path-copies via Rc::make_mut.
-                let target = self.place_mut(&root, &segments, line)?;
-                return call_method_on_value(target, method, &args, line);
-            }
+        if method == "copy" || !is_mutating_method_name(method) {
+            let mut owned = self.eval(receiver)?;
+            return call_method_on_value(&mut owned, method, &args, line);
+        }
+        if let Some((root, segments)) = self.place_parts(receiver)? {
+            return match self.root_kind(&root) {
+                RootKind::Missing => Err(err(line, format!("undefined variable '{}'", root))),
+                RootKind::Captured => {
+                    // Surface arity / receiver-type / argument errors from
+                    // dispatching on a by-value clone first, then reject
+                    // the mutation of the captured binding.
+                    let mut clone = self.read_place_value(&root, &segments, line)?;
+                    let _ = call_method_on_value(&mut clone, method, &args, line)?;
+                    Err(err(line, format!("cannot mutate captured binding '{}' (captured by value; use a cell)", root)))
+                }
+                RootKind::Local | RootKind::Global => {
+                    let target = self.place_mut(&root, &segments, line)?;
+                    call_method_on_value(target, method, &args, line)
+                }
+            };
         }
         let mut owned = self.eval(receiver)?;
         call_method_on_value(&mut owned, method, &args, line)
@@ -377,7 +435,14 @@ impl Interpreter {
     /// user-supplied key function needs the interpreter.
     fn eval_sort_call(&mut self, receiver: &Expr, args: Vec<Value>, line: usize) -> IResult<Value> {
         arity("sort()", &args, &[0, 1], line)?;
-        let base = self.eval(receiver)?;
+        // The receiver is handled after the arguments (already evaluated by
+        // the caller). Place index sub-expressions are evaluated exactly
+        // once here (via place_parts) and reused for the write-back below.
+        let place = self.place_parts(receiver)?;
+        let base = match &place {
+            Some((root, segments)) => self.read_place_value(root, segments, line)?,
+            None => self.eval(receiver)?,
+        };
         let items: Vec<Value> = match &base {
             Value::List(items) => (**items).clone(),
             other => return Err(err(line, format!("sort() must be called on a list, got {}", other.type_name()))),
@@ -391,13 +456,14 @@ impl Interpreter {
                 keys.push(self.call_value(&args[0], vec![item.clone()], line)?);
             }
         }
-        // Keys must be mutually comparable in our ordering (all numbers or all strings);
-        // checking up front lets the sort comparator stay infallible.
+        // Keys must be mutually comparable in our ordering (all numbers, all
+        // strings, or all bytes); checking up front lets the sort comparator
+        // stay infallible. (There is no bytes value type on this branch yet.)
         if !keys.is_empty()
             && !keys.iter().all(|k| matches!(k, Value::Number(_)))
             && !keys.iter().all(|k| matches!(k, Value::Str(_)))
         {
-            return Err(err(line, "sort() keys must be all numbers or all strings"));
+            return Err(err(line, "sort() keys must be all numbers, all strings, or all bytes"));
         }
         if keys.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
             return Err(err(line, "cannot compare NaN"));
@@ -410,16 +476,21 @@ impl Interpreter {
         });
         let sorted: Vec<Value> = order.iter().map(|i| items[*i].clone()).collect();
 
-        if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
-            if let Some((root, segments)) = self.place_parts(receiver)? {
-                let target = self.place_mut(&root, &segments, line)?;
-                *target.make_list_mut().map_err(|e| err(line, e))? = sorted;
-                return Ok(Value::None);
-            }
+        // Mutating semantics (SPEC 7.1/7.2): write back only into a mutable
+        // place rooted at a local slot or module global.
+        match place {
+            Some((root, segments)) => match self.root_kind(&root) {
+                RootKind::Captured => Err(err(line, format!("cannot mutate captured binding '{}' (captured by value; use a cell)", root))),
+                RootKind::Missing => Err(err(line, format!("undefined variable '{}'", root))),
+                RootKind::Local | RootKind::Global => {
+                    let target = self.place_mut(&root, &segments, line)?;
+                    *target.make_list_mut().map_err(|e| err(line, e))? = sorted;
+                    Ok(Value::None)
+                }
+            },
+            // Temporary receiver: the sorted result is discarded.
+            None => Ok(Value::None),
         }
-        let mut owned = base;
-        *owned.make_list_mut().map_err(|e| err(line, e))? = sorted;
-        Ok(Value::None)
     }
 
     fn call_value(&mut self, func: &Value, args: Vec<Value>, line: usize) -> IResult<Value> {
@@ -568,4 +639,532 @@ mod tests {
         let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
         assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
     }
+
+    // ---- method dispatch tests (SPEC 5.5, 6.3, 6.4, 7.1-7.6) ----
+
+    fn val(source: &str) -> Value {
+        run_source(source).unwrap().expect("trailing value")
+    }
+    fn err_msg(source: &str) -> String {
+        run_source(source).unwrap_err().msg
+    }
+    fn num(n: f64) -> Value { Value::Number(n) }
+    fn list(items: Vec<Value>) -> Value { Value::list(items) }
+    fn s(text: &str) -> Value { Value::str(text.to_string()) }
+
+    #[test]
+    fn readonly_methods_work_on_captured_bindings() {
+        let got = val(r#"
+            function make() {
+                xs = [10, 20, 20]
+                m = {"a": 1}
+                s = " Hi "
+                return () => [xs.length(), xs.count(20), xs.index(20), xs.get(-1), m.length(), m.keys(), m.get("a"), m.has("a"), s.strip(), s.upper(), xs.copy()]
+            }
+            make()()
+        "#);
+        assert_eq!(got, list(vec![
+            num(3.0), num(2.0), num(1.0), num(20.0), num(1.0),
+            list(vec![s("a")]), num(1.0), Value::Bool(true),
+            s("Hi"), s(" HI "), list(vec![num(10.0), num(20.0), num(20.0)]),
+        ]));
+    }
+
+    #[test]
+    fn readonly_methods_work_on_temporaries_locals_and_globals() {
+        assert_eq!(
+            val(r#"[[10, 20].length(), {"a": 1}.get("a", 9), "ab".upper(), "abc"[0].upper(), [1, 2].pop()]"#),
+            list(vec![num(2.0), num(1.0), s("AB"), s("A"), num(2.0)])
+        );
+        assert_eq!(
+            val("g = [1, 2, 3]
+function f(xs) { return [xs.length(), g.length(), xs.get(0)] }
+f([9])"),
+            list(vec![num(1.0), num(3.0), num(9.0)])
+        );
+        assert_eq!(val("[10, 20, 30].get(-1)"), num(30.0));
+    }
+
+    #[test]
+    fn mutating_methods_on_local_places_inside_functions() {
+        assert_eq!(
+            val(r#"
+                function f(xs) {
+                    ys = [1]
+                    ys.append(2)
+                    xs.push(3)
+                    m = {}
+                    m.set("a", 1)
+                    return [xs, ys, m]
+                }
+                f([9])
+            "#),
+            list(vec![
+                list(vec![num(9.0), num(3.0)]),
+                list(vec![num(1.0), num(2.0)]),
+                Value::map(vec![(s("a"), num(1.0))]),
+            ])
+        );
+    }
+
+    #[test]
+    fn mutating_methods_on_global_places_inside_functions_persist() {
+        assert_eq!(
+            val(r#"
+                g = [1]
+                m = {"a": 1}
+                function f() {
+                    g.append(2)
+                    m.set("b", 2)
+                }
+                f();
+                [g, m]
+            "#),
+            list(vec![
+                list(vec![num(1.0), num(2.0)]),
+                Value::map(vec![(s("a"), num(1.0)), (s("b"), num(2.0))]),
+            ])
+        );
+    }
+
+    #[test]
+    fn mutating_nested_place_path_copies_and_isolates_aliases() {
+        assert_eq!(
+            val(r#"
+                xs = [[1], [2]]
+                ys = xs
+                xs[0].append(99)
+                m = {"inner": [1]}
+                n = m
+                m.inner.append(2)
+                bag = [{"v": [1]}]
+                bag2 = bag
+                bag[0]["v"].append(5);
+                [xs, ys, m, n, bag, bag2]
+            "#),
+            list(vec![
+                list(vec![list(vec![num(1.0), num(99.0)]), list(vec![num(2.0)])]),
+                list(vec![list(vec![num(1.0)]), list(vec![num(2.0)])]),
+                Value::map(vec![(s("inner"), list(vec![num(1.0), num(2.0)]))]),
+                Value::map(vec![(s("inner"), list(vec![num(1.0)]))]),
+                list(vec![Value::map(vec![(s("v"), list(vec![num(1.0), num(5.0)]))])]),
+                list(vec![Value::map(vec![(s("v"), list(vec![num(1.0)]))])]),
+            ])
+        );
+    }
+
+    #[test]
+    fn captured_mutating_methods_are_rejected() {
+        assert_eq!(
+            err_msg("function make() { xs = [1, 2]; return () => xs.append(3) }
+make()()"),
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+        assert_eq!(
+            err_msg("function make() { xs = [1, 2]; return () => xs.pop() }
+make()()"),
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+        assert_eq!(
+            err_msg("function make() { m = {}; return () => m.set(\"a\", 1) }
+make()()"),
+            "cannot mutate captured binding 'm' (captured by value; use a cell)"
+        );
+        assert_eq!(
+            err_msg("function make() { xs = [[1]]; return () => xs[0].append(2) }
+make()()"),
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+        assert_eq!(
+            err_msg("function make() { xs = [2, 1]; return () => xs.sort() }
+make()()"),
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+    }
+
+    #[test]
+    fn temp_receiver_mutation_is_discarded_but_return_value_kept() {
+        assert_eq!(val("[1, 2, 3].pop()"), num(3.0));
+        assert_eq!(val("([1, 2, 3]).pop()"), num(3.0));
+        assert_eq!(
+            val("base = [1, 2]\nfunction getbase() { return base }\n(getbase()).append(3)\nbase"),
+            list(vec![num(1.0), num(2.0)])
+        );
+        assert_eq!(val("{\"a\": 1}.pop(\"a\")"), num(1.0));
+        assert_eq!(
+            val("base = [1, 2]
+function getbase() { return base }
+getbase().append(3)
+base"),
+            list(vec![num(1.0), num(2.0)])
+        );
+        assert_eq!(
+            val("base = [1, 2]
+function getbase() { return base }
+getbase().pop()
+base"),
+            list(vec![num(1.0), num(2.0)])
+        );
+        assert_eq!(
+            val("base = [1, 2]
+function getbase() { return base }
+getbase().pop()"),
+            num(2.0)
+        );
+    }
+
+    #[test]
+    fn builtin_only_and_undefined_roots() {
+        assert_eq!(err_msg("print.append(1)"), "undefined variable 'print'");
+        assert_eq!(err_msg("nope.append(1)"), "undefined variable 'nope'");
+        assert_eq!(err_msg("nope.length()"), "undefined variable 'nope'");
+        assert_eq!(err_msg("print.length()"), "function has no method 'length'");
+        assert_eq!(val("print.copy()"), Value::Builtin("print".to_string()));
+    }
+
+    #[test]
+    fn unknown_method_messages_by_receiver_type() {
+        assert_eq!(err_msg("[1].foo()"), "list has no method 'foo'");
+        assert_eq!(err_msg("{\"a\": 1}.foo()"), "map has no method 'foo'");
+        assert_eq!(err_msg("\"x\".foo()"), "string has no method 'foo'");
+        assert_eq!(err_msg("none.foo()"), "none has no method 'foo'");
+        assert_eq!(err_msg("true.foo()"), "bool has no method 'foo'");
+        assert_eq!(err_msg("(5).foo()"), "number has no method 'foo'");
+        assert_eq!(err_msg("function f() { return 1 }
+f.foo()"), "function has no method 'foo'");
+        assert_eq!(err_msg("print.foo()"), "function has no method 'foo'");
+        assert_eq!(err_msg("[1].has(1)"), "list has no method 'has'");
+        // A mutating name on a bound non-container dispatches by type.
+        assert_eq!(err_msg("s = \"x\"\ns.append(1)"), "string has no method 'append'");
+        assert_eq!(err_msg("n = 5\nn.append(1)"), "number has no method 'append'");
+    }
+
+    #[test]
+    fn copy_works_on_any_value_with_arity_check() {
+        assert_eq!(
+            val(r#"[(5).copy(), none.copy(), true.copy(), "x".copy(), [1].copy(), {"a": 1}.copy()]"#),
+            list(vec![
+                num(5.0), Value::None, Value::Bool(true), s("x"),
+                list(vec![num(1.0)]),
+                Value::map(vec![(s("a"), num(1.0))]),
+            ])
+        );
+        assert_eq!(val("function f(x) { return x }
+f.copy() == f"), Value::Bool(true));
+        assert_eq!(
+            val(r#"
+                function make() {
+                    xs = [1, 2]
+                    function inner() { c = xs.copy(); c.append(9); return [c, xs.copy()] }
+                    return inner
+                }
+                make()()
+            "#),
+            list(vec![
+                list(vec![num(1.0), num(2.0), num(9.0)]),
+                list(vec![num(1.0), num(2.0)]),
+            ])
+        );
+        assert_eq!(err_msg("[1].copy(1)"), "copy() expects 0 argument(s), got 1");
+        assert_eq!(err_msg("(5).copy(1, 2)"), "copy() expects 0 argument(s), got 2");
+    }
+
+    #[test]
+    fn map_dot_call_is_always_method_dispatch() {
+        assert_eq!(err_msg("m = {\"f\": (x) => x + 1}
+m.f(1)"), "map has no method 'f'");
+        assert_eq!(val("m = {\"f\": (x) => x + 1}
+m[\"f\"](41)"), num(42.0));
+        assert_eq!(val("m = {\"f\": (x) => x + 1}
+m.get(\"f\")(41)"), num(42.0));
+        assert_eq!(
+            val("m = {\"length\": 99, \"a\": 1};
+[m.length(), m.length, m.a]"),
+            list(vec![num(2.0), num(99.0), num(1.0)])
+        );
+        assert_eq!(err_msg("m = {\"a\": 1}
+m.b"), "key not found: \"b\"");
+        assert_eq!(val("m = {\"f\": (x) => x}\ntype(m.f)"), s("function"));
+    }
+
+    #[test]
+    fn attribute_extraction_is_an_error_for_non_maps() {
+        assert_eq!(err_msg("xs = [1]\nxs.length"), "list has no attribute 'length' (methods must be called)");
+        assert_eq!(err_msg("\"x\".upper"), "string has no attribute 'upper' (methods must be called)");
+        assert_eq!(err_msg("(5).foo"), "number has no attribute 'foo' (methods must be called)");
+        assert_eq!(err_msg("none.foo"), "none has no attribute 'foo' (methods must be called)");
+    }
+
+    #[test]
+    fn sort_is_stable_and_calls_key_in_item_order() {
+        assert_eq!(
+            val("xs = [3, 1, 2]\nxs.sort()\nxs"),
+            list(vec![num(1.0), num(2.0), num(3.0)])
+        );
+        assert_eq!(
+            val("xs = [\"b\", \"a\"]\nxs.sort()\nxs"),
+            list(vec![s("a"), s("b")])
+        );
+        assert_eq!(
+            val(r#"
+                xs = [[1, "a"], [1, "b"], [0, "c"]]
+                function byfirst(p) { return p[0] }
+                xs.sort(byfirst)
+                xs
+            "#),
+            list(vec![
+                list(vec![num(0.0), s("c")]),
+                list(vec![num(1.0), s("a")]),
+                list(vec![num(1.0), s("b")]),
+            ])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function key(x) { log.append(x); return 0 - x }
+                xs = [3, 1, 2]
+                xs.sort(key);
+                [xs, log]
+            "#),
+            list(vec![
+                list(vec![num(3.0), num(2.0), num(1.0)]),
+                list(vec![num(3.0), num(1.0), num(2.0)]),
+            ])
+        );
+        assert_eq!(val("xs = [2, 1]\nxs.sort() == none"), Value::Bool(true));
+        assert_eq!(val("xs = []\nxs.sort()\nxs"), list(vec![]));
+        assert_eq!(val("xs = []\nxs.sort((x) => x.foo)\nxs"), list(vec![]));
+        assert_eq!(val("[2, 1].sort()"), Value::None);
+    }
+
+    #[test]
+    fn sort_errors() {
+        assert_eq!(err_msg("\"abc\".sort()"), "sort() must be called on a list, got string");
+        assert_eq!(err_msg("(5).sort()"), "sort() must be called on a list, got number");
+        assert_eq!(err_msg("m = {}\nm.sort()"), "sort() must be called on a list, got map");
+        assert_eq!(
+            err_msg("xs = [1, \"a\"]\nxs.sort()"),
+            "sort() keys must be all numbers, all strings, or all bytes"
+        );
+        assert_eq!(
+            err_msg("xs = [true, false]\nxs.sort()"),
+            "sort() keys must be all numbers, all strings, or all bytes"
+        );
+        assert_eq!(
+            err_msg("function key(x) { if x == 1 { return \"a\" } return 2 }
+xs = [1, 2]
+xs.sort(key)"),
+            "sort() keys must be all numbers, all strings, or all bytes"
+        );
+        assert_eq!(err_msg("[1, 2].sort((x) => float(\"NaN\"))"), "cannot compare NaN");
+        assert_eq!(
+            err_msg("function key(x) { return x.foo }
+xs = [1]
+xs.sort(key)"),
+            "number has no attribute 'foo' (methods must be called)"
+        );
+        assert_eq!(err_msg("[1].sort(1, 2)"), "sort() expects 0 or 1 argument(s), got 2");
+    }
+
+    #[test]
+    fn sort_mutating_semantics_global_nested_temp() {
+        assert_eq!(
+            val("g = [2, 1]
+function srt() { g.sort() }
+srt()
+g"),
+            list(vec![num(1.0), num(2.0)])
+        );
+        assert_eq!(val("m = [[2, 1]]\nm[0].sort()\nm"), list(vec![list(vec![num(1.0), num(2.0)])]));
+        assert_eq!(
+            val("o = {\"xs\": [2, 1]}\no.xs.sort()\no"),
+            Value::map(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
+        );
+        assert_eq!(
+            val("base = [2, 1]
+function getbase() { return base }
+getbase().sort()
+base"),
+            list(vec![num(2.0), num(1.0)])
+        );
+        assert_eq!(
+            val("xs = [2, 1]\nys = xs\nxs.sort();\n[xs, ys]"),
+            list(vec![
+                list(vec![num(1.0), num(2.0)]),
+                list(vec![num(2.0), num(1.0)]),
+            ])
+        );
+    }
+
+    #[test]
+    fn method_args_evaluate_before_receiver_left_to_right() {
+        assert_eq!(
+            val(r#"
+                log = []
+                function mark(v) { log.append(v); return v }
+                function getlist() { log.append("recv"); return [10, 20] }
+                r = getlist().get(mark(1));
+                [r, log]
+            "#),
+            list(vec![num(20.0), list(vec![num(1.0), s("recv")])])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function idx() { log.append("idx"); return 0 }
+                function argval() { log.append("arg"); return 99 }
+                xs = [[1], [2]]
+                xs[idx()].append(argval());
+                [xs, log]
+            "#),
+            list(vec![
+                list(vec![list(vec![num(1.0), num(99.0)]), list(vec![num(2.0)])]),
+                list(vec![s("arg"), s("idx")]),
+            ])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function idxf() { log.append("index"); return 1 }
+                function valf() { log.append("value"); return 9 }
+                xs = [0, 0]
+                xs.insert(idxf(), valf());
+                [xs, log]
+            "#),
+            list(vec![
+                list(vec![num(0.0), num(9.0), num(0.0)]),
+                list(vec![s("index"), s("value")]),
+            ])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function getlist() { log.append("recv"); return [2, 1] }
+                function getkey() { log.append("keyarg"); return (x) => 0 - x }
+                getlist().sort(getkey())
+                log
+            "#),
+            list(vec![s("keyarg"), s("recv")])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function idx() { log.append("idx"); return 0 }
+                m = [[2, 1], [4, 3]]
+                m[idx()].sort();
+                [m, log]
+            "#),
+            list(vec![
+                list(vec![list(vec![num(1.0), num(2.0)]), list(vec![num(4.0), num(3.0)])]),
+                list(vec![s("idx")]),
+            ])
+        );
+        assert_eq!(
+            val(r#"
+                log = []
+                function idx() { log.append("idx"); return 1 }
+                a = ["x", "yy"]
+                r = a[idx()].length();
+                [r, log]
+            "#),
+            list(vec![num(2.0), list(vec![s("idx")])])
+        );
+    }
+
+    #[test]
+    fn method_arity_errors_are_uniform() {
+        assert_eq!(err_msg("[1].pop(1, 2)"), "pop() expects 0 or 1 argument(s), got 2");
+        assert_eq!(err_msg("[1].get()"), "get() expects 1 argument(s), got 0");
+        assert_eq!(err_msg("[1].append()"), "append() expects 1 argument(s), got 0");
+        assert_eq!(err_msg("[1].length(1)"), "length() expects 0 argument(s), got 1");
+        assert_eq!(err_msg("m = {}\nm.get()"), "get() expects 1 or 2 argument(s), got 0");
+        assert_eq!(err_msg("m = {}\nm.pop(\"a\", 1, 2)"), "pop() expects 1 or 2 argument(s), got 3");
+        assert_eq!(err_msg("\"x\".upper(1)"), "upper() expects 0 argument(s), got 1");
+        assert_eq!(err_msg("\"a b\".split(\"x\", \"y\")"), "split() expects 0 or 1 argument(s), got 2");
+    }
+
+    #[test]
+    fn list_method_semantics_edges() {
+        assert_eq!(err_msg("[].pop()"), "pop from empty list");
+        assert_eq!(err_msg("[].pop(0)"), "index out of bounds: 0 (length 0)");
+        assert_eq!(
+            val("xs = [1, 2]\nxs.insert(-99, 0)\nxs.insert(99, 3)\nxs"),
+            list(vec![num(0.0), num(1.0), num(2.0), num(3.0)])
+        );
+        assert_eq!(err_msg("xs = [1]\nxs.insert(\"a\", 1)"), "insert index must be a number, got string");
+        assert_eq!(err_msg("[1].extend(\"x\")"), "extend() expects a list, got string");
+        assert_eq!(err_msg("xs = [1]\nxs.remove(9)"), "remove: value not in list: 9");
+        assert_eq!(err_msg("xs = [1]\nxs.index(9)"), "index: value not in list: 9");
+        assert_eq!(err_msg("[1].get(5)"), "index out of bounds: 5 (length 1)");
+        assert_eq!(
+            val("xs = [1]\nxs.extend(xs)\nxs"),
+            list(vec![num(1.0), num(1.0)])
+        );
+        assert_eq!(
+            val("xs = [1, 2, 3]\nr = xs.pop();\n[r, xs]"),
+            list(vec![num(3.0), list(vec![num(1.0), num(2.0)])])
+        );
+        assert_eq!(val("xs = [1, 2]\nxs.clear()\nxs"), list(vec![]));
+        assert_eq!(val("xs = []\nxs.append(1) == none"), Value::Bool(true));
+    }
+
+    #[test]
+    fn map_method_semantics_and_nan_keys() {
+        assert_eq!(
+            val("m = {\"a\": 1};\n[m.get(\"x\"), m.get(\"x\", 7), m.get(\"a\"), m.contains(\"a\"), m.has(\"x\")]"),
+            list(vec![Value::None, num(7.0), num(1.0), Value::Bool(true), Value::Bool(false)])
+        );
+        assert_eq!(
+            val("m = {\"a\": 1, \"b\": 2, \"c\": 3}\nm.pop(\"b\")\nm.keys()"),
+            list(vec![s("a"), s("c")])
+        );
+        assert_eq!(err_msg("m = {\"a\": 1}\nm.pop(\"x\")"), "key not found: \"x\"");
+        assert_eq!(val("m = {\"a\": 1}\nm.pop(\"x\", 9)"), num(9.0));
+        assert_eq!(
+            val("m = {\"a\": 1, \"b\": 2}\nm.set(\"a\", 9)\nm.set(\"c\", 3)\nm.items()"),
+            list(vec![
+                list(vec![s("a"), num(9.0)]),
+                list(vec![s("b"), num(2.0)]),
+                list(vec![s("c"), num(3.0)]),
+            ])
+        );
+        assert_eq!(val("m = {\"a\": 1}\nm.values()"), list(vec![num(1.0)]));
+        assert_eq!(err_msg("m = {}\nm.get(float(\"NaN\"))"), "cannot use NaN as a map key");
+        assert_eq!(err_msg("m = {}\nm.pop(float(\"NaN\"), 1)"), "cannot use NaN as a map key");
+        assert_eq!(err_msg("m = {}\nm.set(float(\"NaN\"), 1)"), "cannot use NaN as a map key");
+        assert_eq!(err_msg("m = {}\nm.contains([float(\"NaN\")])"), "cannot use NaN as a map key");
+    }
+
+    #[test]
+    fn string_method_semantics_and_errors() {
+        assert_eq!(
+            val(r#"
+                s = "  Hello World  ";
+                [s.strip(), s.trim(), s.lstrip(), s.rstrip(), s.upper(), s.lower(), s.length()]
+            "#),
+            list(vec![
+                s("Hello World"), s("Hello World"), s("Hello World  "), s("  Hello World"),
+                s("  HELLO WORLD  "), s("  hello world  "), num(15.0),
+            ])
+        );
+        assert_eq!(val("\"a  b c\".split()"), list(vec![s("a"), s("b"), s("c")]));
+        assert_eq!(val("\"a,,b\".split(\",\")"), list(vec![s("a"), s(""), s("b")]));
+        assert_eq!(val("\"-\".join([1, true, none])"), s("1-true-none"));
+        assert_eq!(val("\"aaa\".replace(\"a\", \"b\")"), s("bbb"));
+        assert_eq!(val("\"ab\".replace(\"\", \"-\")"), s("-a-b-"));
+        assert_eq!(
+            val("[\"hello\".contains(\"ell\"), \"hello\".starts_with(\"he\"), \"hello\".ends_with(\"lo\"), \"hello\".find(\"l\"), \"hello\".find(\"z\")]"),
+            list(vec![Value::Bool(true), Value::Bool(true), Value::Bool(true), num(2.0), num(-1.0)])
+        );
+        assert_eq!(err_msg("\"x\".split(1)"), "split() separator must be a string, got number");
+        assert_eq!(err_msg("\"x\".split(\"\")"), "split() separator must not be empty");
+        assert_eq!(err_msg("\"x\".join(\"ab\")"), "join() expects a list, got string");
+        assert_eq!(err_msg("\"x\".replace(1, \"y\")"), "replace() first argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".replace(\"y\", 1)"), "replace() second argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".contains(1)"), "contains() argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".starts_with(1)"), "starts_with() argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".ends_with(1)"), "ends_with() argument must be a string, got number");
+        assert_eq!(err_msg("\"x\".find(1)"), "find() argument must be a string, got number");
+    }
+
 }
