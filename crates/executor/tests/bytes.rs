@@ -487,3 +487,60 @@ fn bytes_keys_are_valid_alongside_nan_key_rejection() {
         "[\"value\", \"cannot use NaN as a map key\"]"
     );
 }
+#[test]
+fn bytes_captured_bindings_are_read_only_for_mutation() {
+    // Mutating methods, place assignment, compound assignment, and mutation
+    // through a captured place all reject captured bytes bindings (#9).
+    assert_err(
+        "function outer() {\n  b = b\"hi\"\n  function inner() { b.append(33) }\n  inner()\n}\nouter()",
+        "cannot mutate captured binding 'b' (captured by value; use a cell)",
+    );
+    assert_err(
+        "function outer() {\n  b = b\"hi\"\n  function inner() { return b.pop() }\n  inner()\n}\nouter()",
+        "cannot mutate captured binding 'b' (captured by value; use a cell)",
+    );
+    assert_err(
+        "function outer() {\n  b = b\"hi\"\n  function inner() { b.reverse() }\n  inner()\n}\nouter()",
+        "cannot mutate captured binding 'b' (captured by value; use a cell)",
+    );
+    assert_err(
+        "function outer() {\n  b = b\"hi\"\n  function inner() { b[0] = 65 }\n  inner()\n}\nouter()",
+        "cannot mutate captured binding 'b' (captured by value; use a cell)",
+    );
+    assert_err(
+        "function outer() {\n  b = b\"hi\"\n  function inner() { b[0] += 1 }\n  inner()\n}\nouter()",
+        "cannot mutate captured binding 'b' (captured by value; use a cell)",
+    );
+    assert_err(
+        "function outer() {\n  xs = [b\"hi\"]\n  function inner() { xs[0].append(33) }\n  inner()\n}\nouter()",
+        "cannot mutate captured binding 'xs' (captured by value; use a cell)",
+    );
+    assert_err(
+        "function outer() {\n  xs = [b\"hi\"]\n  function inner() { xs[0][0] = 65 }\n  inner()\n}\nouter()",
+        "cannot mutate captured binding 'xs' (captured by value; use a cell)",
+    );
+    // Read-only methods and copy() on captured bytes remain allowed.
+    assert_eq!(
+        repr_of("function outer() {\n  b = b\"hi\"\n  function inner() { return [b.hex(), b.length(), b.get(0), b.contains(104), b.copy().length()] }\n  return inner()\n}\nouter()"),
+        "[\"6869\", 2, 104, true, 2]"
+    );
+    assert_eq!(
+        repr_of("function outer() {\n  b = b\"hi\"\n  function inner() { c = b.copy()\n  c.append(33)\n  return c }\n  return [inner(), b]\n}\nouter()"),
+        "[b\"hi!\", b\"hi\"]"
+    );
+    // Module-global bytes remain mutable places from inside a function.
+    assert_eq!(
+        repr_of("g = b\"hi\"\nfunction f() { g.append(33)\nreturn g }\nr = f()\nresult = [g, r]\nresult"),
+        "[b\"hi!\", b\"hi!\"]"
+    );
+    // Function-wide locals: reading or placing into an uninitialized bytes
+    // local before its assignment is an error.
+    assert_err(
+        "function f() { r = b.hex()\nb = b\"hi\"\nreturn r }\nf()",
+        "local variable 'b' is used before assignment",
+    );
+    assert_err(
+        "function f() { b[0] = 65\nb = b\"hi\"\nreturn b }\nf()",
+        "local variable 'b' is used before assignment",
+    );
+}

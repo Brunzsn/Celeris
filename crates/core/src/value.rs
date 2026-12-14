@@ -14,6 +14,11 @@ pub struct FunctionVal {
     pub params: Vec<String>,
     pub body: Rc<Vec<Stmt>>,
     pub captured: HashMap<String, Value>,
+    /// Names whose captured value was suppressed because an outer local was
+    /// still uninitialized at definition time (SPEC 6.4). Reading such a name
+    /// in the closure raises the uninitialized-local error instead of falling
+    /// back to a module global or builtin. Disjoint from captured.
+    pub captured_uninitialized: HashSet<String>,
 }
 
 /// Immutable first-class error payload: a stable kind category plus a message.
@@ -268,6 +273,7 @@ mod tests {
             params: Vec::new(),
             body: Rc::new(Vec::new()),
             captured: HashMap::from([("x".to_string(), nan())]),
+            captured_uninitialized: HashSet::new(),
         }));
         assert!(!contains_nan(&func));
     }

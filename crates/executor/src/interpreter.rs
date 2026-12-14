@@ -4,15 +4,108 @@ use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_
 use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, FunctionVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 enum Flow { Normal, Break, Continue, Return(Value) }
 
 struct Frame {
-    locals: HashMap<String, Value>,
+    // Function-wide local slots (SPEC 6.4): every statically bound name is
+    // present from frame entry; None is an uninitialized slot.
+    locals: HashMap<String, Option<Value>>,
     // By-value snapshot taken at `fn` definition time (clone of the visible locals).
     captured: HashMap<String, Value>,
+    // Captured names suppressed because an outer local was uninitialized at
+    // definition time; reading one is the uninitialized-local error.
+    captured_uninitialized: HashSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootKind {
+    Local,
+    LocalUninitialized,
+    Captured,
+    CapturedUninitialized,
+    Global,
+    BuiltinOnly,
+    Undefined,
+}
+
+fn uninitialized_error(line: usize, name: &str) -> RuntimeError {
+    err_kind(line, "undefined", format!("local variable '{}' is used before assignment", name))
+}
+
+fn captured_mutation_error(line: usize, name: &str) -> RuntimeError {
+    err_kind(line, "immutable", format!("cannot mutate captured binding '{}' (captured by value; use a cell)", name))
+}
+
+fn collect_pattern_bindings(pattern: &Expr, bound: &mut HashSet<String>) {
+    match &pattern.kind {
+        ExprKind::Var(name) => {
+            bound.insert(name.clone());
+        }
+        ExprKind::List(items) => {
+            for item in items {
+                collect_pattern_bindings(item, bound);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign { target, op, .. } => match &target.kind {
+                ExprKind::Var(name) => {
+                    bound.insert(name.clone());
+                }
+                ExprKind::List(_) if *op == AssignOp::Set => collect_pattern_bindings(target, bound),
+                _ => {}
+            },
+            StmtKind::If { then_body, else_body, .. } => {
+                collect_block_bindings(then_body, bound);
+                collect_block_bindings(else_body, bound);
+            }
+            StmtKind::While { body, .. } => collect_block_bindings(body, bound),
+            StmtKind::For { pattern, body, .. } => {
+                collect_pattern_bindings(pattern, bound);
+                collect_block_bindings(body, bound);
+            }
+            StmtKind::FnDef { name, .. } => {
+                bound.insert(name.clone());
+            }
+            StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
+                if let Some(name) = catch_binding {
+                    bound.insert(name.clone());
+                }
+                collect_block_bindings(try_body, bound);
+                if let Some(body) = catch_body {
+                    collect_block_bindings(body, bound);
+                }
+                if let Some(body) = finally_body {
+                    collect_block_bindings(body, bound);
+                }
+            }
+            StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue | StmtKind::Throw(_) => {}
+        }
+    }
+}
+
+/// Statically determine every local name of a function (SPEC 6.4): parameters,
+/// the function's own name, and every name bound anywhere in the body by a
+/// bare or compound assignment, destructuring assignment, for pattern,
+/// catch binding (SPEC 6.2/6.4), or nested function definition,
+/// recursively through nested blocks, loops, and try/catch/finally bodies.
+/// Names bound inside a nested function body belong to that nested function.
+fn collect_function_locals(name: Option<&str>, params: &[String], body: &[Stmt]) -> HashSet<String> {
+    let mut locals = HashSet::new();
+    if let Some(name) = name {
+        locals.insert(name.to_string());
+    }
+    locals.extend(params.iter().cloned());
+    collect_block_bindings(body, &mut locals);
+    locals
 }
 
 #[derive(Clone)]
@@ -60,40 +153,66 @@ impl Interpreter {
     }
 
     fn lookup(&self, name: &str, line: usize) -> IResult<Value> {
-        // Lexical scoping: only the current call frame is visible. Captured
-        // variables were already flattened from the defining scope at function
-        // creation time, so caller frames must never be consulted.
+        // Lookup order (SPEC 6.4): current frame local slot (error if
+        // uninitialized), then captured snapshot, then module globals, then
+        // builtins. Caller frames are never consulted.
         if let Some(frame) = self.frames.last() {
-            if let Some(v) = frame.locals.get(name) { return Ok(v.clone()); }
+            if let Some(slot) = frame.locals.get(name) {
+                return match slot {
+                    Some(v) => Ok(v.clone()),
+                    None => Err(uninitialized_error(line, name)),
+                };
+            }
             if let Some(v) = frame.captured.get(name) { return Ok(v.clone()); }
+            if frame.captured_uninitialized.contains(name) {
+                return Err(uninitialized_error(line, name));
+            }
         }
         if let Some(v) = self.globals.get(name) { return Ok(v.clone()); }
         if is_builtin(name) { return Ok(Value::Builtin(name.to_string())); }
         Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)))
     }
 
-    fn find_binding_mut(&mut self, name: &str) -> Option<&mut Value> {
-        if let Some(frame) = self.frames.last_mut() {
-            if let Some(v) = frame.locals.get_mut(name) { return Some(v); }
-            if let Some(v) = frame.captured.get_mut(name) { return Some(v); }
+    fn root_kind(&self, name: &str) -> RootKind {
+        if let Some(frame) = self.frames.last() {
+            if let Some(slot) = frame.locals.get(name) {
+                return if slot.is_some() { RootKind::Local } else { RootKind::LocalUninitialized };
+            }
+            if frame.captured.contains_key(name) { return RootKind::Captured; }
+            if frame.captured_uninitialized.contains(name) { return RootKind::CapturedUninitialized; }
         }
-        self.globals.get_mut(name)
+        if self.globals.contains_key(name) { return RootKind::Global; }
+        if is_builtin(name) { return RootKind::BuiltinOnly; }
+        RootKind::Undefined
     }
 
-    /// Snapshot of the defining frame's visible bindings (its flattened
-    /// captures plus its locals), captured by value into a new function.
-    /// Caller frames are never included.
-    fn snapshot_captured(&self) -> HashMap<String, Value> {
-        let Some(frame) = self.frames.last() else { return HashMap::new(); };
+    // By-value snapshot at definition time (SPEC 6.4): current captured
+    // entries plus initialized locals; any local slot shadows a same-named
+    // captured entry, and uninitialized locals suppress theirs. Globals are
+    // not copied and caller frames are never included.
+    fn snapshot_captured(&self) -> (HashMap<String, Value>, HashSet<String>) {
+        let Some(frame) = self.frames.last() else { return (HashMap::new(), HashSet::new()); };
         let mut captured = frame.captured.clone();
-        for (k, v) in &frame.locals { captured.insert(k.clone(), v.clone()); }
-        captured
+        let mut uninitialized = frame.captured_uninitialized.clone();
+        for (name, slot) in &frame.locals {
+            captured.remove(name);
+            match slot {
+                Some(v) => {
+                    captured.insert(name.clone(), v.clone());
+                    uninitialized.remove(name);
+                }
+                None => {
+                    uninitialized.insert(name.clone());
+                }
+            }
+        }
+        (captured, uninitialized)
     }
 
-    /// Bare assignment: local to the innermost function call, global at top level.
+    // Bare assignment (SPEC 6.4): local slot in a function, global at top level.
     fn assign_var(&mut self, name: &str, value: Value) {
         if let Some(frame) = self.frames.last_mut() {
-            frame.locals.insert(name.to_string(), value);
+            frame.locals.insert(name.to_string(), Some(value));
         } else {
             self.globals.insert(name.to_string(), value);
         }
@@ -184,12 +303,13 @@ impl Interpreter {
                 Ok(Flow::Normal)
             }
             StmtKind::FnDef { name, params, body } => {
-                // Capture visible locals BY VALUE (see snapshot_captured).
+                let (captured, captured_uninitialized) = self.snapshot_captured();
                 let func = FunctionVal {
                     name: Some(name.clone()),
                     params: params.clone(),
                     body: Rc::new(body.clone()),
-                    captured: self.snapshot_captured(),
+                    captured,
+                    captured_uninitialized,
                 };
                 self.assign_var(name, Value::Function(Rc::new(func)));
                 Ok(Flow::Normal)
@@ -252,8 +372,27 @@ impl Interpreter {
     }
 
     fn place_mut(&mut self, root: &str, segments: &[Segment], line: usize) -> IResult<&mut Value> {
-        let mut cur = self.find_binding_mut(root)
-            .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", root)))?;
+        // Resolve the root binding (SPEC 6.5 step 5): an initialized local
+        // or a module global is a mutable place; a captured binding is
+        // read-only; an uninitialized local is an error; a builtin-only or
+        // undefined root is not a place at all.
+        let mut cur: &mut Value = match self.root_kind(root) {
+            RootKind::Local => {
+                let frame = self.frames.last_mut().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", root)))?;
+                match frame.locals.get_mut(root) {
+                    Some(Some(v)) => v,
+                    Some(None) => return Err(uninitialized_error(line, root)),
+                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
+                }
+            }
+            RootKind::LocalUninitialized | RootKind::CapturedUninitialized => return Err(uninitialized_error(line, root)),
+            RootKind::Captured => return Err(captured_mutation_error(line, root)),
+            RootKind::Global => match self.globals.get_mut(root) {
+                Some(v) => v,
+                None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
+            },
+            RootKind::BuiltinOnly | RootKind::Undefined => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
+        };
         for seg in segments {
             cur = descend_mut(cur, seg, line)?;
         }
@@ -261,6 +400,19 @@ impl Interpreter {
     }
 
     fn read_place(&self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
+        let mut cur = self.lookup(root, line)?;
+        for seg in segments {
+            cur = match seg {
+                Segment::Index(v) => index_value(&cur, v, line)?,
+                Segment::Key(k) => get_attribute(&cur, k, line)?,
+            };
+        }
+        Ok(cur)
+    }
+
+    // Read a place receiver by value with normal expression Get/Index
+    // semantics, reusing already-evaluated segments (no re-evaluation).
+    fn read_place_by_value(&self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
         let mut cur = self.lookup(root, line)?;
         for seg in segments {
             cur = match seg {
@@ -310,6 +462,11 @@ impl Interpreter {
             return Err(err_kind(line, "value", "invalid assignment target"));
         };
         if segments.is_empty() { return Err(err_kind(line, "value", "invalid assignment target")); }
+        // A builtin-only root is not a mutable place (SPEC 6.5), even for
+        // the read half of a compound assignment.
+        if op.binary().is_some() && self.root_kind(&root) == RootKind::BuiltinOnly {
+            return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
+        }
         let computed = match op.binary() {
             None => new_value,
             Some(bop) => {
@@ -361,11 +518,13 @@ impl Interpreter {
                 Ok(Value::map(built))
             }
             ExprKind::Function { name, params, body } => {
+                let (captured, captured_uninitialized) = self.snapshot_captured();
                 let func = FunctionVal {
                     name: name.clone(),
                     params: params.clone(),
                     body: Rc::new(body.clone()),
-                    captured: self.snapshot_captured(),
+                    captured,
+                    captured_uninitialized,
                 };
                 Ok(Value::Function(Rc::new(func)))
             }
@@ -421,6 +580,26 @@ impl Interpreter {
         }
     }
 
+    // Mutating methods of copy-on-write containers. Shared-handle values
+    // (future cells/host values) are deliberately not listed: their methods
+    // act on the shared interior through the cloned handle, even when the
+    // binding is captured.
+    // Mutating method names regardless of receiver type, used to reject
+    // mutating calls on a builtin-only root (an unbound builtin is not a
+    // mutable place, SPEC 6.5, so such a call reports the root undefined).
+    fn is_mutating_method_name(method: &str) -> bool {
+        matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "set" | "sort" | "reverse")
+    }
+
+    fn is_mutating_method(receiver: &Value, method: &str) -> bool {
+        match receiver {
+            Value::List(_) => matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear"),
+            Value::Map(_) => matches!(method, "pop" | "remove" | "set" | "clear"),
+            Value::Bytes(_) => matches!(method, "append" | "push" | "extend" | "pop" | "clear" | "reverse"),
+            _ => false,
+        }
+    }
+
     fn eval_method_call(&mut self, receiver: &Expr, method: &str, arg_exprs: &[Expr], line: usize) -> IResult<Value> {
         let mut args = Vec::with_capacity(arg_exprs.len());
         for arg in arg_exprs { args.push(self.eval(arg)?); }
@@ -429,31 +608,35 @@ impl Interpreter {
         }
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
-                // Mutate the actual binding in place; each level path-copies via Rc::make_mut.
-                let target = self.place_mut(&root, &segments, line)?;
-                return call_method_on_value(target, method, &args, line);
+                let kind = self.root_kind(&root);
+                if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(method) {
+                    return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
+                }
+                let mut receiver_value = self.read_place_by_value(&root, &segments, line)?;
+                if !Self::is_mutating_method(&receiver_value, method) {
+                    return call_method_on_value(&mut receiver_value, method, &args, line);
+                }
+                return match kind {
+                    RootKind::Captured => Err(captured_mutation_error(line, &root)),
+                    RootKind::Local | RootKind::Global => {
+                        let target = self.place_mut(&root, &segments, line)?;
+                        call_method_on_value(target, method, &args, line)
+                    }
+                    RootKind::LocalUninitialized | RootKind::CapturedUninitialized => Err(uninitialized_error(line, &root)),
+                    RootKind::BuiltinOnly | RootKind::Undefined => Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
+                };
             }
         }
         let mut owned = self.eval(receiver)?;
         call_method_on_value(&mut owned, method, &args, line)
     }
 
-    /// `list.sort()` / `list.sort(key_function)`: stable, in place, returns `none`.
-    /// Handled here (not in the free-function method dispatch) because calling a
-    /// user-supplied key function needs the interpreter.
-    fn eval_sort_call(&mut self, receiver: &Expr, args: Vec<Value>, line: usize) -> IResult<Value> {
-        arity("sort()", &args, &[0, 1], line)?;
-        let base = self.eval(receiver)?;
-        let items: Vec<Value> = match &base {
-            Value::List(items) => (**items).clone(),
-            other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
-        };
-
+    fn sorted_items(&mut self, items: &[Value], args: &[Value], line: usize) -> IResult<Vec<Value>> {
         let mut keys: Vec<Value> = Vec::with_capacity(items.len());
         if args.is_empty() {
             keys.extend(items.iter().cloned());
         } else {
-            for item in &items {
+            for item in items {
                 keys.push(self.call_value(&args[0], vec![item.clone()], line)?);
             }
         }
@@ -470,21 +653,44 @@ impl Interpreter {
         if keys.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
             return Err(err_kind(line, "value", "cannot compare NaN"));
         }
-
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_by(|a, b| {
             let ord = compare_values(&keys[*a], &keys[*b], 0).unwrap_or(Ordering::Equal);
             ord.then_with(|| a.cmp(b))
         });
-        let sorted: Vec<Value> = order.iter().map(|i| items[*i].clone()).collect();
+        Ok(order.iter().map(|i| items[*i].clone()).collect())
+    }
 
+    // list.sort(): stable, in place through a mutable place, returns none.
+    // Handled here because a user-supplied key function needs the interpreter.
+    fn eval_sort_call(&mut self, receiver: &Expr, args: Vec<Value>, line: usize) -> IResult<Value> {
+        arity("sort()", &args, &[0, 1], line)?;
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
+                let kind = self.root_kind(&root);
+                if kind == RootKind::BuiltinOnly {
+                    return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
+                }
+                let base = self.read_place_by_value(&root, &segments, line)?;
+                let items: Vec<Value> = match &base {
+                    Value::List(items) => (**items).clone(),
+                    other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
+                };
+                if kind == RootKind::Captured {
+                    return Err(captured_mutation_error(line, &root));
+                }
+                let sorted = self.sorted_items(&items, &args, line)?;
                 let target = self.place_mut(&root, &segments, line)?;
                 *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
                 return Ok(Value::None);
             }
         }
+        let base = self.eval(receiver)?;
+        let items: Vec<Value> = match &base {
+            Value::List(items) => (**items).clone(),
+            other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
+        };
+        let sorted = self.sorted_items(&items, &args, line)?;
         let mut owned = base;
         *owned.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
         Ok(Value::None)
@@ -498,15 +704,18 @@ impl Interpreter {
                     return Err(err_kind(line, "arity", format!("function '{}' expects {} argument(s), got {}", name, f.params.len(), args.len())));
                 }
                 let f = f.clone();
-                let mut frame = Frame { locals: HashMap::new(), captured: f.captured.clone() };
-                // Bind the function's own name so (nested) recursion finds it without
-                // storing a self-reference inside the function value (which would cycle).
+                // Function entry creates every static local slot uninitialized
+                // (SPEC 6.4); the function's own name and parameters are then
+                // initialized. Binding the own name here lets nested functions
+                // recurse without a self-reference inside the function value.
+                let mut locals: HashMap<String, Option<Value>> = collect_function_locals(f.name.as_deref(), &f.params, &f.body).into_iter().map(|name| (name, None)).collect();
                 if let Some(name) = &f.name {
-                    frame.locals.insert(name.clone(), Value::Function(f.clone()));
+                    locals.insert(name.clone(), Some(Value::Function(f.clone())));
                 }
                 for (param, arg) in f.params.iter().zip(args) {
-                    frame.locals.insert(param.clone(), arg);
+                    locals.insert(param.clone(), Some(arg));
                 }
+                let frame = Frame { locals, captured: f.captured.clone(), captured_uninitialized: f.captured_uninitialized.clone() };
                 self.frames.push(frame);
                 let result = self.exec_block(&f.body);
                 self.frames.pop();
@@ -625,6 +834,33 @@ mod tests {
         interp.run_repl(&stmts)
     }
 
+    fn run_value(source: &str) -> Value {
+        run_source(source).unwrap().expect("trailing expression value")
+    }
+
+    fn assert_number(source: &str, expected: f64) {
+        match run_value(source) {
+            Value::Number(n) => assert_eq!(n, expected),
+            other => panic!("expected number {}, got {}", expected, other.repr()),
+        }
+    }
+
+    fn assert_bool(source: &str, expected: bool) {
+        match run_value(source) {
+            Value::Bool(b) => assert_eq!(b, expected),
+            other => panic!("expected bool {}, got {}", expected, other.repr()),
+        }
+    }
+
+    fn assert_repr(source: &str, expected: &str) {
+        assert_eq!(run_value(source).repr(), expected);
+    }
+
+    fn assert_error(source: &str, expected: &str) {
+        let e = run_source(source).unwrap_err();
+        assert!(e.msg.contains(expected), "expected error containing {:?}, got {:?}", expected, e.msg);
+    }
+
     #[test]
     fn caller_locals_are_not_visible_in_callee() {
         let err = run_source(
@@ -664,6 +900,823 @@ mod tests {
         let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
         assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
     }
+
+
+    #[test]
+    fn static_local_read_before_assignment_does_not_fall_back_to_global() {
+        assert_error(r#"
+g = 99
+function f() {
+  result = g
+  g = 1
+  return result
+}
+f()
+"#, "local variable 'g' is used before assignment");
+        assert_error(r#"
+g = 99
+function f() {
+  if true { result = g }
+  g = 1
+  return result
+}
+f()
+"#, "local variable 'g' is used before assignment");
+    }
+
+    #[test]
+    fn bare_assignment_in_function_writes_local_not_global() {
+        assert_number(r#"
+g = 99
+function f() {
+  g = 1
+  return g
+}
+f()
+"#, 1.0);
+        assert_number(r#"
+g = 99
+function f() {
+  g = 1
+  return g
+}
+f()
+g
+"#, 99.0);
+    }
+
+    #[test]
+    fn compound_assignment_to_global_name_is_uninitialized_local() {
+        assert_error(r#"
+x = 100
+function f() {
+  x += 1
+  return x
+}
+f()
+"#, "local variable 'x' is used before assignment");
+    }
+
+    #[test]
+    fn compound_assignment_updates_initialized_local_and_top_level_global() {
+        assert_number(r#"
+function f() {
+  x = 10
+  x += 5
+  x *= 2
+  return x
+}
+f()
+"#, 30.0);
+        assert_number(r#"
+x = 10
+x += 5
+x
+"#, 15.0);
+    }
+
+    #[test]
+    fn parameter_shadows_captured_and_global() {
+        assert_number(r#"
+x = 100
+function outer() {
+  x = 10
+  function inner(x) { return x }
+  return inner(5)
+}
+outer()
+"#, 5.0);
+    }
+
+    #[test]
+    fn local_assignment_shadows_captured_without_changing_outer() {
+        assert_repr(r#"
+function outer() {
+  x = 10
+  function inner() {
+    x = 20
+    return x
+  }
+  y = inner()
+  return [y, x]
+}
+outer()
+"#, "[20, 10]");
+    }
+
+    #[test]
+    fn uninitialized_local_shadows_captured_value() {
+        assert_error(r#"
+function grand() {
+  x = 7
+  function mid() {
+    result = x
+    x = 20
+    return result
+  }
+  return mid()
+}
+grand()
+"#, "local variable 'x' is used before assignment");
+    }
+
+    #[test]
+    fn captured_value_shadows_global() {
+        assert_number(r#"
+v = 99
+function outer() {
+  v = 10
+  function inner() { return v }
+  return inner()
+}
+outer()
+"#, 10.0);
+    }
+
+    #[test]
+    fn closure_snapshot_ignores_later_reassignment() {
+        assert_number(r#"
+function make() {
+  n = 10
+  f = () => n
+  n = 99
+  return f()
+}
+make()
+"#, 10.0);
+    }
+
+    #[test]
+    fn closure_snapshot_is_cow_isolated_from_later_mutation() {
+        assert_repr(r#"
+function make() {
+  xs = [1, 2]
+  f = () => xs
+  xs.append(3)
+  xs[0] = 99
+  return f()
+}
+make()
+"#, "[1, 2]");
+    }
+
+    #[test]
+    fn closure_captures_each_loop_iteration_by_value() {
+        assert_repr(r#"
+function make() {
+  fs = []
+  for x in [1, 2, 3] { fs.append(() => x) }
+  return [fs[0](), fs[1](), fs[2]()]
+}
+make()
+"#, "[1, 2, 3]");
+    }
+
+    #[test]
+    fn uninitialized_outer_local_suppresses_capture() {
+        assert_error(r#"
+function outer() {
+  function inner() { return y }
+  y = 42
+  return inner()
+}
+outer()
+"#, "local variable 'y' is used before assignment");
+    }
+
+    #[test]
+    fn uninitialized_capture_suppresses_outer_captured_value() {
+        assert_error(r#"
+function grand() {
+  y = 7
+  function outer() {
+    function inner() { return y }
+    y = 42
+    return inner()
+  }
+  return outer()
+}
+grand()
+"#, "local variable 'y' is used before assignment");
+    }
+
+    #[test]
+    fn nested_closure_capture_merging_precedence() {
+        assert_number(r#"
+function a() {
+  x = 1
+  y = 10
+  function b() {
+    x = 2
+    function c() { return x + y }
+    return c()
+  }
+  return b()
+}
+a()
+"#, 12.0);
+    }
+
+    #[test]
+    fn nested_named_function_recursion() {
+        assert_number(r#"
+function outer() {
+  function fact(n) {
+    if n <= 1 { return 1 }
+    return n * fact(n - 1)
+  }
+  return fact(5)
+}
+outer()
+"#, 120.0);
+    }
+
+    #[test]
+    fn named_function_expression_recursion() {
+        assert_number(r#"
+fact = function fact(n) {
+  if n <= 1 { return 1 }
+  return n * fact(n - 1)
+}
+fact(5)
+"#, 120.0);
+    }
+
+    #[test]
+    fn top_level_mutual_recursion_via_globals() {
+        assert_bool(r#"
+function is_even(n) {
+  if n == 0 { return true }
+  return is_odd(n - 1)
+}
+function is_odd(n) {
+  if n == 0 { return false }
+  return is_even(n - 1)
+}
+is_even(10)
+"#, true);
+    }
+
+    #[test]
+    fn globals_are_looked_up_dynamically_not_captured() {
+        assert_number(r#"
+g = 1
+function f() { return g }
+g = 2
+f()
+"#, 2.0);
+        assert_number(r#"
+g = 1
+function outer() {
+  function inner() { return g }
+  return inner
+}
+f = outer()
+g = 2
+f()
+"#, 2.0);
+    }
+
+
+    #[test]
+    fn global_container_mutation_from_function_persists() {
+        assert_repr(r#"
+g = [1]
+function f() {
+  g.append(2)
+  g[0] = 99
+  return g
+}
+f()
+g
+"#, "[99, 2]");
+        assert_number(r#"
+m = {}
+function f() { m["k"] = 7 }
+f()
+m["k"]
+"#, 7.0);
+    }
+
+    #[test]
+    fn global_container_mutation_is_cow_isolated_from_alias() {
+        assert_repr(r#"
+g = [1]
+h = g
+function f() { g.append(2) }
+f()
+h
+"#, "[1]");
+    }
+
+    #[test]
+    fn captured_index_place_assignment_is_read_only() {
+        assert_error(r#"
+function outer() {
+  xs = [1, 2]
+  function inner() { xs[0] = 99 }
+  inner()
+}
+outer()
+"#, "cannot mutate captured binding 'xs' (captured by value; use a cell)");
+    }
+
+    #[test]
+    fn captured_key_place_assignment_is_read_only() {
+        assert_error(r#"
+function outer() {
+  m = {"k": 1}
+  function inner() { m.k = 2 }
+  inner()
+}
+outer()
+"#, "cannot mutate captured binding 'm' (captured by value; use a cell)");
+    }
+
+    #[test]
+    fn captured_compound_place_assignment_is_read_only() {
+        assert_error(r#"
+function outer() {
+  xs = [10]
+  function inner() { xs[0] += 5 }
+  inner()
+}
+outer()
+"#, "cannot mutate captured binding 'xs' (captured by value; use a cell)");
+    }
+
+    #[test]
+    fn captured_mutating_methods_are_read_only() {
+        assert_error(r#"
+function outer() {
+  xs = [1]
+  function inner() { xs.append(2) }
+  inner()
+}
+outer()
+"#, "cannot mutate captured binding 'xs' (captured by value; use a cell)");
+        assert_error(r#"
+function outer() {
+  xs = [1]
+  function inner() { return xs.pop() }
+  inner()
+}
+outer()
+"#, "cannot mutate captured binding 'xs' (captured by value; use a cell)");
+        assert_error(r#"
+function outer() {
+  m = {}
+  function inner() { m.set("k", 1) }
+  inner()
+}
+outer()
+"#, "cannot mutate captured binding 'm' (captured by value; use a cell)");
+    }
+
+    #[test]
+    fn captured_sort_is_read_only() {
+        assert_error(r#"
+function outer() {
+  xs = [3, 1, 2]
+  function inner() { xs.sort() }
+  inner()
+}
+outer()
+"#, "cannot mutate captured binding 'xs' (captured by value; use a cell)");
+    }
+
+    #[test]
+    fn mutating_method_through_captured_place_is_read_only() {
+        assert_error(r#"
+function outer() {
+  xs = [[1]]
+  function inner() { xs[0].append(2) }
+  inner()
+}
+outer()
+"#, "cannot mutate captured binding 'xs' (captured by value; use a cell)");
+    }
+
+    #[test]
+    fn read_only_methods_on_captured_values_are_allowed() {
+        assert_repr(r#"
+function outer() {
+  xs = [1, 2, 3]
+  m = {"a": 5}
+  s = "hi"
+  function inner() {
+    return [xs.length(), xs.get(1), m.get("a"), m.keys().length(), s.upper(), xs.copy().length()]
+  }
+  return inner()
+}
+outer()
+"#, "[3, 2, 5, 1, \"HI\", 3]");
+    }
+
+    #[test]
+    fn copy_of_captured_value_is_locally_mutable() {
+        assert_repr(r#"
+function outer() {
+  xs = [1, 2]
+  function inner() {
+    ys = xs.copy()
+    ys.append(3)
+    return ys
+  }
+  return [inner(), xs]
+}
+outer()
+"#, "[[1, 2, 3], [1, 2]]");
+    }
+
+    #[test]
+    fn place_assignment_to_uninitialized_local_errors() {
+        assert_error(r#"
+function f() {
+  xs[0] = 1
+  xs = [9]
+  return xs
+}
+f()
+"#, "local variable 'xs' is used before assignment");
+    }
+
+    #[test]
+    fn compound_place_assignment_updates_local_and_global() {
+        assert_repr(r#"
+function f() {
+  xs = [10]
+  xs[0] += 5
+  return xs
+}
+f()
+"#, "[15]");
+        assert_repr(r#"
+g = [10]
+function f() { g[0] += 5 }
+f()
+g
+"#, "[15]");
+    }
+
+    #[test]
+    fn local_mutating_methods_and_sort_persist() {
+        assert_repr(r#"
+function f() {
+  xs = [3, 1, 2]
+  xs.sort()
+  xs.append(4)
+  return xs
+}
+f()
+"#, "[1, 2, 3, 4]");
+        assert_repr(r#"
+g = [3, 1, 2]
+function f() { g.sort() }
+f()
+g
+"#, "[1, 2, 3]");
+    }
+
+
+    #[test]
+    fn destructuring_binds_nested_locals() {
+        assert_number(r#"
+function f() {
+  [a, [b, c]] = [1, [2, 3]]
+  return a + b + c
+}
+f()
+"#, 6.0);
+        assert_number(r#"
+[a, [b, c]] = [1, [2, 3]]
+a + b + c
+"#, 6.0);
+    }
+
+    #[test]
+    fn destructuring_errors_are_exact() {
+        assert_error("[a, b] = 5", "cannot destructure 5 (type number) as a list");
+        assert_error("[a, b] = [1, 2, 3]", "cannot destructure list of length 3 into 2 names");
+        assert_error("[a, [b, c]] = [1, [2]]", "cannot destructure list of length 1 into 2 names");
+        assert_error("[a, [b, c]] = [1, 2]", "cannot destructure 2 (type number) as a list");
+    }
+
+    #[test]
+    fn destructuring_evaluates_rhs_first_and_binds_locals() {
+        assert_repr(r#"
+log = []
+function rhs() {
+  log.append(1)
+  return [10, 20]
+}
+[a, b] = rhs();
+result = [log, a, b]
+result
+"#, "[[1], 10, 20]");
+        assert_number(r#"
+x = 99
+function f() {
+  [x, y] = [1, 2]
+  return x + y
+}
+f()
+"#, 3.0);
+    }
+
+    #[test]
+    fn destructuring_read_before_assignment_is_uninitialized_local() {
+        assert_error(r#"
+v = 99
+function f() {
+  result = v;
+  [v] = [1]
+  return result
+}
+f()
+"#, "local variable 'v' is used before assignment");
+    }
+
+    #[test]
+    fn invalid_destructuring_pattern_ast_is_rejected() {
+        let stmt = Stmt {
+            line: 1,
+            kind: StmtKind::Assign {
+                target: Box::new(Expr {
+                    line: 1,
+                    kind: ExprKind::List(vec![Expr { line: 1, kind: ExprKind::NumberLit(1.0) }]),
+                }),
+                op: AssignOp::Set,
+                value: Expr {
+                    line: 1,
+                    kind: ExprKind::List(vec![Expr { line: 1, kind: ExprKind::NumberLit(2.0) }]),
+                },
+            },
+        };
+        let mut interp = Interpreter::new();
+        let e = interp.run(&[stmt]).unwrap_err();
+        assert!(e.msg.contains("invalid destructuring pattern"), "{}", e.msg);
+    }
+
+    #[test]
+    fn invalid_assignment_target_ast_is_rejected() {
+        let stmt = Stmt {
+            line: 1,
+            kind: StmtKind::Assign {
+                target: Box::new(Expr {
+                    line: 1,
+                    kind: ExprKind::Call(Box::new(Expr { line: 1, kind: ExprKind::Var("f".to_string()) }), vec![]),
+                }),
+                op: AssignOp::Set,
+                value: Expr { line: 1, kind: ExprKind::NumberLit(2.0) },
+            },
+        };
+        let mut interp = Interpreter::new();
+        let e = interp.run(&[stmt]).unwrap_err();
+        assert!(e.msg.contains("invalid assignment target"), "{}", e.msg);
+    }
+
+    #[test]
+    fn non_rooted_place_assignment_is_invalid_target() {
+        assert_error(r#"
+function make() { return [1, 2] }
+make()[0] = 99
+"#, "invalid assignment target");
+    }
+
+    #[test]
+    fn builtin_only_and_undefined_roots_are_not_places() {
+        assert_error("print[0] = 99", "undefined variable 'print'");
+        assert_error("print.foo = 99", "undefined variable 'print'");
+        assert_error("missing[0] = 99", "undefined variable 'missing'");
+    }
+
+    #[test]
+    fn place_assignment_evaluation_order_rhs_then_indices_left_to_right() {
+        assert_repr(r#"
+log = []
+function rhs() {
+  log.append("rhs")
+  return 99
+}
+function idx1() {
+  log.append("i1")
+  return 0
+}
+function idx2() {
+  log.append("i2")
+  return 1
+}
+a = [[0, 0], [0, 0]]
+a[idx1()][idx2()] = rhs()
+log
+"#, "[\"rhs\", \"i1\", \"i2\"]");
+    }
+
+    #[test]
+    fn place_assignment_path_copies_for_cow_isolation() {
+        assert_repr(r#"
+a = [[1, 2], [3]]
+b = a
+b[0][1] = 99;
+[a, b]
+"#, "[[[1, 2], [3]], [[1, 99], [3]]]");
+    }
+
+    #[test]
+    fn intermediate_and_final_place_errors() {
+        assert_error(r#"
+m = {}
+m["k"][0] = 1
+"#, "key not found: \"k\"");
+        assert_error("a = [1]\na[5] = 2", "index out of bounds: 5 (length 1)");
+        assert_error(r#"
+s = "hi"
+s[0] = "x"
+"#, "strings are immutable: cannot assign to a string index");
+        assert_error(r#"
+s = "hi"
+s[0].x = 1
+"#, "cannot mutate through a string index (strings are immutable)");
+    }
+
+    #[test]
+    fn map_final_place_assignment_inserts_new_key() {
+        assert_number(r#"
+m = {}
+m["k"] = 1
+m["k"]
+"#, 1.0);
+    }
+
+    #[test]
+    fn loop_variable_remains_bound_after_loop() {
+        assert_repr(r#"
+function f() {
+  total = 0
+  for x in [1, 2, 3] { total += x }
+  return [total, x]
+}
+f()
+"#, "[6, 3]");
+        assert_number(r#"
+for x in [1, 2] {}
+x
+"#, 2.0);
+    }
+
+    #[test]
+    fn loop_variable_is_static_local_before_loop() {
+        assert_error(r#"
+x = 99
+function f() {
+  result = x
+  for x in [1] {}
+  return result
+}
+f()
+"#, "local variable 'x' is used before assignment");
+    }
+
+    #[test]
+    fn for_pattern_destructuring_remains_bound() {
+        assert_repr(r#"
+function f() {
+  total = 0
+  for [a, b] in [[1, 2], [3, 4]] { total += a + b }
+  return [total, a, b]
+}
+f()
+"#, "[10, 3, 4]");
+    }
+
+    #[test]
+    fn no_block_scope_if_bindings_remain_in_frame() {
+        assert_number(r#"
+function f() {
+  if true { y = 5 }
+  return y
+}
+f()
+"#, 5.0);
+        assert_number(r#"
+function f() {
+  n = 0
+  while n < 1 {
+    z = 9
+    n += 1
+  }
+  return z
+}
+f()
+"#, 9.0);
+    }
+
+    #[test]
+    fn nested_function_bindings_do_not_leak_to_enclosing() {
+        assert_error(r#"
+function outer() {
+  function inner() {
+    z = 5
+    return z
+  }
+  inner()
+  return z
+}
+outer()
+"#, "undefined variable 'z'");
+    }
+
+    #[test]
+    fn nested_function_name_is_enclosing_local_before_definition() {
+        assert_error(r#"
+function outer() {
+  result = inner
+  function inner() { return 1 }
+  return result
+}
+outer()
+"#, "local variable 'inner' is used before assignment");
+    }
+
+    #[test]
+    fn builtins_can_be_shadowed_by_parameters_and_locals() {
+        assert_number(r#"
+function f(print) { return print }
+f(42)
+"#, 42.0);
+        assert_number(r#"
+function g() {
+  length = 5
+  return length
+}
+g()
+"#, 5.0);
+    }
+
+    #[test]
+    fn uninitialized_local_never_falls_back_to_builtin() {
+        assert_error(r#"
+function f() {
+  x = print
+  print = 42
+  return x
+}
+f()
+"#, "local variable 'print' is used before assignment");
+    }
+
+    #[test]
+    fn builtin_is_a_first_class_value() {
+        assert_repr(r#"
+p = print
+p
+"#, "<builtin print>");
+    }
+
+
+    #[test]
+    fn builtin_only_root_mutating_method_calls_are_undefined() {
+        for source in [
+            "print.append(1)",
+            "print.push(1)",
+            "print.extend([1])",
+            "print.pop()",
+            "print.insert(0, 1)",
+            "print.remove(1)",
+            "print.clear()",
+            "print.set(\"k\", 1)",
+            "print.sort()",
+        ] {
+            assert_error(source, "undefined variable 'print'");
+        }
+    }
+
+    #[test]
+    fn bound_builtin_name_mutating_methods_work() {
+        assert_repr(r#"
+print = [1]
+print.append(2)
+print
+"#, "[1, 2]");
+        assert_repr(r#"
+function f(print) {
+  print.append(2)
+  return print
+}
+f([1])
+"#, "[1, 2]");
+        assert_repr(r#"
+function f() {
+  print = [1]
+  print.append(2)
+  return print
+}
+f()
+"#, "[1, 2]");
+    }
+
+
 
     fn display_of(source: &str) -> String {
         let value = run_source(source).unwrap_or_else(|e| panic!("run failed: {e}")).expect("value");
@@ -1026,4 +2079,125 @@ mod tests {
     fn identifiers_containing_elif_are_not_keywords() {
         assert_eq!(display_of("elifx = 5\nmyelif = 6\nelifx + myelif"), "11");
     }
+
+
+    #[test]
+    fn catch_binding_is_function_wide_local_before_try() {
+        assert_error(r#"
+e = "global"
+function f() {
+  result = e
+  try { throw "boom" } catch e { }
+  return result
+}
+f()
+"#, "local variable 'e' is used before assignment");
+    }
+
+    #[test]
+    fn catch_binding_binds_error_locally_and_remains_after_try() {
+        assert_repr(r#"
+function f() {
+  try { throw "boom" } catch e { note = e.kind }
+  return [e.kind, e.message, note]
+}
+f()
+"#, "[\"user\", \"boom\", \"user\"]");
+        assert_repr(r#"
+e = "global"
+function f() {
+  try { throw "x" } catch e { }
+  return e.kind
+}
+f()
+"#, "\"user\"");
+    }
+
+    #[test]
+    fn elif_branches_share_the_function_frame() {
+        assert_repr(r#"
+function f(x) {
+  if x == 1 { y = "one" } elif x == 2 { y = "two" } else { y = "other" }
+  return y
+}
+[f(1), f(2), f(3)]
+"#, "[\"one\", \"two\", \"other\"]");
+        assert_error(r#"
+y = "global"
+function f(x) {
+  result = y
+  if x == 1 { y = "one" } elif x == 2 { y = "two" }
+  return result
+}
+f(2)
+"#, "local variable 'y' is used before assignment");
+    }
+
+    #[test]
+    fn finally_return_flow_and_finally_bindings_remain_bound() {
+        assert_repr(r#"
+g = []
+function f() {
+  try { g.append("t"); return 7 } finally { g.append("f") }
+}
+r = f()
+result = [r, g]
+result
+"#, "[7, [\"t\", \"f\"]]");
+        assert_number(r#"
+function f() {
+  try { throw "x" } catch e { } finally { z = 5 }
+  return z
+}
+f()
+"#, 5.0);
+    }
+
+    #[test]
+    fn closure_captures_catch_binding_and_uninitialized_catch_suppresses() {
+        assert_repr(r#"
+function f() {
+  try { throw "hi" } catch e { g = () => e.message }
+  return g()
+}
+f()
+"#, "\"hi\"");
+        assert_error(r#"
+function f() {
+  g = () => e
+  try { throw "hi" } catch e { }
+  return g()
+}
+f()
+"#, "local variable 'e' is used before assignment");
+    }
+
+    #[test]
+    fn scoping_error_kinds_match_upstream_catalogue() {
+        assert_repr(r#"
+function outer() {
+  xs = [1]
+  function inner() {
+    try { xs.append(2) } catch e { return [e.kind, e.message] }
+    return ["no-error"]
+  }
+  return inner()
+}
+outer()
+"#, "[\"immutable\", \"cannot mutate captured binding 'xs' (captured by value; use a cell)\"]");
+        assert_repr(r#"
+x = 99
+function f() {
+  try { result = x; x = 1 } catch e { return [e.kind, e.message] }
+  return "no-error"
+}
+f()
+"#, "[\"undefined\", \"local variable 'x' is used before assignment\"]");
+        assert_repr(r#"
+result = "none"
+try { print.append(1) } catch e { result = [e.kind, e.message] }
+result
+"#, "[\"undefined\", \"undefined variable 'print'\"]");
+    }
+
 }
