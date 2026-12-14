@@ -568,4 +568,108 @@ mod tests {
         let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
         assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
     }
+
+    fn display_of(source: &str) -> String {
+        let value = run_source(source).unwrap_or_else(|e| panic!("run failed: {e}")).expect("value");
+        format!("{value}")
+    }
+
+    #[test]
+    fn elif_statement_selects_each_branch_and_else() {
+        for (x, expected) in [(1, "one"), (2, "two"), (3, "three"), (4, "other")] {
+            let source = format!(
+                "x = {x}\nresult = \"unset\"\nif x == 1 {{\n  result = \"one\"\n}} elif x == 2 {{\n  result = \"two\"\n}} elif x == 3 {{\n  result = \"three\"\n}} else {{\n  result = \"other\"\n}}\nresult"
+            );
+            assert_eq!(display_of(&source), expected, "x={x}");
+        }
+    }
+
+    #[test]
+    fn elif_statement_without_else_and_first_truthy_wins() {
+        assert_eq!(
+            display_of("result = \"unset\"\nif true {\n  result = \"first\"\n} elif true {\n  result = \"elif\"\n} else {\n  result = \"else\"\n}\nresult"),
+            "first"
+        );
+        assert_eq!(
+            display_of("result = \"unset\"\nif false {\n  result = \"first\"\n} elif false {\n  result = \"elif\"\n}\nresult"),
+            "unset"
+        );
+    }
+
+    #[test]
+    fn elif_expression_chains_and_missing_else_is_none() {
+        for (x, expected) in [(1, "one"), (2, "two"), (3, "three")] {
+            let source = format!("x = {x}\ny = if x == 1 {{ \"one\" }} elif x == 2 {{ \"two\" }} elif x == 3 {{ \"three\" }} else {{ \"other\" }}\ny");
+            assert_eq!(display_of(&source), expected, "x={x}");
+        }
+        assert_eq!(display_of("x = 9\ny = if x == 1 { \"one\" } elif x == 2 { \"two\" } else { \"other\" }\ny"), "other");
+        let missing = run_source("y = if false { \"one\" } elif false { \"two\" }\ny").expect("run").expect("value");
+        assert!(matches!(missing, Value::None), "{}", missing.repr());
+        assert_eq!(display_of("y = if false { \"one\" } elif false { \"two\" }\ny"), "none");
+    }
+
+    #[test]
+    fn elif_mixes_with_else_if_in_statements_and_expressions() {
+        assert_eq!(
+            display_of("x = 3\nresult = \"unset\"\nif x == 1 {\n  result = \"one\"\n} else if x == 2 {\n  result = \"two\"\n} elif x == 3 {\n  result = \"three\"\n} else {\n  result = \"other\"\n}\nresult"),
+            "three"
+        );
+        assert_eq!(
+            display_of("x = 3\nresult = \"unset\"\nif x == 1 {\n  result = \"one\"\n} elif x == 2 {\n  result = \"two\"\n} else if x == 3 {\n  result = \"three\"\n} else {\n  result = \"other\"\n}\nresult"),
+            "three"
+        );
+        assert_eq!(display_of("x = 3\ny = if x == 1 { 1 } else if x == 2 { 2 } elif x == 3 { 3 } else { 4 }\ny"), "3");
+        assert_eq!(display_of("x = 3\ny = if x == 9 { 9 } elif x == 8 { 8 } else if x == 3 { 33 } else { 44 }\ny"), "33");
+        assert_eq!(
+            display_of("x = 2\ny = if x == 1 { \"one\" } elif x == 2 { \"two\" }\ny"),
+            display_of("x = 2\ny = if x == 1 { \"one\" } else if x == 2 { \"two\" }\ny")
+        );
+    }
+
+    #[test]
+    fn elif_conditions_run_in_order_only_until_truthy() {
+        let source = "log = {}\nfunction check(name, result) {\n  log[name] = true\n  return result\n}\nx = 0\nif check(\"a\", false) {\n  x = 1\n} elif check(\"b\", true) {\n  x = 2\n} elif check(\"c\", true) {\n  x = 3\n} else {\n  x = 4\n}\n[x, log]";
+        assert_eq!(display_of(source), "[2, {\"a\": true, \"b\": true}]");
+        let expr_source = "log = {}\nfunction check(name, result) {\n  log[name] = true\n  return result\n}\ny = if check(\"d\", true) { \"picked\" } elif check(\"e\", true) { \"no\" } else { \"else\" }\nresult = [y, log]\nresult";
+        assert_eq!(display_of(expr_source), "[\"picked\", {\"d\": true}]");
+        let falsy_source = "log = {}\nfunction check(name, result) {\n  log[name] = true\n  return result\n}\nz = if check(\"f\", false) { \"no\" } elif check(\"g\", false) { \"no\" }\nresult = [z, log]\nresult";
+        assert_eq!(display_of(falsy_source), "[none, {\"f\": true, \"g\": true}]");
+    }
+
+    #[test]
+    fn elif_expression_evaluates_only_the_selected_branch() {
+        let source = "log = {}\nfunction boom() {\n  log[\"boom\"] = true\n  return \"boom\"\n}\na = if true { \"ok\" } elif boom() == \"boom\" { \"bad\" } else { boom() }\nb = if false { boom() } elif true { \"elif-ok\" } else { boom() }\nresult = [a, b, log]\nresult";
+        assert_eq!(display_of(source), "[\"ok\", \"elif-ok\", {}]");
+    }
+
+    #[test]
+    fn elif_and_else_may_start_a_new_line_after_the_closing_brace() {
+        let stmt = "x = 2\nresult = \"unset\"\nif x == 1 {\n  result = \"one\"\n}\nelif x == 2 {\n  result = \"two\"\n}\nelse {\n  result = \"other\"\n}\nresult";
+        assert_eq!(display_of(stmt), "two");
+        let expr = "x = 2\ny = if x == 1 { \"one\" }\nelif x == 2 { \"two\" }\nelse { \"other\" }\ny";
+        assert_eq!(display_of(expr), "two");
+    }
+
+    #[test]
+    fn elif_conditions_use_truthiness() {
+        let source = "a = if 0 { \"zero\" } elif true { \"no\" } else { \"else\" }\nb = if none { \"no\" } elif \"\" { \"empty\" } else { \"else\" }\nc = if false { \"no\" } elif none { \"no\" } else { \"else\" }\nresult = [a, b, c]\nresult";
+        assert_eq!(display_of(source), "[\"zero\", \"empty\", \"else\"]");
+        let stmt = "result = \"unset\"\nif 0 {\n  result = \"zero\"\n} elif true {\n  result = \"no\"\n}\nresult";
+        assert_eq!(display_of(stmt), "zero");
+    }
+
+    #[test]
+    fn elif_inside_functions_loops_and_return() {
+        let classify = "function classify(n) {\n  if n < 0 {\n    return \"neg\"\n  } elif n == 0 {\n    return \"zero\"\n  } elif n == 1 {\n    return \"one\"\n  }\n  return \"big\"\n}\n[classify(-1), classify(0), classify(1), classify(2)]";
+        assert_eq!(display_of(classify), "[\"neg\", \"zero\", \"one\", \"big\"]");
+        let ret = "function f(x) {\n  return if x == 1 { \"one\" } elif x == 2 { \"two\" } else { \"other\" }\n}\n[f(1), f(2), f(3)]";
+        assert_eq!(display_of(ret), "[\"one\", \"two\", \"other\"]");
+        let break_loop = "x = 0\nwhile true {\n  x = x + 1\n  if x == 1 {\n    y = \"one\"\n  } elif x == 2 {\n    break\n  } else {\n    y = \"other\"\n  }\n}\n[x, y]";
+        assert_eq!(display_of(break_loop), "[2, \"one\"]");
+    }
+
+    #[test]
+    fn identifiers_containing_elif_are_not_keywords() {
+        assert_eq!(display_of("elifx = 5\nmyelif = 6\nelifx + myelif"), "11");
+    }
 }

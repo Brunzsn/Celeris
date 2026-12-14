@@ -7,6 +7,7 @@ pub enum TokenKind {
     Str(String),
     FunctionKw,
     If,
+    Elif,
     Else,
     While,
     For,
@@ -82,6 +83,7 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Str(_) => "string".to_string(),
         TokenKind::FunctionKw => "'function'".to_string(),
         TokenKind::If => "'if'".to_string(),
+        TokenKind::Elif => "'elif'".to_string(),
         TokenKind::Else => "'else'".to_string(),
         TokenKind::While => "'while'".to_string(),
         TokenKind::For => "'for'".to_string(),
@@ -260,6 +262,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                     "or" => TokenKind::OrKw,
                     "not" => TokenKind::NotKw,
                     "if" => TokenKind::If,
+                    "elif" => TokenKind::Elif,
                     "else" => TokenKind::Else,
                     "while" => TokenKind::While,
                     "for" => TokenKind::For,
@@ -278,3 +281,35 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
         tokens.push(lx.token(kind, line, col));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elif_is_a_keyword_token_not_an_identifier() {
+        let tokens = lex("elif").expect("lex");
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].kind, TokenKind::Elif);
+        assert_eq!((tokens[0].line, tokens[0].col), (1, 1));
+        assert_eq!(describe(&tokens[0].kind), "'elif'");
+        assert_eq!(tokens[1].kind, TokenKind::Eof);
+    }
+
+    #[test]
+    fn elif_token_position_after_newline() {
+        let tokens = lex("}\nelif true {").expect("lex");
+        let elif = &tokens[1];
+        assert_eq!(elif.kind, TokenKind::Elif);
+        assert_eq!((elif.line, elif.col), (2, 1));
+    }
+
+    #[test]
+    fn identifiers_containing_elif_stay_identifiers() {
+        for source in ["elifx", "myelif", "elif_", "elif1"] {
+            let tokens = lex(source).expect("lex");
+            assert_eq!(tokens[0].kind, TokenKind::Ident(source.to_string()), "{source}");
+        }
+    }
+}
+
