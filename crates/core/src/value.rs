@@ -14,7 +14,11 @@ pub struct FunctionVal {
     pub params: Vec<String>,
     pub body: Rc<Vec<Stmt>>,
     pub captured: HashMap<String, Value>,
-    pub captured_uninitialized: std::collections::HashSet<String>,
+    /// Names whose captured value was suppressed because an outer local was
+    /// still uninitialized at definition time (SPEC 6.4). Reading such a name
+    /// in the closure raises the uninitialized-local error instead of falling
+    /// back to a module global or builtin. Disjoint from captured.
+    pub captured_uninitialized: HashSet<String>,
     pub module_id: usize,
 }
 
