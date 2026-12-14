@@ -10,6 +10,20 @@ pub struct Expr {
     pub kind: ExprKind,
 }
 
+/// One formal parameter: `name` or `name = default` (SPEC §3, §6.3).
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub default: Option<Box<Expr>>,
+}
+
+/// One call argument: positional (`expr`) or keyword (`name = expr`) (SPEC §3, §6.3).
+#[derive(Debug, Clone)]
+pub struct CallArg {
+    pub keyword: Option<String>,
+    pub expr: Expr,
+}
+
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     NoneLit,
@@ -23,12 +37,12 @@ pub enum ExprKind {
     Map(Vec<(Expr, Expr)>),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
-    Call(Box<Expr>, Vec<Expr>),
+    Call(Box<Expr>, Vec<CallArg>),
     Index(Box<Expr>, Box<Expr>),
     Slice { object: Box<Expr>, start: Option<Box<Expr>>, stop: Option<Box<Expr>>, step: Option<Box<Expr>> },
     Get(Box<Expr>, String),
     IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
-    Function { name: Option<String>, params: Vec<String>, body: Vec<Stmt> },
+    Function { name: Option<String>, params: Vec<Param>, body: Vec<Stmt> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +68,7 @@ pub enum StmtKind {
     If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     For { pattern: Box<Expr>, iter: Expr, body: Vec<Stmt> },
-    FnDef { name: String, params: Vec<String>, body: Vec<Stmt> },
+    FnDef { name: String, params: Vec<Param>, body: Vec<Stmt> },
     Return(Option<Expr>),
     Break,
     Continue,
