@@ -94,6 +94,16 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
             }
             check_control_flow(body, function_depth + 1, 0, out);
         }
+        StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+            check_control_flow(try_body, function_depth, loop_depth, out);
+            if let Some(body) = catch_body {
+                check_control_flow(body, function_depth, loop_depth, out);
+            }
+            if let Some(body) = finally_body {
+                check_control_flow(body, function_depth, loop_depth, out);
+            }
+        }
+        StmtKind::Throw(expr) => check_expr_control_flow(expr, function_depth, loop_depth, out),
         StmtKind::Return(expr) => {
             if function_depth == 0 {
                 out.push(Diagnostic::error(
