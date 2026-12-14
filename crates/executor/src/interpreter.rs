@@ -2907,4 +2907,72 @@ base"),
         assert!(err_msg("xs = [1]\n(xs) = [9]").contains("invalid assignment target"));
     }
 
+
+    #[test]
+    fn bytes_methods_use_place_dispatch() {
+        // Local/global places mutate in place with COW alias isolation.
+        assert_eq!(
+            val(r#"b = b"hi"
+c = b
+b.append(33)
+[b, c]"#),
+            list(vec![Value::bytes(vec![104, 105, 33]), Value::bytes(vec![104, 105])])
+        );
+        assert_eq!(
+            val(r#"m = {"b": b"a"}
+m.b.extend(b"bc")
+m"#),
+            Value::map(vec![(s("b"), Value::bytes(vec![97, 98, 99]))])
+        );
+        assert_eq!(
+            val("g = b\"ab\"\nfunction f() { g.reverse() }\nf()\ng"),
+            Value::bytes(vec![98, 97])
+        );
+        // Read-only bytes methods work on captured bindings; copy() works.
+        assert_eq!(
+            val(r#"function make() {
+                b = b"hi"
+                return () => [b.length(), b.get(0), b.hex(), b.copy()]
+            }
+            make()()"#),
+            list(vec![num(2.0), num(104.0), s("6869"), Value::bytes(vec![104, 105])])
+        );
+        assert_eq!(val(r#"b"hi".copy()"#), Value::bytes(vec![104, 105]));
+        // Captured bytes mutating methods are rejected.
+        assert_eq!(
+            err_msg(r#"function make() { b = b"hi"; return () => b.append(33) }
+make()()"#),
+            "cannot mutate captured binding 'b' (captured by value; use a cell)"
+        );
+        // Temporary and parenthesized receivers discard mutation, keep returns.
+        assert_eq!(val(r#"b"hi".pop()"#), num(105.0));
+        assert_eq!(
+            val(r#"b = b"hi"
+r = (b).append(33)
+[r, b]"#),
+            list(vec![Value::None, Value::bytes(vec![104, 105])])
+        );
+        assert_eq!(
+            val(r#"b = b"hi"
+r = (b).pop()
+[r, b]"#),
+            list(vec![num(105.0), Value::bytes(vec![104, 105])])
+        );
+        // Unknown-method and builtin-only-root errors for bytes names.
+        assert_eq!(err_msg(r#"b"hi".foo()"#), "bytes has no method 'foo'");
+        assert_eq!(err_msg("print.reverse()"), "undefined variable 'print'");
+        assert_eq!(err_msg("b = b\"hi\"\nb[0].append(33)"), "number has no method 'append'");
+        // sort() with bytes keys (items themselves and via a key function).
+        assert_eq!(
+            val("xs = [b\"b\", b\"a\"]\nxs.sort()\nxs"),
+            list(vec![Value::bytes(vec![97]), Value::bytes(vec![98])])
+        );
+        assert_eq!(
+            val(r#"function key(x) { if x == 1 { return b"b" } return b"a" }
+xs = [1, 2]
+xs.sort(key)
+xs"#),
+            list(vec![num(2.0), num(1.0)])
+        );
+    }
 }
