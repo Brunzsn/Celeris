@@ -16,6 +16,13 @@ pub struct FunctionVal {
     pub captured: HashMap<String, Value>,
 }
 
+/// Immutable first-class error payload: a stable kind category plus a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorVal {
+    pub kind: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
@@ -29,10 +36,14 @@ pub enum Value {
     Map(Rc<Vec<(Value, Value)>>),
     Function(Rc<FunctionVal>),
     Builtin(String),
+    Error(Rc<ErrorVal>),
 }
 
 impl Value {
     pub fn str(s: impl Into<String>) -> Value { Value::Str(Rc::new(s.into())) }
+    pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
+        Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
+    }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
 
@@ -45,6 +56,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Map(_) => "map",
             Value::Function(_) | Value::Builtin(_) => "function",
+            Value::Error(_) => "error",
         }
     }
 
@@ -87,6 +99,7 @@ impl Value {
                 let parts: Vec<String> = pairs.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
                 format!("{{{}}}", parts.join(", "))
             }
+            Value::Error(payload) => format!("error({:?}, {:?})", payload.kind, payload.message),
             other => format!("{}", other),
         }
     }
@@ -105,6 +118,7 @@ impl fmt::Display for Value {
                 None => write!(f, "<function>"),
             },
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
+            Value::Error(payload) => write!(f, "{}", payload.message),
         }
     }
 }
@@ -132,6 +146,7 @@ impl PartialEq for Value {
             }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
+            (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             _ => false,
         }
     }
@@ -164,10 +179,10 @@ pub fn contains_nan(value: &Value) -> bool {
     scan(value, &mut HashSet::new())
 }
 
-/// Reject a NaN-containing map key with the exact SPEC 4.8 message.
+/// Reject a NaN-containing map key with the exact SPEC 4.8 message (kind "value").
 pub fn validate_map_key(key: &Value, line: usize) -> crate::error::IResult<()> {
     if contains_nan(key) {
-        Err(crate::error::err(line, NAN_MAP_KEY_MESSAGE))
+        Err(crate::error::err_kind(line, "value", NAN_MAP_KEY_MESSAGE))
     } else {
         Ok(())
     }
@@ -211,6 +226,7 @@ mod tests {
         assert!(!contains_nan(&Value::Number(1.5)));
         assert!(!contains_nan(&Value::list(vec![Value::Number(1.0), Value::map(vec![(Value::str("a"), Value::Number(2.0))])])));
         assert!(!contains_nan(&Value::Builtin("print".to_string())));
+        assert!(!contains_nan(&Value::error("value", "x")));
         // Functions are safe keys even if a captured value is NaN.
         let func = Value::Function(Rc::new(FunctionVal {
             name: None,
@@ -232,6 +248,7 @@ mod tests {
     fn validate_map_key_error_message_and_line() {
         let err = validate_map_key(&Value::list(vec![nan()]), 7).unwrap_err();
         assert_eq!(err.msg, "cannot use NaN as a map key");
+        assert_eq!(err.kind, "value");
         assert_eq!(err.line, 7);
         assert!(validate_map_key(&Value::str("a"), 7).is_ok());
         assert!(validate_map_key(&Value::map(vec![(Value::str("a"), nan())]), 1).is_err());

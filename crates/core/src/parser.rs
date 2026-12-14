@@ -140,6 +140,32 @@ impl Parser {
             }
             TokenKind::Break => { self.advance(); Ok(Stmt { line, kind: StmtKind::Break }) }
             TokenKind::Continue => { self.advance(); Ok(Stmt { line, kind: StmtKind::Continue }) }
+            TokenKind::Try => {
+                self.advance();
+                let try_body = self.parse_braced_block()?;
+                let mut catch_binding = None;
+                let mut catch_body = None;
+                let mut finally_body = None;
+                if self.eat(&TokenKind::Catch) {
+                    if let TokenKind::Ident(name) = self.peek().kind.clone() {
+                        self.advance();
+                        catch_binding = Some(name);
+                    }
+                    catch_body = Some(self.parse_braced_block()?);
+                }
+                if self.eat(&TokenKind::Finally) {
+                    finally_body = Some(self.parse_braced_block()?);
+                }
+                if catch_body.is_none() && finally_body.is_none() {
+                    return Err(self.error("expected 'catch' or 'finally' after try block"));
+                }
+                Ok(Stmt { line, kind: StmtKind::Try { try_body, catch_binding, catch_body, finally_body } })
+            }
+            TokenKind::Throw => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                Ok(Stmt { line, kind: StmtKind::Throw(expr) })
+            }
             _ => {
                 let expr = self.parse_expr()?;
                 let op = match self.peek().kind {
@@ -242,7 +268,7 @@ impl Parser {
         match &self.peek().kind {
             TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Semi => false,
             // `if` is allowed here: `return if cond { a } else { b }` is an if-expression.
-            TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue => false,
+            TokenKind::FunctionKw | TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Try | TokenKind::Catch | TokenKind::Finally | TokenKind::Throw => false,
             _ => true,
         }
     }
@@ -273,16 +299,36 @@ impl Parser {
             let operand = self.parse_not()?;
             return Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Not, Box::new(operand)) });
         }
-        self.parse_equality()
+        self.parse_comparison()
     }
-    fn parse_equality(&mut self) -> PResult<Expr> {
-        self.binary(&[(TokenKind::EqEq, BinaryOp::Eq), (TokenKind::NotEq, BinaryOp::NotEq)], Self::parse_comparison)
-    }
+    /// Comparisons, equality and membership share one precedence level and
+    /// are non-associative (SPEC 3.3, 4.5, 5.3): after one such operator
+    /// and its right operand, a second such operator without parentheses is
+    /// a parse error (no chaining, e.g. 1 < 2 < 3 or x in ys in zs).
     fn parse_comparison(&mut self) -> PResult<Expr> {
-        self.binary(&[
-            (TokenKind::Lt, BinaryOp::Lt), (TokenKind::LtEq, BinaryOp::LtEq),
-            (TokenKind::Gt, BinaryOp::Gt), (TokenKind::GtEq, BinaryOp::GtEq), (TokenKind::In, BinaryOp::In),
-        ], Self::parse_term)
+        let left = self.parse_term()?;
+        let Some(op) = self.comparison_op() else { return Ok(left) };
+        let line = self.peek().line;
+        self.advance();
+        let right = self.parse_term()?;
+        if self.comparison_op().is_some() {
+            return Err(self.error(
+                "comparison operators cannot be chained; use parentheses to group comparisons",
+            ));
+        }
+        Ok(Expr { line, kind: ExprKind::Binary(op, Box::new(left), Box::new(right)) })
+    }
+    fn comparison_op(&self) -> Option<BinaryOp> {
+        Some(match &self.peek().kind {
+            TokenKind::EqEq => BinaryOp::Eq,
+            TokenKind::NotEq => BinaryOp::NotEq,
+            TokenKind::Lt => BinaryOp::Lt,
+            TokenKind::LtEq => BinaryOp::LtEq,
+            TokenKind::Gt => BinaryOp::Gt,
+            TokenKind::GtEq => BinaryOp::GtEq,
+            TokenKind::In => BinaryOp::In,
+            _ => return None,
+        })
     }
     fn parse_term(&mut self) -> PResult<Expr> {
         self.binary(&[(TokenKind::Plus, BinaryOp::Add), (TokenKind::Minus, BinaryOp::Sub)], Self::parse_factor)
@@ -450,5 +496,244 @@ impl Parser {
                 line, col: tok.col, is_eof: matches!(other, TokenKind::Eof),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    const CHAINED_MSG: &str =
+        "comparison operators cannot be chained; use parentheses to group comparisons";
+
+    fn parse_first_expr(source: &str) -> Expr {
+        let tokens = lex(source).expect("lexing should succeed");
+        let stmts = match parse(tokens) {
+            Ok(stmts) => stmts,
+            Err(e) => panic!("expected successful parse of {:?}, got {}:{}: {}", source, e.line, e.col, e.msg),
+        };
+        match &stmts[0].kind {
+            StmtKind::Expr(expr) => expr.clone(),
+            _ => panic!("expected expression statement for {:?}", source),
+        }
+    }
+
+    fn parse_err(source: &str) -> ParseError {
+        let tokens = lex(source).expect("lexing should succeed");
+        match parse(tokens) {
+            Ok(_) => panic!("expected parse error for {:?}", source),
+            Err(e) => e,
+        }
+    }
+
+    fn as_binary(expr: &Expr) -> (BinaryOp, &Expr, &Expr) {
+        match &expr.kind {
+            ExprKind::Binary(op, left, right) => (*op, left, right),
+            _ => panic!("expected binary expression"),
+        }
+    }
+
+    fn as_not(expr: &Expr) -> &Expr {
+        match &expr.kind {
+            ExprKind::Unary(UnaryOp::Not, operand) => operand,
+            _ => panic!("expected not expression"),
+        }
+    }
+
+    fn as_var(expr: &Expr) -> &str {
+        match &expr.kind {
+            ExprKind::Var(name) => name,
+            _ => panic!("expected variable expression"),
+        }
+    }
+
+    #[test]
+    fn chained_comparisons_are_parse_errors() {
+        let cases: &[(&str, usize, usize)] = &[
+            ("1 < 2 < 3", 1, 7),
+            ("a == b == c", 1, 8),
+            ("a < b == c", 1, 7),
+            ("a == b < c", 1, 8),
+            ("x in ys in zs", 1, 9),
+            ("a != b != c", 1, 8),
+            ("a <= b >= c", 1, 8),
+            ("a > b < c", 1, 7),
+            ("a >= b <= c", 1, 8),
+            ("a in b == c", 1, 8),
+            ("a == b in c", 1, 8),
+            ("1 < 2 <= 3", 1, 7),
+            ("a == b == c == d", 1, 8),
+            ("1 + 2 < 3 + 4 < 5", 1, 15),
+            ("not a == b == c", 1, 12),
+            ("a == b == c and d", 1, 8),
+            ("a and b == c == d", 1, 14),
+            ("a == b or c == d == e", 1, 18),
+            ("not (a == b) == c == d", 1, 19),
+            ("(a == b == c)", 1, 9),
+            ("[a == b == c]", 1, 9),
+            ("x = a == b == c", 1, 12),
+            ("if a == b == c { d }", 1, 11),
+        ];
+        for &(source, line, col) in cases {
+            let err = parse_err(source);
+            assert_eq!(err.msg, CHAINED_MSG, "source: {:?}", source);
+            assert_eq!((err.line, err.col), (line, col), "source: {:?}", source);
+            assert!(!err.is_eof, "source: {:?}", source);
+            assert_eq!(
+                err.to_string(),
+                format!("{}:{}: {}", line, col, CHAINED_MSG),
+                "source: {:?}",
+                source
+            );
+        }
+    }
+
+    #[test]
+    fn chained_comparison_error_points_at_second_operator_on_later_line() {
+        let err = parse_err("a == b\n  == c");
+        assert_eq!(err.msg, CHAINED_MSG);
+        assert_eq!((err.line, err.col), (2, 3));
+        assert!(!err.is_eof);
+    }
+
+    #[test]
+    fn single_comparison_operators_still_parse() {
+        let cases: &[(&str, BinaryOp)] = &[
+            ("a == b", BinaryOp::Eq),
+            ("a != b", BinaryOp::NotEq),
+            ("a < b", BinaryOp::Lt),
+            ("a <= b", BinaryOp::LtEq),
+            ("a > b", BinaryOp::Gt),
+            ("a >= b", BinaryOp::GtEq),
+            ("x in ys", BinaryOp::In),
+        ];
+        for &(source, expected_op) in cases {
+            let expr = parse_first_expr(source);
+            let (op, left, right) = as_binary(&expr);
+            assert_eq!(op, expected_op, "source: {:?}", source);
+            assert!(matches!(left.kind, ExprKind::Var(_)), "source: {:?}", source);
+            assert!(matches!(right.kind, ExprKind::Var(_)), "source: {:?}", source);
+        }
+    }
+
+    #[test]
+    fn parenthesized_comparisons_remain_valid_and_group() {
+        let expr = parse_first_expr("(1 < 2) == true");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        let (left_op, _, _) = as_binary(left);
+        assert_eq!(left_op, BinaryOp::Lt);
+        assert!(matches!(right.kind, ExprKind::BoolLit(true)));
+
+        let expr = parse_first_expr("(a == b) == c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        let (left_op, ll, lr) = as_binary(left);
+        assert_eq!(left_op, BinaryOp::Eq);
+        assert_eq!(as_var(ll), "a");
+        assert_eq!(as_var(lr), "b");
+        assert_eq!(as_var(right), "c");
+
+        let expr = parse_first_expr("not (a == b) == c");
+        let operand = as_not(&expr);
+        let (op, left, right) = as_binary(operand);
+        assert_eq!(op, BinaryOp::Eq);
+        let (left_op, _, _) = as_binary(left);
+        assert_eq!(left_op, BinaryOp::Eq);
+        assert_eq!(as_var(right), "c");
+
+        let expr = parse_first_expr("((a == b)) == c");
+        let (op, left, _) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        let (left_op, _, _) = as_binary(left);
+        assert_eq!(left_op, BinaryOp::Eq);
+
+        let expr = parse_first_expr("(a < b) == (c < d)");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        assert_eq!(as_binary(left).0, BinaryOp::Lt);
+        assert_eq!(as_binary(right).0, BinaryOp::Lt);
+
+        let expr = parse_first_expr("x in ys and z in ws");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::And);
+        assert_eq!(as_binary(left).0, BinaryOp::In);
+        assert_eq!(as_binary(right).0, BinaryOp::In);
+    }
+
+    #[test]
+    fn comparison_precedence_relative_to_not_and_or_and_arithmetic() {
+        let expr = parse_first_expr("not a == b");
+        let operand = as_not(&expr);
+        let (op, left, right) = as_binary(operand);
+        assert_eq!(op, BinaryOp::Eq);
+        assert_eq!(as_var(left), "a");
+        assert_eq!(as_var(right), "b");
+
+        let expr = parse_first_expr("not a in b");
+        let (op, _, _) = as_binary(as_not(&expr));
+        assert_eq!(op, BinaryOp::In);
+
+        let expr = parse_first_expr("a == b and c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::And);
+        assert_eq!(as_binary(left).0, BinaryOp::Eq);
+        assert_eq!(as_var(right), "c");
+
+        let expr = parse_first_expr("a and b == c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::And);
+        assert_eq!(as_var(left), "a");
+        assert_eq!(as_binary(right).0, BinaryOp::Eq);
+
+        let expr = parse_first_expr("a or b == c and not d < e");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Or);
+        assert_eq!(as_var(left), "a");
+        let (and_op, and_left, and_right) = as_binary(right);
+        assert_eq!(and_op, BinaryOp::And);
+        assert_eq!(as_binary(and_left).0, BinaryOp::Eq);
+        let (not_operand_op, _, _) = as_binary(as_not(and_right));
+        assert_eq!(not_operand_op, BinaryOp::Lt);
+
+        let expr = parse_first_expr("a + b == c * d");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Eq);
+        assert_eq!(as_binary(left).0, BinaryOp::Add);
+        assert_eq!(as_binary(right).0, BinaryOp::Mul);
+
+        let expr = parse_first_expr("a < b + 1");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Lt);
+        assert_eq!(as_var(left), "a");
+        assert_eq!(as_binary(right).0, BinaryOp::Add);
+
+        let expr = parse_first_expr("1 + 2 < 3 + 4");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Lt);
+        assert_eq!(as_binary(left).0, BinaryOp::Add);
+        assert_eq!(as_binary(right).0, BinaryOp::Add);
+    }
+
+    #[test]
+    fn arithmetic_precedence_and_associativity_unchanged() {
+        let expr = parse_first_expr("a - b - c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Sub);
+        assert_eq!(as_binary(left).0, BinaryOp::Sub);
+        assert_eq!(as_var(right), "c");
+
+        let expr = parse_first_expr("a + b * c");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Add);
+        assert_eq!(as_var(left), "a");
+        assert_eq!(as_binary(right).0, BinaryOp::Mul);
+
+        let expr = parse_first_expr("2 ** 3 ** 2");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Pow);
+        assert!(matches!(left.kind, ExprKind::NumberLit(_)));
+        assert_eq!(as_binary(right).0, BinaryOp::Pow);
     }
 }

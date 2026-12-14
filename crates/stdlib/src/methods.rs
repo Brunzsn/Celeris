@@ -1,4 +1,4 @@
-use celeris_core::error::{err, IResult};
+use celeris_core::error::{err_kind, IResult};
 use celeris_core::ops::{arity, resolve_index, to_i64};
 use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, Value};
 
@@ -11,7 +11,7 @@ pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], 
         Value::List(_) => list_method(receiver, method, args, line),
         Value::Map(_) => map_method(receiver, method, args, line),
         Value::Str(_) => string_method(receiver, method, args, line),
-        other => Err(err(line, format!("{} has no method '{}'", other.type_name(), method))),
+        other => Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
     }
 }
 
@@ -20,45 +20,45 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
         "length" => { arity("length()", args, &[0], line)?; Ok(Value::Number(receiver.list_items().unwrap().len() as f64)) }
         "append" | "push" => {
             arity(&format!("{}()", method), args, &[1], line)?;
-            receiver.make_list_mut().map_err(|e| err(line, e))?.push(args[0].clone());
+            receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.push(args[0].clone());
             Ok(Value::None)
         }
         "extend" => {
             arity("extend()", args, &[1], line)?;
-            let extra = match &args[0] { Value::List(items) => (**items).clone(), other => return Err(err(line, format!("extend() expects a list, got {}", other.type_name()))) };
-            receiver.make_list_mut().map_err(|e| err(line, e))?.extend(extra);
+            let extra = match &args[0] { Value::List(items) => (**items).clone(), other => return Err(err_kind(line, "type", format!("extend() expects a list, got {}", other.type_name()))) };
+            receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.extend(extra);
             Ok(Value::None)
         }
         "pop" => {
             arity("pop()", args, &[0, 1], line)?;
-            let items = receiver.make_list_mut().map_err(|e| err(line, e))?;
-            if items.is_empty() { return Err(err(line, "pop from empty list")); }
+            let items = receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
+            if items.is_empty() { return Err(err_kind(line, "value", "pop from empty list")); }
             let pos = if args.is_empty() { items.len() - 1 } else { resolve_index(&args[0], items.len(), line)? };
             Ok(items.remove(pos))
         }
         "insert" => {
             arity("insert()", args, &[2], line)?;
             let raw = to_i64(&args[0], line, "insert index")?;
-            let items = receiver.make_list_mut().map_err(|e| err(line, e))?;
+            let items = receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
             let pos = if raw < 0 { (items.len() as i64 + raw).max(0) } else { raw.min(items.len() as i64) } as usize;
             items.insert(pos, args[1].clone());
             Ok(Value::None)
         }
         "remove" => {
             arity("remove()", args, &[1], line)?;
-            let items = receiver.make_list_mut().map_err(|e| err(line, e))?;
+            let items = receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
             match items.iter().position(|v| v == &args[0]) {
                 Some(pos) => { items.remove(pos); Ok(Value::None) }
-                None => Err(err(line, format!("remove: value not in list: {}", args[0].repr()))),
+                None => Err(err_kind(line, "value", format!("remove: value not in list: {}", args[0].repr()))),
             }
         }
-        "clear" => { arity("clear()", args, &[0], line)?; receiver.make_list_mut().map_err(|e| err(line, e))?.clear(); Ok(Value::None) }
+        "clear" => { arity("clear()", args, &[0], line)?; receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
         "index" => {
             arity("index()", args, &[1], line)?;
             let items = receiver.list_items().unwrap();
             match items.iter().position(|v| v == &args[0]) {
                 Some(pos) => Ok(Value::Number(pos as f64)),
-                None => Err(err(line, format!("index: value not in list: {}", args[0].repr()))),
+                None => Err(err_kind(line, "value", format!("index: value not in list: {}", args[0].repr()))),
             }
         }
         "count" => {
@@ -72,7 +72,7 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
             let pos = resolve_index(&args[0], items.len(), line)?;
             Ok(items[pos].clone())
         }
-        _ => Err(err(line, format!("list has no method '{}'", method))),
+        _ => Err(err_kind(line, "type", format!("list has no method '{}'", method))),
     }
 }
 
@@ -96,17 +96,17 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         "pop" | "remove" => {
             arity(&format!("{}()", method), args, &[1, 2], line)?;
             validate_map_key(&args[0], line)?;
-            let pairs = receiver.make_map_mut().map_err(|e| err(line, e))?;
+            let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
             match map_position(pairs, &args[0]) {
                 Some(pos) => Ok(pairs.remove(pos).1),
                 None if args.len() == 2 => Ok(args[1].clone()),
-                None => Err(err(line, format!("key not found: {}", args[0].repr()))),
+                None => Err(err_kind(line, "key", format!("key not found: {}", args[0].repr()))),
             }
         }
         "set" => {
             arity("set()", args, &[2], line)?;
             validate_map_key(&args[0], line)?;
-            let pairs = receiver.make_map_mut().map_err(|e| err(line, e))?;
+            let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
             map_insert(pairs, args[0].clone(), args[1].clone());
             Ok(Value::None)
         }
@@ -115,15 +115,15 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
             validate_map_key(&args[0], line)?;
             Ok(Value::Bool(map_get(receiver.map_pairs().unwrap(), &args[0]).is_some()))
         }
-        "clear" => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err(line, e))?.clear(); Ok(Value::None) }
-        _ => Err(err(line, format!("map has no method '{}'", method))),
+        "clear" => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
+        _ => Err(err_kind(line, "type", format!("map has no method '{}'", method))),
     }
 }
 
 fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     let text = match receiver { Value::Str(s) => (**s).clone(), _ => unreachable!() };
     let need_str = |v: &Value, what: &str| -> IResult<String> {
-        match v { Value::Str(s) => Ok((**s).clone()), other => Err(err(line, format!("{} must be a string, got {}", what, other.type_name()))) }
+        match v { Value::Str(s) => Ok((**s).clone()), other => Err(err_kind(line, "type", format!("{} must be a string, got {}", what, other.type_name()))) }
     };
     match method {
         "upper" => { arity("upper()", args, &[0], line)?; Ok(Value::str(text.to_uppercase())) }
@@ -138,7 +138,7 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
                 Ok(Value::list(text.split_whitespace().map(|p| Value::str(p.to_string())).collect()))
             } else {
                 let sep = need_str(&args[0], "split() separator")?;
-                if sep.is_empty() { return Err(err(line, "split() separator must not be empty")); }
+                if sep.is_empty() { return Err(err_kind(line, "value", "split() separator must not be empty")); }
                 Ok(Value::list(text.split(&sep).map(|p| Value::str(p.to_string())).collect()))
             }
         }
@@ -149,7 +149,7 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
                     let parts: Vec<String> = items.iter().map(|v| match v { Value::Str(s) => (**s).clone(), other => format!("{}", other) }).collect();
                     Ok(Value::str(parts.join(&text)))
                 }
-                other => Err(err(line, format!("join() expects a list, got {}", other.type_name()))),
+                other => Err(err_kind(line, "type", format!("join() expects a list, got {}", other.type_name()))),
             }
         }
         "replace" => {
@@ -169,6 +169,6 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
                 None => Ok(Value::Number(-1.0)),
             }
         }
-        _ => Err(err(line, format!("string has no method '{}'", method))),
+        _ => Err(err_kind(line, "type", format!("string has no method '{}'", method))),
     }
 }
