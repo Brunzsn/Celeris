@@ -196,7 +196,7 @@ fn enum_method_and_operation_restrictions() {
     assert!(err(&format!("{pre}s[0:1]")).contains("cannot slice Shape.Circle { radius: 2 } (type Shape)"));
     assert!(err(&format!("{pre}s < s")).contains("cannot compare Shape and Shape"));
     assert!(err(&format!("{pre}min(s, s)")).contains("cannot compare Shape and Shape"));
-    assert!(err(&format!("{pre}enumerate(s)")).contains("enumerate() expects a list, string or map, got Shape"));
+    assert!(err(&format!("{pre}enumerate(s)")).contains("enumerate() expects a list, string, map or bytes, got Shape"));
     assert!(err(&format!("{SHAPE}length(Shape)")).contains("(type type)"));
 }
 
@@ -474,5 +474,12 @@ fn multiline_enum_and_match_forms() {
     assert_eq!(string("match 1\n{\n  _ => 'one'\n}"), "one");
     // A dotted construction head split across lines inside parentheses.
     assert_eq!(ok("enum Shape { Circle { radius } }\n(Shape.\nCircle { radius: 5 })\n").repr(), "Shape.Circle { radius: 5 }");
+}
+
+#[test]
+fn bytes_literal_patterns() {
+    assert_eq!(string("match b\"a\" { b\"a\" => 'yes' _ => 'no' }"), "yes");
+    assert_eq!(string("match b\"a\" { \"a\" => 'str' _ => 'no' }"), "no");
+    assert_eq!(string("match \"a\" { b\"a\" => 'bytes' _ => 'no' }"), "no");
 }
 

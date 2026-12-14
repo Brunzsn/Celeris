@@ -407,19 +407,36 @@ impl Parser {
         matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Ident(_)))
     }
 
-    fn parse_params(&mut self) -> PResult<Vec<String>> {
+    fn parse_params(&mut self) -> PResult<Vec<Param>> {
         self.skip_newlines();
         self.expect(&TokenKind::LParen, "'('")?;
         self.suppress_newlines += 1;
         self.skip_newlines();
-        let mut params = Vec::new();
+        let mut params: Vec<Param> = Vec::new();
+        let mut seen_default = false;
         if !self.check(&TokenKind::RParen) {
             loop {
                 self.skip_newlines();
-                match self.advance().kind {
-                    TokenKind::Ident(name) => params.push(name),
+                let name_tok = self.advance();
+                let name = match name_tok.kind.clone() {
+                    TokenKind::Ident(name) => name,
                     other => return Err(self.error(format!("expected parameter name, found {}", describe(&other)))),
+                };
+                if params.iter().any(|p| p.name == name) {
+                    return Err(ParseError { msg: format!("duplicate parameter '{}'", name), line: name_tok.line, col: name_tok.col, is_eof: false });
                 }
+                let default = if self.eat(&TokenKind::Assign) {
+                    seen_default = true;
+                    self.skip_newlines();
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    if seen_default {
+                        let prev = params.last().map(|p| p.name.clone()).unwrap_or_default();
+                        return Err(ParseError { msg: format!("required parameter '{}' cannot follow parameter '{}' with a default value", name, prev), line: name_tok.line, col: name_tok.col, is_eof: false });
+                    }
+                    None
+                };
+                params.push(Param { name, default });
                 if !self.eat(&TokenKind::Comma) { break; }
                 self.skip_newlines();
                 if self.check(&TokenKind::RParen) { break; }
@@ -452,7 +469,7 @@ impl Parser {
     }
 
     /// After `=>`: the body is a single expression, desugared to `return expr`.
-    fn parse_arrow_function(&mut self, line: usize, params: Vec<String>) -> PResult<Expr> {
+    fn parse_arrow_function(&mut self, line: usize, params: Vec<Param>) -> PResult<Expr> {
         self.skip_newlines();
         let body_expr = self.parse_delimited_expr()?;
         let body = vec![Stmt { line, kind: StmtKind::Return(Some(body_expr)) }];
@@ -652,10 +669,42 @@ impl Parser {
                     self.advance();
                     self.suppress_newlines += 1;
                     self.skip_newlines();
-                    let mut args = Vec::new();
+                    let mut args: Vec<CallArg> = Vec::new();
+                    let mut keyword_names: Vec<String> = Vec::new();
+                    let mut seen_keyword = false;
                     if !self.check(&TokenKind::RParen) {
                         loop {
-                            args.push(self.parse_delimited_expr()?);
+                            // Keyword argument: IDENT '=' expr. Only the single
+                            // '=' token counts, so `f(a == 1)` stays positional.
+                            let keyword = match &self.peek().kind {
+                                TokenKind::Ident(name) => {
+                                    let mut next = self.pos + 1;
+                                    while matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Newline)) { next += 1; }
+                                    if matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Assign)) { Some(name.clone()) } else { None }
+                                }
+                                _ => None,
+                            };
+                            if let Some(name) = keyword {
+                                let name_tok = self.peek().clone();
+                                self.advance(); // keyword name
+                                self.skip_newlines();
+                                self.advance(); // '='
+                                self.skip_newlines();
+                                if keyword_names.contains(&name) {
+                                    return Err(ParseError { msg: format!("duplicate keyword argument '{}'", name), line: name_tok.line, col: name_tok.col, is_eof: false });
+                                }
+                                keyword_names.push(name.clone());
+                                seen_keyword = true;
+                                let value = self.parse_delimited_expr()?;
+                                args.push(CallArg { keyword: Some(name), expr: value });
+                            } else {
+                                if seen_keyword {
+                                    let tok = self.peek().clone();
+                                    return Err(ParseError { msg: "positional argument follows keyword argument".to_string(), line: tok.line, col: tok.col, is_eof: matches!(tok.kind, TokenKind::Eof) });
+                                }
+                                let value = self.parse_delimited_expr()?;
+                                args.push(CallArg { keyword: None, expr: value });
+                            }
                             if !self.eat(&TokenKind::Comma) { break; }
                             self.skip_newlines();
                             if self.check(&TokenKind::RParen) { break; }
@@ -970,6 +1019,7 @@ impl Parser {
                 }
             }
             TokenKind::Str(s) => { self.advance(); Ok(Pattern::StrLit(s)) }
+            TokenKind::Bytes(data) => { self.advance(); Ok(Pattern::BytesLit(data)) }
             other => Err(ParseError {
                 msg: format!("expected pattern, found {}", describe(&other)),
                 line: tok.line, col: tok.col, is_eof: matches!(other, TokenKind::Eof),
@@ -1024,6 +1074,7 @@ impl Parser {
         match tok.kind {
             TokenKind::Number(n) => { self.advance(); Ok(Expr { line, kind: ExprKind::NumberLit(n) }) }
             TokenKind::Str(s) => { self.advance(); Ok(Expr { line, kind: ExprKind::StrLit(s) }) }
+            TokenKind::Bytes(data) => { self.advance(); Ok(Expr { line, kind: ExprKind::BytesLit(data) }) }
             TokenKind::FStr(parts) => { self.advance(); self.parse_formatted_string(parts, line) }
             TokenKind::TrueLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(true) }) }
             TokenKind::FalseLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(false) }) }
@@ -1033,7 +1084,7 @@ impl Parser {
                 if !self.guard_no_lambda && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Arrow)) {
                     self.advance(); // parameter name
                     self.advance(); // =>
-                    self.parse_arrow_function(line, vec![name])
+                    self.parse_arrow_function(line, vec![Param { name, default: None }])
                 } else if !at_header_start && self.construct_ahead() && (!self.in_header || self.construct_fields_ahead()) {
                     self.parse_construct_literal(line)
                 } else {
@@ -1620,7 +1671,7 @@ mod tests {
         // Parameter list across lines with trailing comma.
         let stmts = parse_ok("function f(\na,\nb,\n) { return a }\n");
         match &stmts[0].kind {
-            StmtKind::FnDef { params, .. } => assert_eq!(params, &vec!["a".to_string(), "b".to_string()]),
+            StmtKind::FnDef { params, .. } => assert_eq!(params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["a", "b"]),
             other => panic!("expected fn def, got {:?}", std::mem::discriminant(other)),
         }
     }
@@ -1810,7 +1861,7 @@ mod tests {
             ExprKind::Call(_, args) => args,
             other => panic!("expected call, got {:?}", std::mem::discriminant(other)),
         };
-        let body = match &args[0].kind {
+        let body = match &args[0].expr.kind {
             ExprKind::Function { body, .. } => body,
             other => panic!("expected function, got {:?}", std::mem::discriminant(other)),
         };
@@ -1931,7 +1982,7 @@ mod tests {
         assert_eq!(stmts.len(), 1);
         assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::Call(callee, _) if matches!(&callee.kind, ExprKind::Get(obj, name) if name == "strip" && matches!(obj.kind, ExprKind::FormattedString(_)))));
         let stmts = parse_ok("print(\nf\"hi {name}\",\n2)\n");
-        assert!(matches!(expr_stmt(&stmts[0]).kind, ExprKind::Call(_, ref args) if args.len() == 2 && matches!(args[0].kind, ExprKind::FormattedString(_))));
+        assert!(matches!(expr_stmt(&stmts[0]).kind, ExprKind::Call(_, ref args) if args.len() == 2 && matches!(args[0].expr.kind, ExprKind::FormattedString(_))));
         let stmts = parse_ok("x = [\nf\"{1 + 2}\",\n]\n");
         assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::List(items) if matches!(items[0].kind, ExprKind::FormattedString(_))));
         assert_eq!(parse_ok("x = f\"outer {f'inner {v}'}\"\n").len(), 1);

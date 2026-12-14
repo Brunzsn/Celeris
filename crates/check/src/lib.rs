@@ -92,7 +92,13 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
             check_expr_control_flow(iter, function_depth, loop_depth, out);
             check_control_flow(body, function_depth, loop_depth + 1, out);
         }
-        StmtKind::FnDef { body, .. } => {
+        StmtKind::FnDef { params, body, .. } => {
+            // Parameter defaults are evaluated inside the function frame.
+            for param in params {
+                if let Some(default) = &param.default {
+                    check_expr_control_flow(default, function_depth + 1, 0, out);
+                }
+            }
             check_control_flow(body, function_depth + 1, 0, out);
         }
         StmtKind::Try { try_body, catch_body, finally_body, .. } => {
@@ -163,7 +169,7 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
         ExprKind::Call(callee, args) => {
             check_expr_control_flow(callee, function_depth, loop_depth, out);
             for arg in args {
-                check_expr_control_flow(arg, function_depth, loop_depth, out);
+                check_expr_control_flow(&arg.expr, function_depth, loop_depth, out);
             }
         }
         ExprKind::Index(object, index) => {
@@ -182,7 +188,12 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
             check_expr_control_flow(then_expr, function_depth, loop_depth, out);
             check_expr_control_flow(else_expr, function_depth, loop_depth, out);
         }
-        ExprKind::Function { body, .. } => {
+        ExprKind::Function { params, body, .. } => {
+            for param in params {
+                if let Some(default) = &param.default {
+                    check_expr_control_flow(default, function_depth + 1, 0, out);
+                }
+            }
             check_control_flow(body, function_depth + 1, 0, out);
         }
         ExprKind::Construct { fields, .. } => {
@@ -213,6 +224,7 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
         | ExprKind::BoolLit(_)
         | ExprKind::NumberLit(_)
         | ExprKind::StrLit(_)
+        | ExprKind::BytesLit(_)
         | ExprKind::Var(_) => {}
     }
 }
