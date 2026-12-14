@@ -7,6 +7,7 @@ pub enum TokenKind {
     Str(String),
     FunctionKw,
     If,
+    Elif,
     Else,
     While,
     For,
@@ -14,6 +15,10 @@ pub enum TokenKind {
     Return,
     Break,
     Continue,
+    Try,
+    Catch,
+    Finally,
+    Throw,
     TrueLit,
     FalseLit,
     NoneLit,
@@ -83,6 +88,7 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Str(_) => "string".to_string(),
         TokenKind::FunctionKw => "'function'".to_string(),
         TokenKind::If => "'if'".to_string(),
+        TokenKind::Elif => "'elif'".to_string(),
         TokenKind::Else => "'else'".to_string(),
         TokenKind::While => "'while'".to_string(),
         TokenKind::For => "'for'".to_string(),
@@ -90,6 +96,10 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Return => "'return'".to_string(),
         TokenKind::Break => "'break'".to_string(),
         TokenKind::Continue => "'continue'".to_string(),
+        TokenKind::Try => "'try'".to_string(),
+        TokenKind::Catch => "'catch'".to_string(),
+        TokenKind::Finally => "'finally'".to_string(),
+        TokenKind::Throw => "'throw'".to_string(),
 
         TokenKind::TrueLit => "'true'".to_string(),
         TokenKind::FalseLit => "'false'".to_string(),
@@ -269,6 +279,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                     "or" => TokenKind::OrKw,
                     "not" => TokenKind::NotKw,
                     "if" => TokenKind::If,
+                    "elif" => TokenKind::Elif,
                     "else" => TokenKind::Else,
                     "while" => TokenKind::While,
                     "for" => TokenKind::For,
@@ -276,6 +287,10 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                     "return" => TokenKind::Return,
                     "break" => TokenKind::Break,
                     "continue" => TokenKind::Continue,
+                    "try" => TokenKind::Try,
+                    "catch" => TokenKind::Catch,
+                    "finally" => TokenKind::Finally,
+                    "throw" => TokenKind::Throw,
                     "true" => TokenKind::TrueLit,
                     "false" => TokenKind::FalseLit,
                     "none" => TokenKind::NoneLit,
@@ -359,5 +374,31 @@ mod tests {
         let err = lex("a /* comment\n").unwrap_err();
         assert!(err.is_eof);
         assert_eq!(err.msg, "unterminated block comment");
+    }
+
+    #[test]
+    fn elif_is_a_keyword_token_not_an_identifier() {
+        let tokens = lex("elif").expect("lex");
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].kind, TokenKind::Elif);
+        assert_eq!((tokens[0].line, tokens[0].col), (1, 1));
+        assert_eq!(describe(&tokens[0].kind), "'elif'");
+        assert_eq!(tokens[1].kind, TokenKind::Eof);
+    }
+
+    #[test]
+    fn elif_token_position_after_newline() {
+        let tokens = lex("}\nelif true {").expect("lex");
+        let elif = tokens.iter().find(|t| t.kind == TokenKind::Elif).expect("elif token");
+        assert_eq!(elif.kind, TokenKind::Elif);
+        assert_eq!((elif.line, elif.col), (2, 1));
+    }
+
+    #[test]
+    fn identifiers_containing_elif_stay_identifiers() {
+        for source in ["elifx", "myelif", "elif_", "elif1"] {
+            let tokens = lex(source).expect("lex");
+            assert_eq!(tokens[0].kind, TokenKind::Ident(source.to_string()), "{source}");
+        }
     }
 }

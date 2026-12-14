@@ -84,6 +84,16 @@ fn lint_block(stmts: &[Stmt], out: &mut Vec<Diagnostic>) {
                 }
                 lint_block(body, out);
             }
+            StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+                lint_block(try_body, out);
+                if let Some(body) = catch_body {
+                    lint_block(body, out);
+                }
+                if let Some(body) = finally_body {
+                    lint_block(body, out);
+                }
+            }
+            StmtKind::Throw(expr) => lint_expr(expr, out),
             StmtKind::Return(expr) => {
                 if let Some(expr) = expr {
                     lint_expr(expr, out);
