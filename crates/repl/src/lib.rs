@@ -41,7 +41,7 @@ pub fn run(version: &str) -> i32 {
                 match interp.run_repl(&stmts) {
                     Ok(Some(value)) if !matches!(value, Value::None) => println!("{}", value.repr()),
                     Ok(_) => {}
-                    Err(e) => eprintln!("Error: {}", e),
+                    Err(e) => eprintln!("Error: {}", e.msg),
                 }
             }
             Err((msg, is_eof)) => {
