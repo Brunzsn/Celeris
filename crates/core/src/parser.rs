@@ -657,6 +657,7 @@ impl Parser {
         match tok.kind {
             TokenKind::Number(n) => { self.advance(); Ok(Expr { line, kind: ExprKind::NumberLit(n) }) }
             TokenKind::Str(s) => { self.advance(); Ok(Expr { line, kind: ExprKind::StrLit(s) }) }
+            TokenKind::Bytes(data) => { self.advance(); Ok(Expr { line, kind: ExprKind::BytesLit(data) }) }
             TokenKind::FStr(parts) => { self.advance(); self.parse_formatted_string(parts, line) }
             TokenKind::TrueLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(true) }) }
             TokenKind::FalseLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(false) }) }

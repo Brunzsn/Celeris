@@ -18,6 +18,7 @@ pub enum ExprKind {
     BoolLit(bool),
     NumberLit(Number),
     StrLit(String),
+    BytesLit(Vec<u8>),
     FormattedString(Vec<FormattedPart>),
     Var(String),
     List(Vec<Expr>),

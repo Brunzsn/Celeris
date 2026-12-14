@@ -114,6 +114,7 @@ pub enum Value {
     Bool(bool),
     Number(Number),
     Str(Rc<String>),
+    Bytes(Rc<Vec<u8>>),
     List(Rc<Vec<Value>>),
     /// Insertion-ordered map: pairs stay in first-insertion order, and that
     /// order is what `keys()`/`values()`/`items()` and iteration expose.
@@ -129,6 +130,7 @@ impl Value {
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
     pub fn float(n: f64) -> Value { Value::Number(Number::Float(n)) }
     pub fn str(s: impl Into<String>) -> Value { Value::Str(Rc::new(s.into())) }
+    pub fn bytes(data: Vec<u8>) -> Value { Value::Bytes(Rc::new(data)) }
     pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
         Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
     }
@@ -141,6 +143,7 @@ impl Value {
             Value::Bool(_) => "bool",
             Value::Number(_) => "number",
             Value::Str(_) => "string",
+            Value::Bytes(_) => "bytes",
             Value::List(_) => "list",
             Value::Map(_) => "map",
             Value::Function(_) | Value::Builtin(_) => "function",
@@ -159,12 +162,22 @@ impl Value {
     pub fn map_pairs(&self) -> Result<&Vec<(Value, Value)>, String> {
         match self { Value::Map(v) => Ok(v), other => Err(format!("expected map, got {}", other.type_name())) }
     }
+    pub fn bytes_items(&self) -> Result<&Vec<u8>, String> {
+        match self { Value::Bytes(v) => Ok(v), other => Err(format!("expected bytes, got {}", other.type_name())) }
+    }
 
     /// Copy-on-write access to a list: `Rc::make_mut` clones the vector iff it is shared.
     pub fn make_list_mut(&mut self) -> Result<&mut Vec<Value>, String> {
         match self {
             Value::List(rc) => Ok(Rc::make_mut(rc)),
             other => Err(format!("expected list, got {}", other.type_name())),
+        }
+    }
+    /// Copy-on-write access to bytes: `Rc::make_mut` clones the buffer iff shared.
+    pub fn make_bytes_mut(&mut self) -> Result<&mut Vec<u8>, String> {
+        match self {
+            Value::Bytes(rc) => Ok(Rc::make_mut(rc)),
+            other => Err(format!("expected bytes, got {}", other.type_name())),
         }
     }
     /// Copy-on-write access to a map: `Rc::make_mut` clones the pairs iff shared.
@@ -179,6 +192,7 @@ impl Value {
     pub fn repr(&self) -> String {
         match self {
             Value::Str(s) => format!("{:?}", &**s),
+            Value::Bytes(data) => bytes_repr(data),
             Value::List(items) => {
                 let parts: Vec<String> = items.iter().map(|v| v.repr()).collect();
                 format!("[{}]", parts.join(", "))
@@ -200,6 +214,7 @@ impl fmt::Display for Value {
             Value::Bool(b) => write!(f, "{}", b),
             Value::Number(n) => write!(f, "{}", format_number(*n)),
             Value::Str(s) => write!(f, "{}", s),
+            Value::Bytes(data) => write!(f, "{}", bytes_repr(data)),
             Value::List(_) | Value::Map(_) => write!(f, "{}", self.repr()),
             Value::Function(func) => match &func.name {
                 Some(name) => write!(f, "<fn {}>", name),
@@ -209,6 +224,25 @@ impl fmt::Display for Value {
             Value::Error(payload) => write!(f, "{}", payload.message),
         }
     }
+}
+
+/// Bytes display/repr text (SPEC 4.7): both forms are identical.
+pub fn bytes_repr(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() + 3);
+    out.push_str("b\"");
+    for &b in data {
+        match b {
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            92 => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7E => out.push(b as char),
+            _ => out.push_str(&format!("\\x{:02x}", b)),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// SPEC 4.6: exact integers as decimal; float 0.0/-0.0 as "0"; finite
@@ -230,6 +264,7 @@ impl PartialEq for Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Number(a), Value::Number(b)) => numbers_eq(*a, *b),
             (Value::Str(a), Value::Str(b)) => **a == **b,
+            (Value::Bytes(a), Value::Bytes(b)) => **a == **b,
             (Value::List(a), Value::List(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
             }
