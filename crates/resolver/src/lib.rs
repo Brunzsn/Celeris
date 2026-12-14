@@ -63,6 +63,9 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
             StmtKind::EnumDecl { name, .. } => {
                 bound.insert(name.clone());
             }
+            StmtKind::RecordDecl { name, .. } => {
+                bound.insert(name.clone());
+            }
             StmtKind::Expr(expr) => collect_match_bindings_in_expr(expr, bound),
             StmtKind::Return(Some(expr)) => collect_match_bindings_in_expr(expr, bound),
             StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
@@ -84,6 +87,7 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
 
 fn collect_pattern_bindings(pattern: &Expr, bound: &mut HashSet<String>) {
     match &pattern.kind {
+        ExprKind::Paren(inner) => collect_pattern_bindings(inner, bound),
         ExprKind::Var(name) => {
             bound.insert(name.clone());
         }
@@ -267,6 +271,7 @@ fn walk_stmt(
         StmtKind::FnDef { name, params, body } => {
             walk_function(Some(name), params, body, globals, scopes, is_builtin, out);
         }
+        StmtKind::RecordDecl { .. } => {}
         StmtKind::Return(expr) => {
             if let Some(expr) = expr {
                 walk_expr(expr, globals, scopes, is_builtin, out);
@@ -335,17 +340,16 @@ fn walk_expr(
             walk_expr(then_expr, globals, scopes, is_builtin, out);
             walk_expr(else_expr, globals, scopes, is_builtin, out);
         }
-        ExprKind::Function { name, params, body } => {
-            walk_function(name.as_deref(), params, body, globals, scopes, is_builtin, out);
-        }
         ExprKind::Construct { head, fields } => {
-            if let Some(root) = head.first() {
-                check_reference(root, expr.line, globals, scopes, is_builtin, out);
-            }
+            walk_expr(head, globals, scopes, is_builtin, out);
             for (_, value) in fields {
                 walk_expr(value, globals, scopes, is_builtin, out);
             }
         }
+        ExprKind::Function { name, params, body } => {
+            walk_function(name.as_deref(), params, body, globals, scopes, is_builtin, out);
+        }
+
         ExprKind::Match { scrutinee, arms } => {
             walk_expr(scrutinee, globals, scopes, is_builtin, out);
             for arm in arms {

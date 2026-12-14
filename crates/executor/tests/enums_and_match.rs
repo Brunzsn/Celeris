@@ -414,7 +414,10 @@ fn literals_after_operator_in_header_are_allowed() {
     // Only the very start is suppressed: after an operator, map and
     // construction literals are ordinary primaries in header position.
     assert_eq!(string("m = {'a': 1}\nr = if m == {'a': 1} { 'y' } else { 'n' }\nr"), "y");
-    assert_eq!(string(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = if s == Shape.Circle {{ radius: 1 }} {{ 'y' }} else {{ 'n' }}\nr")), "y");
+    // Construction literals are suppressed anywhere in a header (unified
+    // with records upstream in #12), so parenthesize after an operator too.
+    assert_eq!(string(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = if s == (Shape.Circle {{ radius: 1 }}) {{ 'y' }} else {{ 'n' }}\nr")), "y");
+    assert!(err(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = if s == Shape.Circle {{ radius: 1 }} {{ 'y' }} else {{ 'n' }}")).contains("expected"));
     assert_eq!(string("m = {'a': 1}\nmatch m == {'a': 1} { true => 'y' _ => 'n' }"), "y");
 }
 #[test]
@@ -502,5 +505,26 @@ fn numeric_literal_patterns_exact() {
     assert!(!boolean("enum E { V { x } }\nE.V { x: 9007199254740993 } == E.V { x: 9007199254740992.0 }"));
     // Bitwise operators work in guards (upstream number model).
     assert_eq!(string("match 12 { x if (x & 4) == 4 => 'y' _ => 'n' }"), "y");
+}
+#[test]
+fn records_and_enums_mixed() {
+    // Record-type prefix in a construction head: exact spec error, now
+    // reachable end-to-end with real record declarations.
+    assert!(err("record Point { x, y }\nPoint.Circle { radius: 1 }").contains("record type Point has no variants"));
+    // Records holding enum values; the enum is extracted by match.
+    let src = "enum Shape { Circle { radius }, Empty }\nrecord Holder { s }\nh = Holder { s: Shape.Circle { radius: 3 } }\n";
+    assert_eq!(ok(&format!("{src}h")).repr(), "Holder { s: Shape.Circle { radius: 3 } }");
+    assert_eq!(num(&format!("{src}match h.s {{ Shape.Circle {{ radius }} => radius _ => 0 }}")), 3.0);
+    // Enums holding records; pattern binds the record, body reads its fields.
+    let src2 = "record Point { x, y }\nenum E { V { p } }\ne = E.V { p: Point { x: 4, y: 5 } }\n";
+    assert_eq!(num(&format!("{src2}match e {{ E.V {{ p }} => p.x + p.y _ => 0 }}")), 9.0);
+    // Enum with a bytes field matched by a bytes literal subpattern.
+    assert_eq!(string("enum E { V { data } }\nmatch (E.V { data: b\"a\" }) { E.V { data: b\"a\" } => 'yes' _ => 'no' }"), "yes");
+    // Record construction through a dotted head stored in a map.
+    assert_eq!(ok("record Point { x, y }\nshapes = {'Point': Point}\nshapes.Point { x: 1, y: 2 }").repr(), "Point { x: 1, y: 2 }");
+    // Direct enum-type head still errors by name with the first variant.
+    assert!(err(&format!("{SHAPE}Shape {{ radius: 1 }}")).contains("enum type Shape requires a variant name (write Shape.Circle { ... })"));
+    // Enum equality never crosses into records with the same fields.
+    assert!(!boolean("record R { x }\nenum E { V { x } }\nR { x: 1 } == E.V { x: 1 }"));
 }
 

@@ -21,6 +21,21 @@ pub struct FunctionVal {
     pub captured_uninitialized: HashSet<String>,
 }
 
+/// A record declaration: nominal identity is this allocation (Rc identity),
+/// not the name, so two declarations with the same name/fields differ.
+#[derive(Debug, Clone)]
+pub struct RecordTypeVal {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+/// A record value: `fields` are stored in declaration order.
+#[derive(Debug, Clone)]
+pub struct RecordVal {
+    pub typ: Rc<RecordTypeVal>,
+    pub fields: Vec<Value>,
+}
+
 /// One number value: an exact i64 integer or an IEEE-754 f64 float
 /// (Lua-style subtypes under a single number type, SPEC 4.1).
 #[derive(Debug, Clone, Copy)]
@@ -157,15 +172,6 @@ impl EnumVal {
     }
 }
 
-/// A record type declaration (spec section 4.10). Only the declaration
-/// identity is represented here so enum construction head resolution can
-/// report the record-prefix error (spec section 3.3); record values and
-/// record construction are a separate feature.
-#[derive(Debug, Clone)]
-pub struct RecordTypeVal {
-    pub name: String,
-    pub fields: Vec<String>,
-}
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -184,6 +190,7 @@ pub enum Value {
     EnumType(Rc<EnumTypeVal>),
     EnumValue(Rc<EnumVal>),
     RecordType(Rc<RecordTypeVal>),
+    Record(Rc<RecordVal>),
     Error(Rc<ErrorVal>),
 }
 
@@ -199,28 +206,41 @@ impl Value {
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
 
-    pub fn type_name(&self) -> &str {
+    pub fn type_name(&self) -> String {
         match self {
-            Value::None => "none",
-            Value::Bool(_) => "bool",
-            Value::Number(_) => "number",
-            Value::Str(_) => "string",
-            Value::Bytes(_) => "bytes",
-            Value::List(_) => "list",
-            Value::Map(_) => "map",
-            Value::Function(_) | Value::Builtin(_) => "function",
-            Value::EnumType(_) | Value::RecordType(_) => "type",
-            Value::EnumValue(v) => &v.enum_type.name,
-            Value::Error(_) => "error",
+            Value::None => "none".to_string(),
+            Value::Bool(_) => "bool".to_string(),
+            Value::Number(_) => "number".to_string(),
+            Value::Str(_) => "string".to_string(),
+            Value::Bytes(_) => "bytes".to_string(),
+            Value::List(_) => "list".to_string(),
+            Value::Map(_) => "map".to_string(),
+            Value::Function(_) | Value::Builtin(_) => "function".to_string(),
+            Value::Error(_) => "error".to_string(),
+            Value::EnumType(_) | Value::RecordType(_) => "type".to_string(),
+            Value::EnumValue(v) => v.enum_type.name.clone(),
+            Value::Record(rec) => rec.typ.name.clone(),
         }
     }
 
-    /// Whether this value is, or recursively contains, a NaN number
-    /// (the map-key rejection rule of spec section 4.8).
-    pub fn contains_nan(&self) -> bool {
-        contains_nan(self)
+    /// Declaration-order index of a record field, if this is a record declaring it.
+    pub fn record_field_position(&self, name: &str) -> Option<usize> {
+        match self {
+            Value::Record(rec) => rec.typ.fields.iter().position(|f| f == name),
+            _ => None,
+        }
     }
 
+    pub fn make_record_mut(&mut self) -> Result<&mut RecordVal, String> {
+        match self {
+            Value::Record(rc) => Ok(Rc::make_mut(rc)),
+            other => Err(format!("expected record, got {}", other.type_name())),
+        }
+    }
+
+    /// Deep NaN scan for map-key validation (SPEC 4.8): delegates to
+    /// the free contains_nan below, which covers records as well.
+    pub fn contains_nan(&self) -> bool { contains_nan(self) }
     /// Only `false` and `none` are falsy (Lua-like); `0`, `""`, `[]` are truthy.
     pub fn truthy(&self) -> bool {
         !matches!(self, Value::None | Value::Bool(false))
@@ -272,6 +292,14 @@ impl Value {
                 format!("{{{}}}", parts.join(", "))
             }
             Value::EnumValue(v) => v.render(),
+            Value::Record(rec) => {
+                if rec.fields.is_empty() {
+                    format!("{} {{}}", rec.typ.name)
+                } else {
+                    let parts: Vec<String> = rec.typ.fields.iter().zip(rec.fields.iter()).map(|(name, v)| format!("{}: {}", name, v.repr())).collect();
+                    format!("{} {{ {} }}", rec.typ.name, parts.join(", "))
+                }
+            }
             Value::Error(payload) => format!("error({:?}, {:?})", payload.kind, payload.message),
             other => format!("{}", other),
         }
@@ -286,14 +314,14 @@ impl fmt::Display for Value {
             Value::Number(n) => write!(f, "{}", format_number(*n)),
             Value::Str(s) => write!(f, "{}", s),
             Value::Bytes(data) => write!(f, "{}", bytes_repr(data)),
-            Value::List(_) | Value::Map(_) => write!(f, "{}", self.repr()),
+            Value::List(_) | Value::Map(_) | Value::Record(_) => write!(f, "{}", self.repr()),
+            Value::RecordType(typ) => write!(f, "<record {}>", typ.name),
             Value::Function(func) => match &func.name {
                 Some(name) => write!(f, "<fn {}>", name),
                 None => write!(f, "<function>"),
             },
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
             Value::EnumType(d) => write!(f, "<enum {}>", d.name),
-            Value::RecordType(d) => write!(f, "<record {}>", d.name),
             Value::EnumValue(v) => write!(f, "{}", v.render()),
             Value::Error(payload) => write!(f, "{}", payload.message),
         }
@@ -349,6 +377,11 @@ impl PartialEq for Value {
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
             (Value::EnumType(a), Value::EnumType(b)) => Rc::ptr_eq(a, b),
             (Value::RecordType(a), Value::RecordType(b)) => Rc::ptr_eq(a, b),
+            (Value::Record(a), Value::Record(b)) => {
+                Rc::ptr_eq(&a.typ, &b.typ)
+                    && a.fields.len() == b.fields.len()
+                    && a.fields.iter().zip(b.fields.iter()).all(|(x, y)| x == y)
+            }
             (Value::EnumValue(a), Value::EnumValue(b)) => {
                 Rc::ptr_eq(&a.enum_type, &b.enum_type)
                     && a.variant == b.variant
@@ -385,6 +418,10 @@ pub fn contains_nan(value: &Value) -> bool {
             Value::EnumValue(ev) => {
                 if !seen.insert(Rc::as_ptr(ev) as usize) { return false; }
                 ev.fields.iter().any(|(_, f)| scan(f, seen))
+            }
+            Value::Record(rec) => {
+                if !seen.insert(Rc::as_ptr(rec) as usize) { return false; }
+                rec.fields.iter().any(|v| scan(v, seen))
             }
             _ => false,
         }

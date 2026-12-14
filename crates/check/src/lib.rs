@@ -92,6 +92,7 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
             check_expr_control_flow(iter, function_depth, loop_depth, out);
             check_control_flow(body, function_depth, loop_depth + 1, out);
         }
+        StmtKind::RecordDecl { .. } => {}
         StmtKind::FnDef { params, body, .. } => {
             // Parameter defaults are evaluated inside the function frame.
             for param in params {
@@ -189,6 +190,12 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
             check_expr_control_flow(then_expr, function_depth, loop_depth, out);
             check_expr_control_flow(else_expr, function_depth, loop_depth, out);
         }
+        ExprKind::Construct { head, fields } => {
+            check_expr_control_flow(head, function_depth, loop_depth, out);
+            for (_, value) in fields {
+                check_expr_control_flow(value, function_depth, loop_depth, out);
+            }
+        }
         ExprKind::Function { params, body, .. } => {
             for param in params {
                 if let Some(default) = &param.default {
@@ -197,11 +204,7 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
             }
             check_control_flow(body, function_depth + 1, 0, out);
         }
-        ExprKind::Construct { fields, .. } => {
-            for (_, value) in fields {
-                check_expr_control_flow(value, function_depth, loop_depth, out);
-            }
-        }
+
         ExprKind::Match { scrutinee, arms } => {
             check_expr_control_flow(scrutinee, function_depth, loop_depth, out);
             for arm in arms {

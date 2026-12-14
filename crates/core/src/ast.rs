@@ -49,9 +49,9 @@ pub enum ExprKind {
     IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
     Function { name: Option<String>, params: Vec<Param>, body: Vec<Stmt> },
     // Construction literal Head { field: value, ... }: head is the dotted
-    // path; field initializers keep source order (validation and storage
-    // order are the runtime's job, spec sections 3.3 and 4.11).
-    Construct { head: Vec<String>, fields: Vec<(String, Expr)> },
+    // path as an expression; field initializers keep source order
+    // (validation and storage order are the runtime's job, spec 3.3/4.10/4.11).
+    Construct { head: Box<Expr>, fields: Vec<(String, Expr)> },
     Match { scrutinee: Box<Expr>, arms: Vec<MatchArm> },
 }
 
@@ -108,6 +108,7 @@ pub enum StmtKind {
     For { pattern: Box<Expr>, iter: Expr, body: Vec<Stmt> },
     FnDef { name: String, params: Vec<Param>, body: Vec<Stmt> },
     EnumDecl { name: String, variants: Vec<EnumVariantDecl> },
+    RecordDecl { name: String, fields: Vec<String> },
     Return(Option<Expr>),
     Break,
     Continue,

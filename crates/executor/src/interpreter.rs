@@ -1,7 +1,7 @@
 use celeris_core::ast::*;
 use celeris_core::error::{err_kind, IResult, RuntimeError};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
-use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, Value};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, RecordTypeVal, RecordVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -105,6 +105,7 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
             StmtKind::EnumDecl { name, .. } => {
                 bound.insert(name.clone());
             }
+            StmtKind::RecordDecl { .. } => {}
             StmtKind::Expr(expr) => collect_match_bindings_in_expr(expr, bound),
             StmtKind::Return(Some(expr)) => collect_match_bindings_in_expr(expr, bound),
             StmtKind::Throw(expr) => collect_match_bindings_in_expr(expr, bound),
@@ -440,6 +441,11 @@ impl Interpreter {
                 }
                 Ok(Flow::Normal)
             }
+            StmtKind::RecordDecl { name, fields } => {
+                let typ = Rc::new(RecordTypeVal { name: name.clone(), fields: fields.clone() });
+                self.assign_var(name, Value::RecordType(typ));
+                Ok(Flow::Normal)
+            }
             StmtKind::FnDef { name, params, body } => {
                 let (captured, captured_uninitialized) = self.snapshot_captured();
                 let func = FunctionVal {
@@ -565,6 +571,7 @@ impl Interpreter {
     /// Bind a destructuring pattern (a name, or a list of names, possibly nested) to a value.
     fn bind_pattern(&mut self, pattern: &Expr, value: &Value, line: usize) -> IResult<()> {
         match &pattern.kind {
+            ExprKind::Paren(inner) => self.bind_pattern(inner, value, line),
             ExprKind::Var(name) => { self.assign_var(name, value.clone()); Ok(()) }
             ExprKind::List(elems) => {
                 let items = match value {
@@ -587,7 +594,8 @@ impl Interpreter {
         if self.pending_flow.is_some() { return Ok(()); }
         if let ExprKind::List(_) = &target.kind {
             return self.bind_pattern(target, &new_value, line);
-        }        if let ExprKind::Var(name) = &target.kind {
+        }
+        if let ExprKind::Var(name) = &target.kind {
             let computed = match op.binary() {
                 None => new_value,
                 Some(bop) => {
@@ -752,6 +760,81 @@ impl Interpreter {
                 self.call_value_with_args(&func, args, expr.line)
             }
         }
+    }
+
+
+    /// Construction literals (SPEC 3.3): the head is evaluated first. A
+    /// dotted head whose prefix (the path before the last segment)
+    /// evaluates to an enum type value constructs that variant; a
+    /// record-type prefix has no variants. Otherwise the whole head is
+    /// evaluated as an ordinary expression: a record type value
+    /// constructs a record, an enum type value names the missing
+    /// variant, and anything else cannot construct a record.
+    fn eval_construct(&mut self, head: &Expr, fields: &[(String, Expr)], line: usize) -> IResult<Value> {
+        if let Some(segs) = dotted_path_segments(head) {
+            if segs.len() >= 2 {
+                let variant = &segs[segs.len() - 1];
+                let prefix = self.eval_head_path(&segs[..segs.len() - 1], line)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
+                match &prefix {
+                    Value::EnumType(decl) => {
+                        let decl = decl.clone();
+                        return self.construct_enum_variant(&decl, variant, fields, line);
+                    }
+                    Value::RecordType(rt) => {
+                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
+                    }
+                    _ => {}
+                }
+            }
+        } else if let ExprKind::Get(prefix_obj, _) = &head.kind {
+            let prefix_val = self.eval(prefix_obj)?;
+            if self.pending_flow.is_some() { return Ok(Value::None); }
+            if let Value::RecordType(rt) = prefix_val {
+                return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
+            }
+        }
+        match self.eval(head)? {
+            Value::EnumType(decl) => {
+                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                Err(err_kind(line, "type", format!("enum type {} requires a variant name (write {}.{} {{ ... }})", decl.name, decl.name, first)))
+            }
+            Value::RecordType(rt) => self.construct_record_value(rt, fields, line),
+            other => Err(err_kind(line, "type", format!("cannot construct record from {} (type {})", other.repr(), other.type_name()))),
+        }
+    }
+
+    fn construct_record_value(&mut self, record_type: Rc<RecordTypeVal>, fields: &[(String, Expr)], line: usize) -> IResult<Value> {
+        // Initializers evaluate left-to-right in source order.
+        let mut evaluated: Vec<(String, Value)> = Vec::with_capacity(fields.len());
+        for (field_name, field_expr) in fields {
+            let value = self.eval(field_expr)?;
+            if self.pending_flow.is_some() { return Ok(Value::None); }
+            evaluated.push((field_name.clone(), value));
+        }
+        // Then field-name validation: duplicate/unknown in source order,
+        // then the first missing field in declaration order.
+        let mut seen: Vec<String> = Vec::new();
+        for (field_name, _) in &evaluated {
+            if seen.contains(field_name) {
+                return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", field_name, record_type.name)));
+            }
+            if !record_type.fields.iter().any(|f| f == field_name) {
+                return Err(err_kind(line, "key", format!("record {} has no field '{}'", record_type.name, field_name)));
+            }
+            seen.push(field_name.clone());
+        }
+        for declared in &record_type.fields {
+            if !seen.contains(declared) {
+                return Err(err_kind(line, "value", format!("missing field '{}' for record {}", declared, record_type.name)));
+            }
+        }
+        let mut values: Vec<Value> = Vec::with_capacity(record_type.fields.len());
+        for declared in &record_type.fields {
+            let value = evaluated.iter().find(|(name, _)| name == declared).expect("validated above").1.clone();
+            values.push(value);
+        }
+        Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })))
     }
 
     /// Evaluate call argument expressions left-to-right in source order,
@@ -939,19 +1022,24 @@ impl Interpreter {
             Some(v) => v.clone(),
             None => return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant_name))),
         };
-        // Field initializers are evaluated left-to-right in source order;
-        // each must name a declared field exactly once.
+        // Field initializers evaluate left-to-right in source order,
+        // then field-name validation (shared with record construction):
+        // duplicate/unknown in source order, then missing in decl order.
         let mut provided: Vec<(String, Value)> = Vec::new();
         for (fname, fexpr) in fields {
             let value = self.eval(fexpr)?;
             if self.pending_flow.is_some() { return Ok(Value::None); }
+            provided.push((fname.clone(), value));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (fname, _) in &provided {
+            if seen.contains(fname) {
+                return Err(err_kind(line, "value", format!("duplicate field '{}' in variant {}.{}", fname, decl.name, variant_name)));
+            }
             if !vdecl.fields.contains(fname) {
                 return Err(err_kind(line, "type", format!("variant {}.{} has no field '{}'", decl.name, variant_name, fname)));
             }
-            if provided.iter().any(|(n, _)| n == fname) {
-                return Err(err_kind(line, "value", format!("duplicate field '{}' in variant {}.{}", fname, decl.name, variant_name)));
-            }
-            provided.push((fname.clone(), value));
+            seen.push(fname.clone());
         }
         for f in &vdecl.fields {
             if !provided.iter().any(|(n, _)| n == f) {
@@ -966,34 +1054,6 @@ impl Interpreter {
         Ok(Value::EnumValue(Rc::new(EnumVal { enum_type: decl.clone(), variant: variant_name.to_string(), fields: ordered })))
     }
 
-    fn eval_construct(&mut self, head: &[String], fields: &[(String, Expr)], line: usize) -> IResult<Value> {
-        if head.len() >= 2 {
-            let variant = &head[head.len() - 1];
-            // The path before the variant name is evaluated first.
-            let prefix = self.eval_head_path(&head[..head.len() - 1], line)?;
-            match &prefix {
-                Value::EnumType(decl) => {
-                    let decl = decl.clone();
-                    return self.construct_enum_variant(&decl, variant, fields, line);
-                }
-                Value::RecordType(rt) => {
-                    return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
-                }
-                _ => {}
-            }
-        }
-        // Otherwise the whole head is evaluated as an ordinary expression
-        // and must yield a record type value (a separate feature, spec
-        // 4.10); an enum type value names the missing variant instead.
-        let whole = self.eval_head_path(head, line)?;
-        match &whole {
-            Value::EnumType(decl) => {
-                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
-                Err(err_kind(line, "type", format!("enum type {} requires a variant name (write {}.{} {{ ... }})", decl.name, decl.name, first)))
-            }
-            other => Err(err_kind(line, "type", format!("cannot construct record from {} (type {})", other.repr(), other.type_name()))),
-        }
-    }
 
     fn resolve_pattern(&mut self, pattern: &Pattern, line: usize) -> IResult<ResolvedPattern> {
         match pattern {
@@ -1205,6 +1265,10 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
             Some(v) => Ok(v.clone()),
             None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
         },
+        Value::Record(rec) => match rec.typ.fields.iter().position(|f| f == name) {
+            Some(pos) => Ok(rec.fields[pos].clone()),
+            None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name, name))),
+        },
         Value::Error(payload) if name == "message" => Ok(Value::str(payload.message.clone())),
         Value::Error(payload) if name == "kind" => Ok(Value::str(payload.kind.clone())),
         Value::EnumType(decl) => match decl.variant(name) {
@@ -1219,6 +1283,21 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
         Value::EnumValue(ev) => Err(enum_cannot_access(name, &ev.enum_type.name, line)),
         other => Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
     }
+}
+
+/// If `expr` is a pure dotted name path (`a.b.c`, parens transparent),
+/// return its segments in order; otherwise None.
+fn dotted_path_segments(expr: &Expr) -> Option<Vec<String>> {
+    fn collect(expr: &Expr, out: &mut Vec<String>) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => collect(inner, out),
+            ExprKind::Var(name) => { out.push(name.clone()); true }
+            ExprKind::Get(object, name) => collect(object, out) && { out.push(name.clone()); true },
+            _ => false,
+        }
+    }
+    let mut segs = Vec::new();
+    if collect(expr, &mut segs) && !segs.is_empty() { Some(segs) } else { None }
 }
 
 fn receiver_root_name(expr: &Expr) -> Option<String> {
@@ -1265,6 +1344,15 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
                 Ok(&mut pairs[pos].1)
             }
             Value::EnumValue(ev) => Err(enum_cannot_access(name, &ev.enum_type.name, line)),
+            Value::Record(_) => {
+                let typ_name = match &*cur { Value::Record(rec) => rec.typ.name.clone(), _ => unreachable!() };
+                let pos = match cur.record_field_position(name) {
+                    Some(pos) => pos,
+                    None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
+                };
+                let rec = cur.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
+                Ok(&mut rec.fields[pos])
+            }
             Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot access '.{}' on {}", name, cur.type_name()))),
             other => Err(err_kind(line, "type", format!("cannot access '.{}' on {}", name, other.type_name()))),
         },
@@ -1305,6 +1393,16 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
                 Ok(())
             }
             Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type.name))),
+            Value::Record(_) => {
+                let typ_name = match &*parent { Value::Record(rec) => rec.typ.name.clone(), _ => unreachable!() };
+                let pos = match parent.record_field_position(name) {
+                    Some(pos) => pos,
+                    None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
+                };
+                let rec = parent.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
+                rec.fields[pos] = value;
+                Ok(())
+            }
             Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {}", name, parent.type_name()))),
             other => Err(err_kind(line, "type", format!("cannot assign '.{}' on {}", name, other.type_name()))),
         },
@@ -1322,6 +1420,16 @@ mod tests {
         let stmts = parser::parse(tokens).map_err(|e| RuntimeError::new(0, e.to_string()))?;
         let mut interp = Interpreter::new();
         interp.run_repl(&stmts)
+    }
+
+
+    fn ok_value(source: &str) -> Value {
+        run_source(source).unwrap().expect("expected a trailing value")
+    }
+    fn repr_of(source: &str) -> String { ok_value(source).repr() }
+    fn err_contains(source: &str, needle: &str) {
+        let err = run_source(source).unwrap_err();
+        assert!(err.msg.contains(needle), "expected {:?} in {:?}", needle, err.msg);
     }
 
     fn run_value(source: &str) -> Value {
@@ -1385,17 +1493,575 @@ mod tests {
         assert!(matches!(value, Value::Number(Number::Int(3))), "{}", value.repr());
     }
 
+
+    #[test]
+    fn record_declaration_and_construction() {
+        let src = "record Point { x, y, }\np = Point { y: 2, x: 1 }\n";
+        assert_eq!(repr_of(&format!("{src}p")), "Point { x: 1, y: 2 }");
+        assert_eq!(repr_of(&format!("{src}type(p)")), "\"Point\"");
+        assert_eq!(repr_of(&format!("{src}p.x")), "1");
+        assert_eq!(repr_of(&format!("{src}string(p)")), "\"Point { x: 1, y: 2 }\"");
+        assert_eq!(
+            repr_of("record Point { x, y }\nPoint { y: 2, x: none }"),
+            "Point { x: none, y: 2 }"
+        );
+        assert_eq!(
+            repr_of("record Point { x, y }\nPoint { x: 1, y: 2, }"),
+            "Point { x: 1, y: 2 }"
+        );
+    }
+
+
+    #[test]
+    fn record_declaration_and_literal_across_lines() {
+        assert_eq!(
+            repr_of("record Point {\n    x,\n    y\n}\np = Point {\n    x: 1,\n    y: 2\n}\np"),
+            "Point { x: 1, y: 2 }"
+        );
+    }
+
+    #[test]
+    fn zero_field_record() {
+        let src = "record Empty {}\ne = Empty {}";
+        assert_eq!(repr_of(&format!("{src}\ne")), "Empty {}");
+        assert_eq!(repr_of(&format!("{src}\ntype(e)")), "\"Empty\"");
+        assert_eq!(repr_of(&format!("{src}\nboolean(e)")), "true");
+        assert_eq!(repr_of(&format!("{src}\ne == Empty {{}}")), "true");
+    }
+
+    #[test]
+    fn record_declaration_errors() {
+        err_contains("record Point { x, x }", "duplicate field 'x' in record Point");
+        err_contains("record Point { x, y, x }", "duplicate field 'x' in record Point");
+        err_contains(
+            "function f() { record Point { x } }",
+            "record declarations are only allowed at the top level",
+        );
+        err_contains(
+            "if true { record Point { x } }",
+            "record declarations are only allowed at the top level",
+        );
+        err_contains(
+            "while true { record Point { x } }",
+            "record declarations are only allowed at the top level",
+        );
+        err_contains(
+            "function f() {\n  if true {\n    record P { x }\n  }\n}",
+            "record declarations are only allowed at the top level",
+        );
+    }
+
+    #[test]
+    fn construction_field_errors() {
+        err_contains(
+            "record Point { x, y }\np = Point { x: 1 }",
+            "missing field 'y' for record Point",
+        );
+        err_contains(
+            "record Point { x, y }\np = Point { x: 1, y: 2, z: 3 }",
+            "record Point has no field 'z'",
+        );
+        err_contains(
+            "record Point { x, y }\np = Point { x: 1, x: 2, y: 3 }",
+            "duplicate field 'x' in record Point",
+        );
+        err_contains(
+            "record Point { x }\np = Point {}",
+            "missing field 'x' for record Point",
+        );
+    }
+
+    #[test]
+    fn construction_evaluation_order_and_head_alias() {
+        let base = "log = []\nfunction track(v) { log.append(v)\n return v }\nrecord Point { x, y }\n";
+        assert_eq!(repr_of(&format!("{base}p = Point {{ y: track(2), x: track(1) }}\nlog")), "[2, 1]");
+        assert_eq!(
+            repr_of(&format!("{base}p = Point {{ y: track(2), x: track(1) }}\np")),
+            "Point { x: 1, y: 2 }"
+        );
+        err_contains("record Point { x }\np = Missing { x: missing_var }", "undefined variable 'Missing'");
+        assert_eq!(
+            repr_of("record Point { x }\nAlias = Point\nAlias { x: 9 }"),
+            "Point { x: 9 }"
+        );
+        assert_eq!(
+            repr_of("record Point { x }\nholders = {\"Point\": Point}\nholders.Point { x: 3 }"),
+            "Point { x: 3 }"
+        );
+    }
+
+    #[test]
+    fn construction_head_errors() {
+        err_contains(
+            "record Point { x }\np = Point.Circle { x: 1 }",
+            "record type Point has no variants",
+        );
+        err_contains(
+            "record Point { x }\nn = 42\np = n { x: 1 }",
+            "cannot construct record from 42 (type number)",
+        );
+        err_contains(
+            "record Point { x }\ns = \"hi\"\np = s { x: 1 }",
+            "cannot construct record from \"hi\" (type string)",
+        );
+        err_contains(
+            "record Point { x }\np = Point { x: 1 }\nq = p { x: 2 }",
+            "cannot construct record from Point { x: 1 } (type Point)",
+        );
+    }
+
+    #[test]
+    fn record_type_value_semantics() {
+        let src = "record Point { x }\n";
+        assert_eq!(repr_of(&format!("{src}type(Point)")), "\"type\"");
+        assert_eq!(repr_of(&format!("{src}string(Point)")), "\"<record Point>\"");
+        assert_eq!(repr_of(&format!("{src}Point")), "<record Point>");
+        assert_eq!(repr_of(&format!("{src}Point == Point")), "true");
+        assert_eq!(repr_of(&format!("{src}Point == Point.copy()")), "true");
+        assert_eq!(repr_of(&format!("{src}boolean(Point)")), "true");
+        err_contains(&format!("{src}Point.foo()"), "type has no method 'foo'");
+        err_contains(&format!("{src}y = Point.foo"), "type has no attribute 'foo' (methods must be called)");
+        err_contains(&format!("{src}Point()"), "cannot call value of type type (<record Point>)");
+    }
+
+    #[test]
+    fn record_type_redeclaration_and_reassignment() {
+        let src = "record Point { x }\nold_type = Point\nold_val = Point { x: 1 }\nrecord Point { x }\n";
+        assert_eq!(repr_of(&format!("{src}old_type == Point")), "false");
+        assert_eq!(repr_of(&format!("{src}old_type == old_type.copy()")), "true");
+        assert_eq!(repr_of(&format!("{src}old_val == Point {{ x: 1 }}")), "false");
+        assert_eq!(repr_of(&format!("{src}old_val == old_val.copy()")), "true");
+        assert_eq!(repr_of(&format!("{src}old_val")), "Point { x: 1 }");
+        assert_eq!(repr_of(&format!("{src}type(old_val)")), "\"Point\"");
+        let src2 = "record Point { x }\np = Point { x: 1 }\nPoint = 42\n";
+        assert_eq!(repr_of(&format!("{src2}type(Point)")), "\"number\"");
+        assert_eq!(repr_of(&format!("{src2}p")), "Point { x: 1 }");
+        assert_eq!(repr_of(&format!("{src2}type(p)")), "\"Point\"");
+    }
+
+    #[test]
+    fn field_read_and_unknown_field() {
+        let src = "record Point { x, y }\np = Point { x: 1, y: 2 }\n";
+        assert_eq!(repr_of(&format!("{src}p.x")), "1");
+        err_contains(&format!("{src}p.z"), "record Point has no field 'z'");
+        err_contains(&format!("{src}p.z = 3"), "record Point has no field 'z'");
+        err_contains(&format!("{src}p.z += 3"), "record Point has no field 'z'");
+        err_contains("record Inner { v }\nrecord Outer { pos }\no = Outer { pos: Inner { v: 1 } }\no.pos.z = 2", "record Inner has no field 'z'");
+    }
+
+    #[test]
+    fn record_method_restrictions_and_callable_field() {
+        let src = "record R { cb, val }\nfunction inc(x) { return x + 1 }\nr = R { cb: inc, val: 41 }\n";
+        assert_eq!(repr_of(&format!("{src}result = (r.cb)(r.val)\nresult")), "42");
+        assert_eq!(repr_of(&format!("{src}f = r.cb\nf(41)")), "42");
+        assert_eq!(repr_of(&format!("{src}r.copy().val")), "41");
+        err_contains(&format!("{src}r.cb(41)"), "R has no method 'cb'");
+        err_contains(&format!("{src}r.length()"), "R has no method 'length'");
+        err_contains(&format!("{src}r.anything(1)"), "R has no method 'anything'");
+    }
+
+
+    #[test]
+    fn parenthesized_mutating_receivers_discard_mutation() {
+        // SPEC 7.1: a mutating COW method whose receiver is a parenthesized
+        // expression (not a place) is applied to a temporary: the return
+        // value is kept, the mutation is discarded.
+        assert_eq!(repr_of("xs = [1]; (xs).append(2); xs"), "[1]");
+        assert_eq!(repr_of("xs = [1]; xs.append(2); xs"), "[1, 2]");
+        assert_eq!(repr_of("xs = [1, 2]; result = (xs).pop(); result"), "2");
+        assert_eq!(repr_of("xs = [1, 2]; (xs).pop(); xs"), "[1, 2]");
+        assert_eq!(repr_of("xs = [2, 1]; (xs).sort(); xs"), "[2, 1]");
+        // Nested place-shaped receiver: (b.items) is parenthesized, so the
+        // append/pop lands on a temporary list, not on b.items.
+        assert_eq!(repr_of("record Box { items }\nb = Box { items: [1] }; (b.items).append(2); b"), "Box { items: [1] }");
+        assert_eq!(repr_of("record Box { items }\nb = Box { items: [1] }; result = (b.items).pop(); result"), "1");
+        assert_eq!(repr_of("record Box { items }\nb = Box { items: [1] }; (b.items).pop(); b"), "Box { items: [1] }");
+        assert_eq!(repr_of("record Box { items }\nb = Box { items: [1] }; b.items.append(2); b"), "Box { items: [1, 2] }");
+    }
+
+
+
+    #[test]
+    fn records_with_exact_numbers_and_paren_dispatch() {
+        // Exact integer fields keep full i64 precision (SPEC 4.1/4.4).
+        assert_eq!(repr_of("record Point { x }\nPoint { x: 9007199254740993 }"), "Point { x: 9007199254740993 }");
+        assert_eq!(repr_of("record Point { x }\np = Point { x: 9007199254740993 }\np.x + 1"), "9007199254740994");
+        assert_eq!(repr_of("record Point { x }\nPoint { x: 9007199254740993 } == Point { x: 9007199254740992.0 }"), "false");
+        // Whole-number floats equal the corresponding integers, including
+        // as record fields and as record map keys.
+        assert_eq!(repr_of("record Point { x }\nPoint { x: 1 } == Point { x: 1.0 }"), "true");
+        assert_eq!(repr_of("record Point { x }\nm = {Point { x: 1 }: \"intkey\"}\nm[Point { x: 1.0 }]"), "\"intkey\"");
+        // Bitwise operators work on exact integer fields.
+        assert_eq!(repr_of("record Point { x }\nPoint { x: 12 }.x & 10"), "8");
+        assert_eq!(repr_of("record Point { x }\np = Point { x: 12 }\n~p.x"), "-13");
+        // Checked exact overflow inside a record place assignment.
+        assert_eq!(
+            repr_of("record Point { x }\ntry { q = Point { x: 9223372036854775807 }\n q.x += 1 } catch e { result = [e.kind, e.message] }\nresult"),
+            "[\"value\", \"integer overflow\"]"
+        );
+        // Parenthesized record reads and copies dispatch normally.
+        assert_eq!(repr_of("record Point { x }\np = Point { x: 12 }\n(p).x"), "12");
+        assert_eq!(repr_of("record Point { x }\np = Point { x: 12 }\n(p.copy()).x"), "12");
+        assert_eq!(repr_of("record Point { x }\n(Point { x: 5 }).x"), "5");
+        // Mutating a captured record field list through a closure is
+        // rejected as a captured binding (kind immutable, SPEC 6.4/7.1),
+        // while read-only methods on captured records still work.
+        assert_eq!(
+            repr_of("record Box { items }\nfunction make(b) { return () => b.items.append(1) }\ntry { make(Box { items: [] })() } catch e { result = [e.kind, e.message] }\nresult"),
+            "[\"immutable\", \"cannot mutate captured binding 'b' (captured by value; use a cell)\"]"
+        );
+        assert_eq!(
+            repr_of("record Box { items }\nfunction make(b) { return () => b.items.length() }\nmake(Box { items: [1, 2] })()"),
+            "2"
+        );
+    }
+
+    #[test]
+    fn records_with_defaults_and_kwargs() {
+        // A record-typed default is constructed fresh at call time on every
+        // call (never cached/shared): mutating one call's default record
+        // does not leak into the next call.
+        let fresh = "record Point { x }\nfunction f(p = Point { x: 1 }) { p.x += 1\n return p }\na = f()\nb = f()\na.x = 99\nresult = [a, b]\nresult";
+        assert_eq!(repr_of(fresh), "[Point { x: 99 }, Point { x: 2 }]");
+        // The default is not evaluated at definition time, and is evaluated
+        // once per call that omits the argument.
+        let base = "log = []\nfunction track(v) { log.append(v)\n return v }\nrecord Point { x }\nfunction g(p = Point { x: track(7) }) { return p.x }\n";
+        assert_eq!(repr_of(&format!("{base}log")), "[]");
+        assert_eq!(repr_of(&format!("{base}g()\ng()\nlog")), "[7, 7]");
+        // A default may read an earlier parameter holding a record.
+        assert_eq!(
+            repr_of("record Point { x, y }\nfunction h(p, q = Point { x: p.x + 1, y: 0 }) { return q }\nh(Point { x: 4, y: 9 })"),
+            "Point { x: 5, y: 0 }"
+        );
+        // Records pass positionally and by keyword, in any keyword order.
+        let kw = "record Point { x, y }\nfunction make(p, q = Point { x: 0, y: 0 }) { return q }\n";
+        assert_eq!(repr_of(&format!("{kw}make(Point {{ x: 1, y: 2 }})")), "Point { x: 0, y: 0 }");
+        assert_eq!(repr_of(&format!("{kw}make(Point {{ x: 1, y: 2 }}, q = Point {{ x: 3, y: 4 }})")), "Point { x: 3, y: 4 }");
+        assert_eq!(repr_of(&format!("{kw}make(q = Point {{ x: 5, y: 6 }}, p = Point {{ x: 1, y: 2 }})")), "Point { x: 5, y: 6 }");
+        err_contains(&format!("{kw}make(p = Point {{ x: 1, y: 2 }}, z = 1)"), "unexpected keyword argument 'z'");
+        // Argument evaluation order: positional first, then the keyword
+        // value, whose record construction initializers run left-to-right.
+        let order = "log = []\nfunction track(v) { log.append(v)\n return v }\nrecord Point { x, y }\nfunction take(a, q) { return q }\ntake(track(1), q = Point { x: track(2), y: track(3) })\nlog";
+        assert_eq!(repr_of(order), "[1, 2, 3]");
+        // An arrow default may construct a record; captured records work as defaults.
+        assert_eq!(repr_of("record Point { x }\ng = (p = Point { x: 3 }) => p.x\ng()"), "3");
+        assert_eq!(repr_of("record Point { x }\nfunction make(p) { return (q = p) => q.x }\nmake(Point { x: 9 })()"), "9");
+        // Method calls reject keywords (after receiver resolution, before
+        // dispatch); positional calls on records still report no method.
+        let rec = "record Point { x }\np = Point { x: 1 }\n";
+        err_contains(&format!("{rec}p.copy(v = 1)"), "copy() does not accept keyword arguments");
+        err_contains(&format!("{rec}p.foo(v = 1)"), "foo() does not accept keyword arguments");
+        err_contains(&format!("{rec}p.foo(1)"), "Point has no method 'foo'");
+        // Method arguments evaluate before the receiver is read: the
+        // track() side effect happens even though reading p.z then fails.
+        assert_eq!(
+            repr_of("log = []\nfunction track(v) { log.append(v)\n return v }\nrecord Point { x }\np = Point { x: 1 }\ntry { p.z.copy(track(7)) } catch e { result = [e.kind, e.message] }\nresult"),
+            "[\"key\", \"record Point has no field 'z'\"]"
+        );
+        assert_eq!(
+            repr_of("log = []\nfunction track(v) { log.append(v)\n return v }\nrecord Point { x }\np = Point { x: 1 }\ntry { p.z.copy(track(7)) } catch e { result = log }\nresult"),
+            "[7]"
+        );
+    }
+
+    #[test]
+    fn records_in_try_catch_elif_and_fstrings() {
+        // Record construction errors are catchable with stable kinds.
+        assert_eq!(
+            repr_of("record Point { x, y }\ntry { p = Point { x: 1 } } catch e { result = [e.kind, e.message] }\nresult"),
+            "[\"value\", \"missing field 'y' for record Point\"]"
+        );
+        assert_eq!(
+            repr_of("record Point { x }\np = Point { x: 1 }\ntry { q = p.z } catch e { result = [e.kind, e.message] }\nresult"),
+            "[\"key\", \"record Point has no field 'z'\"]"
+        );
+        assert_eq!(
+            repr_of("record Point { x }\nn = 42\ntry { q = n { x: 1 } } catch e { result = [e.kind, e.message] }\nresult"),
+            "[\"type\", \"cannot construct record from 42 (type number)\"]"
+        );
+        // finally runs after a caught record error.
+        assert_eq!(
+            repr_of("record Point { x }\np = Point { x: 1 }\nresult = 0\ntry { q = p.z } catch e { result = 1 } finally { result += 10 }\nresult"),
+            "11"
+        );
+        // elif chains (statement and expression) over record conditions.
+        assert_eq!(
+            repr_of("record Point { ok }\nresult = 0\nif (Point { ok: false }).ok { result = 1 } elif (Point { ok: true }).ok { result = 2 } else { result = 3 }\nresult"),
+            "2"
+        );
+        assert_eq!(
+            repr_of("record Point { ok }\nv = if (Point { ok: false }).ok { 1 } elif (Point { ok: true }).ok { 2 } else { 3 }\nv"),
+            "2"
+        );
+        // Formatted strings interpolate records and record types by Display,
+        // and construction literals work inside interpolations.
+        let displayed = ok_value("record Point { x, y }\np = Point { x: 1, y: 2 }\nf\"p={p} type={Point} x={p.x}\"");
+        match &displayed {
+            Value::Str(s) => assert_eq!(&**s, "p=Point { x: 1, y: 2 } type=<record Point> x=1"),
+            other => panic!("expected string, got {}", other.repr()),
+        }
+        let built = ok_value("record Point { x, y }\nf\"{Point { x: 7, y: 8 } }\"");
+        match &built {
+            Value::Str(s) => assert_eq!(&**s, "Point { x: 7, y: 8 }"),
+            other => panic!("expected string, got {}", other.repr()),
+        }
+        // Comparisons remain non-associative; parenthesized grouping works.
+        err_contains(
+            "record Point { x }\np = Point { x: 1 }\nq = Point { x: 1 }\np == q == true",
+            "comparison operators cannot be chained",
+        );
+        assert_eq!(
+            repr_of("record Point { x }\np = Point { x: 1 }\nq = Point { x: 1 }\nresult = (p == q) == true\nresult"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn method_extraction_is_an_error_for_other_types() {
+        err_contains("y = \"hi\".upper", "string has no attribute 'upper' (methods must be called)");
+        err_contains("xs = [1]\ny = xs.append", "list has no attribute 'append' (methods must be called)");
+        err_contains("y = (1).foo", "number has no attribute 'foo' (methods must be called)");
+        err_contains("y = true.foo", "bool has no attribute 'foo' (methods must be called)");
+        err_contains("y = none.foo", "none has no attribute 'foo' (methods must be called)");
+        assert_eq!(repr_of("m = {\"a\": 1}\nm.a"), "1");
+    }
+
+    #[test]
+    fn record_cow_simple_and_compound() {
+        let src = "record Point { x, y }\np = Point { x: 1, y: 2 }\nq = p\nq.x = 99\nq.y += 1\n";
+        assert_eq!(repr_of(&format!("{src}p")), "Point { x: 1, y: 2 }");
+        assert_eq!(repr_of(&format!("{src}q")), "Point { x: 99, y: 3 }");
+        assert_eq!(repr_of(&format!("{src}result = [p, q]\nresult")), "[Point { x: 1, y: 2 }, Point { x: 99, y: 3 }]");
+        assert_eq!(repr_of(&format!("{src}p.copy() == p")), "true");
+    }
+
+    #[test]
+    fn record_cow_nested_and_list_fields() {
+        let src = "record Inner { v }\nrecord Outer { pos, items }\ninner = Inner { v: 1 }\no1 = Outer { pos: inner, items: [10, 20] }\no2 = o1\no2.pos.v = 99\no2.items[0] = 77\no2.items.append(30)\no2.pos.v += 1\n";
+        assert_eq!(repr_of(&format!("{src}o1")), "Outer { pos: Inner { v: 1 }, items: [10, 20] }");
+        assert_eq!(repr_of(&format!("{src}o2")), "Outer { pos: Inner { v: 100 }, items: [77, 20, 30] }");
+        assert_eq!(repr_of(&format!("{src}inner")), "Inner { v: 1 }");
+        let src2 = "record Inner { v }\nrecord Outer { pos }\no = Outer { pos: Inner { v: 1 } }\narr = [o]\narr2 = arr.copy()\narr[0].pos.v = 55\n";
+        assert_eq!(repr_of(&format!("{src2}arr")), "[Outer { pos: Inner { v: 55 } }]");
+        assert_eq!(repr_of(&format!("{src2}arr2")), "[Outer { pos: Inner { v: 1 } }]");
+        assert_eq!(repr_of(&format!("{src2}o")), "Outer { pos: Inner { v: 1 } }");
+        let src3 = "record Box { items }\na = Box { items: [3, 1, 2] }\nb = a\na.items.sort()\n";
+        assert_eq!(repr_of(&format!("{src3}a")), "Box { items: [1, 2, 3] }");
+        assert_eq!(repr_of(&format!("{src3}b")), "Box { items: [3, 1, 2] }");
+    }
+
+    #[test]
+    fn record_mutation_through_function_and_global() {
+        let src = "record Point { x }\nfunction bump(p) { p.x += 10\n return p }\norig = Point { x: 1 }\nchanged = bump(orig)\n";
+        assert_eq!(repr_of(&format!("{src}orig")), "Point { x: 1 }");
+        assert_eq!(repr_of(&format!("{src}changed")), "Point { x: 11 }");
+        let src2 = "record Box { items }\ng = Box { items: [] }\nfunction add() { g.items.append(5) }\nadd()\n";
+        assert_eq!(repr_of(&format!("{src2}g")), "Box { items: [5] }");
+        let src3 = "record Point { x }\nfunction make(v) { p = Point { x: v }\n return () => p.x }\n";
+        assert_eq!(repr_of(&format!("{src3}make(7)()")), "7");
+    }
+
+    #[test]
+    fn record_equality() {
+        let src = "record Point { x, y }\np = Point { x: 1, y: 2 }\n";
+        assert_eq!(repr_of(&format!("{src}p == Point {{ y: 2, x: 1 }}")), "true");
+        assert_eq!(repr_of(&format!("{src}p != Point {{ x: 1, y: 3 }}")), "true");
+        assert_eq!(repr_of(&format!("{src}p == {{\"x\": 1, \"y\": 2}}")), "false");
+        assert_eq!(repr_of(&format!("{src}p == [1, 2]")), "false");
+        assert_eq!(repr_of(&format!("{src}p == \"x\"")), "false");
+        assert_eq!(
+            repr_of("record A { x }\nrecord B { x }\nA { x: 1 } == B { x: 1 }"),
+            "false"
+        );
+        assert_eq!(
+            repr_of("record Inner { v }\nrecord Outer { pos }\nOuter { pos: Inner { v: 1 } } == Outer { pos: Inner { v: 1 } }"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn record_and_type_map_keys() {
+        let src = "record Point { x, y }\nm = {}\nm[Point { x: 1, y: 2 }] = \"a\"\n";
+        assert_eq!(repr_of(&format!("{src}m[Point {{ y: 2, x: 1 }}]")), "\"a\"");
+        assert_eq!(repr_of(&format!("{src}m.get(Point {{ x: 9, y: 9 }}, \"missing\")")), "\"missing\"");
+        assert_eq!(repr_of(&format!("{src}Point {{ x: 1, y: 2 }} in m")), "true");
+        assert_eq!(repr_of(&format!("{src}Point {{ x: 9, y: 9 }} in m")), "false");
+        assert_eq!(
+            repr_of("record Point { x }\nlit = {Point { x: 1 }: \"lit\"}\nlit[Point { x: 1 }]"),
+            "\"lit\""
+        );
+        let src2 = "record Point { x }\nm = {}\nm[Point] = \"typekey\"\n";
+        assert_eq!(repr_of(&format!("{src2}m[Point.copy()]")), "\"typekey\"");
+        assert_eq!(repr_of(&format!("{src2}Point in m")), "true");
+        let src3 = "record Point { x }\nm = {Point { x: 1 }: \"a\", Point { x: 2 }: \"b\", Point { x: 1 }: \"c\"}\n";
+        assert_eq!(repr_of(&format!("{src3}result = [m[Point {{ x: 1 }}], length(m)]\nresult")), "[\"c\", 2]");
+        err_contains(
+            "record Point { x }\nold = Point\nrecord Point { x }\nm = {old { x: 1 }: \"a\"}\nm[Point { x: 1 }]",
+            "key not found:",
+        );
+    }
+
+    #[test]
+    fn nan_record_map_keys_rejected() {
+        err_contains(
+            "record Point { x, y }\nm = {Point { x: float(\"NaN\"), y: 1 }: 1}",
+            "cannot use NaN as a map key",
+        );
+        err_contains(
+            "record Point { x }\nm = {}\nm[Point { x: [float(\"NaN\")] }] = 1",
+            "cannot use NaN as a map key",
+        );
+        err_contains(
+            "record Point { x }\nm = {}\nrec = Point { x: float(\"NaN\") }\nm.get(rec)",
+            "cannot use NaN as a map key",
+        );
+        err_contains(
+            "record Point { x }\nm = {}\nrec = Point { x: float(\"NaN\") }\nrec in m",
+            "cannot use NaN as a map key",
+        );
+        err_contains(
+            "m = {}\nm[float(\"NaN\")] = 1",
+            "cannot use NaN as a map key",
+        );
+        err_contains("record Point { x }\nm = {}\nrec = Point { x: float(\"NaN\") }\nm.set(rec, 1)", "cannot use NaN as a map key");
+        err_contains("record Point { x }\nm = {}\nrec = Point { x: float(\"NaN\") }\nm.contains(rec)", "cannot use NaN as a map key");
+        assert_eq!(repr_of("record Point { x }\nPoint { x: float(\"NaN\") }"), "Point { x: NaN }");
+    }
+
+    #[test]
+    fn record_display_repr_and_truthiness() {
+        let src = "record Inner { s }\nrecord Outer { inner, xs }\no = Outer { xs: [Inner { s: \"a\" }], inner: Inner { s: \"b\" }}\n";
+        assert_eq!(repr_of(&format!("{src}o")), "Outer { inner: Inner { s: \"b\" }, xs: [Inner { s: \"a\" }] }");
+        let displayed = ok_value(&format!("{src}string(o)"));
+        match &displayed {
+            Value::Str(s) => assert_eq!(&**s, "Outer { inner: Inner { s: \"b\" }, xs: [Inner { s: \"a\" }] }"),
+            other => panic!("expected string, got {}", other.repr()),
+        }
+        assert_eq!(repr_of(&format!("{src}result = [o]\nresult")), "[Outer { inner: Inner { s: \"b\" }, xs: [Inner { s: \"a\" }] }]");
+        assert_eq!(repr_of(&format!("{src}boolean(o)")), "true");
+        assert_eq!(repr_of(&format!("{src}result = if o {{ 1 }} else {{ 2 }}\nresult")), "1");
+        assert_eq!(repr_of("record User { name }\nUser { name: \"ada\" }"), "User { name: \"ada\" }");
+    }
+
+    #[test]
+    fn record_restriction_errors() {
+        let src = "record Point { x }\np = Point { x: 1 }\n";
+        err_contains(&format!("{src}for i in p {{ print(i) }}"), "cannot iterate over Point");
+        err_contains(&format!("{src}p[0]"), "cannot index Point { x: 1 } (type Point)");
+        err_contains(&format!("{src}p[0:1]"), "cannot slice Point { x: 1 } (type Point)");
+        err_contains(&format!("{src}length(p)"), "length() of Point { x: 1 } (type Point)");
+        err_contains(&format!("{src}p < p"), "cannot compare Point and Point");
+        err_contains(&format!("{src}p <= p"), "cannot compare Point and Point");
+        err_contains(&format!("{src}min(p, p)"), "cannot compare Point and Point");
+        err_contains(&format!("{src}max(p, p)"), "cannot compare Point and Point");
+        err_contains(&format!("{src}enumerate(p)"), "enumerate() expects a list, string, map or bytes, got Point");
+        err_contains(&format!("{src}p()"), "cannot call value of type Point (Point { x: 1 })");
+        err_contains(&format!("{src}p[0] = 2"), "cannot assign index on Point { x: 1 } (type Point)");
+        err_contains("record Point { x }\nlength(Point)", "length() of <record Point> (type type)");
+        err_contains("record Point { x }\nfor i in Point { print(i) }", "cannot iterate over type");
+        err_contains("record Point { x }\nPoint[0]", "cannot index <record Point> (type type)");
+        err_contains("record Point { x }\nPoint < Point", "cannot compare type and type");
+    }
+
+    #[test]
+    fn construction_block_header_positions() {
+        let src = "record Point { ok, x }\nresult = 0\nif (Point { ok: true, x: 1 }).ok { result = 1 }\n";
+        assert_eq!(repr_of(&format!("{src}result")), "1");
+        assert_eq!(
+            repr_of("record Point { ok }\nv = if (Point { ok: false }).ok { 10 } else { 20 }\nv"),
+            "20"
+        );
+        let srcw = "record Point { ok, x }\ni = 0\nwhile (Point { ok: true, x: i }).x < 2 { i += 1 }\n";
+        assert_eq!(repr_of(&format!("{srcw}i")), "2");
+        assert_eq!(
+            repr_of("record Outer { items }\ntotal = 0\nfor v in (Outer { items: [1, 2, 3] }).items { total += v }\ntotal"),
+            "6"
+        );
+        err_contains(
+            "record Point { ok }\nif Point { ok: true }.ok { print(1) }",
+            "expected expression",
+        );
+        err_contains(
+            "record Point { x }\nfor i in Point { x: 1 } { print(i) }",
+            "expected expression",
+        );
+        err_contains(
+            "record Point { x }\nwhile Point { x: 1 }.x { print(1) }",
+            "expected expression",
+        );
+        // A variable at the end of a header condition is not mistaken
+        // for a construction head: the brace opens the block.
+        assert_eq!(
+            repr_of("record Point { x }\np = Point { x: 9 }\nq = Point { x: 9 }\nresult = 0\nif p == q { result = 1 }\nresult"),
+            "1"
+        );
+        // Parenthesized on the right-hand side works; directly it does not.
+        assert_eq!(
+            repr_of("record Point { x }\np = Point { x: 9 }\nresult = 0\nif p == (Point { x: 9 }) { result = 1 }\nresult"),
+            "1"
+        );
+        err_contains(
+            "record Point { x }\np = Point { x: 9 }\nif p == Point { x: 9 } { print(1) }",
+            "expected expression",
+        );
+    }
+
+    #[test]
+    fn construction_in_various_contexts() {
+        assert_eq!(
+            repr_of("record Point { x, y }\nfunction make() { return Point { x: 1, y: 2 } }\nmake()"),
+            "Point { x: 1, y: 2 }"
+        );
+        assert_eq!(
+            repr_of("record Point { x }\nfunction identity(v) { return v }\nidentity(Point { x: 5 }).x"),
+            "5"
+        );
+        assert_eq!(
+            repr_of("record Point { x }\nxs = [Point { x: 3 }]\nxs[0]"),
+            "Point { x: 3 }"
+        );
+        assert_eq!(
+            repr_of("record Point { x }\nm = {\"p\": Point { x: 5 }}\nm.p"),
+            "Point { x: 5 }"
+        );
+        assert_eq!(
+            repr_of("record Point { x }\nPoint { x: 1 }.x"),
+            "1"
+        );
+        assert_eq!(
+            repr_of("record Point { x }\nPoint { x: 1 }.copy()"),
+            "Point { x: 1 }"
+        );
+    }
+
+    #[test]
+    fn map_dot_access_unchanged_with_records() {
+        assert_eq!(
+            repr_of("record Point { x }\nm = {\"fn\": Point { x: 9 }}\nm.fn.x"),
+            "9"
+        );
+        assert_eq!(
+            repr_of("function inc(x) { return x + 1 }\nm = {\"f\": inc}\ng = m.f\ng(41)"),
+            "42"
+        );
+        err_contains(
+            "function inc(x) { return x + 1 }\nm = {\"f\": inc}\nm.f(41)",
+            "map has no method 'f'",
+        );
+        assert_eq!(
+            repr_of("record Holder { m }\nh = Holder { m: {\"a\": 1} }\nh.m.a"),
+            "1"
+        );
+        let src = "record Holder { m }\nh = Holder { m: {\"a\": 1} }\nh.m.a = 2\n";
+        assert_eq!(repr_of(&format!("{src}h")), "Holder { m: {\"a\": 2} }");
+    }
+
     fn eval_value(source: &str) -> Value {
         run_source(source).unwrap().expect("trailing value")
     }
 
     fn eval_repr(source: &str) -> String {
         eval_value(source).repr()
-    }
-
-    fn err_contains(source: &str, needle: &str) {
-        let err = run_source(source).unwrap_err();
-        assert!(err.msg.contains(needle), "expected {:?} in {:?} (source: {})", needle, err.msg, source);
     }
 
     #[test]
