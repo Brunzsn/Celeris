@@ -1,12 +1,12 @@
 use celeris_core::error::{err, IResult};
-use celeris_core::ops::{arity, compare_values, expect_number, to_i64};
+use celeris_core::ops::{arity, compare_values, expect_number, to_byte, to_i64};
 use celeris_core::value::Value;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 pub fn is_builtin(name: &str) -> bool {
-    matches!(name, "print" | "length" | "type" | "string" | "integer" | "float" | "boolean" | "enumerate" | "range" | "input" | "args" | "now" | "abs" | "min" | "max" | "exit")
+    matches!(name, "print" | "length" | "type" | "string" | "bytes" | "integer" | "float" | "boolean" | "enumerate" | "range" | "input" | "args" | "now" | "abs" | "min" | "max" | "exit")
 }
 
 pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[String]) -> IResult<Value> {
@@ -20,6 +20,7 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
             arity("length()", args, &[1], line)?;
             let n = match &args[0] {
                 Value::Str(s) => s.chars().count(),
+                Value::Bytes(data) => data.len(),
                 Value::List(items) => items.len(),
                 Value::Map(pairs) => pairs.len(),
                 other => return Err(err(line, format!("length() of {} (type {})", other.repr(), other.type_name()))),
@@ -28,6 +29,19 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
         }
         "type" => { arity("type()", args, &[1], line)?; Ok(Value::str(args[0].type_name())) }
         "string" => { arity("string()", args, &[1], line)?; Ok(Value::str(format!("{}", args[0]))) }
+        "bytes" => {
+            arity("bytes()", args, &[1], line)?;
+            match &args[0] {
+                Value::Str(s) => Ok(Value::bytes(s.as_bytes().to_vec())),
+                Value::List(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.iter() { out.push(to_byte(item, line)?); }
+                    Ok(Value::bytes(out))
+                }
+                Value::Bytes(_) => Ok(args[0].clone()),
+                other => Err(err(line, format!("cannot convert {} to bytes", other.type_name()))),
+            }
+        }
         "boolean" => { arity("boolean()", args, &[1], line)?; Ok(Value::Bool(args[0].truthy())) }
         "integer" => { arity("integer()", args, &[1], line)?; Ok(Value::Number(to_int(&args[0], line)? as f64)) }
         "float" => { arity("float()", args, &[1], line)?; Ok(Value::Number(to_float(&args[0], line)?)) }
@@ -46,8 +60,9 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
             let items: Vec<Value> = match &args[0] {
                 Value::List(items) => (**items).clone(),
                 Value::Str(s) => s.chars().map(|c| Value::str(c.to_string())).collect(),
+                Value::Bytes(data) => data.iter().map(|b| Value::Number(f64::from(*b))).collect(),
                 Value::Map(pairs) => pairs.iter().map(|(k, _)| k.clone()).collect(),
-                other => return Err(err(line, format!("enumerate() expects a list, string or map, got {}", other.type_name()))),
+                other => return Err(err(line, format!("enumerate() expects a list, string, map or bytes, got {}", other.type_name()))),
             };
             Ok(Value::list(items.into_iter().enumerate().map(|(i, v)| Value::list(vec![Value::Number(i as f64), v])).collect()))
         }

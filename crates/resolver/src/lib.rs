@@ -198,7 +198,7 @@ fn walk_expr(
         ExprKind::Function { name, params, body } => {
             walk_function(name.as_deref(), params, body, globals, scopes, is_builtin, out);
         }
-        ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) => {}
+        ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) | ExprKind::BytesLit(_) => {}
     }
 }
 

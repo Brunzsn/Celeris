@@ -1,6 +1,6 @@
 use celeris_core::ast::*;
 use celeris_core::error::{err, IResult};
-use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index};
+use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
 use celeris_core::value::{map_get, map_insert, map_position, FunctionVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
@@ -163,6 +163,7 @@ impl Interpreter {
             Value::List(items) => Ok(items.iter().cloned().collect()),
             Value::Map(pairs) => Ok(pairs.iter().map(|(k, _)| k.clone()).collect()),
             Value::Str(s) => Ok(s.chars().map(|c| Value::str(c.to_string())).collect()),
+            Value::Bytes(data) => Ok(data.iter().map(|b| Value::Number(f64::from(*b))).collect()),
             other => Err(err(line, format!("cannot iterate over {}", other.type_name()))),
         }
     }
@@ -273,6 +274,7 @@ impl Interpreter {
             ExprKind::BoolLit(b) => Ok(Value::Bool(*b)),
             ExprKind::NumberLit(n) => Ok(Value::Number(*n)),
             ExprKind::StrLit(s) => Ok(Value::str(s.clone())),
+            ExprKind::BytesLit(data) => Ok(Value::bytes(data.clone())),
             ExprKind::Var(name) => self.lookup(name, expr.line),
             ExprKind::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -391,13 +393,15 @@ impl Interpreter {
                 keys.push(self.call_value(&args[0], vec![item.clone()], line)?);
             }
         }
-        // Keys must be mutually comparable in our ordering (all numbers or all strings);
-        // checking up front lets the sort comparator stay infallible.
+        // Keys must be mutually comparable in our ordering (all numbers, all
+        // strings, or all bytes); checking up front lets the sort comparator
+        // stay infallible.
         if !keys.is_empty()
             && !keys.iter().all(|k| matches!(k, Value::Number(_)))
             && !keys.iter().all(|k| matches!(k, Value::Str(_)))
+            && !keys.iter().all(|k| matches!(k, Value::Bytes(_)))
         {
-            return Err(err(line, "sort() keys must be all numbers or all strings"));
+            return Err(err(line, "sort() keys must be all numbers, all strings, or all bytes"));
         }
         if keys.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
             return Err(err(line, "cannot compare NaN"));
@@ -475,6 +479,7 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
                 Ok(&mut pairs[pos].1)
             }
             Value::Str(_) => Err(err(line, "cannot mutate through a string index (strings are immutable)")),
+            Value::Bytes(_) => Err(err(line, "cannot mutate through a bytes index (bytes elements are numbers)")),
             other => Err(err(line, format!("cannot index {} (type {})", other.repr(), other.type_name()))),
         },
         Segment::Key(name) => match cur {
@@ -504,6 +509,14 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
                 Ok(())
             }
             Value::Str(_) => Err(err(line, "strings are immutable: cannot assign to a string index")),
+            Value::Bytes(data) => {
+                let len = data.len();
+                let pos = resolve_index(key, len, line)?;
+                let byte = to_byte(&value, line)?;
+                let data = parent.make_bytes_mut().map_err(|e| err(line, e))?;
+                data[pos] = byte;
+                Ok(())
+            }
             other => Err(err(line, format!("cannot assign index on {} (type {})", other.repr(), other.type_name()))),
         },
         Segment::Key(name) => match parent {
