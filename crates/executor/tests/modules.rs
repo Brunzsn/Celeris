@@ -622,6 +622,83 @@ fn repl_imports_persist_and_are_cached_and_read_only() {
 }
 
 #[test]
+fn repl_rebinding_existing_import_binding_is_duplicate_error() {
+    let project = TempProject::new("repl-dup-rebind");
+    project.write("a.cel", "x = 1\n");
+    project.write("b.cel", "x = 2\n");
+    let mut interp = Interpreter::new();
+    interp.set_project_root(project.dir.clone());
+
+    interp.run_repl(&parse("import a\n")).expect("first import");
+    let err = interp.run_repl(&parse("import b as a\n")).expect_err("rebinding a must fail");
+    assert!(err.to_string().contains("duplicate import binding 'a'"), "{}", err);
+    assert_eq!(eval(&mut interp, "a.x").repr(), "1");
+
+    interp.run_repl(&parse("from a import x\n")).expect("from import");
+    let err2 = interp.run_repl(&parse("from b import x\n")).expect_err("rebinding x must fail");
+    assert!(err2.to_string().contains("duplicate import binding 'x'"), "{}", err2);
+    assert_eq!(eval(&mut interp, "x").repr(), "1");
+}
+
+#[test]
+fn repl_reimporting_same_binding_is_duplicate_error() {
+    let project = TempProject::new("repl-same-reimport");
+    project.write("a.cel", "x = 1\n");
+    let mut interp = Interpreter::new();
+    interp.set_project_root(project.dir.clone());
+    interp.run_repl(&parse("import a\n")).expect("first import");
+    let err = interp.run_repl(&parse("import a\n")).expect_err("second import of same binding must fail");
+    assert!(err.to_string().contains("duplicate import binding 'a'"), "{}", err);
+}
+
+#[test]
+fn repl_failed_import_retry_repeats_module_error_not_internal() {
+    let project = TempProject::new("repl-retry-private");
+    project.write("b.cel", "counter = [0]\ncounter[0] = 1\n_secret = 9\nfunction bump() { counter[0] += 1\nreturn counter[0] }\n");
+    project.write("a.cel", "from b import _secret\nx = 1\n");
+    let mut interp = Interpreter::new();
+    interp.set_project_root(project.dir.clone());
+
+    let err1 = interp.run_repl(&parse("import a\n")).expect_err("first attempt must fail");
+    assert!(err1.to_string().contains("name '_secret' in module 'b' is private"), "{}", err1);
+    let err2 = interp.run_repl(&parse("import a\n")).expect_err("retry must fail the same way");
+    assert!(err2.to_string().contains("name '_secret' in module 'b' is private"), "{}", err2);
+    assert!(!err2.to_string().contains("internal error"), "{}", err2);
+
+    // b finished initializing during the first attempt and stays cached:
+    // importing it directly works and its top level ran exactly once.
+    interp.run_repl(&parse("from b import bump\n")).expect("b is cached");
+    assert_eq!(eval(&mut interp, "bump()").repr(), "2");
+}
+
+#[test]
+fn repl_failed_batch_import_can_be_retried() {
+    let project = TempProject::new("repl-retry-batch");
+    project.write("a.cel", "x = 7\n");
+    let mut interp = Interpreter::new();
+    interp.set_project_root(project.dir.clone());
+
+    let err = interp.run_repl(&parse("import a\nimport missingmod\n")).expect_err("batch with missing module must fail");
+    assert!(err.to_string().contains("module 'missingmod' not found"), "{}", err);
+    assert!(!err.to_string().contains("internal error"), "{}", err);
+
+    interp.run_repl(&parse("import a\n")).expect("retry after failed batch");
+    assert_eq!(eval(&mut interp, "a.x").repr(), "7");
+}
+
+#[test]
+fn repl_missing_from_import_retry_repeats_same_error() {
+    let project = TempProject::new("repl-retry-missing-from");
+    project.write("a.cel", "x = 1\n");
+    let mut interp = Interpreter::new();
+    interp.set_project_root(project.dir.clone());
+    for _ in 0..2 {
+        let err = interp.run_repl(&parse("from a import nope\n")).expect_err("missing export must fail");
+        assert!(err.to_string().contains("module 'a' has no exported name 'nope'"), "{}", err);
+    }
+}
+
+#[test]
 fn hoisted_imports_are_visible_before_declaration_textually() {
     let value = entry_result(
         "hoisted",

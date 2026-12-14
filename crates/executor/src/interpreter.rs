@@ -851,25 +851,54 @@ impl Interpreter {
 
     fn load_repl_imports(&mut self, stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<()> {
         validate_import_decls(stmts, decls)?;
-        for binding in decls.iter().flat_map(|d| d.bindings()) {
-            if self.modules[0].globals.contains_key(&binding) {
-                return Err(err(0, format!("cannot bind import name '{}': already defined in this module", binding)));
+        let mut loaded: Vec<LoadedModule> = Vec::new();
+        let result = self.load_repl_imports_inner(decls, &mut loaded);
+        if result.is_err() {
+            // Do not leave failed (never-initialized) modules in the session
+            // cache: their statements live only in this call's `loaded` vec,
+            // so a retry must reload them rather than find a cached id with
+            // no program to initialize. Modules that did finish initializing
+            // stay cached (initialized at most once, \u00a79.7).
+            for lm in &loaded {
+                if !self.modules[lm.id].initialized {
+                    let stale: Vec<String> = self.module_cache.iter()
+                        .filter(|(_, v)| **v == lm.id)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in stale {
+                        self.module_cache.remove(&key);
+                    }
+                }
             }
         }
+        result
+    }
+
+    fn load_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>) -> IResult<()> {
         let root = self.project_root.clone();
-        let mut loaded: Vec<LoadedModule> = Vec::new();
         let mut stack: Vec<LoadFrame> = vec![LoadFrame { id: 0, identity: "repl:root".to_string(), display: "main".to_string() }];
         let mut resolved: Vec<ImportDeclInfo> = decls.to_vec();
         for decl in resolved.iter_mut() {
-            let dep_id = self.load_module_graph(&mut loaded, &mut stack, &decl.dotted.clone(), &root)?;
+            let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root)?;
             decl.dep_id = Some(dep_id);
         }
         for lm in loaded.iter() {
             validate_import_decls(&lm.stmts, &lm.decls)?;
         }
+        // The REPL root is one persistent module: an import binding that
+        // already exists there (from an earlier input) cannot be rebound,
+        // whether by the same or a different module (\u00a79.7).
+        for binding in decls.iter().flat_map(|d| d.bindings()) {
+            if self.modules[0].imports.contains_key(&binding) {
+                return Err(err(0, format!("duplicate import binding '{}'", binding)));
+            }
+            if self.modules[0].globals.contains_key(&binding) {
+                return Err(err(0, format!("cannot bind import name '{}': already defined in this module", binding)));
+            }
+        }
         for decl in &resolved {
             let dep_id = decl.dep_id.ok_or_else(|| err(0, "internal error: unresolved import"))?;
-            self.init_module(&loaded, dep_id)?;
+            self.init_module(loaded, dep_id)?;
             self.bind_import_decl(0, decl)?;
         }
         Ok(())
