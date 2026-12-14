@@ -568,4 +568,88 @@ mod tests {
         let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
         assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
     }
+
+    #[test]
+    fn chained_comparisons_are_rejected_through_interpreter() {
+        let cases: &[(&str, &str)] = &[
+            ("1 < 2 < 3", "1:7: comparison operators cannot be chained; use parentheses to group comparisons"),
+            ("a < b == c", "1:7: comparison operators cannot be chained; use parentheses to group comparisons"),
+            ("a == b < c", "1:8: comparison operators cannot be chained; use parentheses to group comparisons"),
+            ("x in ys in zs", "1:9: comparison operators cannot be chained; use parentheses to group comparisons"),
+            ("not a == b == c", "1:12: comparison operators cannot be chained; use parentheses to group comparisons"),
+            (
+                "a = 1\nb = 2\nc = 3\na == b == c",
+                "4:8: comparison operators cannot be chained; use parentheses to group comparisons",
+            ),
+        ];
+        for &(source, expected) in cases {
+            let err = run_source(source).unwrap_err();
+            assert_eq!(err.msg, expected, "source: {:?}", source);
+        }
+    }
+
+    #[test]
+    fn normal_comparisons_equality_and_membership_still_work() {
+        let cases: &[(&str, bool)] = &[
+            ("1 < 2", true),
+            ("2 <= 2", true),
+            ("3 > 4", false),
+            ("3 >= 3", true),
+            ("1 != 2", true),
+            ("1 == 1", true),
+            ("1 + 2 == 3", true),
+            ("2 * 3 > 5", true),
+            ("1 + 2 < 3 + 4", true),
+            ("1 < 2 and 2 < 3", true),
+            ("1 < 2 and 3 < 2", false),
+            ("not 1 == 1", false),
+            ("not 1 == 2", true),
+            ("not 1 in [1, 2]", false),
+            ("2 in [1, 2, 3]", true),
+            ("4 in [1, 2, 3]", false),
+            ("ys = [1, 2]\n2 in ys and 1 in ys", true),
+            ("\"a\" in \"abc\"", true),
+        ];
+        for &(source, expected) in cases {
+            let value = run_source(source).unwrap().expect("value");
+            assert!(
+                matches!(value, Value::Bool(actual) if actual == expected),
+                "{:?} evaluated to {}, expected {}",
+                source,
+                value.repr(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn for_loop_in_keyword_still_parses() {
+        let value = run_source("total = 0\nfor x in [1, 2, 3] { total = total + x }\ntotal")
+            .unwrap()
+            .expect("value");
+        assert!(matches!(value, Value::Number(n) if n == 6.0), "{}", value.repr());
+    }
+
+    #[test]
+    fn parenthesized_comparisons_still_work() {
+        let cases: &[(&str, bool)] = &[
+            ("(1 < 2) == true", true),
+            ("(1 < 2) == false", false),
+            ("(1 == 1) == true", true),
+            ("not (1 == 1) == false", true),
+            ("(2 in [1, 2]) == true", true),
+            ("x = 3; (x == 3) == true", true),
+            ("a = 1; b = 1; c = true; (a == b) == c", true),
+        ];
+        for &(source, expected) in cases {
+            let value = run_source(source).unwrap().expect("value");
+            assert!(
+                matches!(value, Value::Bool(actual) if actual == expected),
+                "{:?} evaluated to {}, expected {}",
+                source,
+                value.repr(),
+                expected
+            );
+        }
+    }
 }
