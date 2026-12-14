@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use celeris_core::{lexer, parser, Value};
+use celeris_core::{lexer, parser, Number, Value};
 use celeris_executor::Interpreter;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -583,7 +583,7 @@ fn std_segment_resolves_against_native_registry_not_files() {
     let mut interp = Interpreter::new();
     assert!(interp.register_native_module("std.foo", HashMap::new()).is_err());
     let mut exports = HashMap::new();
-    exports.insert("answer".to_string(), Value::Number(42.0));
+    exports.insert("answer".to_string(), Value::Number(Number::Int(42)));
     interp.register_native_module("custom.values", exports).expect("register native module");
     interp.run_entry_file(&project.entry()).expect("run with native module");
     assert_eq!(eval(&mut interp, "result").repr(), "42");
@@ -952,4 +952,24 @@ fn from_imported_functions_with_method_shaped_calls() {
         ],
     );
     assert_eq!(value.repr(), "[[1, 2, 3], 1, 2, \"hi bob!\", \"hi ada?\"]");
+}
+#[test]
+fn exact_numbers_and_bitwise_across_modules() {
+    let value = entry_result(
+        "numbers-modules",
+        &[
+            (
+                "a.cel",
+                "big = 9007199254740993\none_float = 1.0\nfunction mask(x) { return x & 12 | 3 }\nfunction bits(x) { return ~x & 15 }\nfunction boom() { return 9223372036854775807 + 1 }\n",
+            ),
+            (
+                "main.cel",
+                "import a\nfrom a import big, one_float\nseen = \"\"\ntry { a.boom() } catch e { seen = e.kind + \":\" + e.message }\nresult = [big, big == 9007199254740992, big + 1, a.mask(10), a.bits(10), {1: \"int\"}[one_float], seen]\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        value.repr(),
+        "[9007199254740993, false, 9007199254740994, 11, 5, \"int\", \"value:integer overflow\"]"
+    );
 }
