@@ -3,6 +3,7 @@
 pub mod error;
 pub mod host;
 pub mod ops;
+pub mod transfer;
 pub mod value;
 
 pub use error::{IResult, RuntimeError};
@@ -11,4 +12,9 @@ pub use host::{
     HostMethodInfo, HostPropertyFn, HostType, HostValue, MethodKind, NativeExport, NativeFnVal,
     NativeModule, NativeResult, ProcessStdio, ScriptStdio,
 };
-pub use value::{CellVal, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, ErrorVal, ModuleVal, Number, RecordTypeVal, RecordVal, TaskVal, Value, VmFunctionVal};
+pub use transfer::{
+    CANNOT_TRANSFER_HOST_MESSAGE, CANNOT_TRANSFER_MODULE_MESSAGE, CANNOT_TRANSFER_TASK_MESSAGE,
+    DefaultTransferResolver, EnumTypeKey, HostTransferSnapshot, NativeFunctionIdentity, NodeId,
+    RecordTypeKey, TransferNode, TransferResolver, TransferSnapshot, VmFunctionIdentity,
+};
+pub use value::{CellVal, ChannelShared, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, ErrorVal, ModuleVal, Number, RecordTypeVal, RecordVal, TaskVal, Value, VmFunctionVal};

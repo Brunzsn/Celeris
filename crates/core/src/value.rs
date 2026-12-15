@@ -3,6 +3,7 @@ use std::cell::{Cell as StdCell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// A compile-time bytecode closure (SPEC §13.4): compact snapshot of only
 /// the free variables the function references. `None` entries are
@@ -178,20 +179,78 @@ impl fmt::Debug for TaskVal {
     }
 }
 
-/// A bounded channel shared handle (SPEC 4.1/4.3/4.4/4.7, 10.7): every
-/// alias refers to the same thread-safe channel. Lightweight shell for
-/// the value-model slice: only the opaque `id` label later runtime
-/// slices can use to index channel state. Identity is the Rc allocation
-/// itself (`Rc::ptr_eq`), never `id` — two handles built with the same
-/// `id` are different channels. Later slices extend this struct with
-/// capacity/queue/waiter state; the constructor signature stays stable.
-pub struct ChannelVal {
+/// Thread-safe shared core of a channel (SPEC 4.1/4.3/4.4/4.7, 10.7):
+/// every handle alias, in any isolate, refers to the same channel through
+/// one `Arc` allocation, so identity is `Arc::ptr_eq`, never the opaque
+/// `id` label — two channels built with the same `id` are different
+/// channels. This foundation slice intentionally carries only `id`
+/// (plus the `Arc` identity itself); the channel runtime slice extends
+/// this struct with queue/waiter/closed state behind thread-safe interior
+/// synchronization and registers its channel-graph edges. The type is
+/// `Send + Sync` ready: it holds no local-isolate (`Rc`/`RefCell`)
+/// state.
+pub struct ChannelShared {
     pub id: u64,
 }
 
-impl ChannelVal {
+impl ChannelShared {
     pub fn new(id: u64) -> Self {
-        ChannelVal { id }
+        ChannelShared { id }
+    }
+}
+
+impl fmt::Debug for ChannelShared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Atomic: never descend into channel/queue state (SPEC 4.7).
+        write!(f, "<channel>")
+    }
+}
+
+/// A bounded channel shared handle (SPEC 4.1/4.3/4.4/4.7, 10.7): every
+/// alias refers to the same thread-safe channel. Identity is the shared
+/// core allocation (`Arc::ptr_eq` on `shared`), never `id` — two
+/// handles built with the same `id` are different channels, while two
+/// independently materialized `Value::Channel` handles wrapping the same
+/// `Arc<ChannelShared>` are the same channel. The local `Rc` wrapper
+/// keeps the isolate-local value representation (and `copy()`
+/// semantics) unchanged; the cross-isolate identity lives in the `Arc`.
+/// Later slices extend `ChannelShared` with capacity/queue/waiter state;
+/// the constructor signature stays stable.
+#[derive(Clone)]
+pub struct ChannelVal {
+    pub id: u64,
+    shared: Arc<ChannelShared>,
+}
+
+impl ChannelVal {
+    /// New channel with a fresh shared identity (SPEC 10.7).
+    pub fn new(id: u64) -> Self {
+        let shared = Arc::new(ChannelShared::new(id));
+        ChannelVal { id, shared }
+    }
+
+    /// Handle to an existing shared channel core (transfer snapshot
+    /// materialization, channel runtime). `id` mirrors `shared.id`.
+    pub fn from_shared(shared: Arc<ChannelShared>) -> Self {
+        let id = shared.id;
+        ChannelVal { id, shared }
+    }
+
+    /// Strong shared-handle reference to the channel core. Cloning it
+    /// keeps the same channel alive and compares by `Arc::ptr_eq`;
+    /// snapshots store exactly this strong reference.
+    pub fn shared_handle(&self) -> Arc<ChannelShared> {
+        self.shared.clone()
+    }
+
+    /// Borrowed view of the shared core (identity via `Arc::ptr_eq`).
+    pub fn shared(&self) -> &Arc<ChannelShared> {
+        &self.shared
+    }
+
+    /// Whether two handles refer to the same shared channel.
+    pub fn same_channel(&self, other: &ChannelVal) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
     }
 }
 
@@ -249,8 +308,24 @@ impl Value {
     /// Identity is the allocation, not `id`.
     pub fn task(id: u64) -> Value { Value::Task(Rc::new(TaskVal::new(id))) }
     /// New channel shared handle with the given opaque runtime id (SPEC 10.7).
-    /// Identity is the allocation, not `id`.
+    /// Identity is the shared-core allocation, not `id`.
     pub fn channel(id: u64) -> Value { Value::Channel(Rc::new(ChannelVal::new(id))) }
+    /// Channel handle to an existing shared channel core (SPEC 10.7
+    /// transfer materialization): the result compares equal to every other
+    /// handle wrapping the same `Arc<ChannelShared>`, even though each
+    /// materialization gets its own local `Rc` wrapper.
+    pub fn channel_with_shared(shared: Arc<ChannelShared>) -> Value {
+        Value::Channel(Rc::new(ChannelVal::from_shared(shared)))
+    }
+    /// Strong shared-handle reference to this value's channel core, for
+    /// transfer snapshots and the channel runtime/graph collector.
+    /// `None` unless this value is a channel.
+    pub fn as_channel_shared(&self) -> Option<Arc<ChannelShared>> {
+        match self {
+            Value::Channel(ch) => Some(ch.shared_handle()),
+            _ => None,
+        }
+    }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     /// Checked map construction (SPEC 4.8/10.6): rejects keys that are or
     /// contain NaN and folds duplicate equal keys (first position, last value).
@@ -463,7 +538,9 @@ impl PartialEq for Value {
             (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
             (Value::Task(a), Value::Task(b)) => Rc::ptr_eq(a, b),
-            (Value::Channel(a), Value::Channel(b)) => Rc::ptr_eq(a, b),
+            // Channel identity is the thread-safe shared core, so handles
+            // materialized independently in different isolates compare equal.
+            (Value::Channel(a), Value::Channel(b)) => a.same_channel(b),
             _ => false,
         }
     }
@@ -757,6 +834,15 @@ mod tests {
         assert!(format!("{:?}", ch).contains("<channel>"));
         assert_eq!(ch, same);
         assert_ne!(ch, other);
+        // Independently materialized handles wrapping the same shared core
+        // are the same channel (identity is the Arc, not the Rc wrapper or id).
+        let rematerialized = Value::channel_with_shared(ch.as_channel_shared().expect("channel shared core"));
+        assert_eq!(ch, rematerialized);
+        assert_ne!(rematerialized, other);
+        if let (Value::Channel(a), Value::Channel(b)) = (&ch, &rematerialized) {
+            assert!(std::sync::Arc::ptr_eq(a.shared(), b.shared()));
+            assert!(!Rc::ptr_eq(a, b));
+        } else { panic!("expected channels"); }
         assert_ne!(ch, Value::task(3));
         assert_eq!(Value::list(vec![ch.clone()]).repr(), "[<channel>]");
         assert!(!contains_nan(&ch));
