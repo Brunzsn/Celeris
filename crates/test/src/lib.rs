@@ -34,6 +34,12 @@ impl TestReport {
 
 /// Run each test file in its own fresh interpreter environment.
 pub fn run_files(files: &[PathBuf], filter: Option<&str>) -> TestReport {
+    run_files_with_root(files, filter, None)
+}
+
+/// Run each test file with an explicit project root for imports
+/// (SPEC 12.5: imports resolve from the project root).
+pub fn run_files_with_root(files: &[PathBuf], filter: Option<&str>, root: Option<&Path>) -> TestReport {
     let mut outcomes = Vec::new();
     for path in files {
         let name = path
@@ -46,17 +52,24 @@ pub fn run_files(files: &[PathBuf], filter: Option<&str>) -> TestReport {
                 continue;
             }
         }
-        outcomes.push(run_file(path, name));
+        outcomes.push(run_file_with_root(path, name, root));
     }
     TestReport { outcomes }
 }
 
 pub fn run_file(path: &Path, name: String) -> TestOutcome {
+    run_file_with_root(path, name, None)
+}
+
+pub fn run_file_with_root(path: &Path, name: String, root: Option<&Path>) -> TestOutcome {
     let result = (|| -> Result<(), String> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
         let stmts = levitas_syntax::parse_source(&source).map_err(|e| e.to_string())?;
         let mut interp = Interpreter::new();
+        if let Some(root) = root {
+            interp.set_project_root(root.to_path_buf());
+        }
         interp.set_host_async_driver(Some(std::sync::Arc::new(levitas_core::LazyTimerDriver::new())));
         interp.register_bundled_modules().map_err(|e| e)?;
         interp.run(&stmts).map_err(|e| e.to_string())?;

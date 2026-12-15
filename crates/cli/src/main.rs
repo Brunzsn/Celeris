@@ -377,7 +377,7 @@ fn cmd_test(rest: &[String]) -> i32 {
         eprintln!("error: no tests found");
         return 1;
     }
-    let report = levitas_test::run_files(&files, filter.as_deref());
+    let report = levitas_test::run_files_with_root(&files, filter.as_deref(), Some(&root));
     for outcome in &report.outcomes {
         if outcome.passed {
             println!("ok   {}", outcome.name);

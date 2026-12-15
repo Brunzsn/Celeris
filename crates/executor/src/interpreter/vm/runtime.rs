@@ -313,10 +313,47 @@ impl Interpreter {
     }
 
     pub(in crate::interpreter) fn vm_run_stmts(&mut self, stmts: &[Stmt]) -> IResult<()> {
-        let loaded = vec![super::super::LoadedModule { id: 0, stmts: stmts.to_vec(), decls: Vec::new() }];
-        let steps = vec![InitStep::Run { module_id: 0, dynamic: true, flow_line_zero: true, repl_result: false }];
-        self.vm_drive_module_init(loaded, steps)?;
-        Ok(())
+        // Like the REPL path (vm_run_repl) minus the trailing-result
+        // reporting: top-level import declarations must be resolved,
+        // their dependencies initialized, and their bindings bound
+        // into module 0 before the statements run, or imported names
+        // are undefined at their first use (the lv test runner drives
+        // scripts through this entry point).
+        let decls = super::super::extract_import_decls(stmts);
+        let mut loaded: Vec<super::super::LoadedModule> = Vec::new();
+        let mut steps: Vec<InitStep> = Vec::new();
+        if !decls.is_empty() {
+            let (prepared_loaded, resolved) = self.prepare_repl_imports(stmts, &decls)?;
+            loaded = prepared_loaded;
+            let mut planned: HashSet<usize> = HashSet::new();
+            for decl in &resolved {
+                let dep_id = decl.dep_id.expect("resolved import");
+                self.expand_module_init_steps(&loaded, dep_id, &mut steps, &mut planned);
+                steps.push(InitStep::Bind { importer: 0, decl: decl.clone() });
+            }
+        }
+        loaded.push(super::super::LoadedModule { id: 0, stmts: stmts.to_vec(), decls: Vec::new() });
+        steps.push(InitStep::Run { module_id: 0, dynamic: true, flow_line_zero: true, repl_result: false });
+        let loaded_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
+        match self.vm_drive_module_init(loaded, steps) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                // As in vm_run_repl: modules loaded but never finished
+                // initializing leave the cache so a retry reloads them.
+                for id in loaded_ids {
+                    if id != 0 && !self.modules[id].initialized {
+                        let stale: Vec<String> = self.module_cache.iter()
+                            .filter(|(_, v)| **v == id)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for key in stale {
+                            self.module_cache.remove(&key);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(in crate::interpreter) fn call_vm_function_with_args(
