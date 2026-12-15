@@ -10,7 +10,11 @@
 use levitas_core::host::{
     HostContext, HostDescriptor, HostError, HostType, NativeExport, NativeModule, NativeResult,
 };
-use levitas_core::{Arity, Value};
+use levitas_core::{
+    materialize_snapshot_internal_edges, register_snapshot_internal_edges,
+    release_snapshot_internal_edges, Arity, ChannelGraph, ChannelShared, TransferSnapshot,
+    TryReceive, Value,
+};
 use levitas_executor::{DedicatedThreadIsolateSpawner, Interpreter, IsolateSpawner};
 use levitas_syntax::{lexer, parser};
 use std::any::Any;
@@ -156,9 +160,20 @@ fn make_failing_transfer(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeR
 }
 
 static CHANNEL_IDS: AtomicUsize = AtomicUsize::new(7000);
+static CREATED_CHANNELS: Mutex<Vec<Arc<ChannelShared>>> = Mutex::new(Vec::new());
 fn make_channel_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     let id = CHANNEL_IDS.fetch_add(1, Ordering::SeqCst) as u64;
-    Ok(Value::channel(id))
+    let shared = Arc::new(ChannelShared::new_with_capacity(id, 1));
+    CREATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner()).push(shared.clone());
+    Ok(Value::channel_with_shared(shared))
+}
+
+fn created_channel_at(index: usize) -> Arc<ChannelShared> {
+    CREATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner())[index].clone()
+}
+
+fn clear_created_channels() {
+    CREATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 fn iso_module() -> NativeModule {
@@ -514,6 +529,129 @@ await main()
 "#,
     );
     assert_eq!(v, "[true, \"channel\"]");
+}
+
+/// Regression (handoff race): a channel created in the child and
+/// returned as the spawn result — with no parent wrapper existing
+/// before completion — must survive the child interpreter's Drop
+/// sweep (which runs before the parent materializes the result):
+/// the result snapshot's registered internal edge blocks the sweep,
+/// the parent converts it to its one external reference, and the
+/// channel stays operable after the child is gone.
+#[test]
+fn child_created_channel_survives_result_handoff() {
+    let _serial = serial_lock();
+    clear_created_channels();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.iso import make_channel
+function make() { return make_channel() }
+held = await spawn(make)
+type(held)
+"#,
+    );
+    assert_eq!(v, "\"channel\"");
+    let shared = created_channel_at(0);
+    assert!(!shared.is_swept(), "child Drop sweep took the result channel");
+    assert_eq!(shared.internal_ref_count(), 0, "internal edge converted exactly once");
+    assert_eq!(shared.external_ref_count(), 1, "only the parent wrapper charge remains");
+
+    // Still operable after child exit (buffered capacity 1).
+    let snap = TransferSnapshot::from_value(&Value::int(7)).expect("snap");
+    assert!(matches!(shared.try_send(snap, false), Ok(levitas_core::TrySend::Committed)));
+    match shared.try_receive(false).expect("receive") {
+        TryReceive::Received(snapshot) => {
+            assert_eq!(snapshot.materialize_default().expect("mat"), Value::int(7));
+        }
+        _ => panic!("expected buffered message"),
+    }
+
+    // Releasing the parent wrapper releases the last charge and sweeps.
+    let stmts = parse("held = none\n");
+    interp.run_repl(&stmts).expect("release held");
+    // Evict the completed spawn task runtime (its cached outcome is
+    // the last holder of the parent wrapper), then collect.
+    interp.live_task_count();
+    let report = interp.collect_channel_graph();
+    assert_eq!(report.channels_swept, 1);
+    assert_eq!(shared.external_ref_count(), 0);
+    assert!(shared.is_swept());
+}
+
+/// Deterministic simulation of the handoff ordering (child Drop
+/// strictly before parent adoption): snapshot edges registered by
+/// the child keep the channel unswept at external zero; parent
+/// conversion charges exactly one external (no adopt double-charge).
+#[test]
+fn result_snapshot_edges_survive_child_drop_until_conversion() {
+    let _serial = serial_lock();
+    clear_created_channels();
+    let graph = Arc::new(ChannelGraph::new());
+    let mut parent = Interpreter::new();
+    parent.set_channel_graph(graph.clone());
+    let mut child = repl_interp();
+    child.set_channel_graph(graph.clone());
+    let stmts = parse("from myapp.iso import make_channel\nch = make_channel()\n");
+    child.run_repl(&stmts).expect("child creates channel");
+    let shared = created_channel_at(0);
+    assert_eq!(shared.external_ref_count(), 1, "child creation charge");
+    let child_value = child.get_global("ch").expect("child ch");
+    let snapshot = TransferSnapshot::from_value(&child_value).expect("result snapshot");
+    register_snapshot_internal_edges(&snapshot);
+    assert_eq!(shared.internal_ref_count(), 1);
+    drop(child_value);
+    drop(child);
+    assert_eq!(shared.external_ref_count(), 0, "child charge released at drop");
+    assert_eq!(shared.internal_ref_count(), 1, "handoff edge still registered");
+    assert!(!shared.is_swept(), "guarded sweep must refuse snapshot-held channel");
+
+    let value = snapshot.materialize_default().expect("parent materializes");
+    materialize_snapshot_internal_edges(&snapshot);
+    parent.note_channel_value(&value);
+    assert_eq!(shared.internal_ref_count(), 0);
+    assert_eq!(shared.external_ref_count(), 1, "converted exactly once, no double charge");
+    assert!(!shared.is_swept());
+
+    drop(value);
+    let report = parent.collect_channel_graph();
+    assert_eq!(report.channels_swept, 1);
+    assert!(shared.is_swept());
+}
+
+/// Stale/dropped result path: releasing the registered edges (as
+/// `process_external_events` does for stale events and the queue
+/// Drop does for unprocessed completions) makes the channel
+/// ordinarily sweepable — no leaked internal count.
+#[test]
+fn dropped_result_snapshot_releases_internal_edges() {
+    let _serial = serial_lock();
+    clear_created_channels();
+    let graph = Arc::new(ChannelGraph::new());
+    let mut parent = Interpreter::new();
+    parent.set_channel_graph(graph.clone());
+    let mut child = repl_interp();
+    child.set_channel_graph(graph.clone());
+    let stmts = parse("from myapp.iso import make_channel\nch = make_channel()\n");
+    child.run_repl(&stmts).expect("child creates channel");
+    let shared = created_channel_at(0);
+    let child_value = child.get_global("ch").expect("child ch");
+    let snapshot = TransferSnapshot::from_value(&child_value).expect("result snapshot");
+    register_snapshot_internal_edges(&snapshot);
+    drop(child_value);
+    drop(child);
+    assert!(!shared.is_swept());
+    assert_eq!(shared.internal_ref_count(), 1);
+
+    release_snapshot_internal_edges(&snapshot);
+    drop(snapshot);
+    assert_eq!(shared.internal_ref_count(), 0, "stale release balances registration");
+    let report = parent.collect_channel_graph();
+    assert_eq!(report.channels_swept, 1);
+    assert_eq!(shared.external_ref_count(), 0);
+    assert!(shared.is_swept());
 }
 
 #[test]

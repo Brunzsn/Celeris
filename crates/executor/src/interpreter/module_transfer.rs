@@ -364,17 +364,22 @@ impl PreparedModuleTransfer {
 
         let callable = values[self.callable_root].clone();
         let args: Vec<Value> = self.arg_roots.iter().map(|r| values[*r].clone()).collect();
+        // Destination adoption (SPEC 10.7): materialized channel
+        // wrappers were never charged by a producer (no internal
+        // edges were registered for this snapshot), so the charged
+        // deep path charges each new wrapper one external reference
+        // in the destination isolate, released when it dies there.
         for entry in &self.modules {
             for root in entry.global_roots.iter().flatten() {
-                dest.register_cells_deep(&values[*root]);
+                dest.adopt_values_deep(&values[*root]);
             }
             for (_, root) in &entry.export_roots {
-                dest.register_cells_deep(&values[*root]);
+                dest.adopt_values_deep(&values[*root]);
             }
         }
-        dest.register_cells_deep(&callable);
+        dest.adopt_values_deep(&callable);
         for arg in &args {
-            dest.register_cells_deep(arg);
+            dest.adopt_values_deep(arg);
         }
 
         Ok(MaterializedModuleTransfer {

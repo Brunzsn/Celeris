@@ -6,7 +6,8 @@ use levitas_core::host::{
     validate_exports, Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
     NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, ChannelShared, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
+use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
+use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
 use levitas_stdlib::call_builtin_with_stdio;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub mod vm;
 pub mod module_transfer;
@@ -221,6 +222,30 @@ fn captured_mutation_error(line: usize, name: &str) -> RuntimeError {
 #[derive(Clone)]
 enum Segment { Index(Value), Key(String) }
 
+/// One channel tracked by this isolate (SPEC 10.7): the strong shared
+/// core (kept so the channel's queue and its snapshots' internal-edge
+/// accounting stay coherent until this isolate releases its external
+/// references and the graph sweep clears the queue) plus every local
+/// `Rc<ChannelVal>` wrapper this isolate has adopted for that core,
+/// keyed by wrapper allocation. Each adopted wrapper carries exactly
+/// one external reference (charged by its producer: fresh creation,
+/// core delivery conversion, or `adopt_channel_value`); it is
+/// released exactly once when the wrapper dies — plain drop (prune)
+/// or local-cycle sweep — never per alias or per occurrence.
+struct TrackedChannel {
+    shared: Arc<ChannelShared>,
+    wrappers: HashMap<usize, Weak<ChannelVal>>,
+}
+
+/// One isolate's interpreter state (SPEC 10.7).
+///
+/// Dropping an interpreter releases every still-tracked channel
+/// wrapper's counted external reference exactly once and runs a
+/// guarded sweep of its channel graph (see the `Drop` impl), so
+/// abandoning an isolate cannot strand channel-graph counts.
+/// Prefer an explicit `collect_channel_graph()` before drop when
+/// the sweep report or wakeup timing matters; values retained by
+/// the embedder after drop do not keep channels alive.
 pub struct Interpreter {
     id: u64,
     modules: Vec<ModuleEnv>,
@@ -272,6 +297,22 @@ pub struct Interpreter {
     // Task creations since the last scoped sweep (same bounded trigger
     // policy as cells, SPEC 10.5/10.7): mere handle uses never count.
     task_creations_since_sweep: usize,
+    // Channel handles adopted by this isolate (SPEC 10.7), keyed by
+    // shared-core allocation. Empty — and never scanned beyond the
+    // empty check — for channel-free scripts, which therefore pay
+    // zero channel-collector cost.
+    live_channels: HashMap<usize, TrackedChannel>,
+    channels_ever_existed: bool,
+    channel_creation_epoch_seen: u64,
+    channel_creations_since_sweep: usize,
+    // The thread-safe channel graph this isolate registers its
+    // channels in and sweeps at safepoints. One graph should be
+    // shared by every isolate of a program (see `set_channel_graph`);
+    // the default per-interpreter graph keeps single-isolate scripts
+    // correct without any setup. Lazily initialized on first channel
+    // adoption or explicit access, so channel-free scripts never
+    // initialize the channel collector (SPEC 10.7 zero-cost gate).
+    channel_graph: OnceLock<Arc<ChannelGraph>>,
     vm_protos: Vec<Rc<vm::Proto>>,
     vm_frames: Vec<vm::Frame>,
     vm_frame_pool: Vec<vm::Frame>,
@@ -295,6 +336,46 @@ pub struct Interpreter {
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
+
+/// Isolate teardown for channel-graph accounting (SPEC 10.7):
+/// release each still-tracked wrapper's one counted external
+/// reference (untracking the whole registry first, so no
+/// double-release is possible), then sweep the shared graph if
+/// any channel reached zero. This is the backstop for embedders
+/// that drop an interpreter without an explicit
+/// `collect_channel_graph()`; explicit collection before drop
+/// remains the preferred path (it reports what was swept and
+/// keeps wakeups out of teardown). Soundness: releases lock one
+/// channel state at a time and the sweep follows the core fixed
+/// lock order, with only the initialized graph touched (a
+/// channel-free interpreter never initializes one here). The
+/// sweep is wrapped in `catch_unwind` so waker/user code woken
+/// by it can never abort an in-progress unwind; counters are
+/// already settled before the sweep runs.
+impl Drop for Interpreter {
+    fn drop(&mut self) {
+        if self.live_channels.is_empty() {
+            return;
+        }
+        let tracked = std::mem::take(&mut self.live_channels);
+        let mut any_zero = false;
+        for (_, entry) in tracked {
+            for _ in 0..entry.wrappers.len() {
+                if entry.shared.release_external_ref().reached_zero {
+                    any_zero = true;
+                }
+            }
+        }
+        if any_zero {
+            if let Some(graph) = self.channel_graph.get() {
+                let graph = graph.clone();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    graph.sweep_unreachable();
+                }));
+            }
+        }
+    }
+}
 
 impl Interpreter {
     pub fn new() -> Self {
@@ -322,6 +403,11 @@ impl Interpreter {
             cell_creation_epoch_seen: 0,
             cell_sweep_count: 0,
             task_creations_since_sweep: 0,
+            live_channels: HashMap::new(),
+            channels_ever_existed: false,
+            channel_creation_epoch_seen: 0,
+            channel_creations_since_sweep: 0,
+            channel_graph: OnceLock::new(),
             vm_protos: Vec::new(),
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
@@ -452,39 +538,300 @@ impl Interpreter {
         }
     }
 
+    /// The channel graph this isolate registers adopted channels in
+    /// and sweeps at collection safepoints (SPEC 10.7). Isolates of
+    /// one program should share one graph: a parent handing channels
+    /// to a child isolate (or a channels runtime driving several
+    /// interpreters) calls `set_channel_graph` with the same `Arc`
+    /// on every isolate before channels are adopted, so cycles
+    /// spanning isolates mark and sweep against one registry.
+    pub fn channel_graph(&self) -> Arc<ChannelGraph> {
+        self.graph_handle()
+    }
+
+    fn graph_handle(&self) -> Arc<ChannelGraph> {
+        self.channel_graph
+            .get_or_init(|| Arc::new(ChannelGraph::new()))
+            .clone()
+    }
+
+    /// Share an existing channel graph with this isolate (SPEC 10.7
+    /// integration contract). Channels already adopted by this
+    /// isolate are registered in the new graph; adopt channels only
+    /// after this call where possible. The previous graph keeps only
+    /// weak registrations, pruned on its next use.
+    pub fn set_channel_graph(&mut self, graph: Arc<ChannelGraph>) {
+        for tracked in self.live_channels.values() {
+            graph.register(&tracked.shared);
+        }
+        match self.channel_graph.get_mut() {
+            Some(slot) => *slot = graph,
+            None => {
+                let _ = self.channel_graph.set(graph);
+            }
+        }
+    }
+
+    /// Record one local channel wrapper in this isolate's tracking
+    /// registry and in the channel graph WITHOUT charging an
+    /// external reference (SPEC 10.7 integration contract). Use when
+    /// the wrapper's external reference was already counted by its
+    /// producer — fresh channel creation (the creating handle is
+    /// the first external reference), an embedder wrapping a shared
+    /// core after `add_external_ref`, or a snapshot delivered
+    /// through the core channel operations (delivery converts its
+    /// internal edge to exactly this external reference). The
+    /// isolate releases that one reference exactly once, when the
+    /// wrapper dies (plain-drop prune or local-cycle sweep). A
+    /// wrapper first noted here keeps this accounting on later
+    /// calls (aliases and copies never double-count). Channel
+    /// values crossing native/host boundaries are noted
+    /// automatically; a channels runtime must note wrappers it
+    /// materializes from delivered snapshots.
+    pub fn note_channel_value(&mut self, value: &Value) {
+        self.track_channel_value(value, false);
+    }
+
+    /// Adopt one local channel wrapper into this isolate, charging
+    /// one external reference (SPEC 10.7 integration contract). Use
+    /// when the wrapper was materialized by a transfer that never
+    /// registered internal edges — isolate-spawn results/arguments
+    /// and module-environment materialization — so no producer
+    /// counted it. The isolate releases that reference exactly once
+    /// when the wrapper dies. First adoption wins: noting or
+    /// adopting the same wrapper afterwards never charges again.
+    /// A wrapper (one `Rc<ChannelVal>` allocation and its clones)
+    /// belongs to exactly one isolate heap; cross-isolate movement
+    /// goes through transfer snapshots, which materialize a fresh
+    /// wrapper in the destination.
+    pub fn adopt_channel_value(&mut self, value: &Value) {
+        self.track_channel_value(value, true);
+    }
+
+    fn track_channel_value(&mut self, value: &Value, charge: bool) {
+        let Value::Channel(rc) = value else { return };
+        let shared = rc.shared().clone();
+        let shared_key = Arc::as_ptr(&shared) as usize;
+        let wrap_key = Rc::as_ptr(rc) as usize;
+        let mut stale_zero = false;
+        if let Some(tracked) = self.live_channels.get_mut(&shared_key) {
+            if let Some(weak) = tracked.wrappers.get(&wrap_key) {
+                if weak.upgrade().is_some() {
+                    return; // already tracked: aliases never re-count
+                }
+                // Stale entry for a dead wrapper at a reused address:
+                // its counted reference is due now.
+                tracked.wrappers.remove(&wrap_key);
+                stale_zero = shared.release_external_ref().reached_zero;
+            }
+        }
+        let tracked = self.live_channels.entry(shared_key).or_insert_with(|| TrackedChannel {
+            shared: shared.clone(),
+            wrappers: HashMap::new(),
+        });
+        tracked.wrappers.insert(wrap_key, Rc::downgrade(rc));
+        self.channels_ever_existed = true;
+        self.channel_creations_since_sweep += 1;
+        if charge {
+            shared.add_external_ref();
+        }
+        self.graph_handle().register(&shared);
+        if stale_zero {
+            self.graph_handle().sweep_unreachable();
+        }
+    }
+
+    /// Release the counted external reference of every tracked
+    /// wrapper that has plainly died (no `Value` clone remains
+    /// anywhere), untracking it. Returns whether any channel
+    /// reached external zero and should be graph-swept. Wrapper
+    /// death is the plain (non-cycle) exit path; cycle-held wrappers
+    /// stay alive until the scoped sweep clears their holders and
+    /// are released there (`on_scoped_channel_leaf_swept`).
+    fn prune_dead_channel_wrappers(&mut self) -> bool {
+        if self.live_channels.is_empty() {
+            return false;
+        }
+        let mut dead_shared: Vec<Arc<ChannelShared>> = Vec::new();
+        let mut empty_keys: Vec<usize> = Vec::new();
+        for (key, tracked) in &mut self.live_channels {
+            let mut dead = 0usize;
+            tracked.wrappers.retain(|_, weak| {
+                let alive = weak.upgrade().is_some();
+                if !alive { dead += 1; }
+                alive
+            });
+            for _ in 0..dead {
+                dead_shared.push(tracked.shared.clone());
+            }
+            if tracked.wrappers.is_empty() {
+                empty_keys.push(*key);
+            }
+        }
+        for key in empty_keys {
+            self.live_channels.remove(&key);
+        }
+        let mut any_zero = false;
+        for shared in dead_shared {
+            if shared.release_external_ref().reached_zero {
+                any_zero = true;
+            }
+        }
+        any_zero
+    }
+
+    /// Release one wrapper's counted external reference because the
+    /// scoped sweep proved its last local holders are garbage
+    /// (see `on_scoped_channel_leaf_swept`), untracking it so the
+    /// plain-drop prune can never release it a second time. Returns
+    /// whether the channel reached external zero.
+    ///
+    /// Only a wrapper this isolate actually tracked is released:
+    /// an untracked wrapper (never noted/adopted here, so its
+    /// external charge was never counted for this isolate) must
+    /// never decrement the shared counter — doing so could steal
+    /// the creating/other isolate wrapper's reference and sweep a
+    /// channel that is still held. Legitimate wrappers reach here
+    /// only through tracked entries (boundary note/adopt scans,
+    /// including bare-cell interiors).
+    fn release_swept_channel_wrapper(&mut self, shared_key: usize, wrap_key: usize, shared: &Arc<ChannelShared>) -> bool {
+        let mut removed = false;
+        let mut remove_entry = false;
+        if let Some(tracked) = self.live_channels.get_mut(&shared_key) {
+            removed = tracked.wrappers.remove(&wrap_key).is_some();
+            remove_entry = removed && tracked.wrappers.is_empty();
+        }
+        if remove_entry {
+            self.live_channels.remove(&shared_key);
+        }
+        removed && shared.release_external_ref().reached_zero
+    }
+
+    /// Number of distinct channels with at least one live wrapper in
+    /// this isolate. Like `live_task_count`, this prunes dead
+    /// wrappers first (releasing their external references and
+    /// running a guarded graph sweep if one reached zero).
+    pub fn live_channel_count(&mut self) -> usize {
+        if self.prune_dead_channel_wrappers() {
+            self.graph_handle().sweep_unreachable();
+        }
+        self.live_channels.len()
+    }
+
+    /// Channel-graph safepoint (SPEC 10.7): prune plainly-dead local
+    /// wrappers (releasing their external references), then run the
+    /// guarded thread-safe graph sweep — mark from channels with a
+    /// positive external count through queued/waiting snapshot
+    /// edges, sweep the unmarked (dropping their snapshots and
+    /// cascading internal releases), repeat to a fixed point. Only
+    /// thread-safe channel state is observed; isolate-local values
+    /// are never traced here. Safe to call at any safepoint; a
+    /// channel-free isolate pays only the empty-registry check in
+    /// the prune plus one empty live-list scan in the sweep.
+    ///
+    /// # Drop precondition
+    /// Call this (or a due scoped collect) before dropping the
+    /// interpreter while it shares a channel graph with other
+    /// isolates, so releases and the sweep happen at a controlled
+    /// safepoint. The `Drop` impl is the backstop — it releases
+    /// every still-tracked wrapper exactly once and sweeps — but
+    /// explicit collection is preferred: it returns the sweep
+    /// report and keeps waker wakeups out of teardown. Values
+    /// retained by the embedder after drop do not keep channels
+    /// alive; charge a fresh external (`add_external_ref` +
+    /// `note_channel_value` in a live isolate) to retain one.
+    pub fn collect_channel_graph(&mut self) -> ChannelGraphSweepReport {
+        self.prune_dead_channel_wrappers();
+        self.graph_handle().sweep_unreachable()
+    }
+
     /// Deep variant used for values crossing the native boundary: track
     /// every cell in the returned graph (cycle-safe via a visited set).
+    /// Channel handles in the graph are noted the same way (opaque
+    /// leaves: tracked in the isolate registry and channel graph,
+    /// never traced through).
     /// Only native/host boundaries take this path; ordinary script values
     /// and builtins never pay for the scan. Zero-cost gate (SPEC 13.3):
-    /// a top-level cell registers in O(1) with no allocation, and
-    /// container scans run only once some cell has ever existed
-    /// (cells_ever_existed) - cell-free native/host results allocate
-    /// no Vec/HashSet and are not traversed at all.
+    /// a top-level cell/channel registers in O(1) with no allocation, and
+    /// container scans run only once some cell/channel has ever existed
+    /// (cells_ever_existed/channels_ever_existed) - cell/channel-free
+    /// native/host results allocate no Vec/HashSet and are not traversed.
     fn register_cells_deep(&mut self, value: &Value) {
+        self.register_values_deep_inner(value, false, false);
+    }
+
+    /// Charged deep adoption for values this interpreter just
+    /// materialized from a transfer snapshot (isolate spawn/module
+    /// environments): unlike native-boundary registration, channel
+    /// wrappers here were never charged by a producer, so each new
+    /// wrapper is charged one external reference (see
+    /// `adopt_channel_value`). The scan is forced: a fresh
+    /// destination isolate has no creation-epoch history to gate on.
+    pub(crate) fn adopt_values_deep(&mut self, value: &Value) {
+        self.register_values_deep_inner(value, true, true);
+    }
+
+    /// Forced deep noting for values this interpreter just
+    /// materialized from a snapshot whose channel handles were
+    /// already external-charged by conversion
+    /// (`materialize_snapshot_internal_edges`, as on the isolate
+    /// result handoff): wrappers are tracked without charging, and
+    /// the scan is forced so bare-cell/container roots on this
+    /// thread cannot be epoch-gated away.
+    pub(crate) fn note_values_deep(&mut self, value: &Value) {
+        self.register_values_deep_inner(value, false, true);
+    }
+
+    fn register_values_deep_inner(&mut self, value: &Value, charge_channels: bool, force: bool) {
         match value {
             Value::Cell(_) => {
                 self.register_cell_value(value);
-                return;
+                // Bare-cell roots fall through to the scan loop when
+                // an interior channel/task could be hidden inside:
+                // forced adoption (transfer destinations) always
+                // scans, and ordinary native/host returns scan when
+                // channels exist here or a channel was constructed/
+                // materialized on this thread since the last scan
+                // (epoch gate mirrors the container gate below; the
+                // seen-set in the loop handles self-cycles). Without
+                // this, `cell(ch)` roots would never be tracked or
+                // adopt-charged and their external reference would
+                // leak or be stolen by the source isolate's release.
+                let scan_interior = force
+                    || self.channels_ever_existed
+                    || levitas_core::value::channel_creation_epoch() != self.channel_creation_epoch_seen;
+                if !scan_interior {
+                    return;
+                }
             }
             Value::Task(_) => {
                 self.register_task_value(value);
                 return;
             }
+            Value::Channel(_) => {
+                self.track_channel_value(value, charge_channels);
+                return;
+            }
             Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::VmFunction(_) => {
-                // If no cell has ever been registered and no cell has been
-                // constructed anywhere on this thread, a container cannot
-                // contain one: keep cell-free native/host calls allocation-free.
-                // (Task handles nested in a container are registered on
-                // await/spawn if this gate skips; once any cell/task
+                // If no cell/channel has ever been registered and none
+                // has been constructed anywhere on this thread, a
+                // container cannot contain one: keep cell/channel-free
+                // native/host calls allocation-free. (Task handles
+                // nested in a container are registered on await/spawn
+                // if this gate skips; once any cell/task/channel
                 // exists the scan tracks them too.)
-                let epoch = levitas_core::value::cell_creation_epoch();
-                if !self.cells_ever_existed && epoch == self.cell_creation_epoch_seen && self.tasks.is_empty() {
-                    return;
+                if !force {
+                    let epoch = levitas_core::value::cell_creation_epoch();
+                    let channel_epoch = levitas_core::value::channel_creation_epoch();
+                    if !self.cells_ever_existed && !self.channels_ever_existed && epoch == self.cell_creation_epoch_seen && channel_epoch == self.channel_creation_epoch_seen && self.tasks.is_empty() {
+                        return;
+                    }
                 }
             }
             _ => return,
         }
         let epoch = levitas_core::value::cell_creation_epoch();
+        let channel_epoch = levitas_core::value::channel_creation_epoch();
         let mut seen: HashSet<usize> = HashSet::new();
         let mut stack: Vec<Value> = vec![value.clone()];
         while let Some(current) = stack.pop() {
@@ -528,11 +875,17 @@ impl Interpreter {
                     // traverses the runtime frames/outcome itself.
                     self.register_task_value(&current);
                 }
-                // Channels are opaque leaves (SPEC 10.7): never traced.
+                Value::Channel(_) => {
+                    // Opaque leaf (SPEC 10.7): never traced through,
+                    // but the wrapper is noted/adopted so its death
+                    // releases exactly one external reference.
+                    self.track_channel_value(&current, charge_channels);
+                }
                 _ => {}
             }
         }
         self.cell_creation_epoch_seen = epoch;
+        self.channel_creation_epoch_seen = channel_epoch;
     }
 
     /// Number of still-live registered cells (prunes dead Weak entries).
@@ -636,10 +989,10 @@ impl Interpreter {
     }
 
     fn maybe_collect_scoped_cycles(&mut self) {
-        if self.cell_creations_since_sweep < 16 && self.task_creations_since_sweep < 16 {
+        if self.cell_creations_since_sweep < 16 && self.task_creations_since_sweep < 16 && self.channel_creations_since_sweep < 16 {
             return;
         }
-        if self.live_cells.is_empty() && !self.has_user_tasks() {
+        if self.live_cells.is_empty() && !self.has_user_tasks() && self.live_channels.is_empty() {
             return;
         }
         self.collect_scoped_cycles();
@@ -648,8 +1001,11 @@ impl Interpreter {
     /// Collection safepoint (SPEC 10.7): statement boundaries (the VM's
     /// clear-temps step), await suspension/resumption, task completion,
     /// and host-operation returns call this. It is a no-op unless at
-    /// least 16 new cell/task creations accumulated since the last
-    /// sweep, and always a no-op for scripts with no shared handles.
+    /// least 16 new cell/task/channel creations accumulated since
+    /// the last sweep, and always a no-op for scripts with no
+    /// shared handles. A due sweep also prunes plainly-dead channel
+    /// wrappers and runs the guarded channel-graph sweep when a
+    /// release reaches external zero (SPEC 10.7 safepoints).
     pub(crate) fn scoped_cycle_safepoint(&mut self) {
         self.maybe_collect_scoped_cycles();
     }
@@ -682,7 +1038,7 @@ impl Interpreter {
     ///
     /// Trigger timing: automatically at safepoints (statement
     /// boundaries, await suspension/resumption, task completion, host
-    /// returns) once at least 16 new cell/task creations accumulated
+    /// returns) once at least 16 new cell/task/channel creations accumulated
     /// since the last sweep (uses of already-known handles never
     /// count), forcibly at the end of run/module initialization, and on
     /// demand via this method. Sweeps never run when no cell/task
@@ -711,12 +1067,26 @@ impl Interpreter {
     /// task runtimes are emptied and evicted from the registry,
     /// breaking every isolate-local cycle (every such cycle passes
     /// through a cell and/or a task handle); dropping the sweep's
-    /// holders then frees the rest, releasing any channel handles
-    /// (opaque Arc leaves) contained in the garbage.
+    /// holders then frees the rest. Channel handles (opaque leaves,
+    /// never nodes) are tallied across garbage holders before
+    /// clearing: a wrapper with no holder outside the garbage
+    /// releases its one counted external reference exactly once
+    /// (`on_scoped_channel_leaf_swept`), and any channel reaching
+    /// external zero runs the guarded channel-graph sweep, so
+    /// local cycles keep their channels alive until swept and
+    /// cross-isolate channel cycles cascade from there.
     fn collect_scoped_cycles_inner(&mut self) -> (usize, usize) {
         self.cell_creations_since_sweep = 0;
         self.task_creations_since_sweep = 0;
+        self.channel_creations_since_sweep = 0;
+        // Plainly-dead channel wrappers exit here (SPEC 10.7): their
+        // counted external references are released exactly once;
+        // a channel reaching zero is graph-swept below/after.
+        let mut channel_zero = self.prune_dead_channel_wrappers();
         if self.live_cells.is_empty() && self.tasks.is_empty() {
+            if channel_zero {
+                self.graph_handle().sweep_unreachable();
+            }
             return (0, 0);
         }
         self.live_cells.retain(|_, weak| weak.upgrade().is_some());
@@ -724,6 +1094,9 @@ impl Interpreter {
             // Only internal root/wrapper tasks remain: evict completed
             // ones silently without counting a sweep (zero-cost gate).
             self.prune_unreferenced_completed_tasks();
+            if channel_zero {
+                self.graph_handle().sweep_unreachable();
+            }
             return (0, 0);
         }
         self.cell_sweep_count += 1;
@@ -842,6 +1215,42 @@ impl Interpreter {
                 }
             }
         }
+        // Channel leaves in garbage (SPEC 10.7 hook): tally every
+        // wrapper occurrence reachable from garbage nodes BEFORE
+        // clearing anything (strong counts still include the garbage
+        // slots). A wrapper is dead after this sweep iff
+        // strong_count - garbage occurrences - tally holder == 0:
+        // live nodes, globals, frames, host values, and embedder
+        // clones all keep it counted and therefore externally alive.
+        // Aliases/duplicates in the garbage tally exactly, so each
+        // dead wrapper is released once — never per occurrence.
+        struct ChannelLeafTally {
+            occurrences: usize,
+            shared: Arc<ChannelShared>,
+            wrapper: Rc<ChannelVal>,
+        }
+        let mut channel_tally: HashMap<usize, ChannelLeafTally> = HashMap::new();
+        for (ptr, node) in &nodes {
+            if live.contains(ptr) {
+                continue;
+            }
+            self.on_scoped_channel_leaf_swept(node, &mut |wrap_key, shared, wrapper| {
+                let entry = channel_tally.entry(wrap_key).or_insert_with(|| ChannelLeafTally {
+                    occurrences: 0,
+                    shared: shared.clone(),
+                    wrapper: wrapper.clone(),
+                });
+                entry.occurrences += 1;
+            });
+        }
+        let mut dead_channel_wrappers: Vec<(usize, usize, Arc<ChannelShared>)> = Vec::new();
+        for (wrap_key, tally) in &channel_tally {
+            let remaining = Rc::strong_count(&tally.wrapper)
+                .saturating_sub(tally.occurrences + 1); // +1: tally holder
+            if remaining == 0 {
+                dead_channel_wrappers.push((Arc::as_ptr(&tally.shared) as usize, *wrap_key, tally.shared.clone()));
+            }
+        }
         let mut cells_reclaimed = 0;
         let mut tasks_reclaimed = 0;
         let mut evicted_tasks: Vec<usize> = Vec::new();
@@ -849,11 +1258,6 @@ impl Interpreter {
             if live.contains(ptr) {
                 continue;
             }
-            node.for_each_child(&mut |value| {
-                if let Value::Channel(ch) = value {
-                    on_scoped_channel_leaf_swept(ch.shared());
-                }
-            });
             match node {
                 CycleNode::Cell(cell) => {
                     cell.clear();
@@ -883,7 +1287,40 @@ impl Interpreter {
         }
         self.tasks.retain(|key, _| live.contains(key));
         self.prune_task_bookkeeping(&evicted_tasks);
+        // Release each dead wrapper's one counted external reference
+        // (untracking it) and graph-sweep any channel that reached
+        // zero, cascading through channel-only cycles (SPEC 10.7).
+        for (shared_key, wrap_key, shared) in &dead_channel_wrappers {
+            if self.release_swept_channel_wrapper(*shared_key, *wrap_key, shared) {
+                channel_zero = true;
+            }
+        }
+        if channel_zero {
+            self.graph_handle().sweep_unreachable();
+        }
         (cells_reclaimed, tasks_reclaimed)
+    }
+
+    /// SPEC 10.7 hook for channel leaves in the isolate-local
+    /// collector: channels are opaque shared leaves — never traced
+    /// through, never nodes — so this reports each channel wrapper
+    /// occurrence among a node's direct children once per holder
+    /// slot (containers, records, enums, captures, task frames, and
+    /// cell interiors all route through the same child edges the
+    /// trial-deletion walk uses, including map keys). The sweep
+    /// tallies occurrences across all garbage nodes and releases a
+    /// wrapper's external reference only when no holder outside the
+    /// garbage remains, so local cycles keep their channels
+    /// externally referenced until swept, then release exactly once.
+    fn on_scoped_channel_leaf_swept<F>(&self, node: &CycleNode, f: &mut F)
+    where
+        F: FnMut(usize, &Arc<ChannelShared>, &Rc<ChannelVal>),
+    {
+        node.for_each_child(&mut |value| {
+            if let Value::Channel(ch) = value {
+                f(Rc::as_ptr(ch) as usize, ch.shared(), ch);
+            }
+        });
     }
 
     /// Node for a value edge, resolving task handles through the
@@ -1668,16 +2105,6 @@ fn clear_task_runtime(runtime: &Rc<RefCell<vm::TaskRuntime>>) {
         t.state = vm::TaskState::Completed;
     }
 }
-
-/// Extension hook for channel leaves in the isolate-local collector
-/// (SPEC 10.7): channels are opaque external references to the global
-/// channel graph, so this collector never traces through them. When a
-/// garbage node containing a channel handle is swept, the handle is
-/// released with the node (dropping its Arc reference); this hook is
-/// where the cross-isolate channel-graph collector will account that
-/// released local reference. It compiles against the current
-/// Arc-only ChannelShared surface (PR22) with no graph state yet.
-fn on_scoped_channel_leaf_swept(_shared: &Arc<ChannelShared>) {}
 
 impl CycleNode {
     fn of(value: &Value) -> Option<CycleNode> {

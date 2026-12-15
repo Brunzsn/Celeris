@@ -125,6 +125,26 @@ pub fn cell_creation_epoch() -> u64 {
     CELL_CREATION_EPOCH.with(|epoch| epoch.get())
 }
 
+thread_local! {
+    // Monotonic per-thread count of channel cores constructed and of
+    // channel wrappers materialized from existing cores on this
+    // thread. The executor uses it like the cell epoch above to know
+    // when a native/host boundary first needs to deep-scan a
+    // container for channel handles (SPEC 10.5/10.7), while
+    // channel-free threads pay zero scan cost.
+    static CHANNEL_CREATION_EPOCH: StdCell<u64> = const { StdCell::new(0) };
+}
+
+/// Monotonic count of channel constructions/wrapper materializations
+/// on the current thread.
+pub fn channel_creation_epoch() -> u64 {
+    CHANNEL_CREATION_EPOCH.with(|epoch| epoch.get())
+}
+
+fn bump_channel_creation_epoch() {
+    CHANNEL_CREATION_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
+
 impl CellVal {
     pub fn new(initial: Value) -> Self {
         CELL_CREATION_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
@@ -211,6 +231,7 @@ impl ChannelShared {
     /// New channel with an exact capacity: `0` is rendezvous, a
     /// positive value bounds the FIFO buffer at that many messages.
     pub fn new_with_capacity(id: u64, capacity: usize) -> Self {
+        bump_channel_creation_epoch();
         ChannelShared { id, capacity, inner: Arc::new(ChannelInner::new(capacity)) }
     }
 
@@ -276,6 +297,7 @@ impl ChannelVal {
     /// Handle to an existing shared channel core (transfer snapshot
     /// materialization, channel runtime). `id` mirrors `shared.id`.
     pub fn from_shared(shared: Arc<ChannelShared>) -> Self {
+        bump_channel_creation_epoch();
         let id = shared.id;
         ChannelVal { id, shared }
     }

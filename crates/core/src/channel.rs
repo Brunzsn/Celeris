@@ -915,6 +915,19 @@ pub fn release_snapshot_internal_edges(snapshot: &TransferSnapshot) {
 /// Convert `snapshot`'s internal edges to external references, as
 /// when a queued/waiting snapshot is delivered to a receiver for
 /// materialization into the destination heap (SPEC 10.7).
+///
+/// Precondition: each distinct channel in the snapshot currently
+/// carries this snapshot's internal edge — i.e. the snapshot was
+/// registered with `register_snapshot_internal_edges`, enqueued in
+/// a channel queue/waiting entry, or is being delivered through
+/// the core operations (which perform the conversion themselves;
+/// do not convert twice). Converting an unregistered snapshot
+/// would decrement another snapshot's edge (the counter is
+/// saturating and cannot tell edges apart); callers materializing
+/// a never-enqueued snapshot (isolate spawn) should instead charge
+/// the destination handle directly with `add_external_ref` (the
+/// executor's `adopt_channel_value` hook does exactly this).
+/// Callers must not hold any channel lock.
 pub fn materialize_snapshot_internal_edges(snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
         // Both counters move inside the target lock, atomically with
@@ -2009,6 +2022,12 @@ impl ChannelShared {
     /// commits if capacity/receiver available, else registers a
     /// waiting sender holding `snapshot`. `cancelled` (unmasked
     /// pending cancellation) fails before anything is enqueued.
+    ///
+    /// Graph protection for channels referenced by `snapshot`
+    /// starts at this call's entry claim. Before entry, the caller
+    /// — e.g. an executor task frame holding the send value and
+    /// its wrapper's external reference — is the in-progress root
+    /// keeping those targets alive (SPEC 10.7).
     pub fn try_send(
         &self,
         snapshot: TransferSnapshot,
@@ -2073,7 +2092,11 @@ impl ChannelShared {
 // ----- channel graph registry -----------------------------------------
 
 /// Registry of live channels for mark/sweep collection (SPEC 10.7).
-/// A runtime registers each channel on creation/materialization;
+/// A runtime registers each channel on creation/materialization —
+/// every channel that can participate in a cross-isolate cycle
+/// (including unregistered intermediates reached through queued
+/// snapshots, which are traversed during marking) must be
+/// registered, because only registered channels are swept;
 /// `sweep_unreachable` marks from channels with a positive external
 /// reference count, following internal edges through queued/waiting
 /// snapshots, then sweeps unmarked registered channels (dropping
@@ -2096,7 +2119,13 @@ impl ChannelGraph {
 
     pub fn register(&self, shared: &Arc<ChannelShared>) -> bool {
         let mut channels = lock(&self.channels);
-        let inserted = !channels.contains_key(&Self::key(shared));
+        // A stale entry whose allocation already dropped (and whose
+        // address may since have been reused) does not count as a
+        // live registration of this channel.
+        let inserted = match channels.get(&Self::key(shared)) {
+            Some(weak) => weak.upgrade().is_none(),
+            None => true,
+        };
         channels.insert(Self::key(shared), Arc::downgrade(shared));
         inserted
     }
