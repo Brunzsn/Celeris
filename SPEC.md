@@ -3993,28 +3993,72 @@ this specification (§14.4), the specification is authoritative.
   The resolver implements function-wide locals and frame slots (including free
   variables in parameter default expressions), free-variable capture sets,
   read-only binding flags for captured/imported bindings, uninitialized-local
-  checks, and `try`/`catch`/`finally` targets. It is shared with
-  `celeris lint` (§12.4).
-- **VM architecture:** a compact bytecode VM (stack-based or register-based,
-  chosen by measurement). Values remain copy-on-write `Rc` handles for normal
-  containers; cells and host values are shared handles; captures are read-only.
-- **Value and closure layout:** keep `Value` compact; `number` carries exact
-  `i64` or `f64`. Builtins are interned/indexed (or NaN-boxed behind audited
-  `unsafe` if measurement justifies it). Closures capture only the free
-  variables they actually reference as a compact immutable snapshot (for
-  example `Rc<[Value]>`), eliminating full-frame `HashMap` cloning at
-  definition time and on every call; captured bindings are read-only, so no
-  per-capture copy-on-write map is needed.
-- **Calls, defaults, and keyword arguments:** a compiled function value carries
-  its parameter names (for keyword lookup), required/optional slot metadata,
-  and compiled default expressions. When the callee is statically known,
-  keyword argument names resolve to parameter slots at compile time; otherwise
-  they are checked at runtime against the function's parameter table. Omitted
-  optional parameters evaluate their default expressions left to right in the
-  callee frame before the body runs; checks for too many, unknown, duplicate,
-  or missing required arguments happen before any default expression is
-  evaluated. Formatted strings compile to a sequence of literal string parts
-  and Display conversions of embedded expressions, evaluated left to right.
+  checks, `try`/`catch`/`finally` targets, and static classification of every
+  variable reference (local slot, capture index, module-global slot, import
+  slot, builtin, undefined, or dynamic fallback for REPL/host-injected
+  names). It is shared with `celeris lint` (§12.4), so lint and runtime agree
+  on names and captures.
+- **Compilation unit:** each module compiles to an immutable module code
+  object holding a top-level function proto and child protos for function and
+  lambda definitions. Compilation is a linear AST pass with no control-flow
+  graph or graph-coloring register allocator: function-wide locals occupy fixed
+  slot indices and expression temporaries are allocated and released with
+  stack discipline. A proto carries its code words, constant pool, child proto
+  table, parameter metadata, name table, and compressed instruction-to-line
+  map. The AST is not retained for compiled script modules; the REPL compiles
+  snippets incrementally.
+- **VM architecture:** register-based. A call frame owns a heap-allocated
+  register array covering its local slots and expression temporaries; there is
+  no separate operand stack. Instructions are fixed-width 32-bit words with an
+  8-bit opcode, compact register and immediate layouts, and a wide escape for
+  indices or jumps beyond the compact range. Execution uses a portable safe
+  Rust dispatch loop; computed goto, guaranteed tail calls, JIT compilation,
+  and executable memory are not part of the design.
+- **Value and closure layout:** `Value` is a compact safe tagged value
+  targeting two machine words (16 bytes on 64-bit targets): exact `i64` and
+  `f64` numbers stay inline, builtins are interned compact ids, and oversized
+  payloads such as module values are boxed. NaN boxing is rejected because
+  full-range exact `i64` and `f64` values must both remain inline and
+  undistorted. Closures capture only the free variables they actually reference
+  as a compact immutable snapshot (for example `Rc<[Value]>`), eliminating
+  full-frame `HashMap` cloning at definition time and on every call; captured
+  bindings are read-only, so no per-capture copy-on-write map is needed. A
+  capture whose outer local was uninitialized at definition time is stored as
+  an uninitialized-capture marker and raises the uninitialized-local error if
+  read. Values remain copy-on-write `Rc` handles for normal containers; cells
+  and host values are shared handles; closures record their defining module and
+  interpreter identity.
+- **Variables, globals, and imports:** every function's static locals
+  (parameters, the function's own name, and all function-wide bindings) have
+  fixed slots; uninitialized reads raise the uninitialized-local error when
+  executed. Module globals use module-owned slot storage with a defined state
+  distinct from locals: reading a statically known global before its first
+  assignment raises `undefined variable`, not an uninitialized-local error.
+  Imports have separate read-only slots, and attempts to assign or mutate an
+  imported binding or namespace raise the immutable error only if executed.
+  References statically classified as undefined compile to instructions that
+  raise `undefined variable` at runtime. Builtins resolve last and remain
+  shadowable first-class values.
+- **Calls, defaults, and keyword arguments:** a compiled function proto
+  carries its parameter names (for keyword lookup), required/optional slot
+  metadata, and compiled default code in its prologue. Argument expressions are
+  evaluated left to right by the caller, which validates too many, unknown,
+  duplicate, and missing required arguments against the callee's parameter
+  table at the call site (preserving the call-site line) before any default
+  expression is evaluated. Defaults for omitted optional parameters run left to
+  right in the callee frame before the body. When the callee is statically
+  known, keyword argument names resolve to parameter slots at compile time;
+  otherwise they are checked at runtime against the function's parameter
+  table. Formatted strings compile to a sequence of literal string parts and
+  Display conversions of embedded expressions, evaluated left to right.
+- **Assignment and places:** assignment, compound assignment, destructuring,
+  and place mutation compile to instruction sequences that preserve the exact
+  evaluation order of §§6.1 and 6.5: right-hand side first, index
+  subexpressions left to right, then root-binding resolution, then
+  copy-on-write descent through containers. Root-binding errors (captured
+  binding, imported or namespace binding, uninitialized local, undefined
+  variable) are raised at execution time in that order, never at compile time,
+  so unreachable error paths do not fail.
 - **Container representation:** small maps use linear scan; large maps switch
   to an auxiliary hash index while preserving insertion order. Because
   copy-on-write keys are immutable while stored, key hashes are stable; bytes
@@ -4027,7 +4071,8 @@ this specification (§14.4), the specification is authoritative.
   test is a type-handle identity check plus an integer tag comparison and a
   `match` compiles to ordered tests or a tag jump table. Pattern field names
   resolve to field indices when the enum type is statically known and by name
-  otherwise; pattern heads are resolved once at match entry. Enum values are
+  otherwise; pattern heads are resolved once at match entry, and pattern
+  bindings write their preallocated function-wide local slots. Enum values are
   pure immutable data with no interior mutability and add no GC cost.
 - **Bytes:** bytes values use a compact `Rc<Vec<u8>>` handle (no external
   byte-buffer crate is required): cloning copies the handle, and mutating
@@ -4036,12 +4081,39 @@ this specification (§14.4), the specification is authoritative.
   there are no shared byte views. Indexing and iteration yield exact integers
   0–255; hashing and equality use byte content; bytes are leaves with no
   nested `Value`s, so they add no GC cost.
-- **Exceptions and unwinding:** `try`/`catch`/`finally` and `throw` are
-  compiled as structured handlers; every runtime error is catchable (§6.2), and
-  unwinding deterministically drops frame locals and host handles.
+- **Exceptions and unwinding:** `try`/`catch`/`finally` compile to per-proto
+  exception-table metadata covering instruction ranges, so the normal path
+  through a `try` region executes no handler bookkeeping. A throw or any
+  catchable runtime error looks up the innermost covering handler in the
+  current proto and unwinds frames until one is found. `finally` runs exactly
+  once on every exit path — normal fallthrough, `return`, `break`, `continue`,
+  thrown error, or runtime error — using a compiler-lowered completion record;
+  a non-normal `finally` outcome overrides the pending completion, and a
+  `catch` body never catches its own errors. Handler metadata records the
+  temporary-register waterline so unwinding clears dead temporaries; frame
+  registers, locals, and host handles are deterministically dropped when a
+  frame exits. Every runtime error is catchable (§6.2).
+- **Host calls and reentrancy:** native modules and host values run unchanged
+  through the existing host interface. Host callbacks may re-enter the VM;
+  each call runs until its own frame returns, and host errors convert to
+  catchable runtime errors at the calling instruction's line.
 - **Cells and cycle collection:** `std.cell` uses shared handles and the scoped
   Cell-rooted collector of §10.5 (temporary trial-decrement map during sweep,
-  zero GC header bytes on ordinary values, zero cost when no cell exists).
+  zero GC header bytes on ordinary values, zero cost when no cell exists). VM
+  frame registers (including temporaries), closure captures, and module
+  globals and imports are collector roots; collection safepoints mirror the
+  tree-walker at statement boundaries and after host returns, so cell-free
+  scripts still pay only the existing cheap epoch check.
+- **Adaptive optimization:** canonical module and proto bytecode is immutable
+  and is never patched in place. Type feedback and specialized execution
+  (quickening/type-specialized op variants, inline caches, builtin fastcalls,
+  superinstructions) may be enabled only through lazily allocated feedback side
+  storage for hot code, with the generic instruction as the deoptimization
+  fallback. Feedback must not change observable behavior, error diagnostics,
+  copy-on-write isolation, drop timing, cell collection behavior, or the
+  cold-start and peak-memory gates. Bytecode is generated in-process from
+  source and is never loaded as an untrusted serialized artifact, so no
+  bytecode verifier runs on the startup path.
 - **Acceptance criteria:**
   1. Identical observable semantics and diagnostics on the shared conformance
      and differential test suites.
@@ -4051,6 +4123,10 @@ this specification (§14.4), the specification is authoritative.
      interface.
   5. Memory safety, leak-freedom, and zero-GC-cost guarantees for cell-free
      scripts remain intact.
+  6. The tree-walking interpreter remains the differential oracle:
+     engine-selectable tests compare stdout, return values, error
+     kind/message/line, copy-on-write behavior, drop behavior, and cell
+     collection behavior.
 - **No semantic shortcuts.** Optimizations may not weaken memory safety,
   copy-on-write isolation, deterministic errors, explicit type rules, or
   function-wide lexical semantics. Any proposal that trades cold start, memory,
@@ -4305,8 +4381,9 @@ namespace/import mutation, test API, and formatter style) are settled and
 integrated into the relevant sections. The remaining choices are implementation
 details that do not change the language contract:
 
-- **Bytecode VM architecture:** stack-based versus register-based, chosen by
-  measurement (§13.4).
+- **Bytecode encoding details:** exact opcode mnemonics, operand bit layouts,
+  and feedback/specialization thresholds are internal format details; they may
+  evolve as long as the locked design and guarantees of §13.4 hold.
 - **Remaining standard-library APIs:** exact exports and signatures of the
   planned modules `std.fs`, `std.env`, `std.process`, `std.time`,
   `std.random`, and `std.regex`, and the remaining assertion helper set in
