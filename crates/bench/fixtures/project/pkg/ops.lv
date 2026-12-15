@@ -1,0 +1,5 @@
+from util import triple
+
+function combined(x) {
+  return triple(x) + 1
+}

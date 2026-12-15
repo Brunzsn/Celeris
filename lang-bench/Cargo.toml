@@ -1,0 +1,8 @@
+[package]
+name = "lang-bench"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lang-bench"
+path = "src/main.rs"

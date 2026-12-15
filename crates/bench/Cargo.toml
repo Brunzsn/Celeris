@@ -2,7 +2,25 @@
 name = "levitas-bench"
 version.workspace = true
 edition.workspace = true
+publish = false
+description = "Internal criterion microbenchmark suite for the Levitas language runtime"
 
-[[bin]]
-name = "levitas-bench"
-path = "src/main.rs"
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bench]]
+name = "language"
+path = "benches/language.rs"
+harness = false
+
+[dependencies]
+levitas-analysis = { workspace = true }
+levitas-core = { workspace = true }
+levitas-executor = { workspace = true }
+levitas-stdlib = { workspace = true }
+levitas-syntax = { workspace = true }
+
+[dev-dependencies]
+levitas = { workspace = true }
+criterion = "0.8"

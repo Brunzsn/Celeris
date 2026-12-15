@@ -1,4 +1,4 @@
-//! levitas-bench: median cold-start / runtime / peak-memory comparison
+//! lang-bench: median cold-start / runtime / peak-memory comparison
 //! of the same algorithms implemented in Python, Bun (TypeScript) and Levitas.
 //!
 //! Method: `--warmup` untimed end-to-end runs first (hot OS/loader caches),
@@ -64,9 +64,9 @@ struct Config {
 }
 
 const USAGE: &str = "\
-levitas-bench — median cold-start / time / peak-memory benchmark
+lang-bench — median cold-start / time / peak-memory benchmark
 
-Usage: levitas-bench [OPTIONS]
+Usage: lang-bench [OPTIONS]
 
 Options:
   --runs <n>         timed end-to-end repetitions per algorithm (default 5)
@@ -83,8 +83,8 @@ Options:
   -h, --help         show this help
 
 Examples:
-  cargo run --release -p levitas-bench
-  cargo run --release -p levitas-bench -- --runs 9 --filter sieve
+  cargo run --release -p lang-bench
+  cargo run --release -p lang-bench -- --runs 9 --filter sieve
 ";
 
 fn main() {

@@ -3917,7 +3917,7 @@ Levitas aims at the opposite end of the spectrum from heavyweight runtimes:
 3. **Competitive compute throughput**, reached by moving execution to a
    bytecode VM, without giving up goals 1 and 2.
 4. **No regression without evidence.** Cold start and peak memory are
-   regression-gated by `levitas-bench` (§13.5).
+   regression-gated by `lang-bench` (§13.5).
 5. **Memory safety and leak-freedom are non-negotiable.** No optimization, VM
    feature, or native module may introduce memory unsafety, undefined behavior,
    or leaks. "Lowest peak memory" also means flat memory over long-running
@@ -3925,7 +3925,7 @@ Levitas aims at the opposite end of the spectrum from heavyweight runtimes:
 
 ### 13.2 Reference benchmark snapshot (non-contractual)
 
-Measurement: December 2026, `levitas-bench` in `crates/bench/`. The same seven
+Measurement: December 2026, `lang-bench` in `lang-bench/`. The same seven
 algorithms are implemented in Levitas, Python, and TypeScript (Bun); five timed
 repetitions after two warm-up process runs; medians reported. All seven
 outputs agreed across runtimes.
@@ -4135,9 +4135,12 @@ authoritative.
 
 ### 13.5 Measurement and regression gate
 
-- `levitas-bench` (`crates/bench/`) is the reference harness: it compares the same
-  algorithms across runtimes, verifies identical stdout and exit status, and
-  reports medians for cold start, total time, warm time, and peak memory.
+- `lang-bench` (`lang-bench/`) is the cross-language reference harness: it
+  compares the same algorithms across runtimes, verifies identical stdout and
+  exit status, and reports medians for cold start, total time, warm time, and
+  peak memory. The internal criterion suite `levitas-bench` (`crates/bench/`)
+  covers front-end, core value/operator, VM opcode/path, standard-library, and
+  host-interop microbenchmarks for targeted optimization work.
 - A change that regresses cold start or peak memory beyond measurement noise
   is rejected unless it also advances a stated goal and is documented in the
   spec. Leak-regression checks (long-running allocation/collection loops,

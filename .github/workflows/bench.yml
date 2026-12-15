@@ -1,0 +1,145 @@
+name: Bench
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      input_ref:
+        description: "Input (baseline) git ref to benchmark"
+        required: true
+        type: string
+        default: "dev"
+      output_ref:
+        description: "Output (candidate) git ref to compare against input (defaults to current ref)"
+        required: false
+        type: string
+        default: ""
+      filter:
+        description: "Optional criterion benchmark filter (regex)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  criterion:
+    name: criterion bench compare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      INPUT_REF: ${{ inputs.input_ref }}
+      OUTPUT_REF: ${{ inputs.output_ref }}
+      FILTER: ${{ inputs.filter }}
+    steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve refs
+        id: refs
+        shell: bash
+        env:
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            input_ref="$PR_BASE_REF"
+            output_ref="$PR_HEAD_REF"
+            input_checkout_ref="$PR_BASE_SHA"
+            output_checkout_ref="refs/pull/$PR_NUMBER/head"
+          else
+            input_ref="${INPUT_REF:-dev}"
+            output_ref="${OUTPUT_REF:-${GITHUB_REF_NAME}}"
+            input_checkout_ref="$input_ref"
+            output_checkout_ref="$output_ref"
+          fi
+          echo "input_ref=$input_ref" >> "$GITHUB_OUTPUT"
+          echo "output_ref=$output_ref" >> "$GITHUB_OUTPUT"
+          echo "input_checkout_ref=$input_checkout_ref" >> "$GITHUB_OUTPUT"
+          echo "output_checkout_ref=$output_checkout_ref" >> "$GITHUB_OUTPUT"
+          echo "Input ref: $input_ref ($input_checkout_ref)"
+          echo "Output ref: $output_ref ($output_checkout_ref)"
+
+      - name: Checkout input ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.refs.outputs.input_checkout_ref }}
+          path: input
+          fetch-depth: 1
+
+      - name: Checkout output ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.refs.outputs.output_checkout_ref }}
+          path: output
+          fetch-depth: 1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            input -> ../target
+            output -> ../target
+
+      - name: Benchmark input ref
+        working-directory: input
+        env:
+          CRITERION_HOME: ${{ github.workspace }}/bench-results/input
+        shell: bash
+        run: |
+          args=(bench -p levitas-bench --bench language --locked -- --noplot)
+          if [ -n "$FILTER" ]; then
+            args+=("$FILTER")
+          fi
+          cargo "${args[@]}"
+
+      - name: Benchmark output ref
+        working-directory: output
+        env:
+          CRITERION_HOME: ${{ github.workspace }}/bench-results/output
+        shell: bash
+        run: |
+          args=(bench -p levitas-bench --bench language --locked -- --noplot)
+          if [ -n "$FILTER" ]; then
+            args+=("$FILTER")
+          fi
+          cargo "${args[@]}"
+
+      - name: Write benchmark summary
+        if: always()
+        shell: bash
+        env:
+          INPUT_LABEL_REF: ${{ steps.refs.outputs.input_ref }}
+          OUTPUT_LABEL_REF: ${{ steps.refs.outputs.output_ref }}
+        run: |
+          input_sha="$(git -C input rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+          output_sha="$(git -C output rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+          python3 .github/scripts/bench_summary.py \
+            --input "$GITHUB_WORKSPACE/bench-results/input" \
+            --output "$GITHUB_WORKSPACE/bench-results/output" \
+            --input-label "$INPUT_LABEL_REF @ $input_sha" \
+            --output-label "$OUTPUT_LABEL_REF @ $output_sha" \
+            --filter "$FILTER" \
+            --markdown "$GITHUB_WORKSPACE/bench-summary.md"
+          cat "$GITHUB_WORKSPACE/bench-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-compare-results
+          path: |
+            bench-results
+            bench-summary.md
+          if-no-files-found: ignore

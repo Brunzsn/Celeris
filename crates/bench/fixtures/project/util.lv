@@ -1,0 +1,10 @@
+factor = 3
+items = [1, 2, 3, 4]
+
+function triple(x) {
+  return x * factor
+}
+
+function make_adder(k) {
+  return x => x + k
+}
