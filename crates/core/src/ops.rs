@@ -57,10 +57,22 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
         let mut out: Vec<u8> = Vec::new();
         if step > 0 {
             let mut i = lo;
-            while i < hi { out.push(data[i as usize]); i += step; }
+            while i < hi {
+                out.push(data[i as usize]);
+                match i.checked_add(step) {
+                    Some(next) => i = next,
+                    None => break,
+                }
+            }
         } else {
             let mut i = lo;
-            while i > hi { out.push(data[i as usize]); i += step; }
+            while i > hi {
+                out.push(data[i as usize]);
+                match i.checked_add(step) {
+                    Some(next) => i = next,
+                    None => break,
+                }
+            }
         }
         return Ok(Value::bytes(out));
     }

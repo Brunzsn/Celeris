@@ -191,6 +191,14 @@ fn bytes_slicing() {
 }
 
 #[test]
+fn bytes_slice_huge_step_does_not_overflow() {
+    // Extreme steps must terminate the slice loop safely, matching list/string slicing.
+    assert_eq!(repr_of("b\"abc\"[1::9223372036854775807]"), "b\"b\"");
+    assert_eq!(repr_of("b\"abc\"[1::(-9223372036854775807 - 1)]"), "b\"b\"");
+    assert_eq!(repr_of("b\"abc\"[::9223372036854775807]"), "b\"a\"");
+}
+
+#[test]
 fn bytes_iteration_enumerate_and_snapshot() {
     assert_eq!(repr_of("total = 0\nfor v in b\"\\x01\\x02\\x03\" { total = total + v }\ntotal"), "6");
     assert_eq!(repr_of(r#"enumerate(b"ab")"#), "[[0, 97], [1, 98]]");
