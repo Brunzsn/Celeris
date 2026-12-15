@@ -1,3 +1,4 @@
+use crate::channel::ChannelInner;
 use crate::host::{HostError, HostValue, NativeFnVal};
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::HashSet;
@@ -183,19 +184,47 @@ impl fmt::Debug for TaskVal {
 /// every handle alias, in any isolate, refers to the same channel through
 /// one `Arc` allocation, so identity is `Arc::ptr_eq`, never the opaque
 /// `id` label — two channels built with the same `id` are different
-/// channels. This foundation slice intentionally carries only `id`
-/// (plus the `Arc` identity itself); the channel runtime slice extends
-/// this struct with queue/waiter/closed state behind thread-safe interior
-/// synchronization and registers its channel-graph edges. The type is
-/// `Send + Sync` ready: it holds no local-isolate (`Rc`/`RefCell`)
-/// state.
+/// channels. The thread-safe queue/waiter/closed state and the
+/// channel-graph reference counts live in `crate::channel::ChannelInner`
+/// behind `std::sync` synchronization (see that module for the state
+/// machine, the atomic multi-endpoint registration primitive, and the
+/// fixed lock ordering); this struct only adds the immutable `id` label
+/// and `capacity`. The type is `Send + Sync`: it holds no
+/// local-isolate (`Rc`/`RefCell`) state.
 pub struct ChannelShared {
     pub id: u64,
+    /// Exact capacity: `0` is a rendezvous channel, a positive value is
+    /// the maximum number of buffered messages. There is no unbounded
+    /// channel (SPEC 10.7).
+    pub capacity: usize,
+    pub(crate) inner: Arc<ChannelInner>,
 }
 
 impl ChannelShared {
+    /// New rendezvous channel (capacity `0`, as when `std.channel`
+    /// omits the capacity argument). Signature preserved from the
+    /// foundation slice.
     pub fn new(id: u64) -> Self {
-        ChannelShared { id }
+        ChannelShared::new_with_capacity(id, 0)
+    }
+
+    /// New channel with an exact capacity: `0` is rendezvous, a
+    /// positive value bounds the FIFO buffer at that many messages.
+    pub fn new_with_capacity(id: u64, capacity: usize) -> Self {
+        ChannelShared { id, capacity, inner: Arc::new(ChannelInner::new(capacity)) }
+    }
+
+    /// Validated construction from the script-level capacity shape
+    /// (SPEC 10.7): `None` (omitted) is rendezvous; `Some(n)` with
+    /// `n < 0` is rejected with the exact `channel()` construction
+    /// error. The `std.channel` surface performs its own type checks
+    /// and delegates the range validation here.
+    pub fn try_new(id: u64, capacity: Option<i64>) -> Result<Self, HostError> {
+        match capacity {
+            None => Ok(ChannelShared::new_with_capacity(id, 0)),
+            Some(n) if n < 0 => Err(HostError::value("channel() capacity must not be negative")),
+            Some(n) => Ok(ChannelShared::new_with_capacity(id, n as usize)),
+        }
     }
 }
 
@@ -214,8 +243,9 @@ impl fmt::Debug for ChannelShared {
 /// `Arc<ChannelShared>` are the same channel. The local `Rc` wrapper
 /// keeps the isolate-local value representation (and `copy()`
 /// semantics) unchanged; the cross-isolate identity lives in the `Arc`.
-/// Later slices extend `ChannelShared` with capacity/queue/waiter state;
-/// the constructor signature stays stable.
+/// Capacity/queue/waiter state lives in `ChannelShared`'s inner
+/// (`crate::channel`); the original `new(id)` constructor signature
+/// stays stable and means rendezvous.
 #[derive(Clone)]
 pub struct ChannelVal {
     pub id: u64,
@@ -223,10 +253,24 @@ pub struct ChannelVal {
 }
 
 impl ChannelVal {
-    /// New channel with a fresh shared identity (SPEC 10.7).
+    /// New rendezvous channel with a fresh shared identity (SPEC 10.7).
     pub fn new(id: u64) -> Self {
-        let shared = Arc::new(ChannelShared::new(id));
+        ChannelVal::new_with_capacity(id, 0)
+    }
+
+    /// New channel with an exact capacity and a fresh shared identity:
+    /// `0` is rendezvous, positive bounds the FIFO buffer (SPEC 10.7).
+    pub fn new_with_capacity(id: u64, capacity: usize) -> Self {
+        let shared = Arc::new(ChannelShared::new_with_capacity(id, capacity));
         ChannelVal { id, shared }
+    }
+
+    /// Validated construction (see `ChannelShared::try_new`): `None`
+    /// is rendezvous, `Some(n < 0)` raises the exact construction
+    /// error (kind `"value"`).
+    pub fn try_new(id: u64, capacity: Option<i64>) -> Result<Self, HostError> {
+        let shared = Arc::new(ChannelShared::try_new(id, capacity)?);
+        Ok(ChannelVal { id, shared })
     }
 
     /// Handle to an existing shared channel core (transfer snapshot
@@ -310,6 +354,9 @@ impl Value {
     /// New channel shared handle with the given opaque runtime id (SPEC 10.7).
     /// Identity is the shared-core allocation, not `id`.
     pub fn channel(id: u64) -> Value { Value::Channel(Rc::new(ChannelVal::new(id))) }
+    /// New channel value with an exact capacity (0 = rendezvous) and a
+    /// fresh shared identity (SPEC 10.7).
+    pub fn channel_with_capacity(id: u64, capacity: usize) -> Value { Value::Channel(Rc::new(ChannelVal::new_with_capacity(id, capacity))) }
     /// Channel handle to an existing shared channel core (SPEC 10.7
     /// transfer materialization): the result compares equal to every other
     /// handle wrapping the same `Arc<ChannelShared>`, even though each
