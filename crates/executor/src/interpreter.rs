@@ -475,14 +475,19 @@ impl Interpreter {
     /// Drop owner/waiter bookkeeping that references evicted tasks and
     /// completed-child entries that have been observed (or succeeded):
     /// an unobserved child error stays recorded until the owner closes
-    /// (SPEC 6.7 owner bookkeeping pruning).
+    /// (SPEC 6.7 owner bookkeeping pruning). Crucially, an entry with
+    /// an unobserved error is retained even after its child runtime
+    /// has been evicted: the entry carries the plain kind/message
+    /// RuntimeError, so the owner still fails with the earliest such
+    /// error at scope close when no child handle remains anywhere.
     fn prune_task_bookkeeping(&mut self, _evicted: &[usize]) {
         let tasks_keys: HashSet<usize> = self.tasks.keys().copied().collect();
         for runtime in self.tasks.values() {
             if let Ok(mut t) = runtime.try_borrow_mut() {
                 t.children.retain(|c| {
-                    tasks_keys.contains(&c.key)
-                        && !(c.completed && c.unobserved_error.is_none())
+                    c.unobserved_error.is_some()
+                        || (tasks_keys.contains(&c.key)
+                            && !(c.completed && c.unobserved_error.is_none()))
                 });
                 t.waiters.retain(|w| tasks_keys.contains(w));
             }

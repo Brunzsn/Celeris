@@ -539,6 +539,100 @@ ch = none
 }
 
 #[test]
+fn unobserved_child_error_survives_child_eviction() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let mut interp = repl_interp();
+    // The child handle is a dropped temporary (stored nowhere) and the
+    // owner never awaits it, so its error is unobserved. The junk loop
+    // forces scoped sweeps that evict the completed child runtime
+    // (proven by bag[0] == 1: the child's cell cycle was collected)
+    // before the owner closes; the owner must still fail with the
+    // child's error, recorded as plain strings in its ChildEntry.
+    let v = run_value(&mut interp, r#"
+from std.task import spawn, yield_now
+from std.cell import cell
+from myapp.tcoll import make_dropbox, drop_count
+bag = []
+async function bad(c) {
+    c.set([c, make_dropbox()])
+    throw "childboom"
+}
+async function main() {
+    c = cell(none)
+    t = bad(c)
+    spawn(t)
+    t = none
+    c = none
+    await yield_now()
+    await yield_now()
+    for i in range(40) { x = cell(none) }
+    bag.append(drop_count())
+    return 1
+}
+msg = ""
+try { await main() } catch e { msg = e.kind + "|" + e.message }
+[msg, bag[0]]
+"#);
+    assert_eq!(v.repr(), "[\"user|childboom\", 1]");
+    assert_eq!(interp.live_task_count(), 0);
+}
+
+#[test]
+fn observed_child_error_does_not_fail_owner_after_eviction() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let mut interp = repl_interp();
+    let v = run_value(&mut interp, r#"
+from std.task import spawn
+from std.cell import cell
+async function bad() { throw "seen" }
+async function main() {
+    t = bad()
+    spawn(t)
+    msg = ""
+    try { await t } catch e { msg = e.message }
+    t = none
+    for i in range(40) { x = cell(none) }
+    return [msg, 42]
+}
+await main()
+"#);
+    assert_eq!(v.repr(), "[\"seen\", 42]");
+    assert_eq!(interp.live_task_count(), 0);
+}
+
+#[test]
+fn earliest_unobserved_child_error_wins_after_evictions() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let mut interp = repl_interp();
+    let v = run_value(&mut interp, r#"
+from std.task import spawn, yield_now
+from std.cell import cell
+async function bad1() { throw "first" }
+async function bad2() { throw "second" }
+async function main() {
+    a = bad1()
+    spawn(a)
+    a = none
+    b = bad2()
+    spawn(b)
+    b = none
+    await yield_now()
+    await yield_now()
+    for i in range(40) { x = cell(none) }
+    return 1
+}
+msg = ""
+try { await main() } catch e { msg = e.kind + "|" + e.message }
+msg
+"#);
+    assert_eq!(v.repr(), "\"user|first\"");
+    assert_eq!(interp.live_task_count(), 0);
+}
+
+#[test]
 fn no_shared_handles_pays_zero_collector_cost() {
     let mut interp = repl_interp();
     let v = run_value(&mut interp, "xs = [1, 2, 3]\nxs.append(4)\nxs.length()");
