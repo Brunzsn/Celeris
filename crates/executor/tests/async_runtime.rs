@@ -2,11 +2,10 @@
 
 //! Single-isolate async runtime (SPEC 6.7/10.7): lazy async calls, task
 //! values and one-shot cached outcomes, await suspension/resumption,
-//! the FIFO cooperative scheduler, `std.task.spawn`/`yield_now`, basic
-//! structured ownership without cancellation, top-level await, and
-//! reentrant synchronous host calls. Cancellation/shielding and the
-//! `scope`/`shield`/`cancel` entries are the next slice and are
-//! asserted absent here.
+//! the FIFO cooperative scheduler, `std.task.spawn`/`yield_now`,
+//! structured ownership, top-level await, and reentrant synchronous
+//! host calls. Cooperative cancellation, shielding, and the full
+//! structured-scope rules live in `cancellation.rs`.
 
 use levitas_core::host::{HostContext, NativeModule, NativeResult};
 use levitas_core::{Arity, RuntimeError, Value};
@@ -460,24 +459,16 @@ await main()
 }
 
 #[test]
-fn cancellation_slice_apis_are_not_registered_yet() {
-    // Deliberately absent in this slice: no stub scope/shield/cancel.
+fn cancellation_slice_apis_are_registered() {
     let mut interp = repl_interp();
     let v = eval_repr(
         &mut interp,
         r#"
 import std.task
-msgs = []
-try { x = task.scope } catch e { msgs.append(e.kind + "|" + e.message) }
-try { x = task.shield } catch e { msgs.append(e.kind + "|" + e.message) }
-try { x = task.cancel } catch e { msgs.append(e.kind + "|" + e.message) }
-msgs
+[type(task.scope), type(task.shield), type(task.cancel), type(task.spawn), type(task.yield_now)]
 "#,
     );
-    assert_eq!(
-        v,
-        "[\"key|module 'std.task' has no exported name 'scope'\", \"key|module 'std.task' has no exported name 'shield'\", \"key|module 'std.task' has no exported name 'cancel'\"]"
-    );
+    assert_eq!(v, "[\"function\", \"function\", \"function\", \"function\", \"function\"]");
 }
 
 #[test]

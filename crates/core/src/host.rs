@@ -490,6 +490,34 @@ pub trait HostContext {
     fn task_yield_now(&mut self) -> NativeResult {
         Err(HostError::host("std.task.yield_now is not available in this host context"))
     }
+    /// Report whether cooperative cancellation is currently deliverable
+    /// to the executing task (SPEC 6.7/10.6 `check_cancelled`): `Ok(())`
+    /// when no request is pending or the task is shielded, and
+    /// `Err(HostError)` (kind `"cancelled"`, message `task cancelled`)
+    /// when an unmasked request is pending. Long-running synchronous
+    /// native functions call this at safe points and return the error.
+    /// The default is `Ok(())` for contexts without cancellation; the
+    /// engine overrides this with the current task's sticky state.
+    fn check_cancelled(&mut self) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// Record a sticky cooperative cancellation request on a task and
+    /// all its owned descendants (SPEC 6.7 `std.task.cancel`): the
+    /// engine records the request through `vm_cancel_task_tree`,
+    /// returning `none`; a direct request on an unstarted task
+    /// completes it cancelled without running it. The default errors
+    /// so minimal HostContext implementations keep working; the
+    /// engine overrides this.
+    fn task_cancel(&mut self, _task: &Value) -> NativeResult {
+        Err(HostError::host("std.task.cancel is not available in this host context"))
+    }
+    /// Create an unstarted structured-scope task bound to `callable`
+    /// and positional `args` (SPEC 6.7 `std.task.scope`/`std.task.shield`):
+    /// `shielded` is true for `shield`, false for `scope`. The engine
+    /// overrides this; the default errors.
+    fn task_scope(&mut self, _callable: &Value, _args: &[Value], _shielded: bool) -> NativeResult {
+        Err(HostError::host("std.task.scope is not available in this host context"))
+    }
     fn interpreter_id(&self) -> u64;
     /// Write text to the interpreter's configured standard output
     /// (SPEC 10.6 embedding standard I/O). The default discards output so
@@ -1755,5 +1783,33 @@ mod tests {
         assert_eq!(e.message(), "task cancelled");
         assert_eq!(HostError::value("x").kind(), "value");
         assert_eq!(HostError::type_error("x").kind(), "type");
+    }
+
+    struct MinimalCtx;
+
+    impl HostContext for MinimalCtx {
+        fn call(&mut self, _callee: &Value, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn callback(&mut self, _callee: &Value) -> Callback {
+            let scope = Rc::new(RefCell::new(HashMap::new()));
+            Callback::scope_owned(Rc::downgrade(&scope), 0, 0)
+        }
+        fn invoke(&mut self, _callback: &Callback, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn interpreter_id(&self) -> u64 {
+            1
+        }
+    }
+
+    #[test]
+    fn default_check_cancelled_is_ok() {
+        // Contexts without a task engine keep the trait default
+        // (SPEC 10.6): no pending request is deliverable.
+        let mut ctx = MinimalCtx;
+        assert!(ctx.check_cancelled().is_ok());
+        assert!(ctx.task_cancel(&Value::task(1)).is_err());
+        assert!(ctx.task_scope(&Value::None, &[], false).is_err());
     }
 }

@@ -324,6 +324,12 @@ impl Interpreter {
             let frame = self.vm_build_callee_frame(&f, args, line, None, true)?;
             return Ok(self.vm_make_task(TaskKind::VmFrame(frame), false));
         }
+        // Synchronous VM-function call boundary safepoint (SPEC 6.7):
+        // a pending unmasked request is delivered here, before the
+        // callee frame executes. Async calls above are lazy creation,
+        // not a boundary. (`OP_CALL` checks the same boundary inline
+        // for its fast path.)
+        self.vm_check_safepoint(line)?;
         let frame = self.vm_build_callee_frame(&f, args, line, None, true)?;
         if self.current_task.is_none() && !self.driving {
             // External synchronous entry (embedding call_function or a
@@ -581,6 +587,7 @@ impl Interpreter {
                         state.value = None;
                         state.line = err.line;
                         state.error = Some(err);
+                        state.from_finally = false;
                         self.vm_frames[fi].ip = h.target as usize;
                     }
                 }
@@ -682,6 +689,10 @@ impl Interpreter {
             body_outcome: None,
             pending_cancelled: false,
             shielded: false,
+            cancel_at_start: false,
+            close_started: false,
+            cancelled_during_close: false,
+            close_final: None,
             init: None,
             internal,
         };
@@ -729,7 +740,186 @@ impl Interpreter {
         self.ready_queue.push_back(key);
     }
 
+    /// The cooperative-cancellation error value (SPEC 6.7): kind
+    /// `"cancelled"`, message `task cancelled`.
+    fn vm_cancelled_error(line: usize) -> RuntimeError {
+        err_kind(line, "cancelled", "task cancelled")
+    }
+
+    /// Whether `key` has a pending cancellation request that is not
+    /// masked by shielding (SPEC 6.7 delivery rule).
+    fn vm_task_unmasked_pending(&self, key: usize) -> bool {
+        match self.tasks.get(&key) {
+            Some(runtime) => {
+                let t = runtime.borrow();
+                t.pending_cancelled && !t.shielded
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the currently executing task has an unmasked pending
+    /// request (the VM safepoint / await-point test).
+    fn vm_current_unmasked_pending(&self) -> bool {
+        match self.current_task {
+            Some(key) => self.vm_task_unmasked_pending(key),
+            None => false,
+        }
+    }
+
+    /// Cancellation-point check for a task (SPEC 6.7): raises the
+    /// cancellation error when `key` has a pending request that is not
+    /// shielded. This is the clean engine hook the future async
+    /// channel operations (before committing a send or registering a
+    /// receive waiter) and async host operations (before starting or
+    /// while pending) call; the current slice uses it at await points,
+    /// `yield_now`, scope/shield adoption, and VM safepoints.
+    pub(in crate::interpreter) fn vm_check_task_cancelled(&self, key: usize, line: usize) -> IResult<()> {
+        if self.vm_task_unmasked_pending(key) {
+            Err(Self::vm_cancelled_error(line))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// VM cancellation safepoint for the current task (SPEC 6.7):
+    /// delivery only — it never schedules, yields, or reorders the
+    /// ready queue. Called at loop back-edges (plain `OP_LOOP_JUMP`,
+    /// direct `continue`, and the final finally-dispatch `continue`
+    /// resume) and synchronous VM-function call boundaries.
+    fn vm_check_safepoint(&self, line: usize) -> IResult<()> {
+        match self.current_task {
+            Some(key) => self.vm_check_task_cancelled(key, line),
+            None => Ok(()),
+        }
+    }
+
+    /// If `key` is suspended at an await (or adoption) on an incomplete,
+    /// non-shielded target and now has an unmasked pending request,
+    /// cancel that pending operation: remove the waiter from the
+    /// target (its cached outcome is not consumed or corrupted),
+    /// preset a cancellation delivery, and requeue `key` at the ready
+    /// tail so it resumes to raise the cancellation error at that
+    /// await. This is the hook a cancelled channel waiter or host
+    /// operation uses to detach without consuming a message. Returns
+    /// whether the task was woken.
+    pub(in crate::interpreter) fn vm_wake_cancelled_waiter(&mut self, key: usize) -> bool {
+        let (target_key, line) = {
+            let runtime = match self.tasks.get(&key) {
+                Some(r) => r.clone(),
+                None => return false,
+            };
+            let t = runtime.borrow();
+            if matches!(t.state, TaskState::Completed) || !t.pending_cancelled || t.shielded {
+                return false;
+            }
+            match &t.pending_await {
+                Some(p) if p.delivery.is_none() => (p.target, p.line),
+                _ => return false,
+            }
+        };
+        let target_blocked = match self.tasks.get(&target_key) {
+            Some(runtime) => {
+                let t = runtime.borrow();
+                t.shielded || t.outcome.is_some() || matches!(t.state, TaskState::Completed)
+            }
+            None => true,
+        };
+        if target_blocked {
+            return false;
+        }
+        if let Some(runtime) = self.tasks.get(&target_key) {
+            runtime.borrow_mut().waiters.retain(|w| *w != key);
+        }
+        if let Some(runtime) = self.tasks.get(&key) {
+            let mut t = runtime.borrow_mut();
+            if let Some(p) = &mut t.pending_await {
+                if p.target == target_key && p.delivery.is_none() {
+                    p.delivery = Some(Err(Self::vm_cancelled_error(line)));
+                }
+            }
+        }
+        self.vm_enqueue_task(key);
+        true
+    }
+
+    /// Record a sticky cancellation request on `root_key` and every
+    /// live owned descendant, recursively (SPEC 6.7 `std.task.cancel`
+    /// and scope-closing teardown). Idempotent: a task that already
+    /// has the request keeps it. Shielded tasks record the request
+    /// (masked) and propagation continues to their descendants.
+    /// A task suspended at an await on a non-shielded incomplete
+    /// target is woken to raise at that await; an unstarted task
+    /// completes cancelled immediately without running. A request
+    /// landing on a task already waiting in scope closing is flagged
+    /// (`cancelled_during_close`) so closing switches to the abnormal
+    /// cancellation path.
+    fn vm_cancel_task_tree(&mut self, root_key: usize) {
+        let mut stack = vec![root_key];
+        let mut seen: HashSet<usize> = HashSet::new();
+        while let Some(key) = stack.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            let (child_keys, unstarted) = {
+                let runtime = match self.tasks.get(&key) {
+                    Some(r) => r.clone(),
+                    None => continue,
+                };
+                let mut t = runtime.borrow_mut();
+                if matches!(t.state, TaskState::Completed) {
+                    continue;
+                }
+                let unstarted = matches!(t.state, TaskState::Unstarted);
+                t.pending_cancelled = true;
+                if t.body_outcome.is_some()
+                    && t.close_started
+                    && !t.shielded
+                    && t.children.iter().any(|c| !c.completed)
+                {
+                    t.cancelled_during_close = true;
+                }
+                let child_keys: Vec<usize> = t.children.iter().filter(|c| !c.completed).map(|c| c.key).collect();
+                (child_keys, unstarted)
+            };
+            if unstarted {
+                // Directly cancelled before ever starting (or a
+                // defensive unstarted descendant): complete cancelled
+                // without running defaults or body. Completion also
+                // drives the owner's scope closing re-entrantly.
+                self.vm_complete_task(key, Err(Self::vm_cancelled_error(0)));
+                continue;
+            }
+            self.vm_wake_cancelled_waiter(key);
+            for child in child_keys.iter().rev() {
+                stack.push(*child);
+            }
+        }
+    }
+
+    /// Engine side of `HostContext::check_cancelled` (SPEC 10.6).
+    pub(in crate::interpreter) fn engine_check_cancelled(&mut self) -> Result<(), HostError> {
+        match self.current_task {
+            Some(key) if self.vm_task_unmasked_pending(key) => Err(HostError::task_cancelled()),
+            _ => Ok(()),
+        }
+    }
     fn vm_attach_child(&mut self, owner_key: usize, target_key: usize) {
+        if owner_key == target_key {
+            return;
+        }
+        // Attachment inheritance (SPEC 6.7): a child attached to a
+        // shielded owner inherits the shielded state; a child attached
+        // to an owner with a pending request records that request and,
+        // unless shielded, completes cancelled at its first start
+        // without running defaults or body (`cancel_at_start`).
+        let (owner_pending, owner_shielded) = match self.tasks.get(&owner_key) {
+            Some(runtime) => {
+                let o = runtime.borrow();
+                (o.pending_cancelled, o.shielded)
+            }
+            None => (false, false),
+        };
         {
             let target = self.vm_task_runtime(target_key);
             let mut t = target.borrow_mut();
@@ -737,6 +927,15 @@ impl Interpreter {
                 return;
             }
             t.owner = Some(owner_key);
+            if owner_shielded {
+                t.shielded = true;
+            }
+            if owner_pending {
+                t.pending_cancelled = true;
+                if !t.shielded {
+                    t.cancel_at_start = true;
+                }
+            }
         }
         let owner = self.vm_task_runtime(owner_key);
         let mut o = owner.borrow_mut();
@@ -745,11 +944,21 @@ impl Interpreter {
         }
     }
 
+    /// Mark an owned child's error observed for its owner (SPEC 6.7):
+    /// called when the owner's own await actually delivers the child's
+    /// outcome (inline for a completed target, at resumption for a
+    /// suspended one). The bookkeeping entry is then released; the
+    /// child's cached outcome stays available through its handle.
+    /// A non-owner waiter has no entry here, so its await never clears
+    /// the owner's obligation.
     fn vm_mark_observed(&mut self, owner_key: usize, target_key: usize) {
         if let Some(runtime) = self.tasks.get(&owner_key) {
             let mut o = runtime.borrow_mut();
-            if let Some(entry) = o.children.iter_mut().find(|c| c.key == target_key) {
-                entry.unobserved_error = None;
+            if let Some(pos) = o.children.iter().position(|c| c.key == target_key) {
+                o.children[pos].unobserved_error = None;
+                if o.children[pos].completed {
+                    o.children.remove(pos);
+                }
             }
             // Prune bookkeeping for completed, observed children: the
             // child runtime keeps its cached outcome for reachable
@@ -777,11 +986,13 @@ impl Interpreter {
             t.init = None;
             t.pending_await = None;
             t.body_outcome = None;
-            // The outcome (already incorporating any unobserved child
-            // error via vm_progress_close) is final: drop this task's
-            // child bookkeeping. Child runtimes keep their own cached
-            // outcomes for as long as their handles are reachable.
+            // Release this task's own scope bookkeeping; its cached
+            // outcome stays in `t.outcome` for reachable handles.
+            // (The outcome already incorporates any unobserved child
+            // error via vm_progress_close.)
             t.children.clear();
+            t.close_final = None;
+            t.cancel_at_start = false;
             let frames = std::mem::take(&mut t.frames);
             (t.owner, std::mem::take(&mut t.waiters), frames)
         };
@@ -791,15 +1002,25 @@ impl Interpreter {
         if let Some(owner_key) = owner {
             if let Some(runtime) = self.tasks.get(&owner_key).cloned() {
                 let mut o = runtime.borrow_mut();
-                if let Some(entry) = o.children.iter_mut().find(|c| c.key == key) {
-                    entry.completed = true;
-                    if let Err(err) = &outcome {
-                        entry.unobserved_error = Some(err.clone());
+                if let Some(pos) = o.children.iter().position(|c| c.key == key) {
+                    // The owner tracks only live children plus
+                    // unobserved non-cancellation errors (SPEC 6.7):
+                    // a successful or cancelled child is released now,
+                    // while a non-cancellation error is retained (in
+                    // attachment order) until the owner's own await
+                    // observes it or the owner's scope closes.
+                    match &outcome {
+                        Err(err) if err.kind != "cancelled" => {
+                            o.children[pos].completed = true;
+                            o.children[pos].unobserved_error = Some(err.clone());
+                        }
+                        _ => {
+                            o.children.remove(pos);
+                        }
                     }
                 }
             }
         }
-        let owner_was_waiter = matches!(owner, Some(o) if waiters.contains(&o));
         for waiter in &waiters {
             let mut wake = false;
             if let Some(runtime) = self.tasks.get(waiter).cloned() {
@@ -816,9 +1037,10 @@ impl Interpreter {
             }
         }
         if let Some(owner_key) = owner {
-            if owner_was_waiter {
-                self.vm_mark_observed(owner_key, key);
-            }
+            // Observation is recorded when the owner's await actually
+            // delivers this outcome at resumption (vm_run_slice), not
+            // here at completion time, so a delivery trumped by a
+            // pending cancellation does not falsely observe it.
             self.vm_progress_close(owner_key);
         }
         // Safepoint (SPEC 10.7): task completion may have made cycles
@@ -826,34 +1048,103 @@ impl Interpreter {
         self.scoped_cycle_safepoint();
     }
 
-    /// Scope closing (SPEC 6.7, non-cancellation path): once the body
-    /// outcome exists and every live owned child has completed, the task
-    /// completes with its own value unless an unobserved child error
-    /// (earliest in ownership order) replaces it; an abnormal body
-    /// outcome always wins over child errors.
+    /// Structured scope closing (SPEC 6.7): runs once the body outcome
+    /// exists, before the task reports completion.
+    ///
+    /// - Normal completion waits for live children; an unobserved
+    ///   non-cancellation child error (already present, or arriving
+    ///   while closing) freezes the final outcome as the earliest such
+    ///   error in child-ownership order, cancels all live children and
+    ///   descendants, waits for them, and completes with it — teardown
+    ///   errors/cancellations never replace the frozen outcome.
+    /// - Abnormal completion (uncaught error or cancellation) freezes
+    ///   the original error the same way.
+    /// - Cancellation requested while a normally-completing task is
+    ///   already waiting (`cancelled_during_close`) switches to the
+    ///   abnormal cancellation path. A request that was already
+    ///   pending before waiting began does not retroactively fail a
+    ///   body that reached normal completion without another point.
+    /// - Unawaited child cancellations and successful results never
+    ///   fail the owner (their bookkeeping was released at completion).
     fn vm_progress_close(&mut self, key: usize) {
-        let final_outcome = {
+        // Snapshot the closing state, and record that closing has begun.
+        let (body, live, frozen) = {
             let runtime = match self.tasks.get(&key) {
                 Some(r) => r.clone(),
                 None => return,
             };
-            let t = runtime.borrow();
+            let mut t = runtime.borrow_mut();
             if matches!(t.state, TaskState::Completed) {
                 return;
             }
-            let Some(body) = &t.body_outcome else { return };
-            if t.children.iter().any(|c| !c.completed) {
-                return;
-            }
-            match body {
-                Ok(value) => match t.children.iter().find_map(|c| c.unobserved_error.clone()) {
-                    Some(err) => Err(err),
-                    None => Ok(value.clone()),
-                },
-                Err(err) => Err(err.clone()),
+            let Some(body) = t.body_outcome.clone() else { return };
+            t.close_started = true;
+            let live: Vec<usize> = t.children.iter().filter(|c| !c.completed).map(|c| c.key).collect();
+            let frozen = t.close_final.clone();
+            (body, live, frozen)
+        };
+        // Decide the frozen teardown outcome on first entry to a
+        // teardown path; an already-frozen outcome always stands.
+        let final_err: Option<RuntimeError> = match frozen {
+            Some(err) => Some(err),
+            None => {
+                let unobserved = {
+                    let runtime = self.vm_task_runtime(key);
+                    let t = runtime.borrow();
+                    t.children.iter().find_map(|c| c.unobserved_error.clone())
+                };
+                let cancelled_during_close = {
+                    let runtime = self.vm_task_runtime(key);
+                    runtime.borrow().cancelled_during_close
+                };
+                let decided = match &body {
+                    Err(err) => Some(err.clone()),
+                    Ok(_) if cancelled_during_close => Some(Self::vm_cancelled_error(0)),
+                    Ok(_) => unobserved,
+                };
+                if let Some(err) = &decided {
+                    let runtime = self.vm_task_runtime(key);
+                    let mut t = runtime.borrow_mut();
+                    if matches!(t.state, TaskState::Completed) {
+                        return;
+                    }
+                    if t.close_final.is_none() {
+                        t.close_final = Some(err.clone());
+                    }
+                }
+                decided
             }
         };
-        self.vm_complete_task(key, final_outcome);
+        if let Some(err) = final_err {
+            // Teardown: cancel every live child and its descendants
+            // (idempotent), then wait for all of them to finish.
+            for child in &live {
+                self.vm_cancel_task_tree(*child);
+            }
+            // A synchronous unstarted-child completion above may have
+            // re-entered and already completed this task.
+            let (completed, still_live) = {
+                let runtime = self.vm_task_runtime(key);
+                let t = runtime.borrow();
+                (
+                    matches!(t.state, TaskState::Completed),
+                    t.children.iter().any(|c| !c.completed),
+                )
+            };
+            if completed || still_live {
+                return;
+            }
+            self.vm_complete_task(key, Err(err));
+            return;
+        }
+        // Normal waiting: live children keep the scope open.
+        if !live.is_empty() {
+            return;
+        }
+        match body {
+            Ok(value) => self.vm_complete_task(key, Ok(value)),
+            Err(err) => self.vm_complete_task(key, Err(err)),
+        }
     }
 
     /// Run the restored frame segment until it finishes, fails, or
@@ -884,35 +1175,64 @@ impl Interpreter {
             Frames,
             Init(ModuleInitProgress),
             Instant(Result<Value, RuntimeError>),
+            Invoke { callable: Value, args: Vec<Value> },
+            Adopt,
         }
         let runtime = match self.tasks.get(&key) {
             Some(r) => r.clone(),
             None => return,
         };
-        let (start, saved_frames, pending) = {
+        let (start, saved_frames, pending, cancel_at_start) = {
             let mut t = runtime.borrow_mut();
             if matches!(t.state, TaskState::Completed) {
                 return;
             }
             t.state = TaskState::Running;
             let pending = t.pending_await.take();
+            let adopt_pending = pending.as_ref().map(|p| p.adopt).unwrap_or(false);
             if t.init.is_some() {
                 let progress = t.init.take().expect("module init progress");
                 let frames = std::mem::take(&mut t.frames);
-                (Start::Init(progress), frames, pending)
+                (Start::Init(progress), frames, pending, false)
+            } else if adopt_pending {
+                // A scope/shield task resuming from adopting its
+                // callable's returned task: no frames run; the delivery
+                // becomes the body outcome below.
+                (Start::Adopt, Vec::new(), pending, false)
             } else if !t.frames.is_empty() {
-                (Start::Frames, std::mem::take(&mut t.frames), pending)
+                (Start::Frames, std::mem::take(&mut t.frames), pending, false)
             } else {
+                // First start from the bound kind. `cancel_at_start` is
+                // only the inherited-at-attachment request (SPEC 6.7);
+                // it is consumed here so later slices never re-trigger.
+                let cancel_at_start = t.cancel_at_start && !t.shielded && pending.is_none();
+                t.cancel_at_start = false;
                 match std::mem::replace(&mut t.kind, TaskKind::Orphan) {
                     TaskKind::VmFrame(frame) => {
                         t.frames = vec![frame];
-                        (Start::Frames, std::mem::take(&mut t.frames), pending)
+                        (Start::Frames, std::mem::take(&mut t.frames), pending, cancel_at_start)
                     }
-                    TaskKind::ModuleInit => (Start::Instant(Err(err_kind(0, "task", "internal error: module init task without progress"))), Vec::new(), pending),
-                    TaskKind::YieldNow | TaskKind::Orphan => (Start::Instant(Ok(Value::None)), Vec::new(), pending),
+                    TaskKind::Invoke { callable, args } => {
+                        (Start::Invoke { callable, args }, Vec::new(), pending, cancel_at_start)
+                    }
+                    TaskKind::ModuleInit => (Start::Instant(Err(err_kind(0, "task", "internal error: module init task without progress"))), Vec::new(), pending, cancel_at_start),
+                    TaskKind::YieldNow | TaskKind::Orphan => (Start::Instant(Ok(Value::None)), Vec::new(), pending, cancel_at_start),
                 }
             }
         };
+        if cancel_at_start {
+            // Inherited pending request at attachment: complete with
+            // the cancellation error without running defaults or body
+            // (the bound frame/callable is simply dropped).
+            let line = saved_frames.first().map(|f| f.call_line).unwrap_or(0);
+            for frame in saved_frames {
+                self.vm_recycle_frame(frame);
+            }
+            drop(start);
+            let mut t = runtime.borrow_mut();
+            t.body_outcome = Some(Err(Self::vm_cancelled_error(line)));
+            return;
+        }
         if let Start::Instant(outcome) = start {
             let mut t = runtime.borrow_mut();
             t.body_outcome = Some(outcome);
@@ -925,20 +1245,58 @@ impl Interpreter {
             self.vm_frames.push(frame);
         }
         let mut delivery_error: Option<RuntimeError> = None;
+        let mut adopt_result: Option<SliceResult> = None;
         if let Some(p) = &pending {
-            match &p.delivery {
-                Some(Ok(value)) => {
-                    let fi = base + p.frame_pos;
-                    self.reg_set(fi, p.dest as u32, value.clone());
+            let target_shielded = self
+                .tasks
+                .get(&p.target)
+                .map(|r| r.borrow().shielded)
+                .unwrap_or(false);
+            // A suspended await is a cancellation point on resumption
+            // when the waiter has an unmasked pending request and the
+            // target is not shielded (SPEC 6.7): the pending operation
+            // is cancelled instead of consuming the target's outcome
+            // (which stays cached on the target handle). Awaiting a
+            // shielded target is not interrupting; the waiter's pending
+            // request applies at its next point after that await.
+            let trumped = self.vm_current_unmasked_pending() && !target_shielded;
+            if p.adopt {
+                adopt_result = Some(match &p.delivery {
+                    _ if trumped => SliceResult::Failed(Self::vm_cancelled_error(p.line)),
+                    Some(Ok(value)) => {
+                        self.vm_mark_observed(key, p.target);
+                        SliceResult::Finished(value.clone())
+                    }
+                    Some(Err(err)) => {
+                        self.vm_mark_observed(key, p.target);
+                        SliceResult::Failed(err.clone())
+                    }
+                    None => SliceResult::Failed(err_kind(0, "task", "internal error: adoption resumed without delivery")),
+                });
+            } else if trumped {
+                delivery_error = Some(Self::vm_cancelled_error(p.line));
+            } else {
+                match &p.delivery {
+                    Some(Ok(value)) => {
+                        self.vm_mark_observed(key, p.target);
+                        let fi = base + p.frame_pos;
+                        self.reg_set(fi, p.dest as u32, value.clone());
+                    }
+                    Some(Err(err)) => {
+                        self.vm_mark_observed(key, p.target);
+                        delivery_error = Some(err.clone());
+                    }
+                    None => {}
                 }
-                Some(Err(err)) => delivery_error = Some(err.clone()),
-                None => {}
             }
         }
         // Safepoint (SPEC 10.7): await resumption. Frames are back on
         // the VM stack, so their registers count as external roots.
         self.scoped_cycle_safepoint();
-        let result = match start {
+        let result = if let Some(adopted) = adopt_result {
+            adopted
+        } else {
+            match start {
             Start::Frames => match delivery_error {
                 Some(err) => match self.vm_handle_error(err, base) {
                     Ok(()) => self.vm_run_segment(base),
@@ -960,7 +1318,29 @@ impl Interpreter {
                 }
                 init_result
             }
+            Start::Invoke { callable, args } => {
+                // Scope/shield body: invoke `callable(args...)` inside
+                // this task (its fresh structured scope). A returned
+                // task value is adopted; any other value is the result.
+                let invoked = self.call_value_with_args(
+                    &callable,
+                    EvaluatedArgs { positional: args, keywords: Vec::new() },
+                    0,
+                );
+                match invoked {
+                    Err(err) => SliceResult::Failed(err),
+                    Ok(value) => {
+                        if matches!(value, Value::Task(_)) {
+                            self.vm_adopt_invocation_result(key, &value)
+                        } else {
+                            SliceResult::Finished(value)
+                        }
+                    }
+                }
+            }
+            Start::Adopt => unreachable!("adoption resumption handled above"),
             Start::Instant(_) => unreachable!("instant starts returned above"),
+            }
         };
         let mut remaining: Option<Vec<Frame>> = Some(self.vm_frames.drain(base..).collect());
         self.current_task = prev_current;
@@ -989,6 +1369,95 @@ impl Interpreter {
             // forced root; abandoned cycles elsewhere are reclaimed.
             self.scoped_cycle_safepoint();
         }
+    }
+
+    /// Adoption for scope/shield tasks (SPEC 6.7): the callable
+    /// invocation returned `target`, so the invoking task awaits and
+    /// adopts it as its result. A completed target delivers inline
+    /// (never a cancellation point). An incomplete shielded target is
+    /// awaited normally even when the invoking task is pending. Any
+    /// other incomplete target raises the cancellation error before
+    /// attaching/starting/waiting when the invoking task has an
+    /// unmasked pending request. An unstarted target starts as an
+    /// owned child when it has no owner yet. The `yield_now` lazy task
+    /// takes the usual yield path, as an adoption suspension.
+    fn vm_adopt_invocation_result(&mut self, key: usize, target: &Value) -> SliceResult {
+        let target_key = Self::vm_task_key_of(target);
+        if target_key == key {
+            return SliceResult::Failed(err_kind(0, "task", "task cannot await itself"));
+        }
+        self.vm_ensure_task(target);
+        let outcome = self.vm_task_runtime(target_key).borrow().outcome.clone();
+        if let Some(outcome) = outcome {
+            self.vm_mark_observed(key, target_key);
+            return match outcome {
+                Ok(value) => SliceResult::Finished(value),
+                Err(err) => SliceResult::Failed(err),
+            };
+        }
+        let (target_shielded, target_unstarted, is_yield) = {
+            let runtime = self.vm_task_runtime(target_key);
+            let t = runtime.borrow();
+            let unstarted = matches!(t.state, TaskState::Unstarted);
+            (
+                t.shielded,
+                unstarted,
+                unstarted && matches!(t.kind, TaskKind::YieldNow) && t.owner.is_none(),
+            )
+        };
+        if !target_shielded && self.vm_task_unmasked_pending(key) {
+            return SliceResult::Failed(Self::vm_cancelled_error(0));
+        }
+        if is_yield {
+            self.vm_attach_child(key, target_key);
+            self.vm_complete_task(target_key, Ok(Value::None));
+            {
+                let runtime = self.vm_task_runtime(key);
+                let mut t = runtime.borrow_mut();
+                t.pending_await = Some(PendingAwait {
+                    target: target_key,
+                    frame_pos: 0,
+                    dest: 0,
+                    delivery: Some(Ok(Value::None)),
+                    adopt: true,
+                    line: 0,
+                });
+            }
+            self.vm_enqueue_task(key);
+            return SliceResult::Suspended;
+        }
+        let has_owner = self.vm_task_runtime(target_key).borrow().owner.is_some();
+        if !has_owner {
+            self.vm_attach_child(key, target_key);
+        }
+        if target_unstarted {
+            {
+                let runtime = self.vm_task_runtime(target_key);
+                let mut t = runtime.borrow_mut();
+                t.state = TaskState::Running;
+            }
+            self.vm_enqueue_task(target_key);
+        }
+        {
+            let runtime = self.vm_task_runtime(target_key);
+            let mut t = runtime.borrow_mut();
+            if !t.waiters.contains(&key) {
+                t.waiters.push(key);
+            }
+        }
+        {
+            let runtime = self.vm_task_runtime(key);
+            let mut t = runtime.borrow_mut();
+            t.pending_await = Some(PendingAwait {
+                target: target_key,
+                frame_pos: 0,
+                dest: 0,
+                delivery: None,
+                adopt: true,
+                line: 0,
+            });
+        }
+        SliceResult::Suspended
     }
 
     /// Drive resumable module initialization for the root task: bind,
@@ -1124,11 +1593,16 @@ impl Interpreter {
         steps
     }
 
-    /// `await` semantics (SPEC 6.7): completed targets deliver inline;
-    /// unstarted targets attach as owned children and start at the
-    /// ready tail; running targets suspend the current task as a FIFO
-    /// waiter. The `yield_now` task completes inline and requeues the
-    /// current task at the tail with a preset `none` delivery.
+    /// `await` semantics (SPEC 6.7): completed targets deliver inline
+    /// and are never a cancellation point; unstarted targets attach as
+    /// owned children and start at the ready tail; running targets
+    /// suspend the current task as a FIFO waiter. The `yield_now` task
+    /// completes inline and requeues the current task at the tail with
+    /// a preset `none` delivery. With an unmasked pending request the
+    /// cancellation error is delivered before attaching, starting, or
+    /// waiting on an incomplete non-shielded target (including
+    /// `yield_now`); awaiting a shielded target is not an interrupting
+    /// cancellation point and resumes normally.
     fn vm_op_await(&mut self, fi: usize, dest: u16, target: &Value, line: usize) -> IResult<Step> {
         let Value::Task(rc) = target else {
             return Err(err_kind(line, "type", format!("await expects a task, got {}", target.type_name())));
@@ -1167,6 +1641,10 @@ impl Interpreter {
                 Screen::Incomplete { unstarted: matches!(t.state, TaskState::Unstarted) }
             }
         };
+        let target_shielded = self.vm_task_runtime(target_key).borrow().shielded;
+        if !matches!(screen, Screen::Completed(_)) && !target_shielded {
+            self.vm_check_task_cancelled(current_key, line)?;
+        }
         match screen {
             Screen::Completed(outcome) => {
                 self.vm_mark_observed(current_key, target_key);
@@ -1184,7 +1662,7 @@ impl Interpreter {
                 {
                     let runtime = self.vm_task_runtime(current_key);
                     let mut t = runtime.borrow_mut();
-                    t.pending_await = Some(PendingAwait { target: target_key, frame_pos, dest, delivery: Some(Ok(Value::None)) });
+                    t.pending_await = Some(PendingAwait { target: target_key, frame_pos, dest, delivery: Some(Ok(Value::None)), adopt: false, line });
                 }
                 self.vm_enqueue_task(current_key);
                 Ok(Step::Suspended)
@@ -1212,7 +1690,7 @@ impl Interpreter {
                 {
                     let runtime = self.vm_task_runtime(current_key);
                     let mut t = runtime.borrow_mut();
-                    t.pending_await = Some(PendingAwait { target: target_key, frame_pos, dest, delivery: None });
+                    t.pending_await = Some(PendingAwait { target: target_key, frame_pos, dest, delivery: None, adopt: false, line });
                 }
                 Ok(Step::Suspended)
             }
@@ -1251,6 +1729,58 @@ impl Interpreter {
         self.vm_make_task(TaskKind::YieldNow, false)
     }
 
+    /// Engine side of `std.task.cancel` (SPEC 6.7): record a sticky
+    /// pending request on the task and all owned descendants. An
+    /// unstarted task completes cancelled without running; a completed
+    /// task is an idempotent no-op. Returns `none`.
+    pub(in crate::interpreter) fn engine_task_cancel(&mut self, task: &Value) -> NativeResult {
+        let Value::Task(_) = task else {
+            return Err(HostError::type_error(format!(
+                "std.task.cancel() argument must be a task, got {}",
+                task.type_name()
+            )));
+        };
+        let key = self.vm_ensure_task(task);
+        if matches!(self.vm_task_runtime(key).borrow().state, TaskState::Completed) {
+            return Ok(Value::None);
+        }
+        self.vm_cancel_task_tree(key);
+        Ok(Value::None)
+    }
+
+    /// Engine side of `std.task.scope`/`std.task.shield` (SPEC 6.7):
+    /// a new unstarted task bound to the callable and positional args;
+    /// `shielded` stamps the shield for the task's lifetime (owned
+    /// descendants inherit it at attachment).
+    pub(in crate::interpreter) fn engine_task_scope(
+        &mut self,
+        callable: &Value,
+        args: &[Value],
+        shielded: bool,
+    ) -> NativeResult {
+        let is_callable = matches!(
+            callable,
+            Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_)
+        );
+        if !is_callable {
+            let name = if shielded { "shield" } else { "scope" };
+            return Err(HostError::type_error(format!(
+                "std.task.{}() first argument must be callable, got {}",
+                name,
+                callable.type_name()
+            )));
+        }
+        let handle = self.vm_make_task(TaskKind::Invoke {
+            callable: callable.clone(),
+            args: args.to_vec(),
+        }, false);
+        if shielded {
+            let key = Self::vm_task_key_of(&handle);
+            self.vm_task_runtime(key).borrow_mut().shielded = true;
+        }
+        Ok(handle)
+    }
+
     #[inline(always)]
     fn vm_step(&mut self) -> IResult<Step> {
         let depth = self.vm_frames.len();
@@ -1267,6 +1797,24 @@ impl Interpreter {
         let line = proto.line_for(start_ip);
         let actual_ip = next_ip - 1;
         let word = proto.code[actual_ip];
+        // VM cancellation safepoints (SPEC 6.7): loop back-edges
+        // (`OP_LOOP_JUMP`: loop-body end and direct `continue`) and
+        // synchronous VM-function call boundaries deliver a pending
+        // unmasked cancellation error here — delivery only, never
+        // scheduling, yielding, or ready-queue reordering. Lazy async
+        // calls and builtin/native/method calls are not VM-frame
+        // boundaries (a synchronous native call is observed at the
+        // next safepoint, or earlier via `HostContext::check_cancelled`).
+        let is_back_edge = op == OP_LOOP_JUMP;
+        let is_sync_call = op == OP_CALL
+            && matches!(
+                self.vm_frames[fi].registers.get(a as usize),
+                Some(Some(Value::VmFunction(f)))
+                    if !self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false)
+            );
+        if is_back_edge || is_sync_call {
+            self.vm_check_safepoint(line)?;
+        }
         // Metadata tables are borrowed from the local proto Rc; cloning
         // them per instruction is a major cost in hot loops.
 
@@ -1424,7 +1972,7 @@ impl Interpreter {
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(Value::Bool(out));
             }
-            OP_JUMP => {
+            OP_JUMP | OP_LOOP_JUMP => {
                 let delta = sign_extend24(word >> 8);
                 let target = actual_ip as isize + delta as isize;
                 if target < 0 || target as usize > proto.code.len() {
@@ -1795,6 +2343,7 @@ impl Interpreter {
                 state.value = None;
                 state.error = None;
                 state.line = 0;
+                state.from_finally = false;
             }
             OP_SET_TRY_RETURN => {
                 let tid = a as usize;
@@ -1804,11 +2353,16 @@ impl Interpreter {
                 state.value = Some(value);
                 state.error = None;
                 state.line = line;
+                state.from_finally = false;
             }
             OP_SET_TRY_JUMP => {
                 let tid = a as usize;
                 let state = &mut self.vm_frames[fi].try_states[tid];
                 state.completion = if b == 1 { Completion::Break } else { Completion::Continue };
+                // Kind 3 is a continue lexically inside a finally body
+                // crossing an outer finally: it overrides pending
+                // cancellation at the final dispatch (SPEC 6.7).
+                state.from_finally = b == 3;
                 state.value = None;
                 state.error = None;
                 state.line = line;
@@ -1816,13 +2370,16 @@ impl Interpreter {
             OP_DISPATCH_FINALLY => {
                 let meta = &proto.finally_metas[a as usize];
                 let tid = meta.try_id as usize;
-                let (completion, value, err, state_line) = {
+                let (completion, value, err, state_line, from_finally) = {
                     let state = &mut self.vm_frames[fi].try_states[tid];
+                    let from_finally = state.from_finally;
+                    state.from_finally = false;
                     (
                         state.completion.clone(),
                         state.value.take(),
                         state.error.take(),
                         state.line,
+                        from_finally,
                     )
                 };
                 match completion {
@@ -1850,13 +2407,30 @@ impl Interpreter {
                         let outer_jump = meta.outer_jump.clone();
                         let target = if is_break { meta.break_target } else { meta.continue_target };
                         if let Some(outer) = outer_jump {
+                            // Intermediate finally in a chain: hand the
+                            // completion (and its provenance) to the
+                            // outer finally; the safepoint, if any, is
+                            // at the final dispatch that resumes the loop.
                             let state = &mut self.vm_frames[fi].try_states[outer.try_id as usize];
                             state.completion = completion;
                             state.value = None;
                             state.error = None;
                             state.line = state_line;
+                            state.from_finally = from_finally;
                             self.vm_frames[fi].ip = outer.finally_ip as usize;
                         } else if let Some(t) = target {
+                            // Final dispatch resume. A continue resume
+                            // is a loop back-edge: deliver pending
+                            // unmasked cancellation here (SPEC 6.7), so
+                            // `try { continue } finally {}` loops cannot
+                            // spin forever. Continues lexically inside
+                            // a finally body (`from_finally`) override
+                            // pending cancellation and skip the check;
+                            // break resumes exit the loop and are not
+                            // back-edges, so they never safepoint here.
+                            if !is_break && !from_finally {
+                                self.vm_check_safepoint(state_line)?;
+                            }
                             self.vm_frames[fi].ip = t as usize;
                         } else {
                             let flow = if is_break { VmFlow::Break } else { VmFlow::Continue };

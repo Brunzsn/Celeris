@@ -1477,6 +1477,15 @@ impl HostContext for EngineHostContext<'_> {
     fn task_yield_now(&mut self) -> NativeResult {
         Ok(self.interp.engine_task_yield_now())
     }
+    fn check_cancelled(&mut self) -> Result<(), HostError> {
+        self.interp.engine_check_cancelled()
+    }
+    fn task_cancel(&mut self, task: &Value) -> NativeResult {
+        self.interp.engine_task_cancel(task)
+    }
+    fn task_scope(&mut self, callable: &Value, args: &[Value], shielded: bool) -> NativeResult {
+        self.interp.engine_task_scope(callable, args, shielded)
+    }
     fn interpreter_id(&self) -> u64 {
         self.interp.id
     }

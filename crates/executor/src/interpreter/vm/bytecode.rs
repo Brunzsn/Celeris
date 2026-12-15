@@ -73,7 +73,7 @@ pub const OP_NO_MATCH: u8 = 53;        // a=value_reg
 
 pub const OP_SET_TRY_NORMAL: u8 = 54;  // a=try_id
 pub const OP_SET_TRY_RETURN: u8 = 55;  // a=try_id b=value_reg
-pub const OP_SET_TRY_JUMP: u8 = 56;    // a=try_id b=kind (1 break, 2 continue)
+pub const OP_SET_TRY_JUMP: u8 = 56;    // a=try_id b=kind (1 break, 2 continue, 3 continue-from-finally)
 pub const OP_DISPATCH_FINALLY: u8 = 57; // a=finally_meta_idx
 pub const OP_CLEAR_CAUGHT: u8 = 58;
 pub const OP_BIND_CAUGHT_LOCAL: u8 = 59;  // a=slot
@@ -96,6 +96,7 @@ pub const OP_CONSTRUCT_CHECK: u8 = 73;   // a=head_reg (validate before fields)
 pub const OP_JUMP_IF_FALSE_ABS: u8 = 74;  // a=cond, next word = absolute target ip
 pub const OP_JUMP_IF_BOUND_ABS: u8 = 75;  // a=param, next word = absolute target ip
 pub const OP_AWAIT: u8 = 76;             // a=dest b=src (task suspension, SPEC 6.7)
+pub const OP_LOOP_JUMP: u8 = 77;         // signed 24-bit relative, loop back-edge (VM cancellation safepoint, SPEC 6.7)
 
 // ---- operands / metadata --------------------------------------------------
 
