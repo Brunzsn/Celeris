@@ -357,3 +357,46 @@ fn numeric_binary(op: BinaryOp, a: Number, b: Number, line: usize) -> IResult<Va
         _ => unreachable!("numeric_binary called only for Sub/Div/Rem/Pow"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use levitas_syntax::ast::{BinaryOp, UnaryOp};
+
+    fn err<T: std::fmt::Debug>(result: IResult<T>) -> (String, String) {
+        let e = result.expect_err("expected error");
+        (e.kind, e.msg)
+    }
+
+    #[test]
+    fn task_and_channel_operation_errors() {
+        let t = Value::task(1);
+        let ch = Value::channel(1);
+        assert_eq!(apply_binary(BinaryOp::Eq, &t, &t.clone(), 1).unwrap(), Value::Bool(true));
+        assert_eq!(apply_binary(BinaryOp::Eq, &t, &Value::task(1), 1).unwrap(), Value::Bool(false));
+        assert_eq!(apply_binary(BinaryOp::NotEq, &ch, &t, 1).unwrap(), Value::Bool(true));
+        assert_eq!(err(compare_values(&t, &t, 1)), ("type".into(), "cannot compare task and task".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Add, &t, &Value::int(1), 1)), ("type".into(), "cannot add task and number".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Add, &Value::int(1), &ch, 1)), ("type".into(), "cannot add number and channel".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Mul, &t, &Value::int(2), 1)), ("type".into(), "cannot multiply task and number".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Sub, &t, &Value::int(1), 1)), ("type".into(), "left operand must be a number, got task".into()));
+        assert_eq!(err(apply_binary(BinaryOp::BitAnd, &ch, &Value::int(1), 1)), ("type".into(), "bitwise operand must be a number, got channel".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Shl, &Value::int(1), &t, 1)), ("type".into(), "bitwise operand must be a number, got task".into()));
+        assert_eq!(err(apply_unary(UnaryOp::Neg, &t, 1)), ("type".into(), "operand of '-' must be a number, got task".into()));
+        assert_eq!(err(apply_unary(UnaryOp::BitNot, &ch, 1)), ("type".into(), "bitwise operand must be a number, got channel".into()));
+        assert_eq!(apply_unary(UnaryOp::Not, &t, 1).unwrap(), Value::Bool(false));
+        assert_eq!(apply_unary(UnaryOp::Not, &ch, 1).unwrap(), Value::Bool(false));
+        assert_eq!(err(index_value(&t, &Value::int(0), 1)), ("type".into(), "cannot index <task> (type task)".into()));
+        assert_eq!(err(index_value(&ch, &Value::str("x"), 1)), ("type".into(), "cannot index <channel> (type channel)".into()));
+        assert_eq!(err(index_slice(&t, None, None, None, 1)), ("type".into(), "cannot slice <task> (type task)".into()));
+        assert_eq!(err(index_slice(&ch, None, None, None, 1)), ("type".into(), "cannot slice <channel> (type channel)".into()));
+        assert_eq!(apply_binary(BinaryOp::In, &t, &Value::list(vec![t.clone()]), 1).unwrap(), Value::Bool(true));
+        assert_eq!(apply_binary(BinaryOp::In, &t, &Value::list(vec![Value::task(1)]), 1).unwrap(), Value::Bool(false));
+        let m = Value::map(vec![(t.clone(), Value::int(9))]).unwrap();
+        assert_eq!(apply_binary(BinaryOp::In, &t, &m, 1).unwrap(), Value::Bool(true));
+        assert_eq!(err(apply_binary(BinaryOp::In, &Value::int(1), &t, 1)), ("type".into(), "right side of 'in' must be a list, map, string or bytes, got task".into()));
+        assert_eq!(err(apply_binary(BinaryOp::In, &t, &Value::str("x"), 1)), ("type".into(), "left side of 'in' for a string must be a string, got task".into()));
+        assert_eq!(err(apply_binary(BinaryOp::In, &ch, &Value::bytes(vec![1]), 1)), ("type".into(), "left side of 'in' for bytes must be a byte integer or bytes, got channel".into()));
+    }
+}
+

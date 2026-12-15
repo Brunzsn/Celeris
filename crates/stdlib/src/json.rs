@@ -439,6 +439,8 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
         Value::EnumType(_) => return Err(HostError::value("cannot serialize enum type as JSON")),
         Value::Bytes(_) => return Err(HostError::value("cannot serialize bytes as JSON")),
         Value::Host(_) => return Err(HostError::value("cannot serialize host as JSON")),
+        Value::Task(_) => return Err(HostError::value("cannot serialize task as JSON")),
+        Value::Channel(_) => return Err(HostError::value("cannot serialize channel as JSON")),
         Value::Module(_) => return Err(HostError::value("cannot serialize module as JSON")),
         other => {
             return Err(HostError::value(format!(
@@ -986,6 +988,16 @@ mod tests {
         assert_stringify_err(
             &Value::list(vec![Value::bytes(vec![])]),
             "cannot serialize bytes as JSON",
+        );
+        assert_stringify_err(&Value::task(1), "cannot serialize task as JSON");
+        assert_stringify_err(&Value::channel(1), "cannot serialize channel as JSON");
+        assert_stringify_err(
+            &Value::list(vec![Value::task(1)]),
+            "cannot serialize task as JSON",
+        );
+        assert_stringify_err(
+            &map_of(vec![(Value::str("k"), Value::channel(1))]),
+            "cannot serialize channel as JSON",
         );
         assert_stringify_err(
             &map_of(vec![(Value::str("k"), Value::Builtin("print".to_string()))]),

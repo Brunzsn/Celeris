@@ -13,6 +13,12 @@ pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], 
         Value::Str(_) => string_method(receiver, method, args, line),
         Value::Bytes(_) => bytes_method(receiver, method, args, line),
         Value::Cell(cell) => cell_method(cell, method, args, line),
+        // No task/channel methods yet (SPEC 6.7/7.1/10.7): only the
+        // any-value `copy()` above applies; later runtime slices add
+        // std.task/std.channel operations. Fallback message matches
+        // the generic `other` arm via type_name.
+        Value::Task(_) => Err(err_kind(line, "type", format!("task has no method '{}'", method))),
+        Value::Channel(_) => Err(err_kind(line, "type", format!("channel has no method '{}'", method))),
         other => Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
     }
 }
@@ -271,3 +277,44 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
         _ => Err(err_kind(line, "type", format!("string has no method '{}'", method))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn task_and_channel_copy_returns_same_handle() {
+        for (value, is_task) in [(Value::task(5), true), (Value::channel(5), false)] {
+            let mut receiver = value.clone();
+            let copied = call_method_on_value(&mut receiver, "copy", &[], 1).unwrap();
+            assert_eq!(copied, value);
+            match (&value, &copied) {
+                (Value::Task(a), Value::Task(b)) if is_task => assert!(Rc::ptr_eq(a, b)),
+                (Value::Channel(a), Value::Channel(b)) if !is_task => assert!(Rc::ptr_eq(a, b)),
+                _ => panic!("copy must stay the same handle kind"),
+            }
+            let e = call_method_on_value(&mut receiver, "copy", &[Value::int(1)], 1).unwrap_err();
+            assert_eq!(e.kind, "arity");
+            assert_eq!(e.msg, "copy() expects 0 argument(s), got 1");
+        }
+    }
+
+    #[test]
+    fn task_and_channel_have_no_other_methods_yet() {
+        let mut t = Value::task(1);
+        let e = call_method_on_value(&mut t, "foo", &[], 3).unwrap_err();
+        assert_eq!(e.kind, "type");
+        assert_eq!(e.msg, "task has no method 'foo'");
+        assert_eq!(e.line, 3);
+        let mut ch = Value::channel(1);
+        let e = call_method_on_value(&mut ch, "foo", &[], 4).unwrap_err();
+        assert_eq!(e.kind, "type");
+        assert_eq!(e.msg, "channel has no method 'foo'");
+        let e = call_method_on_value(&mut ch, "length", &[], 4).unwrap_err();
+        assert_eq!(e.msg, "channel has no method 'length'");
+        let e = call_method_on_value(&mut t, "length", &[], 4).unwrap_err();
+        assert_eq!(e.msg, "task has no method 'length'");
+    }
+}
+

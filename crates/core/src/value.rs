@@ -154,6 +154,54 @@ impl fmt::Debug for CellVal {
     }
 }
 
+/// A cooperative task shared handle (SPEC 4.1/4.3/4.4/4.7, 6.7): one-shot
+/// task state shared by every alias. This is a lightweight shell for the
+/// value-model slice: it carries only the opaque `id` label later runtime
+/// slices can use to index scheduler state. Identity is the Rc allocation
+/// itself (`Rc::ptr_eq`), never `id` — two handles built with the same
+/// `id` are different tasks. Later slices extend this struct with
+/// state/frame/awaiter fields; the constructor signature stays stable.
+pub struct TaskVal {
+    pub id: u64,
+}
+
+impl TaskVal {
+    pub fn new(id: u64) -> Self {
+        TaskVal { id }
+    }
+}
+
+impl fmt::Debug for TaskVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Atomic: never descend into task state/results (SPEC 4.7).
+        write!(f, "<task>")
+    }
+}
+
+/// A bounded channel shared handle (SPEC 4.1/4.3/4.4/4.7, 10.7): every
+/// alias refers to the same thread-safe channel. Lightweight shell for
+/// the value-model slice: only the opaque `id` label later runtime
+/// slices can use to index channel state. Identity is the Rc allocation
+/// itself (`Rc::ptr_eq`), never `id` — two handles built with the same
+/// `id` are different channels. Later slices extend this struct with
+/// capacity/queue/waiter state; the constructor signature stays stable.
+pub struct ChannelVal {
+    pub id: u64,
+}
+
+impl ChannelVal {
+    pub fn new(id: u64) -> Self {
+        ChannelVal { id }
+    }
+}
+
+impl fmt::Debug for ChannelVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Atomic: never descend into queued values (SPEC 4.7).
+        write!(f, "<channel>")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
@@ -181,6 +229,10 @@ pub enum Value {
     Error(Rc<ErrorVal>),
     /// std.cell shared box (SPEC 10.5): copies share the same cell.
     Cell(Rc<CellVal>),
+    /// Cooperative task shared handle (SPEC 6.7): copies share the same task.
+    Task(Rc<TaskVal>),
+    /// Channel shared handle (SPEC 10.7): copies share the same channel.
+    Channel(Rc<ChannelVal>),
 }
 
 impl Value {
@@ -193,6 +245,12 @@ impl Value {
         Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
     }
     pub fn cell(initial: Value) -> Value { Value::Cell(Rc::new(CellVal::new(initial))) }
+    /// New task shared handle with the given opaque runtime id (SPEC 6.7).
+    /// Identity is the allocation, not `id`.
+    pub fn task(id: u64) -> Value { Value::Task(Rc::new(TaskVal::new(id))) }
+    /// New channel shared handle with the given opaque runtime id (SPEC 10.7).
+    /// Identity is the allocation, not `id`.
+    pub fn channel(id: u64) -> Value { Value::Channel(Rc::new(ChannelVal::new(id))) }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     /// Checked map construction (SPEC 4.8/10.6): rejects keys that are or
     /// contain NaN and folds duplicate equal keys (first position, last value).
@@ -220,6 +278,8 @@ impl Value {
             Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_) => "function".to_string(),
             Value::Host(_) => "host".to_string(),
             Value::Cell(_) => "cell".to_string(),
+            Value::Task(_) => "task".to_string(),
+            Value::Channel(_) => "channel".to_string(),
             Value::Module(_) => "module".to_string(),
             Value::Error(_) => "error".to_string(),
             Value::EnumType(_) | Value::RecordType(_) => "type".to_string(),
@@ -308,6 +368,9 @@ impl Value {
             Value::Error(payload) => format!("error({:?}, {:?})", payload.kind, payload.message),
             // Cells are atomic: never descend into the interior (SPEC 4.7/10.5).
             Value::Cell(_) => "<cell>".to_string(),
+            // Tasks/channels are atomic: never descend into state/queues (SPEC 4.7).
+            Value::Task(_) => "<task>".to_string(),
+            Value::Channel(_) => "<channel>".to_string(),
             other => format!("{}", other),
         }
     }
@@ -335,6 +398,8 @@ impl fmt::Display for Value {
             Value::EnumValue(v) => write!(f, "{}", v.render()),
             Value::Module(m) => write!(f, "<module {}>", m.display),
             Value::Cell(_) => write!(f, "<cell>"),
+            Value::Task(_) => write!(f, "<task>"),
+            Value::Channel(_) => write!(f, "<channel>"),
             Value::Error(payload) => write!(f, "{}", payload.message),
         }
     }
@@ -397,6 +462,8 @@ impl PartialEq for Value {
             }
             (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
+            (Value::Task(a), Value::Task(b)) => Rc::ptr_eq(a, b),
+            (Value::Channel(a), Value::Channel(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -433,6 +500,8 @@ pub fn contains_nan(value: &Value) -> bool {
             }
             // Cells are safe map keys by identity: their interior (even NaN) is never scanned (SPEC 4.8/10.5).
             Value::Cell(_) => false,
+            // Tasks/channels are opaque safe leaves: state/queues are never scanned (SPEC 4.8, 6.7/10.7).
+            Value::Task(_) | Value::Channel(_) => false,
             _ => false,
         }
     }
@@ -633,5 +702,73 @@ mod tests {
         assert!(!contains_nan(&nan_cell));
         assert!(validate_map_key(&nan_cell, 1).is_ok());
         assert!(!contains_nan(&Value::list(vec![nan_cell])));
+    }
+
+    #[test]
+    fn task_handle_semantics() {
+        let t = Value::task(7);
+        let same = t.clone();
+        let other = Value::task(7);
+        assert_eq!(t.type_name(), "task");
+        assert!(t.truthy());
+        assert_eq!(format!("{}", t), "<task>");
+        assert_eq!(t.repr(), "<task>");
+        assert_eq!(format!("{:?}", TaskVal::new(7)), "<task>");
+        assert!(format!("{:?}", t).contains("<task>"));
+        assert_eq!(t, same);
+        assert_ne!(t, other);
+        assert_ne!(t, Value::channel(7));
+        assert_eq!(Value::list(vec![t.clone()]).repr(), "[<task>]");
+        let xs = Value::list(vec![t.clone()]);
+        let ys = xs.clone();
+        if let (Value::List(a), Value::List(b)) = (&xs, &ys) {
+            assert!(matches!(&a[0], Value::Task(rc) if matches!(&b[0], Value::Task(rc2) if Rc::ptr_eq(rc, rc2))));
+        } else {
+            panic!("expected lists");
+        }
+        assert!(!contains_nan(&t));
+        assert!(!contains_nan(&Value::list(vec![t.clone(), Value::channel(1)])));
+        assert!(contains_nan(&Value::list(vec![t.clone(), nan()])));
+        assert!(validate_map_key(&t, 1).is_ok());
+        let m = Value::map(vec![(t.clone(), Value::int(1)), (Value::channel(7), Value::int(2))])
+            .expect("task/channel are valid map keys");
+        assert_eq!(m.repr(), "{<task>: 1, <channel>: 2}");
+        let pairs = m.map_pairs().expect("map");
+        assert_eq!(map_get(pairs, &same), Some(&Value::int(1)));
+        assert_eq!(map_get(pairs, &other), None);
+        assert_eq!(map_get(pairs, &Value::channel(7)), None);
+        if let Value::Task(rc) = &t {
+            assert_eq!(rc.id, 7);
+        } else {
+            panic!("expected task");
+        }
+    }
+
+    #[test]
+    fn channel_handle_semantics() {
+        let ch = Value::channel(3);
+        let same = ch.clone();
+        let other = Value::channel(3);
+        assert_eq!(ch.type_name(), "channel");
+        assert!(ch.truthy());
+        assert_eq!(format!("{}", ch), "<channel>");
+        assert_eq!(ch.repr(), "<channel>");
+        assert_eq!(format!("{:?}", ChannelVal::new(3)), "<channel>");
+        assert!(format!("{:?}", ch).contains("<channel>"));
+        assert_eq!(ch, same);
+        assert_ne!(ch, other);
+        assert_ne!(ch, Value::task(3));
+        assert_eq!(Value::list(vec![ch.clone()]).repr(), "[<channel>]");
+        assert!(!contains_nan(&ch));
+        assert!(validate_map_key(&ch, 1).is_ok());
+        let m = Value::map(vec![(ch.clone(), Value::str("q"))]).expect("channel is a valid map key");
+        let pairs = m.map_pairs().expect("map");
+        assert_eq!(map_get(pairs, &same), Some(&Value::str("q")));
+        assert_eq!(map_get(pairs, &other), None);
+        if let Value::Channel(rc) = &ch {
+            assert_eq!(rc.id, 3);
+        } else {
+            panic!("expected channel");
+        }
     }
 }
