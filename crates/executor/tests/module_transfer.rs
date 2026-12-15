@@ -124,6 +124,13 @@ fn hosts_module() -> NativeModule {
         .host_type(counter_descriptor().expect("valid counter descriptor"))
 }
 
+fn bad_consts_module() -> NativeModule {
+    let thing = counter_descriptor()
+        .expect("counter descriptor")
+        .wrap(Counter { value: RefCell::new(41) })
+        .expect("local constant wrap");
+    NativeModule::new("myapp.badconsts").constant("thing", thing)
+}
 // ---- harness ----------------------------------------------------------------
 
 struct TempProject {
@@ -693,4 +700,37 @@ fn cell_wrapped_channel_is_adopt_charged_in_destination() {
     drop(dest);
     assert_eq!(shared.external_ref_count(), 0);
     assert!(shared.is_swept());
+}
+#[test]
+fn prepare_rejects_local_native_constant_and_reachable_only_allows_unrelated() {
+    let _serial = serial_lock();
+    let (_project, mut source) = run_project(
+        "badconst",
+        &[
+            ("good.lv", "function f(x) { return x + 1 }\n"),
+            (
+                "main.lv",
+                "from myapp.badconsts import thing\nfunction read_thing() { return thing.get() }\n",
+            ),
+        ],
+        |i| {
+            i.register_native_module(bad_consts_module()).expect("bad consts");
+        },
+    );
+    // The entry module imports a declared Local constant of a native
+    // module: preparing a transfer whose closure includes that module
+    // environment fails atomically with the exact transfer error
+    // (no destination snapshot of the constant is ever produced).
+    let read_thing = global(&source, "read_thing");
+    let err = prepare_err(&source, &read_thing, &[]);
+    assert_eq!(err.kind(), "value");
+    assert_eq!(err.message(), "cannot transfer host value across isolate boundary");
+    // Reachable-only: a function from an unrelated module that does
+    // not import the bad-constants module prepares fine.
+    let good_ns = source.load_module_by_name("good").expect("good namespace");
+    let good_f = source.module_export(&good_ns, "f").expect("good.f export");
+    let prepared = source
+        .prepare_module_transfer(&good_f, &[Value::int(1)])
+        .expect("unrelated module prepares");
+    assert_eq!(prepared.module_count(), 1);
 }

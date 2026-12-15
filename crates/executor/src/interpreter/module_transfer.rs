@@ -766,6 +766,32 @@ impl Interpreter {
             }
         }
 
+        // Native constant atomicity (SPEC 10.7): a declared constant of
+        // a referenced native module reaches the child through a
+        // transfer snapshot of the descriptor (see
+        // SharedNativeDescriptor). A constant that cannot snapshot or
+        // restore (a Local host value, a task, a restore failure) must
+        // fail the spawn HERE, atomically and with the snapshot's exact
+        // error, instead of being silently dropped from the child's
+        // descriptor and surfacing later as a missing-export host
+        // error after the isolate was created. Modules with an init
+        // hook are exempt: their exports are produced fresh inside the
+        // destination isolate and never cross a snapshot. Embedders
+        // that need a per-isolate Local constant should produce it
+        // from an init hook rather than declaring it as a constant.
+        for name in &natives {
+            let Some(module) = self.native_modules.get(name) else { continue };
+            if module.init_hook().is_some() {
+                continue;
+            }
+            for export in module.exports() {
+                if let NativeExport::Constant { value, .. } = export {
+                    let constant_snapshot = TransferSnapshot::from_value(value)?;
+                    constant_snapshot.materialize_default()?;
+                }
+            }
+        }
+
         Ok(PreparedModuleTransfer {
             snapshot,
             modules,
