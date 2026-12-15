@@ -752,6 +752,9 @@ impl Interpreter {
     }
 
     fn module_export_value(&self, mv: &ModuleVal, name: &str, line: usize) -> IResult<Value> {
+        if mv.interpreter_id != self.id {
+            return Err(err_kind(line, "host", "module belongs to a different interpreter"));
+        }
         if let Some(env) = self.modules.get(mv.id) {
             if env.identity != mv.identity {
                 return Err(err_kind(line, "host", "module belongs to a different interpreter"));
@@ -769,7 +772,12 @@ impl Interpreter {
 
     fn namespace_value(&self, module_id: usize) -> Value {
         let env = &self.modules[module_id];
-        Value::Module(ModuleVal { id: module_id, display: env.display.clone(), identity: env.identity.clone() })
+        Value::Module(ModuleVal {
+            id: module_id,
+            display: env.display.clone(),
+            identity: env.identity.clone(),
+            interpreter_id: self.id,
+        })
     }
 
 

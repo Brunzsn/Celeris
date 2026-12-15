@@ -868,6 +868,30 @@ fn cross_interpreter_native_function_and_module_are_host_errors() {
 }
 
 #[test]
+fn cross_interpreter_same_module_namespaces_are_host_errors() {
+    // Both interpreters load the same native module at the same arena slot/id
+    // and have identical module identity strings; ownership must still reject
+    // the foreign namespace instead of resolving against the wrong interpreter.
+    let mut a = Interpreter::builder()
+        .native_module(calc_module())
+        .build()
+        .expect("build a");
+    let mut b = Interpreter::builder()
+        .native_module(calc_module())
+        .build()
+        .expect("build b");
+    let ns_a = a.load_module("myapp.calc").expect("load a");
+    let ns_b = b.load_module("myapp.calc").expect("load b");
+    assert_ne!(ns_a, ns_b, "namespaces from different interpreters must not be equal");
+    let err = b
+        .get_module_export(&ns_a, "add")
+        .expect_err("foreign namespace must fail");
+    assert_eq!(err.kind(), "host");
+    assert_eq!(err.message(), "module belongs to a different interpreter");
+    assert!(b.get_module_export(&ns_b, "add").is_ok());
+}
+
+#[test]
 fn load_module_after_run_file_uses_discovered_root() {
     let project = TempProject::new("load-after-run");
     project.write("celeris.toml", "");

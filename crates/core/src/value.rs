@@ -34,6 +34,10 @@ pub struct ModuleVal {
     pub id: usize,
     pub display: String,
     pub identity: String,
+    /// Identity of the interpreter that owns module arena slot `id` (SPEC 10.6).
+    /// Values remember their defining interpreter so namespaces cannot resolve
+    /// against another interpreter's module arena even when ids/identities match.
+    pub interpreter_id: u64,
 }
 
 /// A record declaration: nominal identity is this allocation (Rc identity),
@@ -457,7 +461,9 @@ impl PartialEq for Value {
             (Value::Host(a), Value::Host(b)) => Rc::ptr_eq(a, b) || a.values_equal_to(b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
             (Value::EnumType(a), Value::EnumType(b)) => Rc::ptr_eq(a, b),
-            (Value::Module(a), Value::Module(b)) => a.identity == b.identity,
+            (Value::Module(a), Value::Module(b)) => {
+                a.interpreter_id == b.interpreter_id && a.identity == b.identity
+            }
             (Value::RecordType(a), Value::RecordType(b)) => Rc::ptr_eq(a, b),
             (Value::Record(a), Value::Record(b)) => {
                 Rc::ptr_eq(&a.typ, &b.typ)

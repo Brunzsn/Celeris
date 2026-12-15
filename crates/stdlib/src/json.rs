@@ -992,6 +992,7 @@ mod tests {
             id: 0,
             display: "std.json".to_string(),
             identity: "native:std.json".to_string(),
+            interpreter_id: 0,
         });
         assert_stringify_err(&module, "cannot serialize module as JSON");
         assert_stringify_err(
