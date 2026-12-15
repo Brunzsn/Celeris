@@ -6,7 +6,7 @@ mod json;
 mod math;
 mod methods;
 
-pub use builtins::{call_builtin, call_builtin_with_stdio, is_builtin};
+pub use builtins::{builtin_static, call_builtin, call_builtin_with_stdio, is_builtin};
 pub use cell::std_cell_module;
 pub use json::{json_module, parse_json, stringify_json, MAX_DEPTH as JSON_MAX_DEPTH};
 pub use math::math_module;

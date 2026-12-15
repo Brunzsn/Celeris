@@ -6,14 +6,40 @@ use celeris_core::host::{
     validate_exports, Callback, CallbackScope, HostContext, HostError, NativeExport, NativeResult,
     NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
-use celeris_stdlib::{call_builtin_with_stdio, call_method_on_value, is_builtin};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value, VmFunctionVal};
+use celeris_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+pub mod vm;
+
+/// Execution engine selection (SPEC §13.4): the register-based bytecode VM
+/// is the default; the AST tree-walker remains available as the differential
+/// oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Bytecode,
+    TreeWalker,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Engine::Bytecode
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl Engine {
+    /// Alias for the register-based bytecode engine.
+    pub const VM: Engine = Engine::Bytecode;
+    /// Aliases for the tree-walking differential oracle.
+    pub const Tree: Engine = Engine::TreeWalker;
+    pub const TreeWalking: Engine = Engine::TreeWalker;
+}
 
 static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -75,10 +101,56 @@ struct ModuleEnv {
     identity: String,
     #[allow(dead_code)]
     canonical: Option<PathBuf>,
-    globals: HashMap<String, Value>,
+    /// Module-owned global storage (SPEC §13.4): each statically known global
+    /// has a fixed slot; None means declared but not yet assigned.
+    global_names: Vec<String>,
+    global_index: HashMap<String, usize>,
+    global_slots: Vec<Option<Value>>,
     imports: HashMap<String, Value>,
     exports: HashMap<String, Value>,
     initialized: bool,
+}
+
+impl ModuleEnv {
+    fn new(display: String, identity: String, canonical: Option<PathBuf>) -> Self {
+        ModuleEnv {
+            display,
+            identity,
+            canonical,
+            global_names: Vec::new(),
+            global_index: HashMap::new(),
+            global_slots: Vec::new(),
+            imports: HashMap::new(),
+            exports: HashMap::new(),
+            initialized: false,
+        }
+    }
+    fn ensure_global_slot(&mut self, name: &str) -> u16 {
+        if let Some(idx) = self.global_index.get(name) {
+            return *idx as u16;
+        }
+        let idx = self.global_names.len();
+        self.global_names.push(name.to_string());
+        self.global_index.insert(name.to_string(), idx);
+        self.global_slots.push(None);
+        idx as u16
+    }
+    fn global_get(&self, name: &str) -> Option<&Value> {
+        let idx = *self.global_index.get(name)?;
+        self.global_slots.get(idx).and_then(|v| v.as_ref())
+    }
+    fn global_contains(&self, name: &str) -> bool {
+        self.global_get(name).is_some()
+    }
+    fn global_set(&mut self, name: &str, value: Value) {
+        let idx = *self.global_index.get(name).expect("global slot allocated") ;
+        self.global_slots[idx] = Some(value);
+    }
+    fn globals_clear(&mut self) {
+        self.global_names.clear();
+        self.global_index.clear();
+        self.global_slots.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -162,21 +234,17 @@ pub struct Interpreter {
     // container without making cell-free calls scan repeatedly.
     cell_creation_epoch_seen: u64,
     cell_sweep_count: u64,
+    engine: Engine,
+    vm_protos: Vec<Rc<vm::Proto>>,
+    vm_frames: Vec<vm::Frame>,
+    vm_frame_pool: Vec<vm::Frame>,
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
 
 impl Interpreter {
     pub fn new() -> Self {
-        let root = ModuleEnv {
-            display: "main".to_string(),
-            identity: "repl:root".to_string(),
-            canonical: None,
-            globals: HashMap::new(),
-            imports: HashMap::new(),
-            exports: HashMap::new(),
-            initialized: false,
-        };
+        let root = ModuleEnv::new("main".to_string(), "repl:root".to_string(), None);
         Interpreter {
             id: next_interpreter_id(),
             modules: vec![root],
@@ -196,7 +264,31 @@ impl Interpreter {
             cells_ever_existed: false,
             cell_creation_epoch_seen: 0,
             cell_sweep_count: 0,
+            engine: Engine::Bytecode,
+            vm_protos: Vec::new(),
+            vm_frames: Vec::new(),
+            vm_frame_pool: Vec::new(),
         }
+    }
+
+    /// Construct an interpreter with an explicit execution engine.
+    pub fn with_engine(engine: Engine) -> Self {
+        let mut interp = Self::new();
+        interp.engine = engine;
+        interp
+    }
+
+    /// Construct the tree-walking differential oracle explicitly.
+    pub fn new_tree_walker() -> Self {
+        Self::with_engine(Engine::TreeWalker)
+    }
+
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    pub fn set_engine(&mut self, engine: Engine) {
+        self.engine = engine;
     }
 
     pub fn set_script_args(&mut self, args: Vec<String>) { self.script_args = args; }
@@ -275,7 +367,7 @@ impl Interpreter {
                 self.register_cell_value(value);
                 return;
             }
-            Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::Function(_) => {
+            Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::Function(_) | Value::VmFunction(_) => {
                 // If no cell has ever been registered and no cell has been
                 // constructed anywhere on this thread, a container cannot
                 // contain one: keep cell-free native/host calls allocation-free.
@@ -323,6 +415,11 @@ impl Interpreter {
                 Value::Function(func) => {
                     if seen.insert(Rc::as_ptr(func) as usize) {
                         stack.extend(func.captured.values().cloned());
+                    }
+                }
+                Value::VmFunction(func) => {
+                    if seen.insert(Rc::as_ptr(func) as usize) {
+                        stack.extend(func.captures.iter().flatten().cloned());
                     }
                 }
                 _ => {}
@@ -604,16 +701,21 @@ impl Interpreter {
 
     fn namespace_value(&self, module_id: usize) -> Value {
         let env = &self.modules[module_id];
-        Value::Module(ModuleVal {
+        Value::Module(Rc::new(ModuleVal {
             id: module_id,
             display: env.display.clone(),
             identity: env.identity.clone(),
             interpreter_id: self.id,
-        })
+        }))
     }
 
 
     pub fn run(&mut self, stmts: &[Stmt]) -> IResult<()> {
+        if self.engine == Engine::Bytecode {
+            let result = self.vm_run_stmts(stmts);
+            self.collect_cell_cycles();
+            return result;
+        }
         let result = match self.exec_block(stmts) {
             Ok(Flow::Normal) => Ok(()),
             Ok(Flow::Break) => Err(err_kind(0, "value", "'break' outside a loop")),
@@ -627,6 +729,11 @@ impl Interpreter {
 
     /// REPL execution: returns the value of a trailing expression statement, if any.
     pub fn run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
+        if self.engine == Engine::Bytecode {
+            let value = self.vm_run_repl(stmts)?;
+            self.maybe_collect_cells();
+            return Ok(value);
+        }
         let decls = extract_import_decls(stmts);
         if !decls.is_empty() {
             self.load_repl_imports(stmts, &decls)?;
@@ -676,10 +783,10 @@ impl Interpreter {
         }
         let module_id = self.active_module_id();
         if let Some(env) = self.modules.get(module_id) {
-            if let Some(v) = env.globals.get(name) { return Ok(v.clone()); }
+            if let Some(v) = env.global_get(name) { return Ok(v.clone()); }
             if let Some(v) = env.imports.get(name) { return Ok(v.clone()); }
         }
-        if is_builtin(name) { return Ok(Value::Builtin(name.to_string())); }
+        if let Some(s) = builtin_static(name) { return Ok(Value::BuiltinRef(s)); }
         Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)))
     }
 
@@ -693,7 +800,7 @@ impl Interpreter {
         }
         let module_id = self.active_module_id();
         if let Some(env) = self.modules.get(module_id) {
-            if env.globals.contains_key(name) { return RootKind::Global; }
+            if env.global_contains(name) { return RootKind::Global; }
             if env.imports.contains_key(name) { return RootKind::Imported; }
         }
         if is_builtin(name) { return RootKind::BuiltinOnly; }
@@ -735,7 +842,8 @@ impl Interpreter {
         if self.modules[module_id].imports.contains_key(name) {
             return Err(err_kind(line, "immutable", format!("cannot assign to imported binding '{}'", name)));
         }
-        self.modules[module_id].globals.insert(name.to_string(), value);
+        self.modules[module_id].ensure_global_slot(name);
+        self.modules[module_id].global_set(name, value);
         Ok(())
     }
 
@@ -987,10 +1095,16 @@ impl Interpreter {
                     None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
                 }
             }
-            RootKind::Global => match self.modules[module_id].globals.get_mut(root) {
-                Some(v) => v,
-                None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
-            },
+            RootKind::Global => {
+                let slot = match self.modules[module_id].global_index.get(root) {
+                    Some(i) => *i,
+                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
+                };
+                match self.modules[module_id].global_slots.get_mut(slot).and_then(|v| v.as_mut()) {
+                    Some(v) => v,
+                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
+                }
+            }
             RootKind::BuiltinOnly | RootKind::Undefined => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
         };
         for seg in segments {
@@ -1693,10 +1807,16 @@ impl Interpreter {
 
     fn freeze_exports(&mut self, module_id: usize) {
         let env = &mut self.modules[module_id];
-        env.exports = env.globals.iter()
-            .filter(|(name, _)| !name.starts_with('_'))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
+        let mut exports: HashMap<String, Value> = HashMap::new();
+        for (idx, name) in env.global_names.iter().enumerate() {
+            if name.starts_with('_') {
+                continue;
+            }
+            if let Some(Some(value)) = env.global_slots.get(idx) {
+                exports.insert(name.clone(), value.clone());
+            }
+        }
+        env.exports = exports;
         env.initialized = true;
     }
 
@@ -1740,7 +1860,11 @@ impl Interpreter {
         }
         let prev = self.current_module;
         self.current_module = module_id;
-        let result = self.exec_top_block(&lm.stmts, module_id == 0);
+        let result = if self.engine == Engine::Bytecode {
+            self.vm_run_module(&lm.stmts, module_id, module_id == 0)
+        } else {
+            self.exec_top_block(&lm.stmts, module_id == 0)
+        };
         self.current_module = prev;
         result?;
         self.freeze_exports(module_id);
@@ -1798,15 +1922,11 @@ impl Interpreter {
                 self.register_cells_deep(value);
             }
             let id = self.modules.len();
-            self.modules.push(ModuleEnv {
-                display: dotted.to_string(),
-                identity: identity.clone(),
-                canonical: None,
-                globals: HashMap::new(),
-                imports: HashMap::new(),
-                exports: exports.into_iter().filter(|(name, _)| !name.starts_with('_')).collect(),
-                initialized: true,
-            });
+            let mut env = ModuleEnv::new(dotted.to_string(), identity.clone(), None);
+            env.imports = HashMap::new();
+            env.exports = exports.into_iter().filter(|(name, _)| !name.starts_with('_')).collect();
+            env.initialized = true;
+            self.modules.push(env);
             loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
             self.module_cache.insert(identity, id);
             return Ok(id);
@@ -1840,15 +1960,7 @@ impl Interpreter {
         let stmts = celeris_syntax::parse_source(&source)
             .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.message)))?;
         let id = self.modules.len();
-        self.modules.push(ModuleEnv {
-            display: dotted.to_string(),
-            identity: identity.clone(),
-            canonical: Some(canonical.clone()),
-            globals: HashMap::new(),
-            imports: HashMap::new(),
-            exports: HashMap::new(),
-            initialized: false,
-        });
+        self.modules.push(ModuleEnv::new(dotted.to_string(), identity.clone(), Some(canonical.clone())));
         let pos = loaded.len();
         loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
         let decls = extract_import_decls(&loaded[pos].stmts);
@@ -1907,7 +2019,7 @@ impl Interpreter {
             if self.modules[0].imports.contains_key(&binding) {
                 return Err(err_kind(0, "value", format!("duplicate import binding '{}'", binding)));
             }
-            if self.modules[0].globals.contains_key(&binding) {
+            if self.modules[0].global_contains(&binding) {
                 return Err(err_kind(0, "value", format!("cannot bind import name '{}': already defined in this module", binding)));
             }
         }
@@ -1965,7 +2077,7 @@ impl Interpreter {
             env.display = stem.clone();
             env.identity = identity.clone();
             env.canonical = canonical;
-            env.globals.clear();
+            env.globals_clear();
             env.imports.clear();
             env.exports.clear();
             env.initialized = false;
@@ -2033,7 +2145,7 @@ impl Interpreter {
     /// function values defined by a run entry point.
     pub fn get_global(&self, name: &str) -> Option<Value> {
         let env = self.modules.get(0)?;
-        env.globals.get(name).or_else(|| env.imports.get(name)).cloned()
+        env.global_get(name).or_else(|| env.imports.get(name)).cloned()
     }
 
     /// Read exported binding 'name' from a module namespace value owned
@@ -2073,8 +2185,21 @@ impl Interpreter {
         self.call_value_with_args(func, EvaluatedArgs { positional: args, keywords: Vec::new() }, line)
     }
 
+    fn call_builtin_value(&mut self, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
+        // Builtins are positional-only; keywords are rejected before the
+        // arity check (SPEC §6.3, §8; kind "arity", §11.4).
+        if !args.keywords.is_empty() {
+            return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
+        }
+        call_builtin_with_stdio(name, &args.positional, line, &self.script_args, &mut *self.stdio)
+    }
+
     fn call_value_with_args(&mut self, func: &Value, args: EvaluatedArgs, line: usize) -> IResult<Value> {
         match func {
+            Value::VmFunction(f) => {
+                let f = f.clone();
+                self.call_vm_function_with_args(f, args, line)
+            }
             Value::Function(f) => {
                 let f = f.clone();
                 if f.interpreter_id != 0 && f.interpreter_id != self.id {
@@ -2171,14 +2296,8 @@ impl Interpreter {
                 }
                 result
             }
-            Value::Builtin(name) => {
-                // Builtins are positional-only; keywords are rejected before
-                // the arity check (SPEC §6.3, §8; kind "arity", §11.4).
-                if !args.keywords.is_empty() {
-                    return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
-                }
-                call_builtin_with_stdio(&name.clone(), &args.positional, line, &self.script_args, &mut *self.stdio)
-            }
+            Value::Builtin(name) => self.call_builtin_value(name.as_str(), args, line),
+            Value::BuiltinRef(name) => self.call_builtin_value(name, args, line),
             other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
     }
@@ -2245,6 +2364,7 @@ enum CycleNode {
     Record(Rc<RecordVal>),
     Enum(Rc<EnumVal>),
     Function(Rc<FunctionVal>),
+    VmFunction(Rc<VmFunctionVal>),
 }
 
 impl CycleNode {
@@ -2256,6 +2376,7 @@ impl CycleNode {
             Value::Record(rc) => Some(CycleNode::Record(rc.clone())),
             Value::EnumValue(rc) => Some(CycleNode::Enum(rc.clone())),
             Value::Function(rc) => Some(CycleNode::Function(rc.clone())),
+            Value::VmFunction(rc) => Some(CycleNode::VmFunction(rc.clone())),
             _ => None,
         }
     }
@@ -2267,6 +2388,7 @@ impl CycleNode {
             Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::Function(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::VmFunction(rc) => Some(Rc::as_ptr(rc) as usize),
             _ => None,
         }
     }
@@ -2278,6 +2400,7 @@ impl CycleNode {
             CycleNode::Record(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::Enum(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::Function(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::VmFunction(rc) => Rc::as_ptr(rc) as usize,
         }
     }
     fn strong_count(&self) -> usize {
@@ -2288,6 +2411,7 @@ impl CycleNode {
             CycleNode::Record(rc) => Rc::strong_count(rc),
             CycleNode::Enum(rc) => Rc::strong_count(rc),
             CycleNode::Function(rc) => Rc::strong_count(rc),
+            CycleNode::VmFunction(rc) => Rc::strong_count(rc),
         }
     }
     fn for_each_child(&self, f: &mut dyn FnMut(&Value)) {
@@ -2311,6 +2435,9 @@ impl CycleNode {
             }
             CycleNode::Function(func) => {
                 for value in func.captured.values() { f(value); }
+            }
+            CycleNode::VmFunction(func) => {
+                for value in func.captures.iter().flatten() { f(value); }
             }
         }
     }

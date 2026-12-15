@@ -1,0 +1,1930 @@
+//! Static scope/capture analysis and the linear bytecode compiler.
+
+use celeris_analysis::bindings::collect_function_locals;
+use celeris_core::error::{err_kind, IResult};
+use celeris_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
+use celeris_stdlib::builtin_static;
+use celeris_syntax::ast::*;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use super::bytecode::*;
+
+#[derive(Debug, Clone, Default)]
+pub struct ModuleContext {
+    pub globals: HashMap<String, u16>,
+    pub imports: HashSet<String>,
+    pub dynamic: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RootOptions {
+    pub flow_line_zero: bool,
+    pub repl_result: bool,
+}
+
+/// Compile a whole module/snippet into immutable protos. Proto ids are
+/// returned with root at index 0; the caller appends them to the
+/// interpreter-wide proto table starting at `base_proto_id`.
+pub fn compile_program(
+    stmts: &[Stmt],
+    module: &ModuleContext,
+    options: RootOptions,
+    base_proto_id: usize,
+) -> IResult<Vec<Rc<Proto>>> {
+    let mut graph = ScopeGraph::new();
+    graph.analyze_block(0, stmts);
+    let mut protos: Vec<Option<Proto>> = Vec::new();
+    let root_local = compile_proto(
+        &graph,
+        0,
+        None,
+        &[],
+        stmts,
+        module,
+        options,
+        base_proto_id,
+        &mut protos,
+    )?;
+    debug_assert_eq!(root_local, 0);
+    let mut out = Vec::with_capacity(protos.len());
+    for p in protos {
+        out.push(Rc::new(p.expect("all protos filled")));
+    }
+    Ok(out)
+}
+
+// ---- scope / capture graph ------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum RefTarget {
+    Local(u16),
+    Capture(u16),
+}
+
+struct ScopeInfo {
+    parent: Option<usize>,
+    is_function: bool,
+    locals: HashMap<String, u16>,
+    local_names: Vec<String>,
+    self_slot: Option<u16>,
+    captures: Vec<String>,
+    capture_map: HashMap<String, u16>,
+    capture_sources: Vec<CaptureSource>,
+}
+
+struct ScopeGraph {
+    scopes: Vec<ScopeInfo>,
+    children: HashMap<(usize, usize), usize>,
+    pointer_scope: HashMap<usize, usize>,
+}
+
+impl ScopeGraph {
+    fn new() -> Self {
+        let root = ScopeInfo {
+            parent: None,
+            is_function: false,
+            locals: HashMap::new(),
+            local_names: Vec::new(),
+            self_slot: None,
+            captures: Vec::new(),
+            capture_map: HashMap::new(),
+            capture_sources: Vec::new(),
+        };
+        ScopeGraph {
+            scopes: vec![root],
+            children: HashMap::new(),
+            pointer_scope: HashMap::new(),
+        }
+    }
+
+    fn create_function_scope(
+        &mut self,
+        parent: usize,
+        name: Option<&str>,
+        params: &[Param],
+        body: &[Stmt],
+    ) -> usize {
+        let set = collect_function_locals(name, params, body);
+        let mut local_names: Vec<String> = Vec::new();
+        let mut locals: HashMap<String, u16> = HashMap::new();
+        let add = |n: &str, names: &mut Vec<String>, map: &mut HashMap<String, u16>| {
+            if !map.contains_key(n) {
+                let slot = names.len() as u16;
+                names.push(n.to_string());
+                map.insert(n.to_string(), slot);
+            }
+        };
+        if let Some(n) = name {
+            add(n, &mut local_names, &mut locals);
+        }
+        for p in params {
+            add(&p.name, &mut local_names, &mut locals);
+        }
+        let mut rest: Vec<String> = set
+            .into_iter()
+            .filter(|n| !locals.contains_key(n))
+            .collect();
+        rest.sort();
+        for n in rest {
+            add(&n, &mut local_names, &mut locals);
+        }
+        let self_slot = name.and_then(|n| locals.get(n).copied());
+        let id = self.scopes.len();
+        self.scopes.push(ScopeInfo {
+            parent: Some(parent),
+            is_function: true,
+            locals,
+            local_names,
+            self_slot,
+            captures: Vec::new(),
+            capture_map: HashMap::new(),
+            capture_sources: Vec::new(),
+        });
+        id
+    }
+
+    fn child_scope(&self, parent: usize, node_ptr: usize) -> usize {
+        self.children[&(parent, node_ptr)]
+    }
+
+    fn resolve_name(&mut self, scope_id: usize, name: &str) -> Option<RefTarget> {
+        if let Some(slot) = self.scopes[scope_id].locals.get(name) {
+            return Some(RefTarget::Local(*slot));
+        }
+        if !self.scopes[scope_id].is_function {
+            return None;
+        }
+        if let Some(idx) = self.scopes[scope_id].capture_map.get(name) {
+            return Some(RefTarget::Capture(*idx));
+        }
+        let parent = self.scopes[scope_id].parent?;
+        let parent_ref = self.resolve_name(parent, name)?;
+        let source = match parent_ref {
+            RefTarget::Local(slot) => CaptureSource::ParentLocal(slot),
+            RefTarget::Capture(idx) => CaptureSource::ParentCapture(idx),
+        };
+        // The recursive call above could not have added anything to this scope.
+        let idx = self.scopes[scope_id].captures.len() as u16;
+        self.scopes[scope_id].captures.push(name.to_string());
+        self.scopes[scope_id].capture_map.insert(name.to_string(), idx);
+        self.scopes[scope_id].capture_sources.push(source);
+        Some(RefTarget::Capture(idx))
+    }
+
+    fn add_child(
+        &mut self,
+        parent: usize,
+        node_ptr: usize,
+        name: Option<&str>,
+        params: &[Param],
+        body: &[Stmt],
+    ) -> usize {
+        let child = self.create_function_scope(parent, name, params, body);
+        self.children.insert((parent, node_ptr), child);
+        self.pointer_scope.insert(node_ptr, child);
+        self.analyze_function(child, params, body);
+        child
+    }
+
+    fn analyze_function(&mut self, scope: usize, params: &[Param], body: &[Stmt]) {
+        for p in params {
+            if let Some(default) = &p.default {
+                self.analyze_expr(scope, default);
+            }
+        }
+        self.analyze_block(scope, body);
+    }
+
+    fn analyze_block(&mut self, scope: usize, stmts: &[Stmt]) {
+        for stmt in stmts {
+            self.analyze_stmt(scope, stmt);
+        }
+    }
+
+    fn analyze_stmt(&mut self, scope: usize, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Expr(e) => self.analyze_expr(scope, e),
+            StmtKind::Assign { target, op, value } => {
+                match &target.kind {
+                    ExprKind::List(_) => {}
+                    ExprKind::Var(name) => {
+                        if *op != AssignOp::Set {
+                            self.resolve_name(scope, name);
+                        }
+                    }
+                    _ => self.analyze_place_target(scope, target),
+                }
+                self.analyze_expr(scope, value);
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                self.analyze_expr(scope, cond);
+                self.analyze_block(scope, then_body);
+                self.analyze_block(scope, else_body);
+            }
+            StmtKind::While { cond, body } => {
+                self.analyze_expr(scope, cond);
+                self.analyze_block(scope, body);
+            }
+            StmtKind::For { iter, body, .. } => {
+                self.analyze_expr(scope, iter);
+                self.analyze_block(scope, body);
+            }
+            StmtKind::FnDef { name, params, body } => {
+                let ptr = stmt as *const Stmt as usize;
+                let _ = self.add_child(scope, ptr, Some(name), params, body);
+            }
+            StmtKind::EnumDecl { .. } | StmtKind::RecordDecl { .. } => {}
+            StmtKind::Return(Some(e)) | StmtKind::Throw(e) => self.analyze_expr(scope, e),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+                self.analyze_block(scope, try_body);
+                if let Some(b) = catch_body {
+                    self.analyze_block(scope, b);
+                }
+                if let Some(b) = finally_body {
+                    self.analyze_block(scope, b);
+                }
+            }
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
+        }
+    }
+
+    fn analyze_place_target(&mut self, scope: usize, target: &Expr) {
+        // Mirror place_parts: only a chain rooted at a variable evaluates its
+        // index subexpressions (and reads the root binding).
+        fn collect<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) -> Option<&'a str> {
+            match &expr.kind {
+                ExprKind::Var(name) => Some(name.as_str()),
+                ExprKind::Index(obj, idx) => {
+                    let root = collect(obj, out)?;
+                    out.push(idx);
+                    Some(root)
+                }
+                ExprKind::Get(obj, _) => collect(obj, out),
+                _ => None,
+            }
+        }
+        let mut indices = Vec::new();
+        if let Some(root) = collect(target, &mut indices) {
+            // collect appended in reverse path order; analysis order is not observable.
+            self.resolve_name(scope, root);
+            for idx in indices {
+                self.analyze_expr(scope, idx);
+            }
+        }
+    }
+
+    fn analyze_expr(&mut self, scope: usize, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Var(name) => {
+                self.resolve_name(scope, name);
+            }
+            ExprKind::NoneLit
+            | ExprKind::BoolLit(_)
+            | ExprKind::NumberLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::BytesLit(_) => {}
+            ExprKind::FormattedString(parts) => {
+                for part in parts {
+                    if let FormattedPart::Expr(e) = part {
+                        self.analyze_expr(scope, e);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    self.analyze_expr(scope, item);
+                }
+            }
+            ExprKind::Map(pairs) => {
+                for (k, v) in pairs {
+                    self.analyze_expr(scope, k);
+                    self.analyze_expr(scope, v);
+                }
+            }
+            ExprKind::Unary(_, operand) | ExprKind::Paren(operand) | ExprKind::Get(operand, _) => {
+                self.analyze_expr(scope, operand);
+            }
+            ExprKind::Binary(_, left, right) => {
+                self.analyze_expr(scope, left);
+                self.analyze_expr(scope, right);
+            }
+            ExprKind::Call(callee, args) => {
+                self.analyze_expr(scope, callee);
+                for arg in args {
+                    self.analyze_expr(scope, &arg.expr);
+                }
+            }
+            ExprKind::Index(obj, idx) => {
+                self.analyze_expr(scope, obj);
+                self.analyze_expr(scope, idx);
+            }
+            ExprKind::Slice { object, start, stop, step } => {
+                self.analyze_expr(scope, object);
+                for part in [start, stop, step].into_iter().flatten() {
+                    self.analyze_expr(scope, part);
+                }
+            }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                self.analyze_expr(scope, cond);
+                self.analyze_expr(scope, then_expr);
+                self.analyze_expr(scope, else_expr);
+            }
+            ExprKind::Function { name, params, body } => {
+                let ptr = expr as *const Expr as usize;
+                let _ = self.add_child(scope, ptr, name.as_deref(), params, body);
+            }
+            ExprKind::Construct { head, fields } => {
+                self.analyze_expr(scope, head);
+                for (_, v) in fields {
+                    self.analyze_expr(scope, v);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.analyze_expr(scope, scrutinee);
+                for arm in arms {
+                    self.analyze_pattern(scope, &arm.pattern);
+                    if let Some(g) = &arm.guard {
+                        self.analyze_expr(scope, g);
+                    }
+                    match &arm.body {
+                        MatchBody::Expr(e) => self.analyze_expr(scope, e),
+                        MatchBody::Block(stmts) => self.analyze_block(scope, stmts),
+                    }
+                }
+            }
+        }
+    }
+
+    fn analyze_pattern(&mut self, scope: usize, pat: &Pattern) {
+        if let Pattern::Variant { head, fields, .. } = pat {
+            if let Some(root) = head.first() {
+                self.resolve_name(scope, root);
+            }
+            for (_, sub) in fields {
+                self.analyze_pattern(scope, sub);
+            }
+        }
+    }
+}
+
+// ---- compiler -------------------------------------------------------------
+
+fn binary_opcode(op: BinaryOp) -> Option<u8> {
+    Some(match op {
+        BinaryOp::Add => OP_ADD,
+        BinaryOp::Sub => OP_SUB,
+        BinaryOp::Mul => OP_MUL,
+        BinaryOp::Div => OP_DIV,
+        BinaryOp::Rem => OP_REM,
+        BinaryOp::Pow => OP_POW,
+        BinaryOp::BitAnd => OP_BITAND,
+        BinaryOp::BitOr => OP_BITOR,
+        BinaryOp::BitXor => OP_BITXOR,
+        BinaryOp::Shl => OP_SHL,
+        BinaryOp::Shr => OP_SHR,
+        BinaryOp::Eq => OP_EQ,
+        BinaryOp::NotEq => OP_NOT_EQ,
+        BinaryOp::Lt => OP_LT,
+        BinaryOp::LtEq => OP_LT_EQ,
+        BinaryOp::Gt => OP_GT,
+        BinaryOp::GtEq => OP_GT_EQ,
+        BinaryOp::In => OP_IN,
+        BinaryOp::And | BinaryOp::Or => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum JumpKind {
+    Jump24,
+    Reg16(u32),
+    AbsFalse,
+    AbsBound,
+}
+
+struct JumpFixup {
+    pos: usize,
+    label: usize,
+    kind: JumpKind,
+}
+
+struct CForMeta {
+    done_label: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CFinallyOuter {
+    try_id: u16,
+    finally_label: usize,
+}
+
+struct CFinallyMeta {
+    try_id: u16,
+    after_label: usize,
+    outer: Option<CFinallyOuter>,
+    outer_jump: Option<CFinallyOuter>,
+    break_target: Option<usize>,
+    continue_target: Option<usize>,
+}
+
+struct CHandler {
+    start: u32,
+    end: u32,
+    target_label: usize,
+    action: HandlerAction,
+    waterline: u16,
+}
+
+#[derive(Clone)]
+struct FinallyCtx {
+    try_id: u16,
+    finally_label: usize,
+}
+
+struct LoopCtx {
+    break_label: usize,
+    continue_label: usize,
+    finally_depth: usize,
+}
+
+struct FnCompiler<'a> {
+    graph: &'a ScopeGraph,
+    scope_id: usize,
+    module: &'a ModuleContext,
+    base_proto_id: usize,
+    protos: &'a mut Vec<Option<Proto>>,
+    is_function: bool,
+    flow_line_zero: bool,
+    has_repl_result: bool,
+    scope_locals: HashMap<String, u16>,
+    scope_captures: HashMap<String, u16>,
+
+    code: Vec<u32>,
+    raw_lines: Vec<u32>,
+    labels: Vec<Option<u32>>,
+    fixups: Vec<JumpFixup>,
+    constants: Vec<Value>,
+    names: Vec<String>,
+    calls: Vec<CallMeta>,
+    methods: Vec<MethodMeta>,
+    assigns: Vec<AssignMeta>,
+    constructs: Vec<ConstructMeta>,
+    prepares: Vec<String>,
+    slices: Vec<SliceMeta>,
+    formats: Vec<FormatMeta>,
+    raises: Vec<RaiseMeta>,
+    patterns: Vec<PatternDesc>,
+    variant_heads: Vec<VariantHeadMeta>,
+    for_metas: Vec<CForMeta>,
+    finally_metas: Vec<CFinallyMeta>,
+    handlers: Vec<CHandler>,
+    children: Vec<usize>,
+    try_count: u16,
+
+    next_reg: u32,
+    max_regs: u32,
+    stmt_used_temp: bool,
+    long_jumps: bool,
+    root_flow_line: usize,
+    loops: Vec<LoopCtx>,
+    finally_stack: Vec<FinallyCtx>,
+}
+
+fn compile_proto(
+    graph: &ScopeGraph,
+    scope_id: usize,
+    name: Option<&str>,
+    params: &[Param],
+    body: &[Stmt],
+    module: &ModuleContext,
+    options: RootOptions,
+    base_proto_id: usize,
+    protos: &mut Vec<Option<Proto>>,
+) -> IResult<usize> {
+    let scope = &graph.scopes[scope_id];
+    let is_function = scope.is_function;
+    let local_count = if is_function {
+        scope.local_names.len() as u16
+    } else if options.repl_result {
+        1
+    } else {
+        0
+    };
+    let local_names: Vec<String> = if is_function {
+        scope.local_names.clone()
+    } else if options.repl_result {
+        vec!["<result>".to_string()]
+    } else {
+        Vec::new()
+    };
+    let param_metas: Vec<ParamMeta> = params
+        .iter()
+        .map(|p| ParamMeta {
+            name: p.name.clone(),
+            slot: *scope.locals.get(&p.name).expect("param is a local"),
+            has_default: p.default.is_some(),
+        })
+        .collect();
+    let local_id = protos.len();
+    protos.push(None);
+    let mut c = FnCompiler {
+        graph,
+        scope_id,
+        module,
+        base_proto_id,
+        protos,
+        is_function,
+        flow_line_zero: options.flow_line_zero,
+        has_repl_result: options.repl_result,
+        scope_locals: scope.locals.clone(),
+        scope_captures: scope.capture_map.clone(),
+        code: Vec::new(),
+        raw_lines: Vec::new(),
+        labels: Vec::new(),
+        fixups: Vec::new(),
+        constants: Vec::new(),
+        names: Vec::new(),
+        calls: Vec::new(),
+        methods: Vec::new(),
+        assigns: Vec::new(),
+        constructs: Vec::new(),
+        prepares: Vec::new(),
+        slices: Vec::new(),
+        formats: Vec::new(),
+        raises: Vec::new(),
+        patterns: Vec::new(),
+        variant_heads: Vec::new(),
+        for_metas: Vec::new(),
+        finally_metas: Vec::new(),
+        handlers: Vec::new(),
+        children: Vec::new(),
+        try_count: 0,
+        next_reg: local_count as u32,
+        max_regs: (local_count as u32).max(1),
+        stmt_used_temp: false,
+        long_jumps: count_nodes(body) > 2000,
+        root_flow_line: 0,
+        loops: Vec::new(),
+        finally_stack: Vec::new(),
+    };
+    if is_function {
+        c.compile_function(params, body)?;
+    } else {
+        c.compile_root(body)?;
+    }
+    let proto = c.finish(name, local_count, local_names, param_metas, scope)?;
+    protos[local_id] = Some(proto);
+    Ok(local_id)
+}
+
+impl<'a> FnCompiler<'a> {
+    // ---- low-level emission ------------------------------------------------
+
+    fn add_label(&mut self) -> usize {
+        self.labels.push(None);
+        self.labels.len() - 1
+    }
+
+    fn place_label(&mut self, label: usize) {
+        self.labels[label] = Some(self.code.len() as u32);
+    }
+
+    fn push_word(&mut self, word: u32, line: usize) {
+        self.code.push(word);
+        self.raw_lines.push(line as u32);
+    }
+
+    fn emit(&mut self, op: u8, a: u32, b: u32, c: u32, line: usize) {
+        let vals = [a, b, c];
+        for (i, v) in vals.iter().enumerate() {
+            if *v > 0xFF {
+                self.push_word(wide_prefix(i as u32), line);
+                self.push_word(*v, line);
+            }
+        }
+        let ca = if a > 0xFF { 0 } else { a };
+        let cb = if b > 0xFF { 0 } else { b };
+        let cc = if c > 0xFF { 0 } else { c };
+        self.push_word(compact_word(op, ca, cb, cc), line);
+    }
+
+    fn emit_jump(&mut self, label: usize, line: usize) {
+        let pos = self.code.len();
+        self.push_word(OP_JUMP as u32, line);
+        self.fixups.push(JumpFixup { pos, label, kind: JumpKind::Jump24 });
+    }
+
+    fn emit_wide_a_prefix(&mut self, value: u32, line: usize) {
+        if value > 0xFF {
+            self.push_word(wide_prefix(0), line);
+            self.push_word(value, line);
+        }
+    }
+
+    fn emit_jump_if_false(&mut self, reg: u16, label: usize, line: usize) {
+        self.emit_wide_a_prefix(reg as u32, line);
+        if self.long_jumps {
+            let op_pos = self.code.len();
+            self.push_word((OP_JUMP_IF_FALSE_ABS as u32) | ((reg as u32 & 0xFF) << 8), line);
+            let pos = self.code.len();
+            self.push_word(0, line);
+            let _ = op_pos;
+            self.fixups.push(JumpFixup { pos, label, kind: JumpKind::AbsFalse });
+        } else {
+            let pos = self.code.len();
+            self.push_word((OP_JUMP_IF_FALSE as u32) | ((reg as u32 & 0xFF) << 8), line);
+            self.fixups.push(JumpFixup { pos, label, kind: JumpKind::Reg16(reg as u32) });
+        }
+    }
+
+    fn emit_jump_if_bound(&mut self, param_idx: usize, label: usize, line: usize) {
+        self.emit_wide_a_prefix(param_idx as u32, line);
+        if self.long_jumps {
+            self.push_word((OP_JUMP_IF_BOUND_ABS as u32) | (((param_idx as u32) & 0xFF) << 8), line);
+            let pos = self.code.len();
+            self.push_word(0, line);
+            self.fixups.push(JumpFixup { pos, label, kind: JumpKind::AbsBound });
+        } else {
+            let pos = self.code.len();
+            let idx = (param_idx as u32) & 0xFF;
+            self.push_word((OP_JUMP_IF_BOUND as u32) | (idx << 8), line);
+            self.fixups.push(JumpFixup { pos, label, kind: JumpKind::Reg16((param_idx as u32) | 0x8000_0000) });
+        }
+    }
+
+    fn add_const(&mut self, value: Value) -> u32 {
+        if let Some(pos) = self.constants.iter().position(|v| same_constant(v, &value)) {
+            return pos as u32;
+        }
+        self.constants.push(value);
+        (self.constants.len() - 1) as u32
+    }
+
+    fn add_name(&mut self, name: &str) -> u32 {
+        if let Some(pos) = self.names.iter().position(|n| n == name) {
+            return pos as u32;
+        }
+        self.names.push(name.to_string());
+        (self.names.len() - 1) as u32
+    }
+
+    fn alloc_temp(&mut self) -> u16 {
+        self.stmt_used_temp = true;
+        let r = self.next_reg;
+        self.next_reg += 1;
+        if self.next_reg > self.max_regs {
+            self.max_regs = self.next_reg;
+        }
+        r as u16
+    }
+
+    fn alloc_temps(&mut self, n: usize) -> u16 {
+        if n == 0 {
+            return self.next_reg as u16;
+        }
+        self.stmt_used_temp = true;
+        let base = self.next_reg;
+        self.next_reg += n as u32;
+        if self.next_reg > self.max_regs {
+            self.max_regs = self.next_reg;
+        }
+        base as u16
+    }
+
+    fn release_to(&mut self, mark: u32) {
+        self.next_reg = mark;
+    }
+
+    fn load_const(&mut self, dest: u16, value: Value, line: usize) {
+        let idx = self.add_const(value);
+        self.emit(OP_LOAD_CONST, dest as u32, idx, 0, line);
+    }
+
+    fn emit_store_binding(&mut self, shared: &SharedCtx, name: &str, src: u16, line: usize) -> IResult<()> {
+        match shared.bound_target(name)? {
+            BindingTarget::Local(slot) => self.emit(OP_STORE_LOCAL, slot as u32, src as u32, 0, line),
+            BindingTarget::Global(slot) => self.emit(OP_STORE_GLOBAL, slot as u32, src as u32, 0, line),
+            BindingTarget::Imported(n) => {
+                let idx = self.raises.len() as u32;
+                self.raises.push(RaiseMeta {
+                    kind: "immutable".to_string(),
+                    message: format!("cannot assign to imported binding '{}'", n),
+                });
+                self.emit(OP_RAISE, idx, 0, 0, line);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_load_name(&mut self, shared: &SharedCtx, name: &str, dest: u16, line: usize) -> IResult<()> {
+        if let Some(slot) = shared.scope_locals.get(name) {
+            self.emit(OP_LOAD_LOCAL, dest as u32, *slot as u32, 0, line);
+            return Ok(());
+        }
+        if let Some(idx) = shared.scope_captures.get(name) {
+            self.emit(OP_LOAD_CAPTURE, dest as u32, *idx as u32, 0, line);
+            return Ok(());
+        }
+        if shared.module.imports.contains(name) {
+            let n = self.add_name(name);
+            self.emit(OP_LOAD_IMPORT, dest as u32, n, 0, line);
+            return Ok(());
+        }
+        if let Some(slot) = shared.module.globals.get(name) {
+            self.emit(OP_LOAD_GLOBAL, dest as u32, *slot as u32, 0, line);
+            return Ok(());
+        }
+        if let Some(s) = builtin_static(name) {
+            let idx = self.add_const(Value::BuiltinRef(s));
+            self.emit(OP_LOAD_CONST, dest as u32, idx, 0, line);
+            return Ok(());
+        }
+        let n = self.add_name(name);
+        if shared.module.dynamic {
+            self.emit(OP_LOAD_NAME, dest as u32, n, 0, line);
+        } else {
+            self.emit(OP_LOAD_UNDEFINED, n, 0, 0, line);
+        }
+        Ok(())
+    }
+
+    fn emit_root_ref(&self, shared: &SharedCtx, name: &str) -> RootRef {
+        if let Some(slot) = shared.scope_locals.get(name) {
+            RootRef::Local(*slot)
+        } else if let Some(idx) = shared.scope_captures.get(name) {
+            RootRef::Capture(*idx)
+        } else {
+            RootRef::Name(name.to_string())
+        }
+    }
+
+    // ---- binding/pattern compilation --------------------------------------
+
+    // ---- modules / functions ----------------------------------------------
+
+    fn compile_root(&mut self, stmts: &[Stmt]) -> IResult<()> {
+        let shared = SharedCtx {
+            scope_locals: self.scope_locals.clone(),
+            scope_captures: self.scope_captures.clone(),
+            module: self.module.clone(),
+            base_proto_id: self.base_proto_id,
+        };
+        for stmt in stmts {
+            let line = stmt.line;
+            self.root_flow_line = line;
+            let is_expr = matches!(stmt.kind, StmtKind::Expr(_));
+            if self.has_repl_result && is_expr {
+                let base = self.next_reg;
+                let outer_used = self.stmt_used_temp;
+                self.stmt_used_temp = false;
+                if let StmtKind::Expr(expr) = &stmt.kind {
+                    self.compile_expr(&shared, expr, 0)?;
+                }
+                let used = self.stmt_used_temp;
+                self.stmt_used_temp = outer_used || used;
+                if used {
+                    self.emit(OP_CLEAR_TEMPS, base, 0, 0, line);
+                }
+                debug_assert_eq!(self.next_reg, base);
+            } else {
+                self.compile_stmt(&shared, stmt)?;
+                if self.has_repl_result {
+                    self.emit(OP_LOAD_NONE, 0, 0, 0, line);
+                }
+            }
+        }
+        let last_line = stmts.last().map(|s| s.line).unwrap_or(0);
+        if self.has_repl_result {
+            let trailing_expr = stmts.last().map(|s| matches!(s.kind, StmtKind::Expr(_))).unwrap_or(false);
+            if !trailing_expr {
+                self.emit(OP_LOAD_NONE, 0, 0, 0, last_line);
+            }
+            self.emit(OP_RETURN, 0, 0, 0, last_line);
+        } else {
+            self.emit(OP_RETURN_NONE, 0, 0, 0, last_line);
+        }
+        Ok(())
+    }
+
+    fn compile_function(&mut self, params: &[Param], body: &[Stmt]) -> IResult<()> {
+        let shared = SharedCtx {
+            scope_locals: self.scope_locals.clone(),
+            scope_captures: self.scope_captures.clone(),
+            module: self.module.clone(),
+            base_proto_id: self.base_proto_id,
+        };
+        for (idx, param) in params.iter().enumerate() {
+            if let Some(default) = &param.default {
+                let skip = self.add_label();
+                self.emit_jump_if_bound(idx, skip, default.line);
+                let slot = *self.scope_locals.get(&param.name).expect("param local");
+                self.compile_expr(&shared, default, slot)?;
+                self.place_label(skip);
+            }
+        }
+        self.compile_block(&shared, body)?;
+        let last_line = body.last().map(|s| s.line).unwrap_or(0);
+        self.emit(OP_RETURN_NONE, 0, 0, 0, last_line);
+        Ok(())
+    }
+
+    // ---- statements --------------------------------------------------------
+
+    fn compile_block(&mut self, shared: &SharedCtx, stmts: &[Stmt]) -> IResult<()> {
+        for stmt in stmts {
+            self.compile_stmt(shared, stmt)?;
+        }
+        Ok(())
+    }
+
+    fn compile_stmt(&mut self, shared: &SharedCtx, stmt: &Stmt) -> IResult<()> {
+        let base = self.next_reg;
+        let outer_used = self.stmt_used_temp;
+        self.stmt_used_temp = false;
+        self.compile_stmt_inner(shared, stmt)?;
+        let used = self.stmt_used_temp;
+        self.stmt_used_temp = outer_used || used;
+        debug_assert_eq!(self.next_reg, base, "statement leaked temporaries");
+        if used {
+            self.emit(OP_CLEAR_TEMPS, base, 0, 0, stmt.line);
+        }
+        Ok(())
+    }
+
+    fn compile_stmt_inner(&mut self, shared: &SharedCtx, stmt: &Stmt) -> IResult<()> {
+        let line = stmt.line;
+        match &stmt.kind {
+            StmtKind::Expr(expr) => {
+                let mark = self.next_reg;
+                let dest = self.alloc_temp();
+                self.compile_expr(shared, expr, dest)?;
+                self.release_to(mark);
+            }
+            StmtKind::Assign { target, op, value } => {
+                self.compile_assign(shared, target, *op, value, line)?;
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                let mark = self.next_reg;
+                let cond_reg = self.alloc_temp();
+                self.compile_expr(shared, cond, cond_reg)?;
+                let else_label = self.add_label();
+                self.emit_jump_if_false(cond_reg, else_label, line);
+                self.compile_block(shared, then_body)?;
+                let end_label = self.add_label();
+                self.emit_jump(end_label, line);
+                self.place_label(else_label);
+                self.compile_block(shared, else_body)?;
+                self.place_label(end_label);
+                self.release_to(mark);
+            }
+            StmtKind::While { cond, body } => {
+                let mark = self.next_reg;
+                let cond_reg = self.alloc_temp();
+                let start = self.add_label();
+                self.place_label(start);
+                self.compile_expr(shared, cond, cond_reg)?;
+                let end = self.add_label();
+                self.emit_jump_if_false(cond_reg, end, line);
+                self.loops.push(LoopCtx {
+                    break_label: end,
+                    continue_label: start,
+                    finally_depth: self.finally_stack.len(),
+                });
+                self.compile_block(shared, body)?;
+                self.loops.pop();
+                self.emit_jump(start, line);
+                self.place_label(end);
+                self.release_to(mark);
+            }
+            StmtKind::For { pattern, iter, body } => {
+                let mark = self.next_reg;
+                let base = self.alloc_temps(4);
+                let outer_used = self.stmt_used_temp;
+                self.stmt_used_temp = false;
+                self.compile_expr(shared, iter, base)?;
+                self.stmt_used_temp = outer_used || self.stmt_used_temp;
+                self.emit(OP_FOR_PREPARE, base as u32, 0, 0, line);
+                let start = self.add_label();
+                self.place_label(start);
+                let end = self.add_label();
+                let meta_idx = self.for_metas.len();
+                self.for_metas.push(CForMeta { done_label: end });
+                self.emit(OP_FOR_NEXT, base as u32, meta_idx as u32, 0, line);
+                let pat = self.compile_destructure_pattern(shared, pattern)?;
+                let pat_idx = self.push_pattern(pat);
+                self.emit(OP_BIND_PATTERN, pat_idx, (base + 3) as u32, 0, line);
+                self.loops.push(LoopCtx {
+                    break_label: end,
+                    continue_label: start,
+                    finally_depth: self.finally_stack.len(),
+                });
+                self.compile_block(shared, body)?;
+                self.loops.pop();
+                self.emit_jump(start, line);
+                self.place_label(end);
+                self.release_to(mark);
+            }
+            StmtKind::FnDef { name, params, body } => {
+                let mark = self.next_reg;
+                let child_id = self.compile_child(shared, stmt as *const Stmt as usize, Some(name.as_str()), params, body)?;
+                let dest = self.alloc_temp();
+                let global_child = (shared.base_proto_id + child_id) as u32;
+                self.children.push(global_child as usize);
+                self.emit(OP_MAKE_CLOSURE, dest as u32, global_child, 0, line);
+                self.emit_store_binding(shared, name, dest, line)?;
+                self.release_to(mark);
+            }
+            StmtKind::EnumDecl { name, variants } => {
+                let decl = EnumTypeVal {
+                    name: name.clone(),
+                    variants: variants
+                        .iter()
+                        .map(|v| EnumVariantVal { name: v.name.clone(), fields: v.fields.clone() })
+                        .collect(),
+                };
+                let mark = self.next_reg;
+                let dest = self.alloc_temp();
+                self.load_const(dest, Value::EnumType(Rc::new(decl)), line);
+                self.emit_store_binding(shared, name, dest, line)?;
+                self.release_to(mark);
+            }
+            StmtKind::RecordDecl { name, fields } => {
+                let typ = RecordTypeVal { name: name.clone(), fields: fields.clone() };
+                let mark = self.next_reg;
+                let dest = self.alloc_temp();
+                self.load_const(dest, Value::RecordType(Rc::new(typ)), line);
+                self.emit_store_binding(shared, name, dest, line)?;
+                self.release_to(mark);
+            }
+            StmtKind::Return(expr) => {
+                let mark = self.next_reg;
+                let val_reg = self.alloc_temp();
+                match expr {
+                    Some(e) => self.compile_expr(shared, e, val_reg)?,
+                    None => self.emit(OP_LOAD_NONE, val_reg as u32, 0, 0, line),
+                }
+                let flow_line = if self.is_function { line } else { self.root_flow_line };
+                if let Some(ctx) = self.finally_stack.last().cloned() {
+                    self.emit(OP_SET_TRY_RETURN, ctx.try_id as u32, val_reg as u32, 0, flow_line);
+                    self.emit_jump(ctx.finally_label, flow_line);
+                } else if self.is_function {
+                    self.emit(OP_RETURN, val_reg as u32, 0, 0, flow_line);
+                } else {
+                    self.emit(OP_FLOW_RETURN, 0, 0, 0, flow_line);
+                }
+                self.release_to(mark);
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                let is_break = matches!(stmt.kind, StmtKind::Break);
+                let kind = if is_break { 1 } else { 2 };
+                let flow_op = if is_break { OP_FLOW_BREAK } else { OP_FLOW_CONTINUE };
+                let flow_line = if self.is_function { line } else { self.root_flow_line };
+                if let Some(loop_ctx) = self.loops.last() {
+                    let crosses = self.finally_stack.len() > loop_ctx.finally_depth;
+                    if crosses {
+                        let ctx = self.finally_stack.last().cloned().expect("finally ctx");
+                        self.emit(OP_SET_TRY_JUMP, ctx.try_id as u32, kind, 0, flow_line);
+                        self.emit_jump(ctx.finally_label, flow_line);
+                    } else {
+                        let target = if is_break { loop_ctx.break_label } else { loop_ctx.continue_label };
+                        self.emit_jump(target, flow_line);
+                    }
+                } else if let Some(ctx) = self.finally_stack.last().cloned() {
+                    self.emit(OP_SET_TRY_JUMP, ctx.try_id as u32, kind, 0, flow_line);
+                    self.emit_jump(ctx.finally_label, flow_line);
+                } else {
+                    self.emit(flow_op, 0, 0, 0, flow_line);
+                }
+            }
+            StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
+                self.compile_try(shared, try_body, catch_binding.as_deref(), catch_body.as_deref(), finally_body.as_deref(), line)?;
+            }
+            StmtKind::Throw(expr) => {
+                let mark = self.next_reg;
+                let val_reg = self.alloc_temp();
+                self.compile_expr(shared, expr, val_reg)?;
+                self.emit(OP_THROW, val_reg as u32, 0, 0, line);
+                self.release_to(mark);
+            }
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn push_pattern(&mut self, desc: PatternDesc) -> u32 {
+        self.patterns.push(desc);
+        (self.patterns.len() - 1) as u32
+    }
+
+    fn compile_destructure_pattern(&mut self, shared: &SharedCtx, expr: &Expr) -> IResult<PatternDesc> {
+        self.build_bind_pattern(shared, expr)
+    }
+
+    fn compile_assign(
+        &mut self,
+        shared: &SharedCtx,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+        line: usize,
+    ) -> IResult<()> {
+        let mark = self.next_reg;
+        if let ExprKind::List(_) = &target.kind {
+            let rhs = self.alloc_temp();
+            self.compile_expr(shared, value, rhs)?;
+            let temp_before = self.next_reg;
+            self.compile_bind_list_inline(shared, target, rhs, line)?;
+            self.next_reg = temp_before; // inline bind uses no persistent temps
+            self.release_to(mark);
+            return Ok(());
+        }
+        if let ExprKind::Var(name) = &target.kind {
+            let rhs = self.alloc_temp();
+            self.compile_expr(shared, value, rhs)?;
+            if let Some(bop) = op.binary() {
+                let old = self.alloc_temp();
+                self.emit_load_name(shared, name, old, line)?;
+                let computed = self.alloc_temp();
+                let opcode = binary_opcode(bop).expect("compound op is binary");
+                self.emit(opcode, computed as u32, old as u32, rhs as u32, line);
+                self.emit_store_binding(shared, name, computed, line)?;
+            } else {
+                self.emit_store_binding(shared, name, rhs, line)?;
+            }
+            self.release_to(mark);
+            return Ok(());
+        }
+        // Place target: RHS first, then index subexpressions left-to-right.
+        let rhs = self.alloc_temp();
+        self.compile_expr(shared, value, rhs)?;
+        let Some((root, raw_segments)) = decompose_place_target(target) else {
+            let idx = self.raises.len() as u32;
+            self.raises.push(RaiseMeta { kind: "value".to_string(), message: "invalid assignment target".to_string() });
+            self.emit(OP_RAISE, idx, 0, 0, line);
+            self.release_to(mark);
+            return Ok(());
+        };
+        let mut segments = Vec::with_capacity(raw_segments.len());
+        for seg in raw_segments {
+            match seg {
+                RawSeg::Key(k) => segments.push(SegmentDesc::Key(k.to_string())),
+                RawSeg::Index(e) => {
+                    let r = self.alloc_temp();
+                    self.compile_expr(shared, e, r)?;
+                    segments.push(SegmentDesc::Index(r));
+                }
+            }
+        }
+        let place = PlaceDesc { root: self.emit_root_ref(shared, &root), segments };
+        let meta_idx = self.assigns.len() as u32;
+        self.assigns.push(AssignMeta { rhs_reg: rhs, place, op: op.binary() });
+        self.emit(OP_ASSIGN_PLACE, meta_idx, 0, 0, line);
+        self.release_to(mark);
+        Ok(())
+    }
+
+    fn compile_bind_list_inline(&mut self, shared: &SharedCtx, target: &Expr, rhs: u16, line: usize) -> IResult<()> {
+        // Destructuring assignment/loop patterns are lowered to a nested
+        // PatternDesc list represented by an auxiliary pattern table shape.
+        // To keep PatternDesc unchanged, emit a sequence that calls the
+        // runtime destructure helper with a side table in proto.pattern_lists.
+        let desc = self.build_bind_pattern(shared, target)?;
+        let idx = self.push_pattern(desc);
+        self.emit(OP_BIND_PATTERN, idx, rhs as u32, 0, line);
+        Ok(())
+    }
+
+    fn build_bind_pattern(&mut self, shared: &SharedCtx, expr: &Expr) -> IResult<PatternDesc> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.build_bind_pattern(shared, inner),
+            ExprKind::Var(name) => Ok(PatternDesc::Binding {
+                target: shared.bound_target(name)?,
+            }),
+            ExprKind::List(items) => {
+                let mut elems = Vec::with_capacity(items.len());
+                for item in items {
+                    elems.push(self.build_bind_pattern(shared, item)?);
+                }
+                Ok(PatternDesc::List(elems))
+            }
+            _ => Ok(PatternDesc::Invalid),
+        }
+    }
+
+    // ---- try / finally -----------------------------------------------------
+
+    fn compile_try(
+        &mut self,
+        shared: &SharedCtx,
+        try_body: &[Stmt],
+        catch_binding: Option<&str>,
+        catch_body: Option<&[Stmt]>,
+        finally_body: Option<&[Stmt]>,
+        line: usize,
+    ) -> IResult<()> {
+        if finally_body.is_none() {
+            let waterline = self.next_reg as u16;
+            let try_start = self.code.len() as u32;
+            self.compile_block(shared, try_body)?;
+            let try_end = self.code.len() as u32;
+            let skip = self.add_label();
+            self.emit_jump(skip, line);
+            let catch_label = self.add_label();
+            self.place_label(catch_label);
+            if let Some(name) = catch_binding {
+                self.emit_bind_caught(shared, name, line)?;
+            }
+            self.emit(OP_CLEAR_CAUGHT, 0, 0, 0, line);
+            if let Some(body) = catch_body {
+                self.compile_block(shared, body)?;
+            }
+            self.place_label(skip);
+            self.handlers.push(CHandler {
+                start: try_start,
+                end: try_end,
+                target_label: catch_label,
+                action: HandlerAction::Catch,
+                waterline,
+            });
+            return Ok(());
+        }
+
+        let try_id = self.try_count;
+        self.try_count += 1;
+        let finally_label = self.add_label();
+        let after_label = self.add_label();
+        let outer = self.finally_stack.last().map(|c| CFinallyOuter {
+            try_id: c.try_id,
+            finally_label: c.finally_label,
+        });
+        let ctx_index = self.finally_stack.len();
+        let loop_info = self.loops.last().map(|l| (l.break_label, l.continue_label, l.finally_depth));
+        let waterline = self.next_reg as u16;
+        self.finally_stack.push(FinallyCtx { try_id, finally_label });
+
+        let try_start = self.code.len() as u32;
+        self.compile_block(shared, try_body)?;
+        let try_end = self.code.len() as u32;
+        self.emit(OP_SET_TRY_NORMAL, try_id as u32, 0, 0, line);
+        self.emit_jump(finally_label, line);
+
+        let mut catch_range = None;
+        if let Some(body) = catch_body {
+            let catch_label = self.add_label();
+            self.place_label(catch_label);
+            let catch_start = self.code.len() as u32;
+            if let Some(name) = catch_binding {
+                self.emit_bind_caught(shared, name, line)?;
+            }
+            self.emit(OP_CLEAR_CAUGHT, 0, 0, 0, line);
+            self.compile_block(shared, body)?;
+            let catch_end = self.code.len() as u32;
+            self.emit(OP_SET_TRY_NORMAL, try_id as u32, 0, 0, line);
+            self.emit_jump(finally_label, line);
+            catch_range = Some((catch_start, catch_end, catch_label));
+        }
+
+        self.finally_stack.pop();
+        self.place_label(finally_label);
+        self.compile_block(shared, finally_body.expect("finally present"))?;
+
+        let target_depth = loop_info.map(|(_, _, d)| d).unwrap_or(0);
+        let route_outer_jump = ctx_index > target_depth && outer.is_some();
+        let outer_jump = if route_outer_jump { outer } else { None };
+        let break_target = if route_outer_jump { None } else { loop_info.map(|(b, _, _)| b) };
+        let continue_target = if route_outer_jump { None } else { loop_info.map(|(_, c, _)| c) };
+        let meta_idx = self.finally_metas.len() as u32;
+        self.finally_metas.push(CFinallyMeta {
+            try_id,
+            after_label,
+            outer,
+            outer_jump,
+            break_target,
+            continue_target,
+        });
+        self.emit(OP_DISPATCH_FINALLY, meta_idx, 0, 0, line);
+        self.place_label(after_label);
+
+        // Handlers: try body -> catch (if present) else finally; catch -> finally.
+        if let Some((catch_start, catch_end, catch_label)) = catch_range {
+            self.handlers.push(CHandler {
+                start: try_start,
+                end: try_end,
+                target_label: catch_label,
+                action: HandlerAction::Catch,
+                waterline,
+            });
+            self.handlers.push(CHandler {
+                start: catch_start,
+                end: catch_end,
+                target_label: finally_label,
+                action: HandlerAction::Finally(try_id),
+                waterline,
+            });
+        } else {
+            self.handlers.push(CHandler {
+                start: try_start,
+                end: try_end,
+                target_label: finally_label,
+                action: HandlerAction::Finally(try_id),
+                waterline,
+            });
+        }
+        Ok(())
+    }
+
+    fn emit_bind_caught(&mut self, shared: &SharedCtx, name: &str, line: usize) -> IResult<()> {
+        match shared.bound_target(name)? {
+            BindingTarget::Local(slot) => self.emit(OP_BIND_CAUGHT_LOCAL, slot as u32, 0, 0, line),
+            BindingTarget::Global(slot) => self.emit(OP_BIND_CAUGHT_GLOBAL, slot as u32, 0, 0, line),
+            BindingTarget::Imported(n) => {
+                let idx = self.add_name(&n);
+                self.emit(OP_BIND_CAUGHT_IMPORTED, idx, 0, 0, line);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- expressions -------------------------------------------------------
+
+    fn compile_expr(&mut self, shared: &SharedCtx, expr: &Expr, dest: u16) -> IResult<()> {
+        let line = expr.line;
+        match &expr.kind {
+            ExprKind::NoneLit => self.emit(OP_LOAD_NONE, dest as u32, 0, 0, line),
+            ExprKind::BoolLit(b) => {
+                let op = if *b { OP_LOAD_TRUE } else { OP_LOAD_FALSE };
+                self.emit(op, dest as u32, 0, 0, line);
+            }
+            ExprKind::NumberLit(n) => self.load_const(dest, Value::Number(*n), line),
+            ExprKind::StrLit(s) => self.load_const(dest, Value::str(s.clone()), line),
+            ExprKind::BytesLit(data) => self.load_const(dest, Value::bytes(data.clone()), line),
+            ExprKind::FormattedString(parts) => {
+                let mark = self.next_reg;
+                let mut metas = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        FormattedPart::Text(t) => metas.push(FormatPartMeta::Text(t.clone())),
+                        FormattedPart::Expr(e) => {
+                            let r = self.alloc_temp();
+                            self.compile_expr(shared, e, r)?;
+                            metas.push(FormatPartMeta::Reg(r));
+                        }
+                    }
+                }
+                let idx = self.formats.len() as u32;
+                self.formats.push(FormatMeta { parts: metas });
+                self.emit(OP_FORMAT, dest as u32, idx, 0, line);
+                self.release_to(mark);
+            }
+            ExprKind::Var(name) => {
+                self.emit_load_name(shared, name, dest, line)?;
+            }
+            ExprKind::Paren(inner) => self.compile_expr(shared, inner, dest)?,
+            ExprKind::List(items) => {
+                let mark = self.next_reg;
+                if items.is_empty() {
+                    self.emit(OP_MAKE_LIST, dest as u32, 0, 0, line);
+                } else {
+                    let base = self.alloc_temps(items.len());
+                    for (i, item) in items.iter().enumerate() {
+                        self.compile_expr(shared, item, base + i as u16)?;
+                    }
+                    self.emit(OP_MAKE_LIST, dest as u32, base as u32, items.len() as u32, line);
+                }
+                self.release_to(mark);
+            }
+            ExprKind::Map(pairs) => {
+                let mark = self.next_reg;
+                if pairs.is_empty() {
+                    self.emit(OP_MAKE_MAP, dest as u32, 0, 0, line);
+                } else {
+                    let base = self.alloc_temps(pairs.len() * 2);
+                    for (i, (k, v)) in pairs.iter().enumerate() {
+                        let kreg = base + (i * 2) as u16;
+                        let vreg = kreg + 1;
+                        self.compile_expr(shared, k, kreg)?;
+                        self.emit(OP_VALIDATE_MAP_KEY, kreg as u32, 0, 0, k.line);
+                        self.compile_expr(shared, v, vreg)?;
+                    }
+                    self.emit(OP_MAKE_MAP, dest as u32, base as u32, pairs.len() as u32, line);
+                }
+                self.release_to(mark);
+            }
+            ExprKind::Unary(op, operand) => {
+                let mark = self.next_reg;
+                let r = self.alloc_temp();
+                self.compile_expr(shared, operand, r)?;
+                let opc = match op {
+                    UnaryOp::Neg => OP_UNARY_NEG,
+                    UnaryOp::Not => OP_UNARY_NOT,
+                    UnaryOp::BitNot => OP_UNARY_BITNOT,
+                };
+                self.emit(opc, dest as u32, r as u32, 0, line);
+                self.release_to(mark);
+            }
+            ExprKind::Binary(BinaryOp::And, left, right) => {
+                let mark = self.next_reg;
+                let l = self.alloc_temp();
+                self.compile_expr(shared, left, l)?;
+                let false_label = self.add_label();
+                let end = self.add_label();
+                self.emit_jump_if_false(l, false_label, line);
+                let r = self.alloc_temp();
+                self.compile_expr(shared, right, r)?;
+                self.emit(OP_TRUTHY, dest as u32, r as u32, 0, line);
+                self.emit_jump(end, line);
+                self.place_label(false_label);
+                self.emit(OP_LOAD_FALSE, dest as u32, 0, 0, line);
+                self.place_label(end);
+                self.release_to(mark);
+            }
+            ExprKind::Binary(BinaryOp::Or, left, right) => {
+                let mark = self.next_reg;
+                let l = self.alloc_temp();
+                self.compile_expr(shared, left, l)?;
+                let right_label = self.add_label();
+                let end = self.add_label();
+                self.emit_jump_if_false(l, right_label, line);
+                self.emit(OP_LOAD_TRUE, dest as u32, 0, 0, line);
+                self.emit_jump(end, line);
+                self.place_label(right_label);
+                let r = self.alloc_temp();
+                self.compile_expr(shared, right, r)?;
+                self.emit(OP_TRUTHY, dest as u32, r as u32, 0, line);
+                self.place_label(end);
+                self.release_to(mark);
+            }
+            ExprKind::Binary(op, left, right) => {
+                let mark = self.next_reg;
+                let l = self.alloc_temp();
+                self.compile_expr(shared, left, l)?;
+                let r = self.alloc_temp();
+                self.compile_expr(shared, right, r)?;
+                let opc = binary_opcode(*op).expect("short-circuit handled");
+                self.emit(opc, dest as u32, l as u32, r as u32, line);
+                self.release_to(mark);
+            }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                let mark = self.next_reg;
+                let c = self.alloc_temp();
+                self.compile_expr(shared, cond, c)?;
+                let else_label = self.add_label();
+                let end = self.add_label();
+                self.emit_jump_if_false(c, else_label, line);
+                self.compile_expr(shared, then_expr, dest)?;
+                self.emit_jump(end, line);
+                self.place_label(else_label);
+                self.compile_expr(shared, else_expr, dest)?;
+                self.place_label(end);
+                self.release_to(mark);
+            }
+            ExprKind::Index(obj, idx) => {
+                let mark = self.next_reg;
+                let o = self.alloc_temp();
+                self.compile_expr(shared, obj, o)?;
+                let i = self.alloc_temp();
+                self.compile_expr(shared, idx, i)?;
+                self.emit(OP_GET_INDEX, dest as u32, o as u32, i as u32, line);
+                self.release_to(mark);
+            }
+            ExprKind::Slice { object, start, stop, step } => {
+                let mark = self.next_reg;
+                let o = self.alloc_temp();
+                self.compile_expr(shared, object, o)?;
+                let eval = |c: &mut Self, e: &Option<Box<Expr>>| -> IResult<Option<u16>> {
+                    match e {
+                        Some(e) => {
+                            let r = c.alloc_temp();
+                            c.compile_expr(shared, e, r)?;
+                            Ok(Some(r))
+                        }
+                        None => Ok(None),
+                    }
+                };
+                let s = eval(self, start)?;
+                let t = eval(self, stop)?;
+                let p = eval(self, step)?;
+                let idx = self.slices.len() as u32;
+                self.slices.push(SliceMeta { start: s, stop: t, step: p });
+                self.emit(OP_SLICE, dest as u32, o as u32, idx, line);
+                self.release_to(mark);
+            }
+            ExprKind::Get(obj, name) => {
+                let mark = self.next_reg;
+                let o = self.alloc_temp();
+                self.compile_expr(shared, obj, o)?;
+                let n = self.add_name(name);
+                self.emit(OP_GET_ATTR, dest as u32, o as u32, n, line);
+                self.release_to(mark);
+            }
+            ExprKind::Function { name, params, body } => {
+                let mark = self.next_reg;
+                let child_id = self.compile_child(shared, expr as *const Expr as usize, name.as_deref(), params, body)?;
+                let global_child = (shared.base_proto_id + child_id) as u32;
+                self.children.push(global_child as usize);
+                self.emit(OP_MAKE_CLOSURE, dest as u32, global_child, 0, line);
+                self.release_to(mark);
+            }
+            ExprKind::Call(callee, args) => {
+                if let ExprKind::Get(receiver, method) = &callee.kind {
+                    self.compile_method_call(shared, receiver, method, args, line, dest)?;
+                } else {
+                    self.compile_call(shared, callee, args, line, dest)?;
+                }
+            }
+            ExprKind::Construct { head, fields } => {
+                self.compile_construct(shared, head, fields, line, dest)?;
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.compile_match(shared, scrutinee, arms, line, dest)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_call(&mut self, shared: &SharedCtx, callee: &Expr, args: &[CallArg], line: usize, dest: u16) -> IResult<()> {
+        let mark = self.next_reg;
+        let callee_reg = self.alloc_temp();
+        self.compile_expr(shared, callee, callee_reg)?;
+        let arg_base = if args.is_empty() { self.next_reg as u16 } else { self.alloc_temps(args.len()) };
+        let mut keywords = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(k) = &arg.keyword {
+                keywords.push((i as u16, k.clone()));
+            }
+            self.compile_expr(shared, &arg.expr, arg_base + i as u16)?;
+        }
+        let meta_idx = self.calls.len() as u32;
+        self.calls.push(CallMeta { arg_base, arg_count: args.len() as u16, keywords });
+        self.emit(OP_CALL, callee_reg as u32, dest as u32, meta_idx, line);
+        self.release_to(mark);
+        Ok(())
+    }
+
+    fn compile_method_call(
+        &mut self,
+        shared: &SharedCtx,
+        receiver: &Expr,
+        method: &str,
+        args: &[CallArg],
+        line: usize,
+        dest: u16,
+    ) -> IResult<()> {
+        let mark = self.next_reg;
+        let arg_base = if args.is_empty() { self.next_reg as u16 } else { self.alloc_temps(args.len()) };
+        let mut keywords = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(k) = &arg.keyword {
+                keywords.push((i as u16, k.clone()));
+            }
+            self.compile_expr(shared, &arg.expr, arg_base + i as u16)?;
+        }
+        let receiver_meta = if let Some((root, raw)) = decompose_place_target(receiver) {
+            let mut segments = Vec::with_capacity(raw.len());
+            for seg in raw {
+                match seg {
+                    RawSeg::Key(k) => segments.push(SegmentDesc::Key(k.to_string())),
+                    RawSeg::Index(e) => {
+                        let r = self.alloc_temp();
+                        self.compile_expr(shared, e, r)?;
+                        segments.push(SegmentDesc::Index(r));
+                    }
+                }
+            }
+            let place = PlaceDesc { root: self.emit_root_ref(shared, &root), segments };
+            MethodReceiver::Place(place)
+        } else {
+            let r = self.alloc_temp();
+            self.compile_expr(shared, receiver, r)?;
+            MethodReceiver::Value(r)
+        };
+        let meta_idx = self.methods.len() as u32;
+        self.methods.push(MethodMeta {
+            method: method.to_string(),
+            arg_base,
+            arg_count: args.len() as u16,
+            keywords,
+            receiver: receiver_meta,
+        });
+        self.emit(OP_METHOD_CALL, dest as u32, meta_idx, 0, line);
+        self.release_to(mark);
+        Ok(())
+    }
+
+    fn compile_construct(
+        &mut self,
+        shared: &SharedCtx,
+        head: &Expr,
+        fields: &[(String, Expr)],
+        line: usize,
+        dest: u16,
+    ) -> IResult<()> {
+        let mark = self.next_reg;
+        let head_meta = if let Some(segs) = super::super::dotted_path_segments(head) {
+            if segs.len() >= 2 {
+                let prefix_reg = self.alloc_temp();
+                let prefix = &segs[..segs.len() - 1];
+                self.emit_load_name(shared, &prefix[0], prefix_reg, line)?;
+                for seg in &prefix[1..] {
+                    let n = self.add_name(seg);
+                    self.emit(OP_GET_ATTR, prefix_reg as u32, prefix_reg as u32, n, line);
+                }
+                let last = segs[segs.len() - 1].clone();
+                let flag_reg = self.alloc_temp();
+                let prep_idx = self.prepares.len() as u32;
+                self.prepares.push(last.clone());
+                self.emit(OP_CONSTRUCT_PREPARE, prefix_reg as u32, prep_idx, flag_reg as u32, line);
+                ConstructHead::Prepared { reg: prefix_reg, variant: last, is_variant_reg: flag_reg }
+            } else {
+                let r = self.alloc_temp();
+                self.compile_expr(shared, head, r)?;
+                self.emit(OP_CONSTRUCT_CHECK, r as u32, 0, 0, line);
+                ConstructHead::Value(r)
+            }
+        } else {
+            let r = self.alloc_temp();
+            self.compile_expr(shared, head, r)?;
+            self.emit(OP_CONSTRUCT_CHECK, r as u32, 0, 0, line);
+            ConstructHead::Value(r)
+        };
+        let field_base = if fields.is_empty() { self.next_reg as u16 } else { self.alloc_temps(fields.len()) };
+        let mut fmeta = Vec::with_capacity(fields.len());
+        for (i, (fname, fexpr)) in fields.iter().enumerate() {
+            let r = field_base + i as u16;
+            self.compile_expr(shared, fexpr, r)?;
+            fmeta.push((fname.clone(), r));
+        }
+        let meta_idx = self.constructs.len() as u32;
+        self.constructs.push(ConstructMeta { head: head_meta, fields: fmeta });
+        self.emit(OP_CONSTRUCT, dest as u32, meta_idx, 0, line);
+        self.release_to(mark);
+        Ok(())
+    }
+
+    fn compile_match(
+        &mut self,
+        shared: &SharedCtx,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        line: usize,
+        dest: u16,
+    ) -> IResult<()> {
+        let mark = self.next_reg;
+        let scrut_reg = self.alloc_temp();
+        self.compile_expr(shared, scrutinee, scrut_reg)?;
+        // Resolve every pattern head and build pattern descriptors before any
+        // arm is tested (matching the tree-walker's error precedence).
+        let mut pat_indices = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let desc = self.compile_match_pattern(shared, &arm.pattern, scrut_reg, line)?;
+            pat_indices.push(self.push_pattern(desc));
+        }
+        let end = self.add_label();
+        for (arm, pat_idx) in arms.iter().zip(pat_indices.into_iter()) {
+            let next = self.add_label();
+            let bool_reg = self.alloc_temp();
+            self.emit(OP_TEST_PATTERN, pat_idx, scrut_reg as u32, bool_reg as u32, line);
+            self.emit_jump_if_false(bool_reg, next, line);
+            self.release_to(self.next_reg - 1);
+            if let Some(guard) = &arm.guard {
+                let g = self.alloc_temp();
+                self.compile_expr(shared, guard, g)?;
+                self.emit_jump_if_false(g, next, line);
+                self.release_to(self.next_reg - 1);
+            }
+            match &arm.body {
+                MatchBody::Expr(e) => {
+                    self.compile_expr(shared, e, dest)?;
+                }
+                MatchBody::Block(stmts) => {
+                    self.compile_block(shared, stmts)?;
+                    let l = stmts.last().map(|s| s.line).unwrap_or(line);
+                    self.emit(OP_LOAD_NONE, dest as u32, 0, 0, l);
+                }
+            }
+            self.emit_jump(end, line);
+            self.place_label(next);
+        }
+        self.emit(OP_NO_MATCH, scrut_reg as u32, 0, 0, line);
+        self.place_label(end);
+        self.release_to(mark);
+        Ok(())
+    }
+
+    fn compile_match_pattern(
+        &mut self,
+        shared: &SharedCtx,
+        pat: &Pattern,
+        scrut_reg: u16,
+        line: usize,
+    ) -> IResult<PatternDesc> {
+        let _ = scrut_reg;
+        match pat {
+            Pattern::Wildcard => Ok(PatternDesc::Wildcard),
+            Pattern::Binding(name) => Ok(PatternDesc::Binding {
+                target: shared.bound_target(name)?,
+            }),
+            Pattern::NoneLit => Ok(PatternDesc::Literal(Value::None)),
+            Pattern::BoolLit(b) => Ok(PatternDesc::Literal(Value::Bool(*b))),
+            Pattern::NumberLit(n) => Ok(PatternDesc::Literal(Value::Number(*n))),
+            Pattern::StrLit(s) => Ok(PatternDesc::Literal(Value::str(s.clone()))),
+            Pattern::BytesLit(d) => Ok(PatternDesc::Literal(Value::bytes(d.clone()))),
+            Pattern::Variant { head, variant, fields } => {
+                let head_reg = self.alloc_temp();
+                self.emit_head_path(shared, head, head_reg, line)?;
+                let field_names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
+                let meta_idx = self.variant_heads.len() as u32;
+                self.variant_heads.push(VariantHeadMeta { variant: variant.clone(), fields: field_names });
+                self.emit(OP_RESOLVE_VARIANT_HEAD, head_reg as u32, meta_idx, 0, line);
+                let mut sub = Vec::with_capacity(fields.len());
+                for (fname, subpat) in fields {
+                    let d = self.compile_match_pattern(shared, subpat, scrut_reg, line)?;
+                    sub.push((fname.clone(), d));
+                }
+                Ok(PatternDesc::Variant { head_reg, variant: variant.clone(), fields: sub })
+            }
+        }
+    }
+
+    fn emit_head_path(&mut self, shared: &SharedCtx, segs: &[String], dest: u16, line: usize) -> IResult<()> {
+        self.emit_load_name(shared, &segs[0], dest, line)?;
+        for seg in &segs[1..] {
+            let n = self.add_name(seg);
+            self.emit(OP_GET_ATTR, dest as u32, dest as u32, n, line);
+        }
+        Ok(())
+    }
+
+    // ---- child proto compilation ------------------------------------------
+
+    fn compile_child(
+        &mut self,
+        shared: &SharedCtx,
+        node_ptr: usize,
+        name: Option<&str>,
+        params: &[Param],
+        body: &[Stmt],
+    ) -> IResult<usize> {
+        let child_scope = self.graph.child_scope(self.scope_id, node_ptr);
+        compile_proto(
+            self.graph,
+            child_scope,
+            name,
+            params,
+            body,
+            &shared.module,
+            RootOptions { flow_line_zero: false, repl_result: false },
+            shared.base_proto_id,
+            self.protos,
+        )
+    }
+
+    // ---- finalization ------------------------------------------------------
+
+    fn finish(
+        mut self,
+        name: Option<&str>,
+        local_count: u16,
+        local_names: Vec<String>,
+        params: Vec<ParamMeta>,
+        scope: &ScopeInfo,
+    ) -> IResult<Proto> {
+        // Resolve all labels first.
+        let label_pos = |labels: &Vec<Option<u32>>, id: usize| -> IResult<u32> {
+            labels
+                .get(id)
+                .and_then(|v| *v)
+                .ok_or_else(|| err_kind(0, "value", "internal error: unresolved bytecode label"))
+        };
+        // Resolve jump fixups.
+        for fix in &self.fixups {
+            let target = label_pos(&self.labels, fix.label)? as i64;
+            let pos = fix.pos as i64;
+            let delta = target - pos;
+            match fix.kind {
+                JumpKind::Jump24 => {
+                    if delta < -(1 << 23) || delta >= (1 << 23) {
+                        return Err(err_kind(0, "value", "internal error: jump out of range"));
+                    }
+                    self.code[fix.pos] = jump_word(OP_JUMP, delta as i32);
+                }
+                JumpKind::Reg16(reg) => {
+                    if delta < i16::MIN as i64 || delta > i16::MAX as i64 {
+                        return Err(err_kind(0, "value", "internal error: conditional jump out of range"));
+                    }
+                    if reg & 0x8000_0000 != 0 {
+                        let idx = (reg & 0x7FFF_FFFF) as u32;
+                        self.code[fix.pos] = reg_jump_word(OP_JUMP_IF_BOUND, idx, delta as i32);
+                    } else {
+                        self.code[fix.pos] = reg_jump_word(OP_JUMP_IF_FALSE, reg, delta as i32);
+                    }
+                }
+                JumpKind::AbsFalse | JumpKind::AbsBound => {
+                    self.code[fix.pos] = target as u32;
+                }
+            }
+        }
+        let mut for_metas = Vec::with_capacity(self.for_metas.len());
+        for m in &self.for_metas {
+            for_metas.push(ForMeta { done_ip: label_pos(&self.labels, m.done_label)? });
+        }
+        let resolve_outer = |o: &Option<CFinallyOuter>| -> IResult<Option<FinallyOuter>> {
+            match o {
+                None => Ok(None),
+                Some(o) => Ok(Some(FinallyOuter {
+                    try_id: o.try_id,
+                    finally_ip: label_pos(&self.labels, o.finally_label)?,
+                })),
+            }
+        };
+        let mut finally_metas = Vec::with_capacity(self.finally_metas.len());
+        for m in &self.finally_metas {
+            finally_metas.push(FinallyMeta {
+                try_id: m.try_id,
+                after_ip: label_pos(&self.labels, m.after_label)?,
+                outer: resolve_outer(&m.outer)?,
+                outer_jump: resolve_outer(&m.outer_jump)?,
+                break_target: match m.break_target {
+                    Some(l) => Some(label_pos(&self.labels, l)?),
+                    None => None,
+                },
+                continue_target: match m.continue_target {
+                    Some(l) => Some(label_pos(&self.labels, l)?),
+                    None => None,
+                },
+            });
+        }
+        let mut exception_table = Vec::with_capacity(self.handlers.len());
+        for h in &self.handlers {
+            exception_table.push(ExceptionHandler {
+                start: h.start,
+                end: h.end,
+                target: label_pos(&self.labels, h.target_label)?,
+                action: h.action,
+                waterline: h.waterline,
+            });
+        }
+        // Compress the raw line-per-word track into runs.
+        let mut line_runs: Vec<(u32, u32)> = Vec::new();
+        for (i, line) in self.raw_lines.iter().enumerate() {
+            if line_runs.last().map(|(_, l)| l != line).unwrap_or(true) {
+                line_runs.push((i as u32, *line));
+            }
+        }
+        let lines = std::mem::take(&mut self.raw_lines);
+        Ok(Proto {
+            name: name.map(|n| n.to_string()),
+            is_function: self.is_function,
+            flow_line_zero: self.flow_line_zero,
+            has_repl_result: self.has_repl_result,
+            code: self.code,
+            line_runs,
+            lines,
+            constants: self.constants,
+            names: self.names,
+            local_names,
+            capture_names: scope.captures.clone(),
+            capture_sources: scope.capture_sources.clone(),
+            params,
+            self_slot: scope.self_slot,
+            local_count,
+            max_registers: self.max_regs as u16,
+            try_count: self.try_count,
+            exception_table,
+            calls: self.calls,
+            methods: self.methods,
+            assigns: self.assigns,
+            constructs: self.constructs,
+            prepares: self.prepares,
+            slices: self.slices,
+            formats: self.formats,
+            raises: self.raises,
+            patterns: self.patterns,
+            variant_heads: self.variant_heads,
+            for_metas,
+            finally_metas,
+            children: self.children,
+        })
+    }
+}
+
+// Shared accessors used by FnCompiler helpers (plain data copied out so
+// emission methods do not hold borrows of self fields).
+struct SharedCtx {
+    scope_locals: HashMap<String, u16>,
+    scope_captures: HashMap<String, u16>,
+    module: ModuleContext,
+    base_proto_id: usize,
+}
+
+impl SharedCtx {
+    fn bound_target(&self, name: &str) -> IResult<BindingTarget> {
+        if let Some(slot) = self.scope_locals.get(name) {
+            return Ok(BindingTarget::Local(*slot));
+        }
+        if self.module.imports.contains(name) {
+            return Ok(BindingTarget::Imported(name.to_string()));
+        }
+        if let Some(slot) = self.module.globals.get(name) {
+            return Ok(BindingTarget::Global(*slot));
+        }
+        Err(err_kind(0, "value", format!("internal error: no binding slot for '{}'", name)))
+    }
+}
+
+/// Constant-pool equality preserves numeric subtypes: Value equality treats
+/// 2 and 2.0 as equal, but the constant pool must keep them distinct.
+fn same_constant(a: &Value, b: &Value) -> bool {
+    use celeris_core::value::Number;
+    match (a, b) {
+        (Value::Number(Number::Int(x)), Value::Number(Number::Int(y))) => x == y,
+        (Value::Number(Number::Float(x)), Value::Number(Number::Float(y))) => x.to_bits() == y.to_bits(),
+        (Value::Number(_), Value::Number(_)) => false,
+        _ => a == b,
+    }
+}
+
+/// Conservative AST size estimate used only to select absolute-target
+/// conditional jumps for very large functions (avoiding 16-bit overflow).
+fn count_nodes(body: &[Stmt]) -> usize {
+    fn stmts(list: &[Stmt], total: &mut usize) {
+        for s in list {
+            if *total > 2000 { return; }
+            *total += 1;
+            match &s.kind {
+                StmtKind::Expr(e) => expr(e, total),
+                StmtKind::Assign { target, value, .. } => { expr(target, total); expr(value, total); }
+                StmtKind::If { cond, then_body, else_body } => { expr(cond, total); stmts(then_body, total); stmts(else_body, total); }
+                StmtKind::While { cond, body } => { expr(cond, total); stmts(body, total); }
+                StmtKind::For { pattern, iter, body } => { expr(pattern, total); expr(iter, total); stmts(body, total); }
+                StmtKind::FnDef { body, .. } => { let _ = body; }
+                StmtKind::Return(Some(e)) | StmtKind::Throw(e) => expr(e, total),
+                StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+                    stmts(try_body, total);
+                    if let Some(b) = catch_body { stmts(b, total); }
+                    if let Some(b) = finally_body { stmts(b, total); }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn expr(e: &Expr, total: &mut usize) {
+        if *total > 2000 { return; }
+        *total += 1;
+        match &e.kind {
+            ExprKind::FormattedString(parts) => for p in parts { if let FormattedPart::Expr(x) = p { expr(x, total); } },
+            ExprKind::Var(_) | ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_)
+            | ExprKind::StrLit(_) | ExprKind::BytesLit(_) | ExprKind::Function { .. } => {}
+            ExprKind::List(xs) => for x in xs { expr(x, total); },
+            ExprKind::Map(ps) => for (k, v) in ps { expr(k, total); expr(v, total); },
+            ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Get(x, _) => expr(x, total),
+            ExprKind::Binary(_, a, b) => { expr(a, total); expr(b, total); }
+            ExprKind::Call(c, args) => { expr(c, total); for a in args { expr(&a.expr, total); } }
+            ExprKind::Index(a, b) => { expr(a, total); expr(b, total); }
+            ExprKind::Slice { object, start, stop, step } => {
+                expr(object, total);
+                for p in [start, stop, step].into_iter().flatten() { expr(p, total); }
+            }
+            ExprKind::IfExpr { cond, then_expr, else_expr } => { expr(cond, total); expr(then_expr, total); expr(else_expr, total); }
+            ExprKind::Construct { head, fields } => { expr(head, total); for (_, v) in fields { expr(v, total); } }
+            ExprKind::Match { scrutinee, arms } => {
+                expr(scrutinee, total);
+                for arm in arms {
+                    if let Some(g) = &arm.guard { expr(g, total); }
+                    match &arm.body { MatchBody::Expr(x) => expr(x, total), MatchBody::Block(b) => stmts(b, total) }
+                }
+            }
+        }
+    }
+    let mut total = 0usize;
+    stmts(body, &mut total);
+    total
+}
+
+#[derive(Clone)]
+enum RawSeg<'a> {
+    Index(&'a Expr),
+    Key(&'a str),
+}
+
+fn decompose_place_target(expr: &Expr) -> Option<(String, Vec<RawSeg<'_>>)> {
+    let mut raw: Vec<RawSeg<'_>> = Vec::new();
+    let mut cur = expr;
+    let root = loop {
+        match &cur.kind {
+            ExprKind::Var(name) => break name.clone(),
+            ExprKind::Index(obj, idx) => {
+                raw.push(RawSeg::Index(idx));
+                cur = obj;
+            }
+            ExprKind::Get(obj, name) => {
+                raw.push(RawSeg::Key(name));
+                cur = obj;
+            }
+            _ => return None,
+        }
+    };
+    raw.reverse();
+    Some((root, raw))
+}

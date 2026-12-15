@@ -29,6 +29,20 @@ pub struct FunctionVal {
     pub interpreter_id: u64,
 }
 
+/// A compile-time bytecode closure (SPEC §13.4): compact snapshot of only
+/// the free variables the function references. `None` entries are
+/// uninitialized-capture markers (reading them raises the uninitialized-local
+/// error). `proto_id` indexes the owning interpreter's immutable proto table;
+/// the defining-interpreter identity enforces host-boundary ownership.
+#[derive(Debug, Clone)]
+pub struct VmFunctionVal {
+    pub name: Option<String>,
+    pub proto_id: usize,
+    pub captures: Rc<[Option<Value>]>,
+    pub module_id: usize,
+    pub interpreter_id: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModuleVal {
     pub id: usize,
@@ -178,12 +192,16 @@ pub enum Value {
     /// (Replacing an existing key keeps its original position.)
     Map(Rc<Vec<(Value, Value)>>),
     Function(Rc<FunctionVal>),
+    VmFunction(Rc<VmFunctionVal>),
     NativeFunction(Rc<NativeFnVal>),
     Host(Rc<HostValue>),
     Builtin(String),
+    /// Interned builtin reference used by compiled code (SPEC §13.4); compares
+    /// equal to the corresponding owned `Builtin` name.
+    BuiltinRef(&'static str),
     EnumType(Rc<EnumTypeVal>),
     EnumValue(Rc<EnumVal>),
-    Module(ModuleVal),
+    Module(Rc<ModuleVal>),
     RecordType(Rc<RecordTypeVal>),
     Record(Rc<RecordVal>),
     Error(Rc<ErrorVal>),
@@ -225,7 +243,7 @@ impl Value {
             Value::Bytes(_) => "bytes".to_string(),
             Value::List(_) => "list".to_string(),
             Value::Map(_) => "map".to_string(),
-            Value::Function(_) | Value::NativeFunction(_) | Value::Builtin(_) => "function".to_string(),
+            Value::Function(_) | Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_) => "function".to_string(),
             Value::Host(_) => "host".to_string(),
             Value::Cell(_) => "cell".to_string(),
             Value::Module(_) => "module".to_string(),
@@ -335,9 +353,14 @@ impl fmt::Display for Value {
                 Some(name) => write!(f, "<fn {}>", name),
                 None => write!(f, "<function>"),
             },
+            Value::VmFunction(func) => match &func.name {
+                Some(name) => write!(f, "<fn {}>", name),
+                None => write!(f, "<function>"),
+            },
             Value::NativeFunction(nf) => write!(f, "{}", nf.display()),
             Value::Host(h) => write!(f, "{}", h.display_string()),
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
+            Value::BuiltinRef(name) => write!(f, "<builtin {}>", name),
             Value::EnumType(d) => write!(f, "<enum {}>", d.name),
             Value::EnumValue(v) => write!(f, "{}", v.render()),
             Value::Module(m) => write!(f, "<module {}>", m.display),
@@ -381,9 +404,12 @@ impl PartialEq for Value {
                 a.len() == b.len() && a.iter().all(|(k, v)| matches!(map_get(b, k), Some(w) if w == v))
             }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
+            (Value::VmFunction(a), Value::VmFunction(b)) => Rc::ptr_eq(a, b),
             (Value::NativeFunction(a), Value::NativeFunction(b)) => Rc::ptr_eq(a, b),
             (Value::Host(a), Value::Host(b)) => Rc::ptr_eq(a, b) || a.values_equal_to(b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
+            (Value::BuiltinRef(a), Value::BuiltinRef(b)) => a == b,
+            (Value::Builtin(a), Value::BuiltinRef(b)) | (Value::BuiltinRef(b), Value::Builtin(a)) => a.as_str() == *b,
             (Value::EnumType(a), Value::EnumType(b)) => Rc::ptr_eq(a, b),
             (Value::Module(a), Value::Module(b)) => {
                 a.interpreter_id == b.interpreter_id && a.identity == b.identity

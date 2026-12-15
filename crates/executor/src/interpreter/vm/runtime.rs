@@ -1,0 +1,2256 @@
+//! VM execution loop, instruction semantics, host bridge, and cycle-collector
+//! integration.
+
+use super::bytecode::*;
+use super::compiler::{self, ModuleContext, RootOptions};
+use super::{Completion, Frame, Proto, TryState};
+use super::super::{
+    captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
+    uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
+};
+use celeris_analysis::bindings::collect_bindings;
+use celeris_core::error::{IResult, RuntimeError};
+use celeris_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
+use celeris_core::value::{
+    validate_map_key, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
+};
+use celeris_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
+use celeris_syntax::ast::{BinaryOp, Stmt, UnaryOp};
+use std::rc::Rc;
+
+enum Step {
+    Continue,
+    Finished(Value),
+}
+
+#[derive(Clone)]
+enum RootStorage {
+    Local(usize),
+    Global(usize),
+    None,
+}
+
+struct RootInfo {
+    name: String,
+    kind: RootKind,
+    value: Option<Value>,
+    #[allow(dead_code)]
+    storage: RootStorage,
+}
+
+struct MutableRoot {
+    name: String,
+    kind: RootKind,
+    value: Value,
+    storage: RootStorage,
+}
+
+enum VmFlow {
+    Break,
+    Continue,
+    Return,
+}
+
+#[inline(always)]
+fn decode_instruction(code: &[u32], start: usize) -> IResult<(u8, u32, u32, u32, usize)> {
+    let mut ip = start;
+    let mut overrides: [Option<u32>; 3] = [None, None, None];
+    loop {
+        if ip >= code.len() {
+            return Err(err_kind(0, "value", "internal error: bytecode overrun"));
+        }
+        let word = code[ip];
+        let op = (word & 0xFF) as u8;
+        if op == OP_WIDE {
+            let slot = ((word >> 8) & 0xFF) as usize;
+            if ip + 1 >= code.len() {
+                return Err(err_kind(0, "value", "internal error: truncated wide operand"));
+            }
+            if slot < 3 {
+                overrides[slot] = Some(code[ip + 1]);
+            }
+            ip += 2;
+            continue;
+        }
+        let mut a = (word >> 8) & 0xFF;
+        let mut b = (word >> 16) & 0xFF;
+        let mut c = (word >> 24) & 0xFF;
+        if let Some(v) = overrides[0] {
+            a = v;
+        }
+        if let Some(v) = overrides[1] {
+            b = v;
+        }
+        if let Some(v) = overrides[2] {
+            c = v;
+        }
+        return Ok((op, a, b, c, ip + 1));
+    }
+}
+
+fn sign_extend24(raw: u32) -> i32 {
+    let v = raw & 0x00FF_FFFF;
+    if v & 0x0080_0000 != 0 {
+        (v | 0xFF00_0000) as i32
+    } else {
+        v as i32
+    }
+}
+
+fn sign_extend16(raw: u32) -> i32 {
+    let v = raw & 0xFFFF;
+    if v & 0x8000 != 0 {
+        (v | 0xFFFF_0000) as i32
+    } else {
+        v as i32
+    }
+}
+
+impl Interpreter {
+    // ---- compilation / entry points ---------------------------------------
+
+    pub(in crate::interpreter) fn vm_compile_unit(
+        &mut self,
+        stmts: &[Stmt],
+        module_id: usize,
+        repl_result: bool,
+        dynamic: bool,
+        flow_line_zero: bool,
+    ) -> IResult<usize> {
+        let bindings = collect_bindings(stmts);
+        {
+            let env = &mut self.modules[module_id];
+            let mut names: Vec<String> = bindings.into_iter().collect();
+            names.sort();
+            for name in names {
+                if !env.imports.contains_key(&name) {
+                    env.ensure_global_slot(&name);
+                }
+            }
+        }
+        let ctx = {
+            let env = &self.modules[module_id];
+            ModuleContext {
+                globals: env
+                    .global_index
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v as u16))
+                    .collect(),
+                imports: env.imports.keys().cloned().collect(),
+                dynamic,
+            }
+        };
+        let base = self.vm_protos.len();
+        let protos = compiler::compile_program(
+            stmts,
+            &ctx,
+            RootOptions { flow_line_zero, repl_result },
+            base,
+        )?;
+        self.vm_protos.extend(protos);
+        Ok(base)
+    }
+
+    fn vm_recycle_frame(&mut self, mut frame: Frame) {
+        for slot in &mut frame.registers {
+            *slot = None;
+        }
+        frame.captures = Rc::from(Vec::<Option<Value>>::new());
+        frame.bound_params.clear();
+        frame.try_states.clear();
+        frame.caught_error = None;
+        frame.return_reg = None;
+        frame.is_external_root = false;
+        frame.exit_line = 0;
+        frame.call_line = 0;
+        frame.ip = 0;
+        frame.last_ip = 0;
+        if self.vm_frame_pool.len() < 16 {
+            self.vm_frame_pool.push(frame);
+        }
+    }
+
+    fn vm_alloc_frame(
+        &mut self,
+        proto_id: usize,
+        module_id: usize,
+        reg_size: usize,
+        bound_len: usize,
+        try_count: usize,
+        captures: Rc<[Option<Value>]>,
+        return_reg: Option<u16>,
+        call_line: usize,
+        external: bool,
+        exit_line: usize,
+    ) -> Frame {
+        let mut frame = match self.vm_frame_pool.pop() {
+            Some(f) => f,
+            None => Frame {
+                proto_id,
+                module_id,
+                ip: 0,
+                last_ip: 0,
+                registers: Vec::new(),
+                captures: Rc::from(Vec::<Option<Value>>::new()),
+                bound_params: Vec::new(),
+                try_states: Vec::new(),
+                caught_error: None,
+                return_reg: None,
+                call_line: 0,
+                is_external_root: false,
+                exit_line: 0,
+            },
+        };
+        frame.proto_id = proto_id;
+        frame.module_id = module_id;
+        frame.ip = 0;
+        frame.last_ip = 0;
+        frame.registers.resize(reg_size, None);
+        frame.registers.truncate(reg_size);
+        for slot in &mut frame.registers {
+            *slot = None;
+        }
+        frame.captures = captures;
+        frame.bound_params.clear();
+        frame.bound_params.resize(bound_len, false);
+        frame.try_states.clear();
+        frame.try_states.resize_with(try_count, TryState::default);
+        frame.caught_error = None;
+        frame.return_reg = return_reg;
+        frame.call_line = call_line;
+        frame.is_external_root = external;
+        frame.exit_line = exit_line;
+        frame
+    }
+
+    fn vm_root_frame(&mut self, proto_id: usize, module_id: usize) -> Frame {
+        let proto = self.vm_protos[proto_id].clone();
+        let size = (proto.max_registers.max(proto.local_count).max(1)) as usize;
+        self.vm_alloc_frame(
+            proto_id,
+            module_id,
+            size,
+            0,
+            proto.try_count as usize,
+            Rc::from(Vec::<Option<Value>>::new()),
+            None,
+            0,
+            false,
+            0,
+        )
+    }
+
+    pub(in crate::interpreter) fn vm_run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
+        let decls = super::super::extract_import_decls(stmts);
+        if !decls.is_empty() {
+            self.load_repl_imports(stmts, &decls)?;
+        }
+        let has_trailing_expr = stmts
+            .last()
+            .map(|s| matches!(s.kind, celeris_syntax::ast::StmtKind::Expr(_)))
+            .unwrap_or(false);
+        let root_id = self.vm_compile_unit(stmts, 0, true, true, false)?;
+        let frame = self.vm_root_frame(root_id, 0);
+        let base = self.vm_frames.len();
+        self.vm_frames.push(frame);
+        let value = self.vm_run_until(base)?;
+        if has_trailing_expr { Ok(Some(value)) } else { Ok(None) }
+    }
+
+    pub(in crate::interpreter) fn vm_run_module(&mut self, stmts: &[Stmt], module_id: usize, flow_line_zero: bool) -> IResult<()> {
+        let root_id = self.vm_compile_unit(stmts, module_id, false, false, flow_line_zero)?;
+        let frame = self.vm_root_frame(root_id, module_id);
+        let base = self.vm_frames.len();
+        self.vm_frames.push(frame);
+        self.vm_run_until(base)?;
+        Ok(())
+    }
+
+    pub(in crate::interpreter) fn vm_run_stmts(&mut self, stmts: &[Stmt]) -> IResult<()> {
+        let root_id = self.vm_compile_unit(stmts, 0, false, true, true)?;
+        let frame = self.vm_root_frame(root_id, 0);
+        let base = self.vm_frames.len();
+        self.vm_frames.push(frame);
+        self.vm_run_until(base)?;
+        Ok(())
+    }
+
+    pub(in crate::interpreter) fn call_vm_function_with_args(
+        &mut self,
+        f: Rc<VmFunctionVal>,
+        args: EvaluatedArgs,
+        line: usize,
+    ) -> IResult<Value> {
+        if f.interpreter_id != 0 && f.interpreter_id != self.id {
+            return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
+        }
+        let frame = self.vm_build_callee_frame(&f, args, line, None, true)?;
+        let base = self.vm_frames.len();
+        self.vm_frames.push(frame);
+        self.vm_run_until(base)
+    }
+
+    fn vm_build_callee_frame(
+        &mut self,
+        f: &Rc<VmFunctionVal>,
+        args: EvaluatedArgs,
+        line: usize,
+        return_reg: Option<u16>,
+        external: bool,
+    ) -> IResult<Frame> {
+        let proto = self
+            .vm_protos
+            .get(f.proto_id)
+            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?
+            .clone();
+        let display_name = f.name.clone().unwrap_or_else(|| "<function>".to_string());
+        if args.positional.len() > proto.params.len() {
+            return Err(err_kind(
+                line,
+                "arity",
+                format!(
+                    "function '{}' expects at most {} argument(s), got {}",
+                    display_name,
+                    proto.params.len(),
+                    args.positional.len()
+                ),
+            ));
+        }
+        let (reg_size, param_count, try_count, self_slot) = (
+            (proto.max_registers.max(proto.local_count).max(1)) as usize,
+            proto.params.len(),
+            proto.try_count as usize,
+            proto.self_slot,
+        );
+        let mut frame = self.vm_alloc_frame(
+            f.proto_id,
+            f.module_id,
+            reg_size,
+            param_count,
+            try_count,
+            f.captures.clone(),
+            return_reg,
+            line,
+            external,
+            line,
+        );
+        if let Some(slot) = self_slot {
+            frame.registers[slot as usize] = Some(Value::VmFunction(f.clone()));
+        }
+        for (i, arg) in args.positional.into_iter().enumerate() {
+            let pm = &proto.params[i];
+            frame.registers[pm.slot as usize] = Some(arg);
+            frame.bound_params[i] = true;
+        }
+        for (keyword, value) in args.keywords {
+            let Some(idx) = proto.params.iter().position(|p| p.name == keyword) else {
+                return Err(err_kind(
+                    line,
+                    "arity",
+                    format!("function '{}' got an unexpected keyword argument '{}'", display_name, keyword),
+                ));
+            };
+            if frame.bound_params[idx] {
+                return Err(err_kind(
+                    line,
+                    "arity",
+                    format!("function '{}' got multiple values for argument '{}'", display_name, keyword),
+                ));
+            }
+            frame.registers[proto.params[idx].slot as usize] = Some(value);
+            frame.bound_params[idx] = true;
+        }
+        let missing: Vec<String> = proto
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| !p.has_default && !frame.bound_params[*i])
+            .map(|(_, p)| format!("'{}'", p.name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(err_kind(
+                line,
+                "arity",
+                format!(
+                    "function '{}' missing required argument(s): {}",
+                    display_name,
+                    missing.join(", ")
+                ),
+            ));
+        }
+        Ok(frame)
+    }
+
+    fn vm_build_callee_frame_from_meta(
+        &mut self,
+        f: &Rc<VmFunctionVal>,
+        caller_fi: usize,
+        meta: &CallMeta,
+        line: usize,
+        return_reg: Option<u16>,
+        external: bool,
+    ) -> IResult<Frame> {
+        let proto = self
+            .vm_protos
+            .get(f.proto_id)
+            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?
+            .clone();
+        let display_name = || f.name.as_deref().unwrap_or("<function>");
+        let positional_count = meta.arg_count as usize - meta.keywords.len();
+        if positional_count > proto.params.len() {
+            return Err(err_kind(
+                line,
+                "arity",
+                format!(
+                    "function '{}' expects at most {} argument(s), got {}",
+                    display_name(),
+                    proto.params.len(),
+                    positional_count
+                ),
+            ));
+        }
+        let (reg_size, param_count, try_count, self_slot) = (
+            (proto.max_registers.max(proto.local_count).max(1)) as usize,
+            proto.params.len(),
+            proto.try_count as usize,
+            proto.self_slot,
+        );
+        let mut frame = self.vm_alloc_frame(
+            f.proto_id,
+            f.module_id,
+            reg_size,
+            param_count,
+            try_count,
+            f.captures.clone(),
+            return_reg,
+            line,
+            external,
+            line,
+        );
+        if let Some(slot) = self_slot {
+            frame.registers[slot as usize] = Some(Value::VmFunction(f.clone()));
+        }
+        for i in 0..positional_count {
+            let arg = self.reg_get(caller_fi, meta.arg_base as u32 + i as u32)?;
+            let pm = &proto.params[i];
+            frame.registers[pm.slot as usize] = Some(arg);
+            frame.bound_params[i] = true;
+        }
+        for (pos, keyword) in &meta.keywords {
+            let value = self.reg_get(caller_fi, meta.arg_base as u32 + *pos as u32)?;
+            let Some(idx) = proto.params.iter().position(|p| p.name == *keyword) else {
+                return Err(err_kind(
+                    line,
+                    "arity",
+                    format!("function '{}' got an unexpected keyword argument '{}'", display_name(), keyword),
+                ));
+            };
+            if frame.bound_params[idx] {
+                return Err(err_kind(
+                    line,
+                    "arity",
+                    format!("function '{}' got multiple values for argument '{}'", display_name(), keyword),
+                ));
+            }
+            frame.registers[proto.params[idx].slot as usize] = Some(value);
+            frame.bound_params[idx] = true;
+        }
+        let mut missing: Vec<&str> = Vec::new();
+        for (i, p) in proto.params.iter().enumerate() {
+            if !p.has_default && !frame.bound_params[i] {
+                missing.push(&p.name);
+            }
+        }
+        if !missing.is_empty() {
+            let names: Vec<String> = missing.iter().map(|n| format!("'{}'", n)).collect();
+            return Err(err_kind(
+                line,
+                "arity",
+                format!("function '{}' missing required argument(s): {}", display_name(), names.join(", ")),
+            ));
+        }
+        Ok(frame)
+    }
+
+    // ---- main loop ---------------------------------------------------------
+
+    fn vm_run_until(&mut self, base_depth: usize) -> IResult<Value> {
+        loop {
+            match self.vm_step() {
+                Ok(Step::Continue) => {}
+                Ok(Step::Finished(value)) => return Ok(value),
+                Err(err) => {
+                    if self.vm_frames.len() <= base_depth {
+                        return Err(err);
+                    }
+                    self.vm_handle_error(err, base_depth)?;
+                }
+            }
+        }
+    }
+
+    fn vm_handle_error(&mut self, err: RuntimeError, base_depth: usize) -> IResult<()> {
+        loop {
+            if self.vm_frames.len() <= base_depth {
+                return Err(err);
+            }
+            let fi = self.vm_frames.len() - 1;
+            let proto_id = self.vm_frames[fi].proto_id;
+            let proto = self.vm_protos[proto_id].clone();
+            let ip = self.vm_frames[fi].last_ip as u32;
+            let mut found: Option<ExceptionHandler> = None;
+            for h in &proto.exception_table {
+                if ip >= h.start && ip < h.end {
+                    let replace = match &found {
+                        None => true,
+                        Some(prev) => h.start > prev.start || (h.start == prev.start && h.end < prev.end),
+                    };
+                    if replace {
+                        found = Some(h.clone());
+                    }
+                }
+            }
+            if let Some(h) = found {
+                let waterline = h.waterline as usize;
+                if waterline < self.vm_frames[fi].registers.len() {
+                    for slot in &mut self.vm_frames[fi].registers[waterline..] {
+                        *slot = None;
+                    }
+                }
+                match h.action {
+                    HandlerAction::Catch => {
+                        self.vm_frames[fi].caught_error = Some(err.to_value());
+                        self.vm_frames[fi].ip = h.target as usize;
+                    }
+                    HandlerAction::Finally(tid) => {
+                        let state = &mut self.vm_frames[fi].try_states[tid as usize];
+                        state.completion = Completion::Error;
+                        state.value = None;
+                        state.line = err.line;
+                        state.error = Some(err);
+                        self.vm_frames[fi].ip = h.target as usize;
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(frame) = self.vm_frames.pop() {
+                self.vm_recycle_frame(frame);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn reg_get(&self, fi: usize, idx: u32) -> IResult<Value> {
+        self.vm_frames[fi]
+            .registers
+            .get(idx as usize)
+            .and_then(|v| v.clone())
+            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
+    }
+
+    fn reg_get_opt(&self, fi: usize, idx: Option<u16>) -> IResult<Option<Value>> {
+        match idx {
+            None => Ok(None),
+            Some(r) => Ok(Some(self.reg_get(fi, r as u32)?)),
+        }
+    }
+
+    #[inline(always)]
+    fn reg_set(&mut self, fi: usize, idx: u32, value: Value) {
+        let slot = idx as usize;
+        if slot >= self.vm_frames[fi].registers.len() {
+            self.vm_frames[fi].registers.resize(slot + 1, None);
+        }
+        self.vm_frames[fi].registers[slot] = Some(value);
+    }
+
+    fn vm_return_frame(&mut self, value: Value) -> IResult<Step> {
+        let frame = self.vm_frames.pop().expect("active frame");
+        let return_reg = frame.return_reg;
+        self.vm_recycle_frame(frame);
+        if let Some(dest) = return_reg {
+            if let Some(parent) = self.vm_frames.last_mut() {
+                let slot = dest as usize;
+                if slot >= parent.registers.len() {
+                    parent.registers.resize(slot + 1, None);
+                }
+                parent.registers[slot] = Some(value);
+            }
+            Ok(Step::Continue)
+        } else {
+            Ok(Step::Finished(value))
+        }
+    }
+
+    fn vm_flow_error(&mut self, flow: VmFlow, exit_line: usize, proto: &Proto) -> RuntimeError {
+        let frame = self.vm_frames.pop().expect("active frame");
+        let msg = match flow {
+            VmFlow::Break => "'break' outside a loop",
+            VmFlow::Continue => "'continue' outside a loop",
+            VmFlow::Return => "'return' outside a function",
+        };
+        let line = if frame.return_reg.is_some() || frame.is_external_root {
+            frame.call_line
+        } else if proto.flow_line_zero {
+            0
+        } else {
+            exit_line
+        };
+        self.vm_recycle_frame(frame);
+        err_kind(line, "value", msg)
+    }
+
+    #[inline(always)]
+    fn vm_step(&mut self) -> IResult<Step> {
+        let depth = self.vm_frames.len();
+        if depth == 0 {
+            return Err(err_kind(0, "value", "internal error: empty VM stack"));
+        }
+        let fi = depth - 1;
+        let proto_id = self.vm_frames[fi].proto_id;
+        let proto = self.vm_protos[proto_id].clone();
+        let start_ip = self.vm_frames[fi].ip;
+        let (op, a, b, c, next_ip) = decode_instruction(&proto.code, start_ip)?;
+        self.vm_frames[fi].last_ip = start_ip;
+        self.vm_frames[fi].ip = next_ip;
+        let line = proto.line_for(start_ip);
+        let actual_ip = next_ip - 1;
+        let word = proto.code[actual_ip];
+        // Metadata tables are borrowed from the local proto Rc; cloning
+        // them per instruction is a major cost in hot loops.
+
+        match op {
+            OP_LOAD_CONST => {
+                let value = proto.constants[b as usize].clone();
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
+            OP_LOAD_NONE => self.vm_frames[fi].registers[a as usize] = Some(Value::None),
+            OP_LOAD_TRUE => self.vm_frames[fi].registers[a as usize] = Some(Value::Bool(true)),
+            OP_LOAD_FALSE => self.vm_frames[fi].registers[a as usize] = Some(Value::Bool(false)),
+            OP_LOAD_LOCAL => {
+                let slot = b as usize;
+                let value = self.vm_frames[fi].registers[slot].clone().ok_or_else(|| {
+                    uninitialized_error(line, proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>"))
+                })?;
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
+            OP_STORE_LOCAL => {
+                let value = self.vm_frames[fi].registers[b as usize].clone();
+                self.vm_frames[fi].registers[a as usize] = value;
+            }
+            OP_LOAD_CAPTURE => {
+                let idx = b as usize;
+                let value = self.vm_frames[fi].captures.get(idx).and_then(|v| v.clone()).ok_or_else(|| {
+                    uninitialized_error(line, proto.capture_names.get(idx).map(|s| s.as_str()).unwrap_or("<capture>"))
+                })?;
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
+            OP_LOAD_GLOBAL => {
+                let slot = b as usize;
+                let module_id = self.vm_frames[fi].module_id;
+                let value = match self.modules[module_id].global_slots.get(slot).and_then(|v| v.clone()) {
+                    Some(v) => v,
+                    None => {
+                        let name = self.modules[module_id]
+                            .global_names
+                            .get(slot)
+                            .cloned()
+                            .unwrap_or_else(|| "<global>".to_string());
+                        return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
+                    }
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
+            OP_STORE_GLOBAL => {
+                let value = self.vm_frames[fi].registers[b as usize].take();
+                let module_id = self.vm_frames[fi].module_id;
+                let slot = a as usize;
+                if slot >= self.modules[module_id].global_slots.len() {
+                    return Err(err_kind(line, "value", "internal error: global slot out of range"));
+                }
+                self.modules[module_id].global_slots[slot] = value;
+            }
+            OP_LOAD_IMPORT => {
+                let name = &proto.names[b as usize];
+                let module_id = self.vm_frames[fi].module_id;
+                let value = self.modules[module_id]
+                    .imports
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
+                self.reg_set(fi, a, value);
+            }
+            OP_LOAD_NAME => {
+                let name = proto.names[b as usize].clone();
+                let module_id = self.vm_frames[fi].module_id;
+                let value = {
+                    let env = &self.modules[module_id];
+                    if let Some(v) = env.global_get(&name) {
+                        Some(v.clone())
+                    } else if let Some(v) = env.imports.get(&name) {
+                        Some(v.clone())
+                    } else if let Some(s) = builtin_static(&name) {
+                        Some(Value::BuiltinRef(s))
+                    } else {
+                        None
+                    }
+                };
+                match value {
+                    Some(v) => self.reg_set(fi, a, v),
+                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name))),
+                }
+            }
+            OP_LOAD_UNDEFINED => {
+                let name = &proto.names[a as usize];
+                return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
+            }
+            OP_CLEAR_TEMPS => {
+                let base = a as usize;
+                let registers = &mut self.vm_frames[fi].registers;
+                if base < registers.len() {
+                    for slot in &mut registers[base..] {
+                        *slot = None;
+                    }
+                }
+                if !self.live_cells.is_empty() && self.cell_creations_since_sweep >= 16 {
+                    self.collect_cell_cycles();
+                }
+            }
+            OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
+                let uop = match op {
+                    OP_UNARY_NEG => UnaryOp::Neg,
+                    OP_UNARY_NOT => UnaryOp::Not,
+                    _ => UnaryOp::BitNot,
+                };
+                let out = {
+                    let v = self.vm_frames[fi].registers[b as usize]
+                        .as_ref()
+                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                    apply_unary(uop, v, line)?
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(out);
+            }
+            OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_REM | OP_POW | OP_BITAND | OP_BITOR
+            | OP_BITXOR | OP_SHL | OP_SHR | OP_EQ | OP_NOT_EQ | OP_LT | OP_LT_EQ | OP_GT
+            | OP_GT_EQ | OP_IN => {
+                let bop = match op {
+                    OP_ADD => BinaryOp::Add,
+                    OP_SUB => BinaryOp::Sub,
+                    OP_MUL => BinaryOp::Mul,
+                    OP_DIV => BinaryOp::Div,
+                    OP_REM => BinaryOp::Rem,
+                    OP_POW => BinaryOp::Pow,
+                    OP_BITAND => BinaryOp::BitAnd,
+                    OP_BITOR => BinaryOp::BitOr,
+                    OP_BITXOR => BinaryOp::BitXor,
+                    OP_SHL => BinaryOp::Shl,
+                    OP_SHR => BinaryOp::Shr,
+                    OP_EQ => BinaryOp::Eq,
+                    OP_NOT_EQ => BinaryOp::NotEq,
+                    OP_LT => BinaryOp::Lt,
+                    OP_LT_EQ => BinaryOp::LtEq,
+                    OP_GT => BinaryOp::Gt,
+                    OP_GT_EQ => BinaryOp::GtEq,
+                    _ => BinaryOp::In,
+                };
+                let out = {
+                    let frame = &self.vm_frames[fi];
+                    let l = frame.registers[b as usize]
+                        .as_ref()
+                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                    let r = frame.registers[c as usize]
+                        .as_ref()
+                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                    apply_binary(bop, l, r, line)?
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(out);
+            }
+            OP_TRUTHY => {
+                let out = match &self.vm_frames[fi].registers[b as usize] {
+                    Some(v) => v.truthy(),
+                    None => return Err(err_kind(line, "value", "internal error: unset VM register")),
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(Value::Bool(out));
+            }
+            OP_JUMP => {
+                let delta = sign_extend24(word >> 8);
+                let target = actual_ip as isize + delta as isize;
+                if target < 0 || target as usize > proto.code.len() {
+                    return Err(err_kind(line, "value", "internal error: invalid jump target"));
+                }
+                self.vm_frames[fi].ip = target as usize;
+            }
+            OP_JUMP_IF_FALSE => {
+                let truthy = match &self.vm_frames[fi].registers[a as usize] {
+                    Some(v) => v.truthy(),
+                    None => return Err(err_kind(line, "value", "internal error: unset VM register")),
+                };
+                if !truthy {
+                    let delta = sign_extend16(word >> 16);
+                    let target = actual_ip as isize + delta as isize;
+                    self.vm_frames[fi].ip = target as usize;
+                }
+            }
+            OP_JUMP_IF_BOUND => {
+                if self.vm_frames[fi].bound_params.get(a as usize).copied().unwrap_or(false) {
+                    let delta = sign_extend16(word >> 16);
+                    let target = actual_ip as isize + delta as isize;
+                    self.vm_frames[fi].ip = target as usize;
+                }
+            }
+            OP_JUMP_IF_FALSE_ABS => {
+                let truthy = match &self.vm_frames[fi].registers[a as usize] {
+                    Some(v) => v.truthy(),
+                    None => return Err(err_kind(line, "value", "internal error: unset VM register")),
+                };
+                if !truthy {
+                    self.vm_frames[fi].ip = proto.code[actual_ip + 1] as usize;
+                } else {
+                    self.vm_frames[fi].ip = actual_ip + 2;
+                }
+            }
+            OP_JUMP_IF_BOUND_ABS => {
+                if self.vm_frames[fi].bound_params.get(a as usize).copied().unwrap_or(false) {
+                    self.vm_frames[fi].ip = proto.code[actual_ip + 1] as usize;
+                } else {
+                    self.vm_frames[fi].ip = actual_ip + 2;
+                }
+            }
+            OP_MAKE_LIST => {
+                let base = b as usize;
+                let count = c as usize;
+                let mut items = Vec::with_capacity(count);
+                for i in 0..count {
+                    items.push(self.reg_get(fi, (base + i) as u32)?);
+                }
+                self.reg_set(fi, a, Value::list(items));
+            }
+            OP_MAKE_MAP => {
+                let base = b as usize;
+                let count = c as usize;
+                let mut pairs = Vec::with_capacity(count);
+                for i in 0..count {
+                    let key = self.reg_get(fi, (base + i * 2) as u32)?;
+                    let value = self.reg_get(fi, (base + i * 2 + 1) as u32)?;
+                    pairs.push((key, value));
+                }
+                let map = Value::map(pairs).map_err(|e| host_err(line, &e))?;
+                self.reg_set(fi, a, map);
+            }
+            OP_VALIDATE_MAP_KEY => {
+                let key = self.reg_get(fi, a)?;
+                validate_map_key(&key, line)?;
+            }
+            OP_MAKE_CLOSURE => {
+                let child_id = b as usize;
+                let child = self
+                    .vm_protos
+                    .get(child_id)
+                    .ok_or_else(|| err_kind(line, "value", "internal error: missing child proto"))?
+                    .clone();
+                let mut captures: Vec<Option<Value>> = Vec::with_capacity(child.capture_sources.len());
+                for source in &child.capture_sources {
+                    match source {
+                        CaptureSource::ParentLocal(slot) => {
+                            captures.push(self.vm_frames[fi].registers.get(*slot as usize).cloned().flatten());
+                        }
+                        CaptureSource::ParentCapture(idx) => {
+                            captures.push(self.vm_frames[fi].captures.get(*idx as usize).cloned().flatten());
+                        }
+                    }
+                }
+                // Differential drop-timing compatibility for Cell-rooted
+                // closure cycles: when a closure captures a cell handle, keep
+                // host locals of the defining frame alive inside the closure's
+                // capture snapshot until the cycle is collected (the
+                // tree-walking oracle's full-frame snapshot has this effect).
+                if captures.iter().flatten().any(|v| matches!(v, Value::Cell(_))) {
+                    let local_count = proto.local_count as usize;
+                    for slot in 0..local_count {
+                        let host = match self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) {
+                            Some(Value::Host(h)) => Some(h.clone()),
+                            _ => None,
+                        };
+                        if let Some(h) = host {
+                            let already = captures.iter().flatten().any(|v| matches!(v, Value::Host(x) if Rc::ptr_eq(x, &h)));
+                            if !already {
+                                captures.push(Some(Value::Host(h)));
+                            }
+                        }
+                    }
+                }
+                let module_id = self.vm_frames[fi].module_id;
+                let func = VmFunctionVal {
+                    name: child.name.clone(),
+                    proto_id: child_id,
+                    captures: Rc::from(captures),
+                    module_id,
+                    interpreter_id: self.id,
+                };
+                self.reg_set(fi, a, Value::VmFunction(Rc::new(func)));
+            }
+            OP_GET_ATTR => {
+                let name = &proto.names[c as usize];
+                let value = match &self.vm_frames[fi].registers[b as usize] {
+                    Some(Value::Module(mv)) => {
+                        let mv = mv.clone();
+                        self.module_export_value(&mv, name, line)?
+                    }
+                    Some(Value::Host(_)) => {
+                        let base = self.vm_frames[fi].registers[b as usize].clone().expect("checked");
+                        self.host_property(&base, name, line)?
+                    }
+                    Some(base) => get_attribute(base, name, line)?,
+                    None => return Err(err_kind(line, "value", "internal error: unset VM register")),
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
+            OP_GET_INDEX => {
+                let value = {
+                    let frame = &self.vm_frames[fi];
+                    let base = frame.registers[b as usize]
+                        .as_ref()
+                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                    let key = frame.registers[c as usize]
+                        .as_ref()
+                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                    index_value(base, key, line)?
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
+            OP_SLICE => {
+                let meta = &proto.slices[c as usize];
+                let base = self.reg_get(fi, b)?;
+                let start = self.reg_get_opt(fi, meta.start)?;
+                let stop = self.reg_get_opt(fi, meta.stop)?;
+                let step = self.reg_get_opt(fi, meta.step)?;
+                let value = index_slice(&base, start.as_ref(), stop.as_ref(), step.as_ref(), line)?;
+                self.reg_set(fi, a, value);
+            }
+            OP_FORMAT => {
+                let meta = &proto.formats[b as usize];
+                let mut out = String::new();
+                for part in &meta.parts {
+                    match part {
+                        FormatPartMeta::Text(t) => out.push_str(t),
+                        FormatPartMeta::Reg(r) => {
+                            let v = self.reg_get(fi, *r as u32)?;
+                            out.push_str(&format!("{}", v));
+                        }
+                    }
+                }
+                self.reg_set(fi, a, Value::str(out));
+            }
+            OP_CALL => {
+                let callee = self.reg_get(fi, a)?;
+                let dest = b as u16;
+                let meta = &proto.calls[c as usize];
+                match &callee {
+                    Value::VmFunction(f) => {
+                        let f = f.clone();
+                        if f.interpreter_id != 0 && f.interpreter_id != self.id {
+                            return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
+                        }
+                        let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, Some(dest), false)?;
+                        self.vm_frames.push(frame);
+                    }
+                    Value::BuiltinRef(_) | Value::Builtin(_) if meta.keywords.is_empty() => {
+                        let name: &str = match &callee {
+                            Value::BuiltinRef(n) => n,
+                            Value::Builtin(n) => n.as_str(),
+                            _ => unreachable!(),
+                        };
+                        let argc = meta.arg_count as usize;
+                        let mut stack = [Value::None, Value::None, Value::None, Value::None];
+                        let vec_args;
+                        let args_slice: &[Value] = if argc <= 4 {
+                            for i in 0..argc {
+                                stack[i] = self.reg_get(fi, meta.arg_base as u32 + i as u32)?;
+                            }
+                            &stack[..argc]
+                        } else {
+                            let mut v = Vec::with_capacity(argc);
+                            for i in 0..argc {
+                                v.push(self.reg_get(fi, meta.arg_base as u32 + i as u32)?);
+                            }
+                            vec_args = v;
+                            &vec_args
+                        };
+                        let result = call_builtin_with_stdio(name, args_slice, line, &self.script_args, &mut *self.stdio)?;
+                        self.reg_set(fi, dest as u32, result);
+                    }
+                    _ => {
+                        let args = self.vm_build_args(fi, meta)?;
+                        let result = self.call_value_with_args(&callee, args, line)?;
+                        self.reg_set(fi, dest as u32, result);
+                    }
+                }
+            }
+            OP_METHOD_CALL => {
+                let dest = a as u16;
+                let meta = &proto.methods[b as usize];
+                self.vm_method_call(fi, &proto, meta, dest, line)?;
+            }
+            OP_ASSIGN_PLACE => {
+                let meta = &proto.assigns[a as usize];
+                self.vm_assign_place(fi, &proto, meta, line)?;
+            }
+            OP_BIND_PATTERN => {
+                let value = self.reg_get(fi, b)?;
+                let desc = &proto.patterns[a as usize];
+                self.vm_bind_destructure(fi, &proto, desc, &value, line)?;
+            }
+            OP_CONSTRUCT => {
+                let meta = &proto.constructs[b as usize];
+                let value = self.vm_construct(fi, &proto, meta, line)?;
+                self.reg_set(fi, a, value);
+            }
+            OP_CONSTRUCT_PREPARE => {
+                let prefix = self.reg_get(fi, a)?;
+                let variant = proto.prepares[b as usize].clone();
+                match prefix {
+                    Value::EnumType(decl) => {
+                        if decl.variant(&variant).is_none() {
+                            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant)));
+                        }
+                        self.reg_set(fi, c, Value::Bool(true));
+                    }
+                    Value::RecordType(rt) => {
+                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
+                    }
+                    other => {
+                        let head_value = match &other {
+                            Value::Module(mv) => {
+                                let mv = mv.clone();
+                                self.module_export_value(&mv, &variant, line)?
+                            }
+                            Value::Host(_) => self.host_property(&other, &variant, line)?,
+                            _ => get_attribute(&other, &variant, line)?,
+                        };
+                        match head_value {
+                            Value::RecordType(_) => {
+                                self.reg_set(fi, a, head_value);
+                                self.reg_set(fi, c, Value::Bool(false));
+                            }
+                            Value::EnumType(decl) => {
+                                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                                return Err(err_kind(
+                                    line,
+                                    "type",
+                                    format!(
+                                        "enum type {} requires a variant name (write {}.{} {{ ... }})",
+                                        decl.name, decl.name, first
+                                    ),
+                                ));
+                            }
+                            other => {
+                                return Err(err_kind(
+                                    line,
+                                    "type",
+                                    format!("cannot construct record from {} (type {})", other.repr(), other.type_name()),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            OP_CONSTRUCT_CHECK => {
+                let head = self.reg_get(fi, a)?;
+                match head {
+                    Value::RecordType(_) => {}
+                    Value::EnumType(decl) => {
+                        let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            format!(
+                                "enum type {} requires a variant name (write {}.{} {{ ... }})",
+                                decl.name, decl.name, first
+                            ),
+                        ));
+                    }
+                    other => {
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            format!("cannot construct record from {} (type {})", other.repr(), other.type_name()),
+                        ));
+                    }
+                }
+            }
+            OP_RESOLVE_VARIANT_HEAD => {
+                let meta = &proto.variant_heads[b as usize];
+                let value = self.reg_get(fi, a)?;
+                let Value::EnumType(decl) = value else {
+                    return Err(err_kind(
+                        line,
+                        "type",
+                        format!(
+                            "variant pattern requires an enum type value, got {} (type {})",
+                            value.repr(),
+                            value.type_name()
+                        ),
+                    ));
+                };
+                let Some(vdecl) = decl.variant(&meta.variant) else {
+                    return Err(err_kind(
+                        line,
+                        "type",
+                        format!("enum {} has no variant '{}'", decl.name, meta.variant),
+                    ));
+                };
+                for fname in &meta.fields {
+                    if !vdecl.fields.contains(fname) {
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            format!("variant {}.{} has no field '{}'", decl.name, meta.variant, fname),
+                        ));
+                    }
+                }
+            }
+            OP_TEST_PATTERN => {
+                let value = self.reg_get(fi, b)?;
+                let desc = &proto.patterns[a as usize];
+                let mut bindings = Vec::new();
+                let matched = self.vm_match_pattern(fi, &proto, desc, &value, &mut bindings, line)?;
+                if matched {
+                    for (target, val) in bindings {
+                        self.vm_assign_binding(fi, &target, val, line)?;
+                    }
+                }
+                self.reg_set(fi, c, Value::Bool(matched));
+            }
+            OP_NO_MATCH => {
+                let value = self.reg_get(fi, a)?;
+                return Err(err_kind(line, "value", format!("no match for value {}", value.repr())));
+            }
+            OP_SET_TRY_NORMAL => {
+                let tid = a as usize;
+                let state = &mut self.vm_frames[fi].try_states[tid];
+                state.completion = Completion::Normal;
+                state.value = None;
+                state.error = None;
+                state.line = 0;
+            }
+            OP_SET_TRY_RETURN => {
+                let tid = a as usize;
+                let value = self.reg_get(fi, b)?;
+                let state = &mut self.vm_frames[fi].try_states[tid];
+                state.completion = Completion::Return;
+                state.value = Some(value);
+                state.error = None;
+                state.line = line;
+            }
+            OP_SET_TRY_JUMP => {
+                let tid = a as usize;
+                let state = &mut self.vm_frames[fi].try_states[tid];
+                state.completion = if b == 1 { Completion::Break } else { Completion::Continue };
+                state.value = None;
+                state.error = None;
+                state.line = line;
+            }
+            OP_DISPATCH_FINALLY => {
+                let meta = &proto.finally_metas[a as usize];
+                let tid = meta.try_id as usize;
+                let (completion, value, err, state_line) = {
+                    let state = &mut self.vm_frames[fi].try_states[tid];
+                    (
+                        state.completion.clone(),
+                        state.value.take(),
+                        state.error.take(),
+                        state.line,
+                    )
+                };
+                match completion {
+                    Completion::Normal => {
+                        self.vm_frames[fi].ip = meta.after_ip as usize;
+                    }
+                    Completion::Return => {
+                        if let Some(outer) = &meta.outer {
+                            let value = value.unwrap_or(Value::None);
+                            let state = &mut self.vm_frames[fi].try_states[outer.try_id as usize];
+                            state.completion = Completion::Return;
+                            state.value = Some(value);
+                            state.error = None;
+                            state.line = state_line;
+                            self.vm_frames[fi].ip = outer.finally_ip as usize;
+                        } else if proto.is_function {
+                            return self.vm_return_frame(value.unwrap_or(Value::None));
+                        } else {
+                            let err = self.vm_flow_error(VmFlow::Return, state_line, &proto);
+                            return Err(err);
+                        }
+                    }
+                    Completion::Break | Completion::Continue => {
+                        let is_break = completion == Completion::Break;
+                        let outer_jump = meta.outer_jump.clone();
+                        let target = if is_break { meta.break_target } else { meta.continue_target };
+                        if let Some(outer) = outer_jump {
+                            let state = &mut self.vm_frames[fi].try_states[outer.try_id as usize];
+                            state.completion = completion;
+                            state.value = None;
+                            state.error = None;
+                            state.line = state_line;
+                            self.vm_frames[fi].ip = outer.finally_ip as usize;
+                        } else if let Some(t) = target {
+                            self.vm_frames[fi].ip = t as usize;
+                        } else {
+                            let flow = if is_break { VmFlow::Break } else { VmFlow::Continue };
+                            let err = self.vm_flow_error(flow, state_line, &proto);
+                            return Err(err);
+                        }
+                    }
+                    Completion::Error => {
+                        if let Some(err) = err {
+                            return Err(err);
+                        }
+                        return Err(err_kind(state_line, "value", "internal error: missing pending error"));
+                    }
+                }
+            }
+            OP_CLEAR_CAUGHT => {
+                self.vm_frames[fi].caught_error = None;
+            }
+            OP_BIND_CAUGHT_LOCAL => {
+                let value = self.vm_frames[fi].caught_error.take().unwrap_or(Value::None);
+                let slot = a as usize;
+                if slot >= self.vm_frames[fi].registers.len() {
+                    self.vm_frames[fi].registers.resize(slot + 1, None);
+                }
+                self.vm_frames[fi].registers[slot] = Some(value);
+            }
+            OP_BIND_CAUGHT_GLOBAL => {
+                let value = self.vm_frames[fi].caught_error.take().unwrap_or(Value::None);
+                let module_id = self.vm_frames[fi].module_id;
+                let slot = a as usize;
+                if slot >= self.modules[module_id].global_slots.len() {
+                    return Err(err_kind(line, "value", "internal error: global slot out of range"));
+                }
+                self.modules[module_id].global_slots[slot] = Some(value);
+            }
+            OP_BIND_CAUGHT_IMPORTED => {
+                let name = proto.names[a as usize].clone();
+                self.vm_frames[fi].caught_error = None;
+                return Err(err_kind(line, "immutable", format!("cannot assign to imported binding '{}'", name)));
+            }
+            OP_THROW => {
+                let value = self.reg_get(fi, a)?;
+                return Err(match &value {
+                    Value::Error(_) => RuntimeError::from_value(&value, line).expect("error checked"),
+                    Value::Str(s) => err_kind(line, "user", (**s).clone()),
+                    _ => err_kind(line, "type", "can only throw an error or string"),
+                });
+            }
+            OP_RETURN => {
+                let value = self.reg_get(fi, a)?;
+                return self.vm_return_frame(value);
+            }
+            OP_RETURN_NONE => {
+                return self.vm_return_frame(Value::None);
+            }
+            OP_FLOW_BREAK => {
+                let err = self.vm_flow_error(VmFlow::Break, line, &proto);
+                return Err(err);
+            }
+            OP_FLOW_CONTINUE => {
+                let err = self.vm_flow_error(VmFlow::Continue, line, &proto);
+                return Err(err);
+            }
+            OP_FLOW_RETURN => {
+                let err = self.vm_flow_error(VmFlow::Return, line, &proto);
+                return Err(err);
+            }
+            OP_RAISE => {
+                let meta = &proto.raises[a as usize];
+                return Err(err_kind(line, &meta.kind, &meta.message));
+            }
+            OP_FOR_PREPARE => {
+                let base = a as usize;
+                let iter_val = self.reg_get(fi, base as u32)?;
+                let is_iter_host = matches!(&iter_val, Value::Host(h) if h.descriptor().is_iterator());
+                if is_iter_host {
+                    self.reg_set(fi, (base + 1) as u32, Value::None);
+                    self.reg_set(fi, (base + 2) as u32, Value::int(0));
+                    self.reg_set(fi, (base + 3) as u32, Value::None);
+                } else {
+                    let items = self.iter_items(&iter_val, line)?;
+                    self.reg_set(fi, (base + 1) as u32, Value::list(items));
+                    self.reg_set(fi, (base + 2) as u32, Value::int(0));
+                    self.reg_set(fi, (base + 3) as u32, Value::None);
+                }
+            }
+            OP_FOR_NEXT => {
+                let base = a as usize;
+                let meta = &proto.for_metas[b as usize];
+                let iter_val = self.reg_get(fi, base as u32)?;
+                if matches!(&iter_val, Value::Host(h) if h.descriptor().is_iterator()) {
+                    match self.host_iterator_step(&iter_val, line)? {
+                        Some(item) => self.reg_set(fi, (base + 3) as u32, item),
+                        None => self.vm_frames[fi].ip = meta.done_ip as usize,
+                    }
+                } else {
+                    let snapshot = self.reg_get(fi, (base + 1) as u32)?;
+                    let idx_val = self.reg_get(fi, (base + 2) as u32)?;
+                    let idx = match idx_val {
+                        Value::Number(n) => n.to_i64().unwrap_or(0) as usize,
+                        _ => 0,
+                    };
+                    let next_item = match &snapshot {
+                        Value::List(items) => items.get(idx).cloned(),
+                        _ => None,
+                    };
+                    if let Some(item) = next_item {
+                        self.reg_set(fi, (base + 2) as u32, Value::int((idx + 1) as i64));
+                        self.reg_set(fi, (base + 3) as u32, item);
+                    } else {
+                        self.vm_frames[fi].ip = meta.done_ip as usize;
+                    }
+                }
+            }
+            _ => {
+                return Err(err_kind(line, "value", format!("internal error: unknown opcode {}", op)));
+            }
+        }
+        Ok(Step::Continue)
+    }
+
+    // ---- shared VM helpers -------------------------------------------------
+
+    fn vm_build_args(&self, fi: usize, meta: &CallMeta) -> IResult<EvaluatedArgs> {
+        let mut positional = Vec::new();
+        let mut keywords = Vec::new();
+        for i in 0..meta.arg_count {
+            let value = self.reg_get(fi, meta.arg_base as u32 + i as u32)?;
+            if let Some((_, name)) = meta.keywords.iter().find(|(pos, _)| *pos == i) {
+                keywords.push((name.clone(), value));
+            } else {
+                positional.push(value);
+            }
+        }
+        Ok(EvaluatedArgs { positional, keywords })
+    }
+
+    fn vm_build_args_raw(
+        &self,
+        fi: usize,
+        arg_base: u16,
+        arg_count: u16,
+        keywords: &[(u16, String)],
+    ) -> IResult<EvaluatedArgs> {
+        let mut positional = Vec::new();
+        let mut kws = Vec::new();
+        for i in 0..arg_count {
+            let value = self.reg_get(fi, arg_base as u32 + i as u32)?;
+            if let Some((_, name)) = keywords.iter().find(|(pos, _)| *pos == i) {
+                kws.push((name.clone(), value));
+            } else {
+                positional.push(value);
+            }
+        }
+        Ok(EvaluatedArgs { positional, keywords: kws })
+    }
+
+    fn vm_root_info(&self, fi: usize, proto: &Proto, root: &RootRef) -> RootInfo {
+        match root {
+            RootRef::Local(slot) => {
+                let idx = *slot as usize;
+                let name = proto.local_names.get(idx).cloned().unwrap_or_else(|| "<local>".to_string());
+                match self.vm_frames[fi].registers.get(idx).and_then(|v| v.clone()) {
+                    Some(v) => RootInfo {
+                        name,
+                        kind: RootKind::Local,
+                        value: Some(v),
+                        storage: RootStorage::Local(idx),
+                    },
+                    None => RootInfo {
+                        name,
+                        kind: RootKind::LocalUninitialized,
+                        value: None,
+                        storage: RootStorage::Local(idx),
+                    },
+                }
+            }
+            RootRef::Capture(idx) => {
+                let i = *idx as usize;
+                let name = proto.capture_names.get(i).cloned().unwrap_or_else(|| "<capture>".to_string());
+                match self.vm_frames[fi].captures.get(i).and_then(|v| v.clone()) {
+                    Some(v) => RootInfo {
+                        name,
+                        kind: RootKind::Captured,
+                        value: Some(v),
+                        storage: RootStorage::None,
+                    },
+                    None => RootInfo {
+                        name,
+                        kind: RootKind::CapturedUninitialized,
+                        value: None,
+                        storage: RootStorage::None,
+                    },
+                }
+            }
+            RootRef::Name(name) => {
+                let module_id = self.vm_frames[fi].module_id;
+                let env = &self.modules[module_id];
+                if let Some(v) = env.global_get(name) {
+                    let slot = *env.global_index.get(name).unwrap();
+                    RootInfo {
+                        name: name.clone(),
+                        kind: RootKind::Global,
+                        value: Some(v.clone()),
+                        storage: RootStorage::Global(slot),
+                    }
+                } else if let Some(v) = env.imports.get(name) {
+                    RootInfo {
+                        name: name.clone(),
+                        kind: RootKind::Imported,
+                        value: Some(v.clone()),
+                        storage: RootStorage::None,
+                    }
+                } else if let Some(s) = builtin_static(name) {
+                    RootInfo {
+                        name: name.clone(),
+                        kind: RootKind::BuiltinOnly,
+                        value: Some(Value::BuiltinRef(s)),
+                        storage: RootStorage::None,
+                    }
+                } else {
+                    RootInfo {
+                        name: name.clone(),
+                        kind: RootKind::Undefined,
+                        value: None,
+                        storage: RootStorage::None,
+                    }
+                }
+            }
+        }
+    }
+
+    fn vm_root_name(proto: &Proto, root: &RootRef) -> String {
+        match root {
+            RootRef::Local(slot) => proto.local_names.get(*slot as usize).cloned().unwrap_or_else(|| "<local>".to_string()),
+            RootRef::Capture(idx) => proto.capture_names.get(*idx as usize).cloned().unwrap_or_else(|| "<capture>".to_string()),
+            RootRef::Name(name) => name.clone(),
+        }
+    }
+
+    fn vm_read_root(info: &RootInfo, line: usize) -> IResult<Value> {
+        match info.kind {
+            RootKind::Local | RootKind::Captured | RootKind::Global | RootKind::Imported | RootKind::BuiltinOnly => {
+                info.value.clone().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", info.name)))
+            }
+            RootKind::LocalUninitialized | RootKind::CapturedUninitialized => Err(uninitialized_error(line, &info.name)),
+            RootKind::Undefined => Err(err_kind(line, "undefined", format!("undefined variable '{}'", info.name))),
+        }
+    }
+
+    fn vm_make_segment(&self, fi: usize, desc: &SegmentDesc) -> IResult<Segment> {
+        match desc {
+            SegmentDesc::Key(k) => Ok(Segment::Key(k.clone())),
+            SegmentDesc::Index(r) => Ok(Segment::Index(self.reg_get(fi, *r as u32)?)),
+        }
+    }
+
+    fn vm_read_segments_local(
+        &mut self,
+        fi: usize,
+        root: &Value,
+        segments: &[SegmentDesc],
+        line: usize,
+    ) -> IResult<Value> {
+        let mut cur = root.clone();
+        for seg in segments {
+            cur = match seg {
+                SegmentDesc::Index(r) => {
+                    let key = self.reg_get(fi, *r as u32)?;
+                    index_value(&cur, &key, line)?
+                }
+                SegmentDesc::Key(k) => match &cur {
+                    Value::Module(mv) => {
+                        let mv = mv.clone();
+                        self.module_export_value(&mv, k, line)?
+                    }
+                    _ => self.get_attribute_ctx(&cur, k, line)?,
+                },
+            };
+        }
+        Ok(cur)
+    }
+
+    fn vm_place_segments(&self, fi: usize, desc: &PlaceDesc) -> IResult<Vec<Segment>> {
+        let mut segments = Vec::with_capacity(desc.segments.len());
+        for seg in &desc.segments {
+            match seg {
+                SegmentDesc::Key(k) => segments.push(Segment::Key(k.clone())),
+                SegmentDesc::Index(r) => segments.push(Segment::Index(self.reg_get(fi, *r as u32)?)),
+            }
+        }
+        Ok(segments)
+    }
+
+    fn vm_read_place(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        root: &RootRef,
+        segments: &[Segment],
+        line: usize,
+    ) -> IResult<Value> {
+        let info = self.vm_root_info(fi, proto, root);
+        let mut cur = Self::vm_read_root(&info, line)?;
+        for seg in segments {
+            cur = match seg {
+                Segment::Index(v) => index_value(&cur, v, line)?,
+                Segment::Key(k) => match &cur {
+                    Value::Module(mv) => {
+                        let mv = mv.clone();
+                        self.module_export_value(&mv, k, line)?
+                    }
+                    _ => self.get_attribute_ctx(&cur, k, line)?,
+                },
+            };
+        }
+        Ok(cur)
+    }
+
+    fn vm_take_mutable_root(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        root: &RootRef,
+        line: usize,
+    ) -> IResult<MutableRoot> {
+        match root {
+            RootRef::Local(slot) => {
+                let slot = *slot as usize;
+                let name = proto.local_names.get(slot).cloned().unwrap_or_else(|| "<local>".to_string());
+                let value = self.vm_frames[fi].registers.get_mut(slot)
+                    .and_then(|v| v.take())
+                    .ok_or_else(|| uninitialized_error(line, &name))?;
+                Ok(MutableRoot { name, kind: RootKind::Local, value, storage: RootStorage::Local(slot) })
+            }
+            RootRef::Capture(idx) => {
+                let idx = *idx as usize;
+                let name = proto.capture_names.get(idx).cloned().unwrap_or_else(|| "<capture>".to_string());
+                let value = self.vm_frames[fi].captures.get(idx).and_then(|v| v.clone())
+                    .ok_or_else(|| uninitialized_error(line, &name))?;
+                if matches!(value, Value::Module(_)) {
+                    Ok(MutableRoot { name, kind: RootKind::Captured, value, storage: RootStorage::None })
+                } else {
+                    Err(captured_mutation_error(line, &name))
+                }
+            }
+            RootRef::Name(name) => {
+                let module_id = self.vm_frames[fi].module_id;
+                if self.modules[module_id].global_get(name).is_some() {
+                    let slot = *self.modules[module_id].global_index.get(name).expect("slot");
+                    let value = self.modules[module_id].global_slots[slot].take()
+                        .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
+                    return Ok(MutableRoot { name: name.clone(), kind: RootKind::Global, value, storage: RootStorage::Global(slot) });
+                }
+                if let Some(value) = self.modules[module_id].imports.get(name).cloned() {
+                    if matches!(value, Value::Module(_)) {
+                        return Ok(MutableRoot { name: name.clone(), kind: RootKind::Imported, value, storage: RootStorage::None });
+                    }
+                    return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", name)));
+                }
+                if is_builtin(name) {
+                    return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
+                }
+                Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)))
+            }
+        }
+    }
+
+    fn vm_root_is_builtin_only(&self, fi: usize, _proto: &Proto, root: &RootRef) -> Option<String> {
+        match root {
+            RootRef::Local(_) | RootRef::Capture(_) => None,
+            RootRef::Name(name) => {
+                let module_id = self.vm_frames[fi].module_id;
+                let env = &self.modules[module_id];
+                if env.global_get(name).is_some() || env.imports.contains_key(name) {
+                    None
+                } else if is_builtin(name) {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn vm_put_root(&mut self, fi: usize, storage: &RootStorage, value: Value) {
+        match storage {
+            RootStorage::Local(slot) => {
+                if *slot < self.vm_frames[fi].registers.len() {
+                    self.vm_frames[fi].registers[*slot] = Some(value);
+                }
+            }
+            RootStorage::Global(slot) => {
+                let module_id = self.vm_frames[fi].module_id;
+                if *slot < self.modules[module_id].global_slots.len() {
+                    self.modules[module_id].global_slots[*slot] = Some(value);
+                }
+            }
+            RootStorage::None => {}
+        }
+    }
+
+    fn vm_mutate_root<R>(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        root: &RootRef,
+        line: usize,
+        op: impl FnOnce(&mut Interpreter, &mut Value) -> IResult<R>,
+    ) -> IResult<R> {
+        let mut mutable = self.vm_take_mutable_root(fi, proto, root, line)?;
+        let result = op(self, &mut mutable.value);
+        let value = std::mem::replace(&mut mutable.value, Value::None);
+        self.vm_put_root(fi, &mutable.storage, value);
+        let _ = mutable.name;
+        let _ = mutable.kind;
+        result
+    }
+
+    fn vm_assign_place(&mut self, fi: usize, proto: &Proto, meta: &AssignMeta, line: usize) -> IResult<()> {
+        let rhs = self.reg_get(fi, meta.rhs_reg as u32)?;
+        // Fast path for local-rooted place updates: take the unique local
+        // value, read/write its path without heap-allocated segment lists,
+        // and put it back. This preserves copy-on-write and avoids holding
+        // extra aliases during mutation.
+        if let RootRef::Local(slot) = meta.place.root {
+            let slot = slot as usize;
+            let mut root = match self.vm_frames[fi].registers.get_mut(slot).and_then(|v| v.take()) {
+                Some(v) => v,
+                None => {
+                    let name = proto.local_names.get(slot).cloned().unwrap_or_else(|| "<local>".to_string());
+                    return Err(uninitialized_error(line, &name));
+                }
+            };
+            let result = (|| -> IResult<()> {
+                let computed = if let Some(bop) = meta.op {
+                    let old = self.vm_read_segments_local(fi, &root, &meta.place.segments, line)?;
+                    apply_binary(bop, &old, &rhs, line)?
+                } else {
+                    rhs
+                };
+                if meta.place.segments.is_empty() {
+                    return Err(err_kind(line, "value", "invalid assignment target"));
+                }
+                let last = meta.place.segments.len() - 1;
+                let mut parent: &mut Value = &mut root;
+                for seg_desc in &meta.place.segments[..last] {
+                    let seg = self.vm_make_segment(fi, seg_desc)?;
+                    parent = descend_mut(parent, &seg, line)?;
+                }
+                let final_seg = self.vm_make_segment(fi, &meta.place.segments[last])?;
+                set_final(parent, &final_seg, computed, line)
+            })();
+            self.vm_frames[fi].registers[slot] = Some(root);
+            return result;
+        }
+        let segments = self.vm_place_segments(fi, &meta.place)?;
+        if let Some(bop) = meta.op {
+            if let Some(name) = self.vm_root_is_builtin_only(fi, proto, &meta.place.root) {
+                return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
+            }
+            let old = self.vm_read_place(fi, proto, &meta.place.root, &segments, line)?;
+            let computed = apply_binary(bop, &old, &rhs, line)?;
+            if segments.is_empty() {
+                return Err(err_kind(line, "value", "invalid assignment target"));
+            }
+            let last = segments.len() - 1;
+            let parent_segments = segments[..last].to_vec();
+            let final_seg = segments[last].clone();
+            self.vm_mutate_root(fi, proto, &meta.place.root, line, |_interp, root_value| {
+                let mut parent: &mut Value = root_value;
+                for seg in &parent_segments {
+                    parent = descend_mut(parent, seg, line)?;
+                }
+                set_final(parent, &final_seg, computed, line)
+            })?;
+        } else {
+            if segments.is_empty() {
+                return Err(err_kind(line, "value", "invalid assignment target"));
+            }
+            let last = segments.len() - 1;
+            let parent_segments = segments[..last].to_vec();
+            let final_seg = segments[last].clone();
+            self.vm_mutate_root(fi, proto, &meta.place.root, line, |_interp, root_value| {
+                let mut parent: &mut Value = root_value;
+                for seg in &parent_segments {
+                    parent = descend_mut(parent, seg, line)?;
+                }
+                set_final(parent, &final_seg, rhs, line)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn vm_assign_binding(&mut self, fi: usize, target: &BindingTarget, value: Value, line: usize) -> IResult<()> {
+        match target {
+            BindingTarget::Local(slot) => {
+                let slot = *slot as usize;
+                if slot >= self.vm_frames[fi].registers.len() {
+                    self.vm_frames[fi].registers.resize(slot + 1, None);
+                }
+                self.vm_frames[fi].registers[slot] = Some(value);
+                Ok(())
+            }
+            BindingTarget::Global(slot) => {
+                let module_id = self.vm_frames[fi].module_id;
+                let slot = *slot as usize;
+                if slot >= self.modules[module_id].global_slots.len() {
+                    return Err(err_kind(line, "value", "internal error: global slot out of range"));
+                }
+                self.modules[module_id].global_slots[slot] = Some(value);
+                Ok(())
+            }
+            BindingTarget::Imported(name) => {
+                Err(err_kind(line, "immutable", format!("cannot assign to imported binding '{}'", name)))
+            }
+        }
+    }
+
+    fn vm_bind_destructure(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        desc: &PatternDesc,
+        value: &Value,
+        line: usize,
+    ) -> IResult<()> {
+        match desc {
+            PatternDesc::Binding { target } => self.vm_assign_binding(fi, target, value.clone(), line),
+            PatternDesc::List(elems) => {
+                let Value::List(items) = value else {
+                    return Err(err_kind(
+                        line,
+                        "type",
+                        format!("cannot destructure {} (type {}) as a list", value.repr(), value.type_name()),
+                    ));
+                };
+                if items.len() != elems.len() {
+                    return Err(err_kind(
+                        line,
+                        "value",
+                        format!(
+                            "cannot destructure list of length {} into {} names",
+                            items.len(),
+                            elems.len()
+                        ),
+                    ));
+                }
+                for (sub, item) in elems.iter().zip(items.iter()) {
+                    self.vm_bind_destructure(fi, proto, sub, item, line)?;
+                }
+                Ok(())
+            }
+            PatternDesc::Invalid => Err(err_kind(line, "value", "invalid destructuring pattern")),
+            _ => Err(err_kind(line, "value", "invalid destructuring pattern")),
+        }
+    }
+
+    fn vm_match_pattern(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        desc: &PatternDesc,
+        value: &Value,
+        bindings: &mut Vec<(BindingTarget, Value)>,
+        line: usize,
+    ) -> IResult<bool> {
+        match desc {
+            PatternDesc::Wildcard => Ok(true),
+            PatternDesc::Literal(lit) => Ok(lit == value),
+            PatternDesc::Invalid | PatternDesc::List(_) => Ok(false),
+            PatternDesc::Binding { target } => {
+                bindings.push((target.clone(), value.clone()));
+                Ok(true)
+            }
+            PatternDesc::Variant { head_reg, variant, fields } => {
+                let Value::EnumValue(ev) = value else {
+                    return Ok(false);
+                };
+                let head = self.reg_get(fi, *head_reg as u32)?;
+                let Value::EnumType(decl) = head else {
+                    return Err(err_kind(line, "type", "internal error: unresolved enum head"));
+                };
+                if !Rc::ptr_eq(&ev.enum_type, &decl) || ev.variant != *variant {
+                    return Ok(false);
+                }
+                let mut collected = Vec::new();
+                for (fname, sub) in fields {
+                    let Some(fv) = ev.field_value(fname) else {
+                        return Ok(false);
+                    };
+                    if !self.vm_match_pattern(fi, proto, sub, fv, &mut collected, line)? {
+                        return Ok(false);
+                    }
+                }
+                bindings.extend(collected);
+                Ok(true)
+            }
+        }
+    }
+
+    // ---- construction / methods -------------------------------------------
+
+    fn vm_construct(&mut self, fi: usize, proto: &Proto, meta: &ConstructMeta, line: usize) -> IResult<Value> {
+        let _ = proto;
+        match &meta.head {
+            ConstructHead::Prepared { reg, variant, is_variant_reg } => {
+                let is_variant = self.reg_get(fi, *is_variant_reg as u32)?.truthy();
+                if is_variant {
+                    let prefix = self.reg_get(fi, *reg as u32)?;
+                    let Value::EnumType(decl) = prefix else {
+                        return Err(err_kind(line, "type", "internal error: prepared enum head"));
+                    };
+                    self.vm_construct_enum_meta(&decl, variant, fi, &meta.fields, line)
+                } else {
+                    let head = self.reg_get(fi, *reg as u32)?;
+                    let Value::RecordType(rt) = head else {
+                        return Err(err_kind(line, "type", "internal error: prepared record head"));
+                    };
+                    self.vm_construct_record_meta(rt, fi, &meta.fields, line)
+                }
+            }
+            ConstructHead::Prefix { reg, last } => {
+                let prefix = self.reg_get(fi, *reg as u32)?;
+                match prefix {
+                    Value::EnumType(decl) => self.vm_construct_enum_meta(&decl, last, fi, &meta.fields, line),
+                    Value::RecordType(rt) => {
+                        Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)))
+                    }
+                    other => {
+                        let head_value = match &other {
+                            Value::Module(mv) => {
+                                let mv = mv.clone();
+                                self.module_export_value(&mv, last, line)?
+                            }
+                            Value::Host(_) => self.host_property(&other, last, line)?,
+                            _ => get_attribute(&other, last, line)?,
+                        };
+                        self.vm_construct_from_value_meta(head_value, fi, &meta.fields, line)
+                    }
+                }
+            }
+            ConstructHead::Value(reg) => {
+                let head_value = self.reg_get(fi, *reg as u32)?;
+                self.vm_construct_from_value_meta(head_value, fi, &meta.fields, line)
+            }
+        }
+    }
+
+    fn vm_construct_from_value_meta(
+        &mut self,
+        head_value: Value,
+        fi: usize,
+        fields: &[(String, u16)],
+        line: usize,
+    ) -> IResult<Value> {
+        match head_value {
+            Value::EnumType(decl) => {
+                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                Err(err_kind(
+                    line,
+                    "type",
+                    format!(
+                        "enum type {} requires a variant name (write {}.{} {{ ... }})",
+                        decl.name, decl.name, first
+                    ),
+                ))
+            }
+            Value::RecordType(rt) => self.vm_construct_record_meta(rt, fi, fields, line),
+            other => Err(err_kind(
+                line,
+                "type",
+                format!("cannot construct record from {} (type {})", other.repr(), other.type_name()),
+            )),
+        }
+    }
+
+    fn vm_construct_record_meta(
+        &self,
+        record_type: Rc<RecordTypeVal>,
+        fi: usize,
+        fields: &[(String, u16)],
+        line: usize,
+    ) -> IResult<Value> {
+        for (i, (name, _)) in fields.iter().enumerate() {
+            if fields[..i].iter().any(|(prev, _)| prev == name) {
+                return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", name, record_type.name)));
+            }
+            if !record_type.fields.iter().any(|f| f == name) {
+                return Err(err_kind(line, "key", format!("record {} has no field '{}'", record_type.name, name)));
+            }
+        }
+        for declared in &record_type.fields {
+            if !fields.iter().any(|(n, _)| n == declared) {
+                return Err(err_kind(line, "value", format!("missing field '{}' for record {}", declared, record_type.name)));
+            }
+        }
+        let mut values: Vec<Value> = Vec::with_capacity(record_type.fields.len());
+        for declared in &record_type.fields {
+            let (_, reg) = fields.iter().find(|(n, _)| n == declared).expect("validated");
+            values.push(self.vm_frames[fi].registers[*reg as usize].clone().unwrap_or(Value::None));
+        }
+        Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })))
+    }
+
+    fn vm_construct_enum_meta(
+        &self,
+        decl: &Rc<EnumTypeVal>,
+        variant_name: &str,
+        fi: usize,
+        fields: &[(String, u16)],
+        line: usize,
+    ) -> IResult<Value> {
+        let Some(vdecl) = decl.variant(variant_name) else {
+            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant_name)));
+        };
+        for (i, (name, _)) in fields.iter().enumerate() {
+            if fields[..i].iter().any(|(prev, _)| prev == name) {
+                return Err(err_kind(
+                    line,
+                    "value",
+                    format!("duplicate field '{}' in variant {}.{}", name, decl.name, variant_name),
+                ));
+            }
+            if !vdecl.fields.contains(name) {
+                return Err(err_kind(
+                    line,
+                    "type",
+                    format!("variant {}.{} has no field '{}'", decl.name, variant_name, name),
+                ));
+            }
+        }
+        for f in &vdecl.fields {
+            if !fields.iter().any(|(n, _)| n == f) {
+                return Err(err_kind(
+                    line,
+                    "value",
+                    format!("missing field '{}' for variant {}.{}", f, decl.name, variant_name),
+                ));
+            }
+        }
+        let mut ordered: Vec<(String, Value)> = Vec::with_capacity(vdecl.fields.len());
+        for f in &vdecl.fields {
+            let (_, reg) = fields.iter().find(|(n, _)| n == f).expect("missing checked");
+            let value = self.vm_frames[fi].registers[*reg as usize].clone().unwrap_or(Value::None);
+            ordered.push((f.clone(), value));
+        }
+        Ok(Value::EnumValue(Rc::new(EnumVal {
+            enum_type: decl.clone(),
+            variant: variant_name.to_string(),
+            fields: ordered,
+        })))
+    }
+
+    fn vm_method_call(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let method = &meta.method;
+        // Fast path: a bare local binding with only positional arguments.
+        // This covers the dominant container-method loops without root
+        // probes, metadata plumbing, or COW copies caused by held aliases.
+        if meta.keywords.is_empty() && method != "sort" {
+            if let MethodReceiver::Place(place) = &meta.receiver {
+                if place.segments.is_empty() {
+                    if let RootRef::Local(slot) = place.root {
+                        let slot = slot as usize;
+                        let Some(probe) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.clone()) else {
+                            let name = proto.local_names.get(slot).cloned().unwrap_or_else(|| "<local>".to_string());
+                            return Err(uninitialized_error(line, &name));
+                        };
+                        let argc = meta.arg_count as usize;
+                        let mut stack = [Value::None, Value::None, Value::None, Value::None];
+                        let args_vec;
+                        let args_slice: &[Value] = if argc <= 4 {
+                            for i in 0..argc {
+                                stack[i] = self.reg_get(fi, meta.arg_base as u32 + i as u32)?;
+                            }
+                            &stack[..argc]
+                        } else {
+                            let mut v = Vec::with_capacity(argc);
+                            for i in 0..argc {
+                                v.push(self.reg_get(fi, meta.arg_base as u32 + i as u32)?);
+                            }
+                            args_vec = v;
+                            &args_vec
+                        };
+                        if matches!(probe, Value::Module(_)) && method != "copy" {
+                            let out = self.vm_call_module_export(&probe, method, EvaluatedArgs { positional: args_slice.to_vec(), keywords: Vec::new() }, line)?;
+                            self.vm_store_dest(fi, dest, out);
+                            return Ok(());
+                        }
+                        if method != "copy" && matches!(probe, Value::Host(_)) {
+                            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
+                            self.vm_store_dest(fi, dest, out);
+                            return Ok(());
+                        }
+                        if Self::is_mutating_method(&probe, method) {
+                            drop(probe);
+                            let target = self.vm_frames[fi].registers[slot].as_mut().expect("checked local");
+                            let out = call_method_on_value(target, method, args_slice, line)?;
+                            self.vm_store_dest(fi, dest, out);
+                            return Ok(());
+                        }
+                        let mut owned = probe;
+                        self.register_cell_value(&owned);
+                        let out = call_method_on_value(&mut owned, method, args_slice, line)?;
+                        self.vm_store_dest(fi, dest, out);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let args = self.vm_build_args_raw(fi, meta.arg_base, meta.arg_count, &meta.keywords)?;
+        if method == "sort" {
+            return self.vm_sort_call(fi, proto, &meta.receiver, args, dest, line);
+        }
+        match &meta.receiver {
+            MethodReceiver::Value(reg) => {
+                let mut owned = self.reg_get(fi, *reg as u32)?;
+                if matches!(owned, Value::Module(_)) && method != "copy" {
+                    let out = self.vm_call_module_export(&owned, &method, args, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                self.register_cell_value(&owned);
+                if !args.keywords.is_empty() {
+                    return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
+                }
+                if method != "copy" && matches!(owned, Value::Host(_)) {
+                    let out = self.dispatch_host_method(&owned, &method, &args.positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                let out = call_method_on_value(&mut owned, &method, &args.positional, line)?;
+                self.vm_store_dest(fi, dest, out);
+                Ok(())
+            }
+            MethodReceiver::Place(place) => {
+                let root = &place.root;
+                let root_name = Self::vm_root_name(proto, root);
+                let info = self.vm_root_info(fi, proto, root);
+                let is_enum = matches!(info.value, Some(Value::EnumType(_)) | Some(Value::EnumValue(_)));
+                let by_value = method == "copy" || is_enum;
+                let segments = self.vm_place_segments(fi, place)?;
+                if by_value {
+                    let mut owned = self.vm_read_place(fi, proto, root, &segments, line)?;
+                    self.register_cell_value(&owned);
+                    if !args.keywords.is_empty() {
+                        return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
+                    }
+                    let out = call_method_on_value(&mut owned, &method, &args.positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                let kind = info.kind;
+                if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(&method) {
+                    return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
+                }
+                let mut receiver_value = self.vm_read_place(fi, proto, root, &segments, line)?;
+                self.register_cell_value(&receiver_value);
+                if matches!(receiver_value, Value::Module(_)) {
+                    let out = self.vm_call_module_export(&receiver_value, &method, args, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                if !args.keywords.is_empty() {
+                    return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
+                }
+                if matches!(receiver_value, Value::Host(_)) {
+                    let out = self.dispatch_host_method(&receiver_value, &method, &args.positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                if !Self::is_mutating_method(&receiver_value, &method) {
+                    let out = call_method_on_value(&mut receiver_value, &method, &args.positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                // Mutating COW methods on a place.
+                if let Ok(rv) = Self::vm_read_root(&info, line) {
+                    if let Value::Module(mv) = rv {
+                        if let Some(Segment::Key(k)) = segments.first() {
+                            return Err(err_kind(
+                                line,
+                                "immutable",
+                                format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
+                            ));
+                        }
+                    }
+                }
+                drop(info);
+                drop(receiver_value);
+                match kind {
+                    RootKind::Captured => return Err(captured_mutation_error(line, &root_name)),
+                    RootKind::Imported => {
+                        return Err(err_kind(
+                            line,
+                            "immutable",
+                            format!("cannot mutate imported binding '{}' (read-only)", root_name),
+                        ));
+                    }
+                    RootKind::Local | RootKind::Global => {
+                        let out = self.vm_mutate_root(fi, proto, root, line, |interp, root_value| {
+                            let mut target: &mut Value = root_value;
+                            for seg in &segments {
+                                target = descend_mut(target, seg, line)?;
+                            }
+                            let _ = interp;
+                            call_method_on_value(target, &method, &args.positional, line)
+                        })?;
+                        self.vm_store_dest(fi, dest, out);
+                        return Ok(());
+                    }
+                    RootKind::LocalUninitialized | RootKind::CapturedUninitialized => {
+                        return Err(uninitialized_error(line, &root_name));
+                    }
+                    RootKind::BuiltinOnly | RootKind::Undefined => {
+                        return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn vm_store_dest(&mut self, fi: usize, dest: u16, value: Value) {
+        self.reg_set(fi, dest as u32, value);
+    }
+
+    fn vm_call_module_export(&mut self, receiver: &Value, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
+        self.call_module_export_value(receiver, name, args, line)
+    }
+
+    fn vm_sort_call(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        receiver: &MethodReceiver,
+        args: EvaluatedArgs,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        match receiver {
+            MethodReceiver::Place(place) => {
+                let root = &place.root;
+                let root_name = Self::vm_root_name(proto, root);
+                let info = self.vm_root_info(fi, proto, root);
+                if info.kind == RootKind::BuiltinOnly {
+                    return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
+                }
+                let segments = self.vm_place_segments(fi, place)?;
+                let base = self.vm_read_place(fi, proto, root, &segments, line)?;
+                if !args.keywords.is_empty() {
+                    return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
+                }
+                if matches!(base, Value::Module(_)) {
+                    let out = self.vm_call_module_export(
+                        &base,
+                        "sort",
+                        EvaluatedArgs { positional: args.positional, keywords: Vec::new() },
+                        line,
+                    )?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                if matches!(base, Value::Host(_)) {
+                    let out = self.dispatch_host_method(&base, "sort", &args.positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                arity("sort()", &args.positional, &[0, 1], line)?;
+                let items: Vec<Value> = match &base {
+                    Value::List(items) => (**items).clone(),
+                    other => {
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            format!("sort() must be called on a list, got {}", other.type_name()),
+                        ));
+                    }
+                };
+                if let Ok(rv) = Self::vm_read_root(&info, line) {
+                    if let Value::Module(mv) = rv {
+                        if let Some(Segment::Key(k)) = segments.first() {
+                            return Err(err_kind(
+                                line,
+                                "immutable",
+                                format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
+                            ));
+                        }
+                    }
+                }
+                if info.kind == RootKind::Imported {
+                    return Err(err_kind(
+                        line,
+                        "immutable",
+                        format!("cannot mutate imported binding '{}' (read-only)", root_name),
+                    ));
+                }
+                if info.kind == RootKind::Captured {
+                    return Err(captured_mutation_error(line, &root_name));
+                }
+                drop(base);
+                drop(info);
+                let sorted = self.sorted_items(&items, &args.positional, line)?;
+                self.vm_mutate_root(fi, proto, root, line, |_interp, root_value| {
+                    let mut target: &mut Value = root_value;
+                    for seg in &segments {
+                        target = descend_mut(target, seg, line)?;
+                    }
+                    *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
+                    Ok(())
+                })?;
+                self.vm_store_dest(fi, dest, Value::None);
+                Ok(())
+            }
+            MethodReceiver::Value(reg) => {
+                let base = self.reg_get(fi, *reg as u32)?;
+                if !args.keywords.is_empty() {
+                    return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
+                }
+                if matches!(base, Value::Module(_)) {
+                    let out = self.vm_call_module_export(
+                        &base,
+                        "sort",
+                        EvaluatedArgs { positional: args.positional, keywords: Vec::new() },
+                        line,
+                    )?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                if matches!(base, Value::Host(_)) {
+                    let out = self.dispatch_host_method(&base, "sort", &args.positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                arity("sort()", &args.positional, &[0, 1], line)?;
+                let items: Vec<Value> = match &base {
+                    Value::List(items) => (**items).clone(),
+                    other => {
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            format!("sort() must be called on a list, got {}", other.type_name()),
+                        ));
+                    }
+                };
+                let sorted = self.sorted_items(&items, &args.positional, line)?;
+                let mut owned = base;
+                *owned.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
+                self.vm_store_dest(fi, dest, Value::None);
+                Ok(())
+            }
+        }
+    }
+}

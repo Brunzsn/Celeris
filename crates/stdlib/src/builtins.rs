@@ -7,7 +7,31 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub fn is_builtin(name: &str) -> bool {
-    matches!(name, "print" | "length" | "type" | "string" | "bytes" | "integer" | "float" | "boolean" | "enumerate" | "range" | "input" | "args" | "now" | "abs" | "min" | "max" | "exit")
+    builtin_static(name).is_some()
+}
+
+/// Static builtin name lookup (interned builtin values used by bytecode).
+pub fn builtin_static(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "print" => "print",
+        "length" => "length",
+        "type" => "type",
+        "string" => "string",
+        "bytes" => "bytes",
+        "integer" => "integer",
+        "float" => "float",
+        "boolean" => "boolean",
+        "enumerate" => "enumerate",
+        "range" => "range",
+        "input" => "input",
+        "args" => "args",
+        "now" => "now",
+        "abs" => "abs",
+        "min" => "min",
+        "max" => "max",
+        "exit" => "exit",
+        _ => return None,
+    })
 }
 
 pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[String]) -> IResult<Value> {

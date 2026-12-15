@@ -275,14 +275,12 @@ to meet first. Each is a consequence of the principles above, not an accident:
 ### 1.5 Specification and implementation status
 
 This document specifies the full Celeris design; the 0.1.0 reference
-interpreter is a single-file, tree-walking implementation that lags the
-specification in known ways. Modules and imports (§9), the Rust-backed
-standard library, cells, host values and the embedding API (§10), and the
-bytecode VM (§13) are specified here and not yet implemented in 0.1.0; the
-linter, test runner, and formatter (§12) exist as initial
-`lint`, `test`, and `fmt` subcommands with a small rule/format
-subset. §14.4 lists the current implementation gaps and temporary 0.1.0
-behaviors. Where this specification and the current interpreter disagree, the
+implementation lagged the specification in known ways, and now includes the
+register-based bytecode VM (§13.4) as its default execution engine with the
+AST tree-walker retained as the differential oracle. Some areas listed in
+§14.4 remain gaps; the linter, test runner, and formatter (§12) exist as
+initial `lint`, `test`, and `fmt` subcommands with a small rule/format
+subset. Where this specification and the current interpreter disagree, the
 specification is authoritative and the interpreter is to be updated.
 
 ---
@@ -3905,8 +3903,9 @@ Started by `celeris` with no arguments or by `celeris repl`.
 ## 13. Performance, Footprint, and the Bytecode VM
 
 This section specifies Celeris's performance goals, the 2026-12 reference
-benchmark snapshot, footprint rules, and the bytecode VM design. The VM is not
-yet implemented in 0.1.0 (§14.4).
+benchmark snapshot, footprint rules, and the bytecode VM design. The VM is the
+default execution engine; the tree-walker remains available as the
+differential oracle (§13.4).
 
 ### 13.1 Performance goals
 
@@ -3985,9 +3984,11 @@ guarantee.
 
 ### 13.4 Bytecode VM
 
-0.1.0 is an AST tree-walking interpreter. The specified semantics in §§2–11
-are the semantic oracle for the VM; where the 0.1.0 tree-walker diverges from
-this specification (§14.4), the specification is authoritative.
+The runtime provides a register-based bytecode VM (default) alongside the
+original AST tree-walking interpreter (differential oracle). The specified
+semantics in §§2–11 are the semantic oracle for both engines; where the
+tree-walker diverges from this specification (§14.4), the specification is
+authoritative.
 
 - **Pipeline:** lexer → parser → static resolver → bytecode compiler → VM.
   The resolver implements function-wide locals and frame slots (including free
@@ -4326,8 +4327,10 @@ authoritative.
   rule/format subset; deeper static resolution, lint configuration,
   full-fidelity formatting, and `std.test` integration remain to be built.
   (Specified in §12.)
-- **Execution engine:** tree-walking AST interpreter, not a bytecode VM.
-  (Specified in §13.4.)
+- **Execution engine:** the register-based bytecode VM (§13.4) is the default
+  engine; the tree-walking AST interpreter remains as the differential
+  oracle and can be selected through the embedding builder or interpreter
+  engine selection API.
 
 ---
 

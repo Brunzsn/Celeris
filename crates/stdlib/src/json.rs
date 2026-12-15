@@ -987,12 +987,12 @@ mod tests {
         let host = HostType::<i64>::new("thing").wrap(7).expect("host value");
         assert_eq!(host.type_name(), "host");
         assert_stringify_err(&host, "cannot serialize host as JSON");
-        let module = Value::Module(ModuleVal {
+        let module = Value::Module(Rc::new(ModuleVal {
             id: 0,
             display: "std.json".to_string(),
             identity: "native:std.json".to_string(),
             interpreter_id: 0,
-        });
+        }));
         assert_stringify_err(&module, "cannot serialize module as JSON");
         assert_stringify_err(
             &Value::list(vec![Value::bytes(vec![])]),

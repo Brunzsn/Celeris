@@ -17,18 +17,18 @@ tooling share one front end without adding startup cost to scripts.
               │  parser: AST, ParseError { Span }        │
               │  number: shared numeric literal model    │
               │  runtime mode: lex() -> tokens -> AST    │
-              │  tool mode:    lex_with_trivia()/parse_tool()
-              │                (comments + whitespace)    │
-              └───────┬──────────────┬─────────────┬─────┘
-                      │ AST/literals │ tool AST +  │ tool AST
-                      ▼              │ trivia      ▼
+              │  tool mode:  lex_with_trivia()/parse_tool│
+              │               (comments + whitespace)    │
+              └───────┬────────────────┬─────────────┬───┘
+                      │ AST/literals   │ tool AST +  │ tool AST
+                      ▼                │ trivia     ▼
         ┌───────────────────────┐      │  ┌───────────────────────────┐
         │ celeris-core          │      │  │ celeris-fmt               │
         │ values · COW · host   │      │  │ syntax-only layout pass   │
         │ ops · runtime errors  │      │  │ (parse_tool validation;   │
         └───────────┬───────────┘      │  │  no resolver/evaluation)  │
-                    │ runtime values     │  └───────────────────────────┘
-                    │                    ▼
+                    │ runtime values   │  └───────────────────────────┘
+                    │                  ▼
                     │        ┌───────────────────────────┐
                     │        │ celeris-analysis          │
                     │        │ bindings: function-wide   │
@@ -38,18 +38,49 @@ tooling share one front end without adding startup cost to scripts.
                     │        └──────┬──────────────┬─────┘
                     │               │ facts        │ facts
                     ▼               ▼              ▼
-        ┌───────────────────────┐  ┌───────────────────────────┐
-        │ celeris-executor      │  │ celeris-lint              │
-        │ tree-walker interpreter│ │ parse_tool + analysis facts│
-        │ shared binding collect.│ │ span-based diagnostics     │
-        │ future VM uses analysis│ │ (rule catalogue incremental│
-        └───────────────────────┘  └──────────────┬────────────┘
-                                                  ▼
+        ┌────────────────────────────────┐  ┌────────────────────────────┐
+        │ celeris-executor               │  │ celeris-lint               │
+        │  bytecode VM (default)         │  │ parse_tool + analysis facts│
+        │   resolver · compiler · protos │  │ span-based diagnostics     │
+        │   register frames · exceptions │  └────────────────────────────┘
+        │  tree-walker (differential     │
+        │   oracle, selectable engine)   │
+        │  shared modules/host/collector │
+        └───────────────┬────────────────┘
+                        │ host contract
+                        ▼
         ┌──────────────────────────────────────────────────────────┐
-        │ celeris-diagnostics                                      │
-        │ Span · SourceMap · Severity · Diagnostic{code,span,...}  │
+        │ celeris-stdlib                                           │
+        │ builtins · list/map/string/bytes methods · std modules   │
         └──────────────────────────────────────────────────────────┘
 ```
+
+## Bytecode VM pipeline
+
+1. **Scope/capture analysis** (`executor/src/interpreter/vm/compiler.rs`)
+   builds function-wide local slots, free-variable capture sources (local or
+   parent capture), and module-global slot references. Captures are snapshotted
+   at closure creation as `Rc<[Option<Value>]>`; `None` is the uninitialized
+   marker. Compiled closures are `Value::VmFunction` and retain no AST.
+2. **Compiler** emits fixed-width 32-bit words with an 8-bit opcode, compact
+   8-bit register/constant fields and a `WIDE` escape prefix for larger
+   indices. Each proto carries constants, names, parameter metadata, compressed
+   and direct instruction-to-line maps, exception handlers, and side tables
+   for calls, methods, places, patterns, constructs, slices, formatting,
+   loops, and finally dispatch.
+3. **VM runtime** (`executor/src/interpreter/vm/runtime.rs`) uses reusable
+   heap frames with a register array (locals + stack-disciplined temporaries),
+   a safe dispatch loop, an exception table over instruction ranges, and
+   finally completion records in frame-side try state. Calls between VM
+   functions run on the frame stack; native/host callbacks may re-enter the VM
+   synchronously. Statement boundaries clear dead temporaries and run the
+   same lazy Cell-rooted cycle-collector check as the tree-walker.
+4. **Shared runtime services** in `interpreter.rs` (module loading,
+   imports/exports, host callbacks, native modules, Cell cycle collection,
+   embedding entry points) are used by both engines. Module globals live in
+   module-owned slots distinct from local slots; imports are separate
+   read-only bindings. The tree-walker remains selectable through
+   `Engine::TreeWalker` for differential testing.
 
 ## Dependency rules
 
@@ -62,13 +93,12 @@ tooling share one front end without adding startup cost to scripts.
   whitespace with spans.
 - `celeris-core` owns runtime values, copy-on-write behavior, operators,
   errors, and the host/native-module contract. It consumes syntax AST/literal
-  types (function values store parameter/body ASTs) and re-exports `Number`
-  for compatibility.
+  types (tree-walker function values store ASTs; VM closures store proto ids
+  and compact capture snapshots) and re-exports `Number` for compatibility.
 - `celeris-analysis` owns shared semantic facts and binding collection
   (`collect_function_locals`, `collect_block_bindings`, `analyze`). The
-  executor uses its binding collection for frame slots; lint uses its analysis
-  facts. Future VM slot/capture analysis and lint semantic rules extend this
-  crate rather than re-walking the AST in each consumer.
+  executor's VM compiler and the tree-walker use its binding collection; lint
+  uses its analysis facts.
 - `celeris-fmt` depends on syntax + diagnostics only and must not depend on
   analysis, lint, or executor.
 - `celeris-lint` depends on syntax + analysis + diagnostics (+ stdlib for
@@ -85,7 +115,8 @@ for incremental feature work inside these boundaries:
 
 - lossless CST/Doc-IR formatter over the existing trivia/token spans;
 - parser error recovery and multiple syntax diagnostics;
-- AST node spans and the full slot/capture/def-use model in
-  `celeris-analysis`;
+- AST node spans and the full slot/capture/def-use model shared in
+  `celeris-analysis` (the VM currently performs its own slot/capture graph
+  in the executor compiler);
 - the lint rule registry, configuration, suppression directives, and fixes
   (the `Diagnostic` label/fix fields are reserved for them).
