@@ -23,6 +23,16 @@ impl std::error::Error for ParseError {}
 
 type PResult<T> = Result<T, ParseError>;
 
+/// Whether 'await' may appear at the current parse point (SPEC 6.7).
+/// Entering a function/lambda replaces it with that callable's own
+/// context; entering a parameter default replaces it with `ParamDefault`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwaitContext {
+    Allowed,
+    SyncFunction,
+    ParamDefault,
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -49,10 +59,13 @@ pub struct Parser {
     // Entering a statement block resets this to 0 (saved/restored), because
     // newlines inside block bodies separate statements normally.
     suppress_newlines: usize,
+    // `await` is allowed at the top level and in async callables only;
+    // see `AwaitContext`.
+    await_context: AwaitContext,
 }
 
 pub fn parse(tokens: Vec<Token>) -> PResult<Vec<Stmt>> {
-    let mut parser = Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0 };
+    let mut parser = Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: AwaitContext::Allowed };
     parser.parse_program()
 }
 
@@ -247,18 +260,8 @@ impl Parser {
     fn parse_statement(&mut self, top_level: bool) -> PResult<Stmt> {
         let line = self.peek().line;
         match self.peek().kind.clone() {
-            TokenKind::FunctionKw if self.is_named_function_start() => {
-                self.advance();
-                self.skip_newlines();
-                let name = match self.advance().kind {
-                    TokenKind::Ident(name) => name,
-                    other => return Err(self.error(format!("expected function name after 'function', found {}", describe(&other)))),
-                };
-                // Note: advance() already moved past; error line uses following token, acceptable.
-                let params = self.parse_params()?;
-                let body = self.parse_braced_block()?;
-                Ok(Stmt { line, kind: StmtKind::FnDef { name, params, body } })
-            }
+            TokenKind::FunctionKw if self.is_named_function_start() => self.parse_fn_def(line, false),
+            TokenKind::AsyncKw if self.is_named_async_function_start() => self.parse_fn_def(line, true),
             TokenKind::RecordKw => {
                 if !top_level {
                     let tok = self.peek().clone();
@@ -651,6 +654,38 @@ impl Parser {
         Ok(Expr { line, kind: ExprKind::Construct { head: Box::new(head), fields } })
     }
 
+    fn is_named_async_function_start(&self) -> bool {
+        let mut i = self.pos + 1;
+        while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) { i += 1; }
+        if !matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::FunctionKw)) { return false; }
+        i += 1;
+        while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) { i += 1; }
+        matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Ident(_)))
+    }
+
+    /// Function definition statement: '[async] function name(params) { body }'.
+    /// The current token is 'async' (when `is_async`) or 'function'.
+    fn parse_fn_def(&mut self, line: usize, is_async: bool) -> PResult<Stmt> {
+        if is_async {
+            self.advance(); // 'async'
+            self.skip_newlines();
+        }
+        self.advance(); // 'function'
+        self.skip_newlines();
+        let name = match self.advance().kind {
+            TokenKind::Ident(name) => name,
+            other => return Err(self.error(format!("expected function name after 'function', found {}", describe(&other)))),
+        };
+        // Note: advance() already moved past; error line uses following token, acceptable.
+        let params = self.parse_params()?;
+        let saved_await = self.await_context;
+        self.await_context = if is_async { AwaitContext::Allowed } else { AwaitContext::SyncFunction };
+        let parsed_body = self.parse_braced_block();
+        self.await_context = saved_await;
+        let body = parsed_body?;
+        Ok(Stmt { line, kind: StmtKind::FnDef { name, params, body, is_async } })
+    }
+
     fn is_named_function_start(&self) -> bool {
         let mut i = self.pos + 1;
         while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) { i += 1; }
@@ -680,7 +715,12 @@ impl Parser {
                 let default = if self.eat(&TokenKind::Assign) {
                     seen_default = true;
                     self.skip_newlines();
-                    Some(Box::new(self.parse_expr()?))
+                    // 'await' is never allowed in a parameter default (SPEC 6.7).
+                    let saved_await = self.await_context;
+                    self.await_context = AwaitContext::ParamDefault;
+                    let parsed_default = self.parse_expr();
+                    self.await_context = saved_await;
+                    Some(Box::new(parsed_default?))
                 } else {
                     if seen_default {
                         let prev = params.last().map(|p| p.name.clone()).unwrap_or_default();
@@ -722,18 +762,22 @@ impl Parser {
     }
 
     /// After `=>`: the body is a single expression, desugared to `return expr`.
-    fn parse_arrow_function(&mut self, line: usize, params: Vec<Param>) -> PResult<Expr> {
+    fn parse_arrow_function(&mut self, line: usize, params: Vec<Param>, is_async: bool) -> PResult<Expr> {
         let saved = self.allow_construct;
+        let saved_await = self.await_context;
         self.allow_construct = true;
+        self.await_context = if is_async { AwaitContext::Allowed } else { AwaitContext::SyncFunction };
         self.skip_newlines();
-        let body_expr = self.parse_delimited_expr()?;
+        let parsed_body = self.parse_delimited_expr();
         self.allow_construct = saved;
+        self.await_context = saved_await;
+        let body_expr = parsed_body?;
         let body = vec![Stmt { line, kind: StmtKind::Return(Some(body_expr)) }];
-        Ok(Expr { line, kind: ExprKind::Function { name: None, params, body } })
+        Ok(Expr { line, kind: ExprKind::Function { name: None, params, body, is_async } })
     }
 
     /// Function expression: `function [name](params) { body }` (name optional).
-    fn parse_function_expr(&mut self, line: usize) -> PResult<Expr> {
+    fn parse_function_expr(&mut self, line: usize, is_async: bool) -> PResult<Expr> {
         self.advance(); // 'function'
         self.skip_newlines();
         let name = match self.peek().kind.clone() {
@@ -741,8 +785,40 @@ impl Parser {
             _ => None,
         };
         let params = self.parse_params()?;
-        let body = self.parse_braced_block()?;
-        Ok(Expr { line, kind: ExprKind::Function { name, params, body } })
+        let saved_await = self.await_context;
+        self.await_context = if is_async { AwaitContext::Allowed } else { AwaitContext::SyncFunction };
+        let parsed_body = self.parse_braced_block();
+        self.await_context = saved_await;
+        let body = parsed_body?;
+        Ok(Expr { line, kind: ExprKind::Function { name, params, body, is_async } })
+    }
+
+    /// Async primary: 'async function ...' or an async arrow lambda.
+    /// 'async' is only valid before 'function' or a lambda (SPEC 3.2/6.7);
+    /// anything else is a parse error, never an identifier.
+    fn parse_async_expr(&mut self, line: usize) -> PResult<Expr> {
+        self.advance(); // 'async'
+        self.skip_newlines();
+        match self.peek().kind.clone() {
+            TokenKind::FunctionKw => self.parse_function_expr(line, true),
+            TokenKind::Ident(name)
+                if !self.guard_no_lambda
+                    && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Arrow)) =>
+            {
+                self.advance(); // parameter name
+                self.advance(); // =>
+                self.parse_arrow_function(line, vec![Param { name, default: None }], true)
+            }
+            TokenKind::LParen if !self.guard_no_lambda && self.is_arrow_ahead() => {
+                let params = self.parse_params()?;
+                self.expect(&TokenKind::Arrow, "'=>'")?;
+                self.parse_arrow_function(line, params, true)
+            }
+            _ => {
+                let tok = self.peek().clone();
+                Err(self.error_at(&tok, format!("expected 'function' or a lambda after 'async', found {}", describe(&tok.kind))))
+            }
+        }
     }
 
     fn valid_pattern(expr: &Expr) -> bool {
@@ -893,6 +969,23 @@ impl Parser {
                 self.skip_newlines();
                 let operand = self.parse_unary()?;
                 Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::BitNot, Box::new(operand)) })
+            }
+            TokenKind::AwaitKw => {
+                let tok = self.peek().clone();
+                match self.await_context {
+                    AwaitContext::SyncFunction => {
+                        return Err(self.error_at(&tok, "'await' is only allowed inside an async function or at the top level"));
+                    }
+                    AwaitContext::ParamDefault => {
+                        return Err(self.error_at(&tok, "'await' is not allowed in parameter default expressions"));
+                    }
+                    AwaitContext::Allowed => {}
+                }
+                let line = self.advance().line;
+                // A trailing 'await' continues onto the next line, like 'not'.
+                self.skip_newlines();
+                let operand = self.parse_unary()?;
+                Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Await, Box::new(operand)) })
             }
 
             _ => self.parse_power(),
@@ -1268,7 +1361,7 @@ impl Parser {
                     let mut sub_tokens = tokens;
                     let eof_span = sub_tokens.last().map(|t| Span::point(t.span.end)).unwrap_or(span);
                     sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col, span: eof_span });
-                    let mut sub = Parser { tokens: sub_tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0 };
+                    let mut sub = Parser { tokens: sub_tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: self.await_context };
                     let expr = sub.parse_expr()?;
                     sub.expect(&TokenKind::Eof, "end of input")?;
                     out.push(FormattedPart::Expr(expr));
@@ -1300,12 +1393,13 @@ impl Parser {
             TokenKind::TrueLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(true) }) }
             TokenKind::FalseLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(false) }) }
             TokenKind::NoneLit => { self.advance(); Ok(Expr { line, kind: ExprKind::NoneLit }) }
-            TokenKind::FunctionKw => self.parse_function_expr(line),
+            TokenKind::FunctionKw => self.parse_function_expr(line, false),
+            TokenKind::AsyncKw => self.parse_async_expr(line),
             TokenKind::Ident(name) => {
                 if !self.guard_no_lambda && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Arrow)) {
                     self.advance(); // parameter name
                     self.advance(); // =>
-                    self.parse_arrow_function(line, vec![Param { name, default: None }])
+                    self.parse_arrow_function(line, vec![Param { name, default: None }], false)
                 } else if !suppressed && self.is_construct_ahead() {
                     self.parse_construct(line, name)
                 } else {
@@ -1320,7 +1414,7 @@ impl Parser {
                 if !self.guard_no_lambda && self.is_arrow_ahead() {
                     let params = self.parse_params()?;
                     self.expect(&TokenKind::Arrow, "'=>'")?;
-                    self.parse_arrow_function(line, params)
+                    self.parse_arrow_function(line, params, false)
                 } else {
                     self.advance();
                     let saved = self.allow_construct;
@@ -2235,6 +2329,228 @@ mod tests {
         assert_eq!(parse_ok("x = f\"outer {f'inner {v}'}\"\n").len(), 1);
     }
 
+    fn await_operand(expr: &Expr) -> &Expr {
+        match &expr.kind {
+            ExprKind::Unary(UnaryOp::Await, operand) => operand,
+            ExprKind::Paren(inner) => await_operand(inner),
+            other => panic!("expected await expression, got {:?}", std::mem::discriminant(other)),
+        }
+    }
+
+    #[test]
+    fn async_function_definition_and_expression_forms() {
+        let stmts = parse_ok("async function f(a, b = 1) { return await a }\n");
+        match &stmts[0].kind {
+            StmtKind::FnDef { name, params, is_async, .. } => {
+                assert!(is_async);
+                assert_eq!(name, "f");
+                assert_eq!(params.len(), 2);
+                assert!(params[1].default.is_some());
+            }
+            other => panic!("expected async fn def, got {:?}", std::mem::discriminant(other)),
+        }
+        // Anonymous and named async function expressions.
+        for (src, expected_name) in [
+            ("x = async function(a) { return await a }\n", None),
+            ("x = async function g(a) { return a }\n", Some("g")),
+        ] {
+            let stmts = parse_ok(src);
+            match &assign_parts(&stmts[0]).2.kind {
+                ExprKind::Function { name, is_async, .. } => {
+                    assert!(is_async, "{src}");
+                    assert_eq!(name.as_deref(), expected_name, "{src}");
+                }
+                other => panic!("expected async function expr for {src}, got {:?}", std::mem::discriminant(other)),
+            }
+        }
+        // Statement position without a name is an expression statement.
+        let stmts = parse_ok("async function() { return 1 }\n");
+        assert!(matches!(expr_stmt(&stmts[0]).kind, ExprKind::Function { is_async: true, name: None, .. }));
+        // Sync forms stay sync.
+        let stmts = parse_ok("function f() { return 1 }\nx = function() { return 2 }\n");
+        assert!(matches!(stmts[0].kind, StmtKind::FnDef { is_async: false, .. }));
+        assert!(matches!(assign_parts(&stmts[1]).2.kind, ExprKind::Function { is_async: false, .. }));
+    }
+
+    #[test]
+    fn async_arrow_forms() {
+        let cases: &[(&str, usize)] = &[
+            ("f = async x => await x\n", 1),
+            ("f = async () => await t\n", 0),
+            ("f = async (a, b = 1) => await a\n", 2),
+            ("f = async (a, b = 1,) => await a\n", 2),
+        ];
+        for &(src, expected_params) in cases {
+            let stmts = parse_ok(src);
+            assert_eq!(stmts.len(), 1, "{src}");
+            match &assign_parts(&stmts[0]).2.kind {
+                ExprKind::Function { name, params, body, is_async } => {
+                    assert!(is_async, "{src}");
+                    assert_eq!(name, &None, "{src}");
+                    assert_eq!(params.len(), expected_params, "{src}");
+                    let StmtKind::Return(Some(body_expr)) = &body[0].kind else { panic!("expected desugared arrow return for {src}") };
+                    assert!(matches!(body_expr.kind, ExprKind::Unary(UnaryOp::Await, _)), "{src}");
+                }
+                other => panic!("expected async arrow for {src}, got {:?}", std::mem::discriminant(other)),
+            }
+        }
+        // Defaults and required-before-defaulted rules still apply.
+        let err = parse_err("f = async (a = 1, b) => a\n");
+        assert!(err.msg.contains("required parameter 'b' cannot follow parameter 'a' with a default value"), "{err}");
+        let err = parse_err("f = async (a, a) => a\n");
+        assert!(err.msg.contains("duplicate parameter 'a'"), "{err}");
+        // Async arrow as a call argument and as a statement.
+        parse_ok("register(async (a) => await a)\n");
+        let stmts = parse_ok("async x => await x\n");
+        assert!(matches!(expr_stmt(&stmts[0]).kind, ExprKind::Function { is_async: true, .. }));
+        // Sync arrows stay sync.
+        let stmts = parse_ok("f = x => x\n");
+        assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::Function { is_async: false, .. }));
+    }
+
+    #[test]
+    fn await_precedence() {
+        // '**' binds tighter than 'await' on its left: await (t ** 2).
+        let expr = parse_first_expr("await t ** 2");
+        let operand = await_operand(&expr);
+        let (op, left, right) = as_binary(operand);
+        assert_eq!(op, BinaryOp::Pow);
+        assert_eq!(as_var(left), "t");
+        assert!(matches!(right.kind, ExprKind::NumberLit(_)));
+        // Unary binds tighter than '**' on its right: 2 ** (await t).
+        let expr = parse_first_expr("2 ** await t");
+        let (op, left, right) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Pow);
+        assert!(matches!(left.kind, ExprKind::NumberLit(_)));
+        assert_eq!(as_var(await_operand(right)), "t");
+        // 'await' binds tighter than '+' and looser than postfix calls.
+        let expr = parse_first_expr("await t + 1");
+        let (op, left, _) = as_binary(&expr);
+        assert_eq!(op, BinaryOp::Add);
+        assert_eq!(as_var(await_operand(left)), "t");
+        let expr = parse_first_expr("await t.x()");
+        assert!(matches!(await_operand(&expr).kind, ExprKind::Call(_, _)));
+        // Nested unary operators compose on either side.
+        let expr = parse_first_expr("-await t");
+        assert!(matches!(expr.kind, ExprKind::Unary(UnaryOp::Neg, ref operand) if matches!(operand.kind, ExprKind::Unary(UnaryOp::Await, _))));
+        let expr = parse_first_expr("await -t");
+        assert!(matches!(await_operand(&expr).kind, ExprKind::Unary(UnaryOp::Neg, _)));
+        let expr = parse_first_expr("await await t");
+        assert!(matches!(await_operand(&expr).kind, ExprKind::Unary(UnaryOp::Await, _)));
+    }
+
+    #[test]
+    fn trailing_await_continues_to_next_line() {
+        let stmts = parse_ok("x = await\nt\n");
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(as_var(await_operand(assign_parts(&stmts[0]).2)), "t");
+        parse_ok("async function f() {\n  x = await\n    t\n  return x\n}\n");
+    }
+
+    #[test]
+    fn await_is_allowed_at_top_level_and_in_async_callables() {
+        parse_ok("await t\n");
+        parse_ok("if true {\n  while true {\n    try { x = await t } catch e { y = await t } finally { z = await t }\n    for i in xs { await t }\n    break\n  }\n}\n");
+        parse_ok("async function f() {\n  if true {\n    while true {\n      try { return await t } catch e { return await t } finally { x = await t }\n    }\n  }\n  return [await t, {\"k\": await t}, await t + 1, if true { await t } else { none }]\n}\n");
+        parse_ok("f = async (a) => await a\n");
+        parse_ok("x = f\"{await t}\"\n");
+        parse_ok("async function f() { return match t { _ if await t => await t } }\n");
+        // An async callable nested in a sync callable may await.
+        parse_ok("function f() { return async () => await t }\n");
+        parse_ok("function f() { return async function() { return await t } }\n");
+        // An async lambda in a parameter default may await in its own body.
+        parse_ok("function f(a = async () => await t) { return a }\n");
+        // Context is restored after nested callables: top-level await
+        // after a sync function, a sync arrow, and an async arrow.
+        parse_ok("function f() { return 1 }\nawait t\n");
+        parse_ok("f = x => x\nawait t\n");
+        parse_ok("f = async x => await x\nawait t\n");
+        parse_ok("async function f(a = 1) { return await a }\nawait t\n");
+    }
+
+    #[test]
+    fn await_in_sync_callables_is_a_parse_error() {
+        const SYNC_MSG: &str = "'await' is only allowed inside an async function or at the top level";
+        for src in [
+            "function f() { return await t }\n",
+            "f = x => await x\n",
+            "f = () => await t\n",
+            "async function f() { return x => await x }\n",
+            "async function f() { return function() { return await t } }\n",
+            "f = async () => function() { return await t }\n",
+            "function f() { while true { try { await t } catch e { } } }\n",
+            "function f() { return f\"{await t}\" }\n",
+        ] {
+            let err = parse_err(src);
+            assert_eq!(err.msg, SYNC_MSG, "source: {src:?}");
+        }
+    }
+
+    #[test]
+    fn await_in_parameter_defaults_is_a_parse_error() {
+        const DEFAULT_MSG: &str = "'await' is not allowed in parameter default expressions";
+        for src in [
+            "function f(a = await t) { return a }\n",
+            "async function f(a = await t) { return a }\n",
+            "x = function(a = await t) { return a }\n",
+            "x = async function(a = await t) { return a }\n",
+            "f = (a = await t) => a\n",
+            "f = async (a = await t) => await a\n",
+            "async function f() { return async (a = await t) => a }\n",
+            "async function f() { return function(a = await t) { return a } }\n",
+            "function f(a = [await t]) { return a }\n",
+            "function f(a = g(await t)) { return a }\n",
+            "function f(a = (b = await t) => b) { return a }\n",
+            "function f(a = async (b = await t) => b) { return a }\n",
+        ] {
+            let err = parse_err(src);
+            assert_eq!(err.msg, DEFAULT_MSG, "source: {src:?}");
+        }
+    }
+
+    #[test]
+    fn await_without_operand_is_a_parse_error() {
+        for src in ["x = await", "x = await\n", "await;", "async function f() { return await }\n"] {
+            let err = parse_err(src);
+            assert!(err.msg.contains("expected expression"), "source: {src:?}, err: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_async_usage_is_a_parse_error() {
+        for src in [
+            "x = async",
+            "x = async + 1\n",
+            "async + 1\n",
+            "x = async y\n",
+            "x = async (a)\n",
+            "async\n",
+            "async = 1\n",
+        ] {
+            let err = parse_err(src);
+            assert!(
+                err.msg.contains("expected 'function' or a lambda after 'async'"),
+                "source: {src:?}, err: {err}"
+            );
+        }
+        // A bare async function header with no parameter list is incomplete.
+        let err = parse_err("async function");
+        assert!(err.msg.contains("expected '('"), "{err}");
+    }
+
+    #[test]
+    fn async_and_await_cannot_be_used_as_identifiers() {
+        assert!(parse_err("async = 1\n").msg.contains("expected 'function' or a lambda after 'async'"));
+        assert!(parse_err("await = 1\n").msg.contains("expected expression"));
+        assert!(parse_err("function f(async) { return 1 }\n").msg.contains("expected parameter name, found 'async'"));
+        assert!(parse_err("function f(await) { return 1 }\n").msg.contains("expected parameter name, found 'await'"));
+        assert!(parse_err("print(m.await)\n").msg.contains("expected name after '.', found 'await'"));
+        assert!(parse_err("print(m.async)\n").msg.contains("expected name after '.', found 'async'"));
+        assert!(parse_err("f = async => 1\n").msg.contains("expected 'function' or a lambda after 'async'"));
+        // Identifiers containing the keywords keep working.
+        let stmts = parse_ok("asyncx = 1\nawaitx = 2\nx = asyncx + awaitx\n");
+        assert_eq!(stmts.len(), 3);
+    }
     #[test]
     fn formatted_string_newline_and_eof_errors() {
         let err = crate::lexer::lex("x = f\"abc\n").unwrap_err();

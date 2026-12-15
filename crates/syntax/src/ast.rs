@@ -47,7 +47,7 @@ pub enum ExprKind {
     /// place (SPEC 7.1/5.5), so a parenthesized receiver is a temporary.
     Paren(Box<Expr>),
     IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
-    Function { name: Option<String>, params: Vec<Param>, body: Vec<Stmt> },
+    Function { name: Option<String>, params: Vec<Param>, body: Vec<Stmt>, is_async: bool },
     // Construction literal Head { field: value, ... }: head is the dotted
     // path as an expression; field initializers keep source order
     // (validation and storage order are the runtime's job, spec 3.3/4.10/4.11).
@@ -83,7 +83,7 @@ pub enum Pattern {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp { Neg, Not, BitNot }
+pub enum UnaryOp { Neg, Not, BitNot, Await }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
@@ -106,7 +106,7 @@ pub enum StmtKind {
     If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     For { pattern: Box<Expr>, iter: Expr, body: Vec<Stmt> },
-    FnDef { name: String, params: Vec<Param>, body: Vec<Stmt> },
+    FnDef { name: String, params: Vec<Param>, body: Vec<Stmt>, is_async: bool },
     EnumDecl { name: String, variants: Vec<EnumVariantDecl> },
     RecordDecl { name: String, fields: Vec<String> },
     Return(Option<Expr>),
