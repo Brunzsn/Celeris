@@ -9,6 +9,8 @@ pub enum TokenKind {
     Str(String),
     Bytes(Vec<u8>),
     FunctionKw,
+    AsyncKw,
+    AwaitKw,
     EnumKw,
     MatchKw,
     RecordKw,
@@ -150,6 +152,8 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Bytes(_) => "bytes".to_string(),
         TokenKind::FStr(_) => "formatted string".to_string(),
         TokenKind::FunctionKw => "'function'".to_string(),
+        TokenKind::AsyncKw => "'async'".to_string(),
+        TokenKind::AwaitKw => "'await'".to_string(),
         TokenKind::EnumKw => "'enum'".to_string(),
         TokenKind::MatchKw => "'match'".to_string(),
         TokenKind::RecordKw => "'record'".to_string(),
@@ -768,6 +772,8 @@ impl Lexer {
                 }
                 match name.as_str() {
                     "function" => TokenKind::FunctionKw,
+                    "async" => TokenKind::AsyncKw,
+                    "await" => TokenKind::AwaitKw,
                     "enum" => TokenKind::EnumKw,
                     "match" => TokenKind::MatchKw,
                     "record" => TokenKind::RecordKw,
@@ -1026,6 +1032,26 @@ mod tests {
         let elif = tokens.iter().find(|t| t.kind == TokenKind::Elif).expect("elif token");
         assert_eq!(elif.kind, TokenKind::Elif);
         assert_eq!((elif.line, elif.col), (2, 1));
+    }
+
+    #[test]
+    fn async_and_await_are_keyword_tokens() {
+        let tokens = lex("async await").expect("lex");
+        assert_eq!(tokens[0].kind, TokenKind::AsyncKw);
+        assert_eq!(tokens[1].kind, TokenKind::AwaitKw);
+        assert_eq!(describe(&tokens[0].kind), "'async'");
+        assert_eq!(describe(&tokens[1].kind), "'await'");
+        let tokens = lex("x\nawait t").expect("lex");
+        let await_tok = tokens.iter().find(|t| t.kind == TokenKind::AwaitKw).expect("await token");
+        assert_eq!((await_tok.line, await_tok.col), (2, 1));
+    }
+
+    #[test]
+    fn identifiers_containing_async_or_await_stay_identifiers() {
+        for source in ["asyncx", "awaitx", "myasync", "myawait", "async_", "await1"] {
+            let tokens = lex(source).expect("lex");
+            assert_eq!(tokens[0].kind, TokenKind::Ident(source.to_string()), "{source}");
+        }
     }
 
     #[test]

@@ -230,7 +230,7 @@ impl ScopeGraph {
                 self.analyze_expr(scope, iter);
                 self.analyze_block(scope, body);
             }
-            StmtKind::FnDef { name, params, body } => {
+            StmtKind::FnDef { name, params, body, .. } => {
                 let ptr = stmt as *const Stmt as usize;
                 let _ = self.add_child(scope, ptr, Some(name), params, body);
             }
@@ -331,7 +331,7 @@ impl ScopeGraph {
                 self.analyze_expr(scope, then_expr);
                 self.analyze_expr(scope, else_expr);
             }
-            ExprKind::Function { name, params, body } => {
+            ExprKind::Function { name, params, body, .. } => {
                 let ptr = expr as *const Expr as usize;
                 let _ = self.add_child(scope, ptr, name.as_deref(), params, body);
             }
@@ -925,7 +925,13 @@ impl<'a> FnCompiler<'a> {
                 self.place_label(end);
                 self.release_to(mark);
             }
-            StmtKind::FnDef { name, params, body } => {
+            StmtKind::FnDef { name, params, body, is_async } => {
+                // Temporary bridge: the async runtime slice owns async
+                // semantics; compiling an async definition is a clear
+                // compile error until then (sync definitions unchanged).
+                if *is_async {
+                    return Err(err_kind(line, "value", "async functions are not yet supported"));
+                }
                 let mark = self.next_reg;
                 let child_id = self.compile_child(shared, stmt as *const Stmt as usize, Some(name.as_str()), params, body)?;
                 let dest = self.alloc_temp();
@@ -1319,6 +1325,8 @@ impl<'a> FnCompiler<'a> {
                     UnaryOp::Neg => OP_UNARY_NEG,
                     UnaryOp::Not => OP_UNARY_NOT,
                     UnaryOp::BitNot => OP_UNARY_BITNOT,
+                    // Temporary bridge (see FnDef above).
+                    UnaryOp::Await => return Err(err_kind(line, "value", "'await' is not yet supported")),
                 };
                 self.emit(opc, dest as u32, r as u32, 0, line);
                 self.release_to(mark);
@@ -1418,7 +1426,10 @@ impl<'a> FnCompiler<'a> {
                 self.emit(OP_GET_ATTR, dest as u32, o as u32, n, line);
                 self.release_to(mark);
             }
-            ExprKind::Function { name, params, body } => {
+            ExprKind::Function { name, params, body, is_async } => {
+                if *is_async {
+                    return Err(err_kind(line, "value", "async functions are not yet supported"));
+                }
                 let mark = self.next_reg;
                 let child_id = self.compile_child(shared, expr as *const Expr as usize, name.as_deref(), params, body)?;
                 let global_child = (shared.base_proto_id + child_id) as u32;

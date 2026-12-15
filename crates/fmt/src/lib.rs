@@ -64,6 +64,20 @@ mod tests {
     }
 
     #[test]
+    fn accepts_and_preserves_async_syntax() {
+        for source in [
+            "async function f() { return await t }\n",
+            "f = async (a, b = 1) => await a\n",
+            "async x => await x\n",
+            "x = await\nt\n",
+        ] {
+            assert_eq!(format_source(source).expect("format"), source, "{source:?}");
+        }
+        assert!(format_source("function f() { return await t }").is_err());
+        assert!(format_source("async = 1").is_err());
+    }
+
+    #[test]
     fn accepts_formatted_strings() {
         let source = "name = \"ada\"\nprint(f\"Hello, {name}!\")\n";
         assert_eq!(format_source(source).expect("format"), source);

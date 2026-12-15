@@ -141,7 +141,7 @@ fn walk_stmt(
             walk_expr(iter, globals, scopes, is_builtin, out);
             walk_block(body, globals, scopes, is_builtin, out);
         }
-        StmtKind::FnDef { name, params, body } => {
+        StmtKind::FnDef { name, params, body, .. } => {
             walk_function(Some(name), params, body, globals, scopes, is_builtin, out);
         }
         StmtKind::RecordDecl { .. } => {}
@@ -220,7 +220,7 @@ fn walk_expr(
                 walk_expr(value, globals, scopes, is_builtin, out);
             }
         }
-        ExprKind::Function { name, params, body } => {
+        ExprKind::Function { name, params, body, .. } => {
             walk_function(name.as_deref(), params, body, globals, scopes, is_builtin, out);
         }
 
@@ -305,6 +305,15 @@ mod tests {
         let source = "g = 1\nfunction make() {\n  n = 1\n  return (d) => n + d + g + length(\"x\")\n}\nmake()";
         assert!(analyze(source).is_empty());
         assert!(!analyze("function f() { return g }\nf()").is_empty());
+    }
+
+    #[test]
+    fn async_callables_collect_like_sync_and_await_traverses_operand() {
+        let source = "g = 1\nasync function f(a = g) {\n  x = await a\n  return async (b) => await b + x + g\n}\nf()";
+        assert!(analyze(source).is_empty(), "{:?}", analyze(source));
+        let undefined = analyze("await missing_top\nasync function f() { return await missing_inner }");
+        assert!(undefined.iter().any(|u| u.name == "missing_top"), "{:?}", undefined);
+        assert!(undefined.iter().any(|u| u.name == "missing_inner"), "{:?}", undefined);
     }
 
     #[test]

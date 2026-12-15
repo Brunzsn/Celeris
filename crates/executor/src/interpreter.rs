@@ -1529,6 +1529,17 @@ mod tests {
     }
 
     #[test]
+    fn async_syntax_is_a_clear_compile_error_until_runtime_lands() {
+        // Temporary bridge: async definitions and 'await' fail to compile
+        // with a clear message instead of panicking or being ignored.
+        err_contains("async function f() { return 1 }\nf()", "async functions are not yet supported");
+        err_contains("x = async () => 1", "async functions are not yet supported");
+        err_contains("await t", "'await' is not yet supported");
+        // Synchronous programs are unaffected.
+        assert_eq!(ok_value("function f() { return 1 }\nf()").repr(), "1");
+    }
+
+    #[test]
     fn caller_locals_are_not_visible_in_callee() {
         let err = run_source(
             "function helper() { return x }\nfunction outer() {\n  x = 41\n  return helper()\n}\nouter()",

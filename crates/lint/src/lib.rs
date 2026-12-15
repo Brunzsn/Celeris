@@ -78,7 +78,7 @@ fn lint_block(stmts: &[Stmt], map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
                 }
                 lint_block(body, map, out);
             }
-            StmtKind::FnDef { name, params, body } => {
+            StmtKind::FnDef { name, params, body, .. } => {
                 check_binding_name(name, stmt.line, map, out);
                 for param in params {
                     check_binding_name(&param.name, stmt.line, map, out);
@@ -173,7 +173,7 @@ fn lint_expr(expr: &Expr, map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
                 lint_expr(value, map, out);
             }
         }
-        ExprKind::Function { name, params, body } => {
+        ExprKind::Function { name, params, body, .. } => {
             if let Some(name) = name {
                 check_binding_name(name, expr.line, map, out);
             }
@@ -442,6 +442,16 @@ mod tests {
         assert!(codes.contains(&"float-equality"));
         assert!(codes.contains(&"empty-block"));
         assert!(codes.contains(&"shadowed-builtin"));
+    }
+
+    #[test]
+    fn accepts_async_syntax_and_checks_await_operands() {
+        assert!(lint_source("async function f(a) { return await a }\nprint(f)").is_empty());
+        assert!(lint_source("await print(1)").is_empty());
+        let diagnostics = lint_source("async function f() { return await missing }");
+        assert!(diagnostics.iter().any(|d| d.code == Some("undefined-variable")), "{:?}", diagnostics);
+        let diagnostics = lint_source("function f() { return await t }");
+        assert!(diagnostics.iter().any(|d| d.code == Some("syntax")), "{:?}", diagnostics);
     }
 
     #[test]
