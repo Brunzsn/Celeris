@@ -1,94 +1,76 @@
+from lib.harness import run_bench
+
+record Point { row, col }
+record Step { dr, dc }
+record Node { row, col, steps }
+
+enum SearchResult {
+  Found { steps },
+  Missing,
+}
+
 function shortest_path(grid, start, target) {
   rows = length(grid)
   cols = length(grid[0])
+  wall = bytes("#")[0]
 
   visited = [[false] * cols] * rows
-  queue = [[start[0], start[1], 0]]
-  visited[start[0]][start[1]] = true
-  directions = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+  queue = [Node { row: start.row, col: start.col, steps: 0 }]
+  visited[start.row][start.col] = true
+  directions = [
+    Step { dr: 1, dc: 0 },
+    Step { dr: -1, dc: 0 },
+    Step { dr: 0, dc: 1 },
+    Step { dr: 0, dc: -1 },
+  ]
 
   while length(queue) > 0 {
-    [row, col, steps] = queue.pop(0)
-    if row == target[0] and col == target[1] {
-      return steps
+    current = queue.pop(0)
+    if current.row == target.row and current.col == target.col {
+      return SearchResult.Found { steps: current.steps }
     }
-    for [dr, dc] in directions {
-      next_row = row + dr
-      next_col = col + dc
+    for step in directions {
+      next_row = current.row + step.dr
+      next_col = current.col + step.dc
       if next_row < 0 or next_row >= rows or next_col < 0 or next_col >= cols {
         continue
       }
       if visited[next_row][next_col] {
         continue
       }
-      if grid[next_row][next_col] == "#" {
+      if grid[next_row][next_col] == wall {
         continue
       }
       visited[next_row][next_col] = true
-      queue.append([next_row, next_col, steps + 1])
+      queue.append(Node { row: next_row, col: next_col, steps: current.steps + 1 })
     }
   }
-  return none
+  return SearchResult.Missing
 }
 
 function run_once() {
   size = 36
   grid = []
   for r in range(size) {
-    row = ""
+    row = b""
     for c in range(size) {
-      if (r * 7 + c * 11) % 17 == 0 and not (r == 0 and c == 0) and not (r == size - 1 and c == size - 1) {
-        row += "#"
-      } else {
-        row += "."
-      }
+      blocked = (r * 7 + c * 11) % 17 == 0 and not (r == 0 and c == 0) and not (r == size - 1 and c == size - 1)
+      row += if blocked { b"#" } else { b"." }
     }
     grid.append(row)
   }
 
+  start = Point { row: 0, col: 0 }
+  target = Point { row: size - 1, col: size - 1 }
   total = 0
   for attempt in range(60) {
-    distance = shortest_path(grid, [0, 0], [size - 1, size - 1])
-    if distance != none {
-      total += distance
+    result = shortest_path(grid, start, target)
+    total += match result {
+      SearchResult.Found { steps } => steps
+      SearchResult.Missing => 0
     }
   }
-  return string(total)
-}
-function bench(run_once) {
-  run_once()
-  run_once()
-  run_once()
-  times = []
-  started = now()
-  count = 0
-  result = none
-  while true {
-    t0 = now()
-    result = run_once()
-    times.append(now() - t0)
-    count += 1
-    if count >= 30 and now() - started >= 300 {
-      break
-    }
-    if count >= 1000 or now() - started >= 3000 {
-      break
-    }
-  }
-  times.sort()
-  mid = integer(length(times) / 2)
-  median = if length(times) % 2 == 1 {
-    times[mid]
-  } else {
-    (times[mid - 1] + times[mid]) / 2
-  }
-  return [result, median]
+  return f"{total}"
 }
 
-if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print("warm_ms", warm_ms)
-} else {
-  print(run_once())
-}
+run_bench(run_once)

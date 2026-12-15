@@ -1,8 +1,10 @@
+from lib.harness import run_bench
+
 function merge_sort(values) {
   if length(values) <= 1 {
     return values
   }
-  mid = integer(length(values) / 2)
+  mid = length(values) >> 1
   left = merge_sort(values[:mid])
   right = merge_sort(values[mid:])
 
@@ -42,42 +44,9 @@ function run_once() {
   for [idx, value] in enumerate(sorted) {
     checksum += value * (idx + 1)
   }
-  return string(length(sorted)) + " " + string(sorted[0]) + " " + string(sorted[length(sorted) - 1]) + " " + string(checksum)
-}
-function bench(run_once) {
-  run_once()
-  run_once()
-  run_once()
-  times = []
-  started = now()
-  count = 0
-  result = none
-  while true {
-    t0 = now()
-    result = run_once()
-    times.append(now() - t0)
-    count += 1
-    if count >= 30 and now() - started >= 300 {
-      break
-    }
-    if count >= 1000 or now() - started >= 3000 {
-      break
-    }
-  }
-  times.sort()
-  mid = integer(length(times) / 2)
-  median = if length(times) % 2 == 1 {
-    times[mid]
-  } else {
-    (times[mid - 1] + times[mid]) / 2
-  }
-  return [result, median]
+  first = sorted[0]
+  last = sorted[length(sorted) - 1]
+  return f"{length(sorted)} {first} {last} {checksum}"
 }
 
-if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print("warm_ms", warm_ms)
-} else {
-  print(run_once())
-}
+run_bench(run_once)

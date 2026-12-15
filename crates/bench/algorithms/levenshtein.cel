@@ -1,4 +1,6 @@
-function levenshtein(a, b) {
+from lib.harness import run_bench
+
+function levenshtein(a, b, mismatch_cost = 1) {
   if a == b {
     return 0
   }
@@ -6,7 +8,7 @@ function levenshtein(a, b) {
   for i in range(1, length(a) + 1) {
     cur = [i]
     for j in range(1, length(b) + 1) {
-      cost = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+      cost = if a[i - 1] == b[j - 1] { 0 } else { mismatch_cost }
       deletion = prev[j] + 1
       insertion = cur[j - 1] + 1
       substitution = prev[j - 1] + cost
@@ -18,58 +20,24 @@ function levenshtein(a, b) {
 }
 
 function run_once() {
-  alphabet = "abcdefghijklmnopqrstuvwxyz"
-  a = ""
-  b = ""
+  alphabet = bytes("abcdefghijklmnopqrstuvwxyz")
+  a = b""
+  b = b""
   for i in range(28) {
-    a += alphabet[i % 26]
+    a += alphabet[i % 26:i % 26 + 1]
   }
   for i in range(24) {
-    b += alphabet[(i * 7 + 3) % 26]
+    index = (i * 7 + 3) % 26
+    b += alphabet[index:index + 1]
   }
 
   total = 0
   for attempt in range(100) {
     total += levenshtein(a, b)
-    a = a[1:] + a[0]
-    b = b[1:] + b[0]
+    a = a[1:] + a[0:1]
+    b = b[1:] + b[0:1]
   }
-  return string(total)
-}
-function bench(run_once) {
-  run_once()
-  run_once()
-  run_once()
-  times = []
-  started = now()
-  count = 0
-  result = none
-  while true {
-    t0 = now()
-    result = run_once()
-    times.append(now() - t0)
-    count += 1
-    if count >= 30 and now() - started >= 300 {
-      break
-    }
-    if count >= 1000 or now() - started >= 3000 {
-      break
-    }
-  }
-  times.sort()
-  mid = integer(length(times) / 2)
-  median = if length(times) % 2 == 1 {
-    times[mid]
-  } else {
-    (times[mid - 1] + times[mid]) / 2
-  }
-  return [result, median]
+  return f"{total}"
 }
 
-if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print("warm_ms", warm_ms)
-} else {
-  print(run_once())
-}
+run_bench(run_once)

@@ -1,82 +1,49 @@
-function run_once() {
-  size = 56
+from lib.harness import run_bench
 
-  a = []
-  b = []
-  for i in range(size) {
-    row_a = []
-    row_b = []
-    for j in range(size) {
-      row_a.append(((i * 7 + j * 3) % 11) - 5)
-      row_b.append(((i * 5 + j * 11) % 13) - 6)
-    }
-    a.append(row_a)
-    b.append(row_b)
-  }
+record Matrix { size, cells }
 
-  c = []
+function make_matrix(size, value_at) {
+  cells = []
   for i in range(size) {
     row = []
     for j in range(size) {
-      row.append(0)
+      row.append(value_at(i, j))
     }
-    c.append(row)
+    cells.append(row)
   }
+  return Matrix { size: size, cells: cells }
+}
 
+function multiply(a, b) {
+  size = a.size
+  c = make_matrix(size, (i, j) => 0)
   for i in range(size) {
     for k in range(size) {
-      aik = a[i][k]
+      aik = a.cells[i][k]
       if aik != 0 {
         for j in range(size) {
-          c[i][j] += aik * b[k][j]
+          c.cells[i][j] += aik * b.cells[k][j]
         }
       }
     }
   }
+  return c
+}
+
+function run_once() {
+  size = 56
+  a = make_matrix(size, (i, j) => ((i * 7 + j * 3) % 11) - 5)
+  b = make_matrix(size, (i, j) => ((i * 5 + j * 11) % 13) - 6)
+  c = multiply(a, b)
 
   checksum = 0
-  for row in c {
+  for row in c.cells {
     for value in row {
       checksum += value
     }
   }
-  return string(checksum) + " " + string(c[size - 1][size - 1])
+  last = c.cells[size - 1][size - 1]
+  return f"{checksum} {last}"
 }
 
-function bench(run_once) {
-  run_once()
-  run_once()
-  run_once()
-  times = []
-  started = now()
-  count = 0
-  result = none
-  while true {
-    t0 = now()
-    result = run_once()
-    times.append(now() - t0)
-    count += 1
-    if count >= 30 and now() - started >= 300 {
-      break
-    }
-    if count >= 1000 or now() - started >= 3000 {
-      break
-    }
-  }
-  times.sort()
-  mid = integer(length(times) / 2)
-  median = if length(times) % 2 == 1 {
-    times[mid]
-  } else {
-    (times[mid - 1] + times[mid]) / 2
-  }
-  return [result, median]
-}
-
-if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print("warm_ms", warm_ms)
-} else {
-  print(run_once())
-}
+run_bench(run_once)
