@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 pub mod vm;
 pub mod module_transfer;
+pub mod isolates;
 
 
 static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
@@ -26,6 +27,69 @@ fn next_interpreter_id() -> u64 {
     NEXT_INTERPRETER_ID.fetch_add(1, AtomicOrdering::SeqCst)
 }
 
+/// Interpreter stdio (SPEC 10.6/10.7): either thread-shareable
+/// (default process stdio, or a `Send` stdio installed with
+/// `set_stdio_send`) so child isolates inherit the same handles
+/// behind a per-call Mutex, or a plain local `Box<dyn ScriptStdio>`
+/// (the original `set_stdio` API, unchanged for embedders whose
+/// handles are not `Send`; such stdio cannot cross to a child
+/// thread, and children then fall back to process stdio).
+pub(crate) enum StdioHandle {
+    Shared(Arc<std::sync::Mutex<Box<dyn ScriptStdio + Send>>>),
+    Local(Box<dyn ScriptStdio>),
+}
+
+impl StdioHandle {
+    pub(crate) fn process() -> Self {
+        StdioHandle::Shared(Arc::new(std::sync::Mutex::new(
+            Box::new(ProcessStdio::new()) as Box<dyn ScriptStdio + Send>
+        )))
+    }
+    pub(crate) fn from_send(stdio: Box<dyn ScriptStdio + Send>) -> Self {
+        StdioHandle::Shared(Arc::new(std::sync::Mutex::new(stdio)))
+    }
+    pub(crate) fn shared_arc(&self) -> Option<Arc<std::sync::Mutex<Box<dyn ScriptStdio + Send>>>> {
+        match self {
+            StdioHandle::Shared(arc) => Some(arc.clone()),
+            StdioHandle::Local(_) => None,
+        }
+    }
+    pub(crate) fn write(&mut self, text: &str) -> Result<(), std::io::Error> {
+        match self {
+            StdioHandle::Shared(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).write(text),
+            StdioHandle::Local(stdio) => stdio.write(text),
+        }
+    }
+    pub(crate) fn flush(&mut self) -> Result<(), std::io::Error> {
+        match self {
+            StdioHandle::Shared(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).flush(),
+            StdioHandle::Local(stdio) => stdio.flush(),
+        }
+    }
+    pub(crate) fn read_line(&mut self, buf: &mut String) -> Result<usize, std::io::Error> {
+        match self {
+            StdioHandle::Shared(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).read_line(buf),
+            StdioHandle::Local(stdio) => stdio.read_line(buf),
+        }
+    }
+}
+
+/// Run a builtin against whichever stdio kind this isolate holds.
+pub(crate) fn call_builtin_on_stdio(
+    handle: &mut StdioHandle,
+    name: &str,
+    args: &[Value],
+    line: usize,
+    script_args: &[String],
+) -> IResult<Value> {
+    match handle {
+        StdioHandle::Shared(arc) => {
+            let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+            call_builtin_with_stdio(name, args, line, script_args, &mut **guard)
+        }
+        StdioHandle::Local(stdio) => call_builtin_with_stdio(name, args, line, script_args, &mut **stdio),
+    }
+}
 fn host_err(line: usize, e: &HostError) -> RuntimeError {
     err_kind(line, e.kind(), e.message())
 }
@@ -171,7 +235,22 @@ pub struct Interpreter {
     /// `HostOpContext`. `None` (the default) starts no threads and
     /// costs nothing for synchronous scripts (SPEC 13.3).
     host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
-    stdio: Box<dyn ScriptStdio>,
+    stdio: StdioHandle,
+    /// Configured isolate thread spawner (SPEC 10.6/10.7 embedding
+    /// intercept). `None` (the default) uses a dedicated OS thread
+    /// per isolate, created lazily on spawn.
+    isolate_spawner: Option<Arc<dyn isolates::IsolateSpawner>>,
+    /// Thread-safe insertion queue for cross-thread wakeups into this
+    /// isolate (isolate completions land here; SPEC 10.7). Fresh per
+    /// isolate; no background thread drains it - the cooperative
+    /// scheduler blocks on it only while waiting for external work.
+    external_queue: Arc<isolates::ExternalWakeQueue>,
+    /// Parent-isolate cancellation signal for a child isolate root
+    /// (SPEC 10.7): set only on the child interpreter created by a
+    /// spawn, applied to its root task tree at safepoints/slices.
+    external_cancel: Option<Arc<isolates::CancelSignal>>,
+    external_cancel_applied: bool,
+    external_root_key: Option<usize>,
     callback_scope: Rc<CallbackScope>,
     next_callback_id: u64,
     // Live-cell registry for the scoped Cell-rooted cycle collector
@@ -223,7 +302,12 @@ impl Interpreter {
             module_cache: HashMap::new(),
             native_modules: HashMap::new(),
             host_async_driver: None,
-            stdio: Box::new(ProcessStdio::new()),
+            stdio: StdioHandle::process(),
+            isolate_spawner: None,
+            external_queue: Arc::new(isolates::ExternalWakeQueue::new()),
+            external_cancel: None,
+            external_cancel_applied: false,
+            external_root_key: None,
             callback_scope: Rc::new(RefCell::new(HashMap::new())),
             next_callback_id: 1,
             live_cells: HashMap::new(),
@@ -265,7 +349,17 @@ impl Interpreter {
     /// standard-library I/O (SPEC 10.6). The default is the process
     /// stdin/stdout.
     pub fn set_stdio(&mut self, stdio: Box<dyn ScriptStdio>) {
-        self.stdio = stdio;
+        self.stdio = StdioHandle::Local(stdio);
+    }
+
+    /// Install thread-shareable stdio (SPEC 10.7): child isolates
+    /// inherit these same handles, serialized per call.
+    pub fn set_stdio_send(&mut self, stdio: Box<dyn ScriptStdio + Send>) {
+        self.stdio = StdioHandle::from_send(stdio);
+    }
+
+    pub(crate) fn set_stdio_shared_arc(&mut self, arc: Arc<std::sync::Mutex<Box<dyn ScriptStdio + Send>>>) {
+        self.stdio = StdioHandle::Shared(arc);
     }
 
     /// Supply the host async-operation driver/reactor (SPEC 10.6
@@ -283,6 +377,24 @@ impl Interpreter {
 
     pub fn has_host_async_driver(&self) -> bool {
         self.host_async_driver.is_some()
+    }
+
+    /// Intercept isolate creation (SPEC 10.6/10.7 embedding hook):
+    /// supply a spawner to enforce resource limits, choose the OS
+    /// thread policy, or reject creation with a `HostError` (which
+    /// makes `std.isolate.spawn` fail atomically). `None` restores
+    /// the default dedicated-thread spawner. Configuration only:
+    /// no thread is created until a script actually spawns.
+    pub fn set_isolate_spawner(&mut self, spawner: Option<Arc<dyn isolates::IsolateSpawner>>) {
+        self.isolate_spawner = spawner;
+    }
+
+    pub fn isolate_spawner(&self) -> Option<&Arc<dyn isolates::IsolateSpawner>> {
+        self.isolate_spawner.as_ref()
+    }
+
+    pub fn has_isolate_spawner(&self) -> bool {
+        self.isolate_spawner.is_some()
     }
 
     /// Register a native module descriptor (SPEC 10.2/10.6). Registration
@@ -1391,7 +1503,7 @@ impl Interpreter {
         if !args.keywords.is_empty() {
             return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
         }
-        call_builtin_with_stdio(name, &args.positional, line, &self.script_args, &mut *self.stdio)
+        call_builtin_on_stdio(&mut self.stdio, name, &args.positional, line, &self.script_args)
     }
 
     fn call_value_with_args(&mut self, func: &Value, args: EvaluatedArgs, line: usize) -> IResult<Value> {
@@ -1486,6 +1598,9 @@ impl HostContext for EngineHostContext<'_> {
     fn task_scope(&mut self, callable: &Value, args: &[Value], shielded: bool) -> NativeResult {
         self.interp.engine_task_scope(callable, args, shielded)
     }
+    fn isolate_spawn(&mut self, callable: &Value, args: &[Value]) -> NativeResult {
+        self.interp.engine_isolate_spawn(callable, args)
+    }
     fn interpreter_id(&self) -> u64 {
         self.interp.id
     }
@@ -1535,6 +1650,7 @@ fn clear_task_runtime(runtime: &Rc<RefCell<vm::TaskRuntime>>) {
         t.init = None;
         t.waiters.clear();
         t.children.clear();
+        t.external = None;
         t.state = vm::TaskState::Completed;
     }
 }

@@ -5,7 +5,7 @@ use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
 use super::{ChildEntry, Completion, Frame, InitStep, ModuleInitProgress, PendingAwait, Proto, TaskKind, TaskRuntime, TaskState, TryState};
 use super::super::{
-    captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
+    call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
 };
 use levitas_analysis::bindings::collect_bindings;
@@ -15,7 +15,7 @@ use levitas_core::host::{HostError, NativeResult};
 use levitas_core::value::{
     validate_map_key, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
-use levitas_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
+use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -662,18 +662,18 @@ impl Interpreter {
 
     // ---- task scheduler (SPEC 6.7, single-isolate FIFO executor) -----------
 
-    fn vm_task_key_of(handle: &Value) -> usize {
+    pub(in crate::interpreter) fn vm_task_key_of(handle: &Value) -> usize {
         match handle {
             Value::Task(rc) => Rc::as_ptr(rc) as usize,
             _ => 0,
         }
     }
 
-    fn vm_task_runtime(&self, key: usize) -> Rc<RefCell<TaskRuntime>> {
+    pub(in crate::interpreter) fn vm_task_runtime(&self, key: usize) -> Rc<RefCell<TaskRuntime>> {
         self.tasks.get(&key).expect("registered task runtime").clone()
     }
 
-    fn vm_register_task(&mut self, handle: Value, kind: TaskKind, internal: bool) -> usize {
+    pub(in crate::interpreter) fn vm_register_task(&mut self, handle: Value, kind: TaskKind, internal: bool) -> usize {
         let key = Self::vm_task_key_of(&handle);
         let runtime = TaskRuntime {
             key,
@@ -695,6 +695,7 @@ impl Interpreter {
             close_final: None,
             init: None,
             internal,
+            external: None,
         };
         self.tasks.insert(key, Rc::new(RefCell::new(runtime)));
         if !internal {
@@ -703,7 +704,7 @@ impl Interpreter {
         key
     }
 
-    fn vm_make_task(&mut self, kind: TaskKind, internal: bool) -> Value {
+    pub(in crate::interpreter) fn vm_make_task(&mut self, kind: TaskKind, internal: bool) -> Value {
         let id = self.next_task_id;
         self.next_task_id += 1;
         let handle = Value::task(id);
@@ -728,7 +729,7 @@ impl Interpreter {
         self.vm_ensure_task(handle);
     }
 
-    fn vm_enqueue_task(&mut self, key: usize) {
+    pub(in crate::interpreter) fn vm_enqueue_task(&mut self, key: usize) {
         if key == 0 || self.queued_tasks.contains(&key) {
             return;
         }
@@ -787,7 +788,8 @@ impl Interpreter {
     /// ready queue. Called at loop back-edges (plain `OP_LOOP_JUMP`,
     /// direct `continue`, and the final finally-dispatch `continue`
     /// resume) and synchronous VM-function call boundaries.
-    fn vm_check_safepoint(&self, line: usize) -> IResult<()> {
+    fn vm_check_safepoint(&mut self, line: usize) -> IResult<()> {
+        self.apply_external_cancel();
         match self.current_task {
             Some(key) => self.vm_check_task_cancelled(key, line),
             None => Ok(()),
@@ -854,14 +856,14 @@ impl Interpreter {
     /// landing on a task already waiting in scope closing is flagged
     /// (`cancelled_during_close`) so closing switches to the abnormal
     /// cancellation path.
-    fn vm_cancel_task_tree(&mut self, root_key: usize) {
+    pub(in crate::interpreter) fn vm_cancel_task_tree(&mut self, root_key: usize) {
         let mut stack = vec![root_key];
         let mut seen: HashSet<usize> = HashSet::new();
         while let Some(key) = stack.pop() {
             if !seen.insert(key) {
                 continue;
             }
-            let (child_keys, unstarted) = {
+            let (child_keys, unstarted, external_signal) = {
                 let runtime = match self.tasks.get(&key) {
                     Some(r) => r.clone(),
                     None => continue,
@@ -880,8 +882,15 @@ impl Interpreter {
                     t.cancelled_during_close = true;
                 }
                 let child_keys: Vec<usize> = t.children.iter().filter(|c| !c.completed).map(|c| c.key).collect();
-                (child_keys, unstarted)
+                let external_signal = t.external.as_ref().map(|e| e.signal.clone());
+                (child_keys, unstarted, external_signal)
             };
+            // Cross-isolate cancellation (SPEC 10.7): forward the
+            // sticky request to the child isolate thread (and, in the
+            // child, recursively to its descendants / nested isolates).
+            if let Some(signal) = &external_signal {
+                signal.request_cancel();
+            }
             if unstarted {
                 // Directly cancelled before ever starting (or a
                 // defensive unstarted descendant): complete cancelled
@@ -899,12 +908,13 @@ impl Interpreter {
 
     /// Engine side of `HostContext::check_cancelled` (SPEC 10.6).
     pub(in crate::interpreter) fn engine_check_cancelled(&mut self) -> Result<(), HostError> {
+        self.apply_external_cancel();
         match self.current_task {
             Some(key) if self.vm_task_unmasked_pending(key) => Err(HostError::task_cancelled()),
             _ => Ok(()),
         }
     }
-    fn vm_attach_child(&mut self, owner_key: usize, target_key: usize) {
+    pub(in crate::interpreter) fn vm_attach_child(&mut self, owner_key: usize, target_key: usize) {
         if owner_key == target_key {
             return;
         }
@@ -970,7 +980,7 @@ impl Interpreter {
     /// Finalize a task whose scope has closed: cache the outcome, drop
     /// its frames/kind, wake waiters FIFO at the ready tail, record the
     /// outcome in the owner's bookkeeping, and let the owner close.
-    fn vm_complete_task(&mut self, key: usize, outcome: Result<Value, RuntimeError>) {
+    pub(in crate::interpreter) fn vm_complete_task(&mut self, key: usize, outcome: Result<Value, RuntimeError>) {
         let (owner, waiters, frames) = {
             let runtime = match self.tasks.get(&key) {
                 Some(r) => r.clone(),
@@ -991,6 +1001,7 @@ impl Interpreter {
             // (The outcome already incorporates any unobserved child
             // error via vm_progress_close.)
             t.children.clear();
+            t.external = None;
             t.close_final = None;
             t.cancel_at_start = false;
             let frames = std::mem::take(&mut t.frames);
@@ -1177,6 +1188,7 @@ impl Interpreter {
             Instant(Result<Value, RuntimeError>),
             Invoke { callable: Value, args: Vec<Value> },
             Adopt,
+            External,
         }
         let runtime = match self.tasks.get(&key) {
             Some(r) => r.clone(),
@@ -1217,9 +1229,20 @@ impl Interpreter {
                     }
                     TaskKind::ModuleInit => (Start::Instant(Err(err_kind(0, "task", "internal error: module init task without progress"))), Vec::new(), pending, cancel_at_start),
                     TaskKind::YieldNow | TaskKind::Orphan => (Start::Instant(Ok(Value::None)), Vec::new(), pending, cancel_at_start),
+                    TaskKind::External => (Start::External, Vec::new(), pending, cancel_at_start),
                 }
             }
         };
+        if matches!(start, Start::External) {
+            // Parent handle for a child isolate: no local slice runs;
+            // completion arrives through the insertion queue and
+            // `vm_complete_task` finalizes this runtime there (after
+            // joining the child thread). Checked before
+            // `cancel_at_start` so an external task can never
+            // complete locally without that join.
+            runtime.borrow_mut().kind = TaskKind::External;
+            return;
+        }
         if cancel_at_start {
             // Inherited pending request at attachment: complete with
             // the cancellation error without running defaults or body
@@ -1231,6 +1254,13 @@ impl Interpreter {
             drop(start);
             let mut t = runtime.borrow_mut();
             t.body_outcome = Some(Err(Self::vm_cancelled_error(line)));
+            return;
+        }
+        if matches!(start, Start::External) {
+            // Parent handle for a child isolate: no local slice runs;
+            // completion arrives through the insertion queue and
+            // `vm_complete_task` finalizes this runtime there.
+            runtime.borrow_mut().kind = TaskKind::External;
             return;
         }
         if let Start::Instant(outcome) = start {
@@ -1340,6 +1370,7 @@ impl Interpreter {
             }
             Start::Adopt => unreachable!("adoption resumption handled above"),
             Start::Instant(_) => unreachable!("instant starts returned above"),
+            Start::External => unreachable!("external starts returned above"),
             }
         };
         let mut remaining: Option<Vec<Frame>> = Some(self.vm_frames.drain(base..).collect());
@@ -1506,13 +1537,16 @@ impl Interpreter {
 
     /// FIFO drive loop: run ready tasks at the tail discipline (SPEC
     /// 6.7 scheduling) until the root task completes, scope drained.
-    fn vm_drive_scheduler(&mut self, root_key: usize) -> IResult<Value> {
+    pub(in crate::interpreter) fn vm_drive_scheduler(&mut self, root_key: usize) -> IResult<Value> {
         if self.driving {
             return Err(err_kind(0, "task", "internal error: nested scheduler drive"));
         }
         self.driving = true;
         let mut final_outcome: Option<Result<Value, RuntimeError>> = None;
         while final_outcome.is_none() {
+            // Cross-thread cancellation of this isolate's root (when
+            // running as a spawned child) applies before each slice.
+            self.apply_external_cancel();
             let root_done = self.tasks.get(&root_key).map(|r| {
                 let t = r.borrow();
                 match (&t.state, &t.outcome) {
@@ -1525,7 +1559,21 @@ impl Interpreter {
                 final_outcome = Some(outcome);
                 break;
             }
+            // Cross-thread completions (SPEC 10.7): drain the insertion
+            // queue whenever it holds events, and block on it when no
+            // local task is ready but external isolate work is pending.
+            // No busy-spin and no missing-wake race: pushes and
+            // cancellation notifications bump the queue generation
+            // under the same lock the wait uses.
+            if self.external_queue.has_events() {
+                self.process_external_events();
+                continue;
+            }
             let Some(key) = self.ready_queue.pop_front() else {
+                if self.external_queue.pending_count() > 0 {
+                    self.external_queue.wait_for_change();
+                    continue;
+                }
                 final_outcome = Some(Err(err_kind(0, "task", "deadlock: no ready tasks")));
                 break;
             };
@@ -2187,7 +2235,7 @@ impl Interpreter {
                             vec_args = v;
                             &vec_args
                         };
-                        let result = call_builtin_with_stdio(name, args_slice, line, &self.script_args, &mut *self.stdio)?;
+                        let result = call_builtin_on_stdio(&mut self.stdio, name, args_slice, line, &self.script_args)?;
                         self.reg_set(fi, dest as u32, result);
                     }
                     _ => {

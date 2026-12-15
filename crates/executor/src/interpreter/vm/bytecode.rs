@@ -6,7 +6,8 @@
 //! instructions carry a signed offset in their single word.
 
 use levitas_syntax::ast::BinaryOp;
-use levitas_core::Value;
+use levitas_core::value::{EnumTypeVal, EnumVariantVal, Number, RecordTypeVal, Value};
+use std::rc::Rc;
 
 // ---- opcodes --------------------------------------------------------------
 
@@ -308,6 +309,219 @@ impl Proto {
     #[inline]
     pub fn line_for(&self, ip: usize) -> usize {
         self.lines.get(ip).copied().unwrap_or(0) as usize
+    }
+}
+
+/// Send representation of a proto constant (SPEC 10.7 program sharing):
+/// compiled constants are only simple literals, builtin references, and
+/// record/enum type declarations, so a child isolate can rebuild its
+/// own local Rc-based Value constants from this plain data on its
+/// thread, preserving proto ids and per-constant type identity.
+#[derive(Debug, Clone)]
+pub enum SharedConstant {
+    None,
+    Bool(bool),
+    Number(Number),
+    Str(String),
+    Bytes(Vec<u8>),
+    BuiltinRef(&'static str),
+    Builtin(String),
+    RecordType { name: String, fields: Vec<String> },
+    EnumType { name: String, variants: Vec<EnumVariantVal> },
+}
+
+impl SharedConstant {
+    pub fn from_value(value: &Value) -> Self {
+        match value {
+            Value::None => SharedConstant::None,
+            Value::Bool(b) => SharedConstant::Bool(*b),
+            Value::Number(n) => SharedConstant::Number(*n),
+            Value::Str(s) => SharedConstant::Str((**s).clone()),
+            Value::Bytes(b) => SharedConstant::Bytes((**b).clone()),
+            Value::BuiltinRef(s) => SharedConstant::BuiltinRef(s),
+            Value::Builtin(s) => SharedConstant::Builtin(s.clone()),
+            Value::RecordType(t) => SharedConstant::RecordType { name: t.name.clone(), fields: t.fields.clone() },
+            Value::EnumType(t) => SharedConstant::EnumType { name: t.name.clone(), variants: t.variants.clone() },
+            _ => SharedConstant::None,
+        }
+    }
+    pub fn to_value(&self) -> Value {
+        match self {
+            SharedConstant::None => Value::None,
+            SharedConstant::Bool(b) => Value::Bool(*b),
+            SharedConstant::Number(n) => Value::Number(*n),
+            SharedConstant::Str(s) => Value::Str(Rc::new(s.clone())),
+            SharedConstant::Bytes(b) => Value::Bytes(Rc::new(b.clone())),
+            SharedConstant::BuiltinRef(s) => Value::BuiltinRef(s),
+            SharedConstant::Builtin(s) => Value::Builtin(s.clone()),
+            SharedConstant::RecordType { name, fields } => {
+                Value::RecordType(Rc::new(RecordTypeVal { name: name.clone(), fields: fields.clone() }))
+            }
+            SharedConstant::EnumType { name, variants } => {
+                Value::EnumType(Rc::new(EnumTypeVal { name: name.clone(), variants: variants.clone() }))
+            }
+        }
+    }
+}
+
+/// Send mirror of PatternDesc for cross-thread program sharing.
+#[derive(Debug, Clone)]
+pub enum SharedPatternDesc {
+    Wildcard,
+    Binding { target: BindingTarget },
+    Literal(SharedConstant),
+    Invalid,
+    List(Vec<SharedPatternDesc>),
+    Variant { head_reg: u16, variant: String, fields: Vec<(String, SharedPatternDesc)> },
+}
+
+impl SharedPatternDesc {
+    fn from_pattern(pattern: &PatternDesc) -> Self {
+        match pattern {
+            PatternDesc::Wildcard => SharedPatternDesc::Wildcard,
+            PatternDesc::Binding { target } => SharedPatternDesc::Binding { target: target.clone() },
+            PatternDesc::Literal(v) => SharedPatternDesc::Literal(SharedConstant::from_value(v)),
+            PatternDesc::Invalid => SharedPatternDesc::Invalid,
+            PatternDesc::List(items) => SharedPatternDesc::List(items.iter().map(Self::from_pattern).collect()),
+            PatternDesc::Variant { head_reg, variant, fields } => SharedPatternDesc::Variant {
+                head_reg: *head_reg,
+                variant: variant.clone(),
+                fields: fields.iter().map(|(n, p)| (n.clone(), Self::from_pattern(p))).collect(),
+            },
+        }
+    }
+    fn to_pattern(self) -> PatternDesc {
+        match self {
+            SharedPatternDesc::Wildcard => PatternDesc::Wildcard,
+            SharedPatternDesc::Binding { target } => PatternDesc::Binding { target },
+            SharedPatternDesc::Literal(c) => PatternDesc::Literal(c.to_value()),
+            SharedPatternDesc::Invalid => PatternDesc::Invalid,
+            SharedPatternDesc::List(items) => PatternDesc::List(items.into_iter().map(Self::to_pattern).collect()),
+            SharedPatternDesc::Variant { head_reg, variant, fields } => PatternDesc::Variant {
+                head_reg,
+                variant,
+                fields: fields.into_iter().map(|(n, p)| (n, p.to_pattern())).collect(),
+            },
+        }
+    }
+}
+
+/// A Proto in thread-shareable plain-data form (SPEC 10.7): every
+/// field cloned, with Rc-based constants/patterns converted through
+/// SharedConstant/SharedPatternDesc. Sending a program snapshot to
+/// a child isolate thread and rebuilding local protos there preserves
+/// proto ids/code identity while sharing no Rc heap state.
+#[derive(Debug, Clone)]
+pub struct SharedProto {
+    pub name: Option<String>,
+    pub is_function: bool,
+    pub is_async: bool,
+    pub flow_line_zero: bool,
+    pub has_repl_result: bool,
+    pub code: Vec<u32>,
+    pub line_runs: Vec<(u32, u32)>,
+    pub lines: Vec<u32>,
+    pub constants: Vec<SharedConstant>,
+    pub names: Vec<String>,
+    pub local_names: Vec<String>,
+    pub capture_names: Vec<String>,
+    pub capture_sources: Vec<CaptureSource>,
+    pub params: Vec<ParamMeta>,
+    pub self_slot: Option<u16>,
+    pub local_count: u16,
+    pub max_registers: u16,
+    pub try_count: u16,
+    pub exception_table: Vec<ExceptionHandler>,
+    pub calls: Vec<CallMeta>,
+    pub methods: Vec<MethodMeta>,
+    pub assigns: Vec<AssignMeta>,
+    pub constructs: Vec<ConstructMeta>,
+    pub prepares: Vec<String>,
+    pub slices: Vec<SliceMeta>,
+    pub formats: Vec<FormatMeta>,
+    pub raises: Vec<RaiseMeta>,
+    pub patterns: Vec<SharedPatternDesc>,
+    pub variant_heads: Vec<VariantHeadMeta>,
+    pub for_metas: Vec<ForMeta>,
+    pub finally_metas: Vec<FinallyMeta>,
+    pub children: Vec<usize>,
+}
+
+impl Proto {
+    pub fn to_shared(&self) -> SharedProto {
+        SharedProto {
+            name: self.name.clone(),
+            is_function: self.is_function,
+            is_async: self.is_async,
+            flow_line_zero: self.flow_line_zero,
+            has_repl_result: self.has_repl_result,
+            code: self.code.clone(),
+            line_runs: self.line_runs.clone(),
+            lines: self.lines.clone(),
+            constants: self.constants.iter().map(SharedConstant::from_value).collect(),
+            names: self.names.clone(),
+            local_names: self.local_names.clone(),
+            capture_names: self.capture_names.clone(),
+            capture_sources: self.capture_sources.clone(),
+            params: self.params.clone(),
+            self_slot: self.self_slot,
+            local_count: self.local_count,
+            max_registers: self.max_registers,
+            try_count: self.try_count,
+            exception_table: self.exception_table.clone(),
+            calls: self.calls.clone(),
+            methods: self.methods.clone(),
+            assigns: self.assigns.clone(),
+            constructs: self.constructs.clone(),
+            prepares: self.prepares.clone(),
+            slices: self.slices.clone(),
+            formats: self.formats.clone(),
+            raises: self.raises.clone(),
+            patterns: self.patterns.iter().map(SharedPatternDesc::from_pattern).collect(),
+            variant_heads: self.variant_heads.clone(),
+            for_metas: self.for_metas.clone(),
+            finally_metas: self.finally_metas.clone(),
+            children: self.children.clone(),
+        }
+    }
+}
+
+impl SharedProto {
+    pub fn into_proto(self) -> Proto {
+        Proto {
+            name: self.name,
+            is_function: self.is_function,
+            is_async: self.is_async,
+            flow_line_zero: self.flow_line_zero,
+            has_repl_result: self.has_repl_result,
+            code: self.code,
+            line_runs: self.line_runs,
+            lines: self.lines,
+            constants: self.constants.iter().map(|c| c.to_value()).collect(),
+            names: self.names,
+            local_names: self.local_names,
+            capture_names: self.capture_names,
+            capture_sources: self.capture_sources,
+            params: self.params,
+            self_slot: self.self_slot,
+            local_count: self.local_count,
+            max_registers: self.max_registers,
+            try_count: self.try_count,
+            exception_table: self.exception_table,
+            calls: self.calls,
+            methods: self.methods,
+            assigns: self.assigns,
+            constructs: self.constructs,
+            prepares: self.prepares,
+            slices: self.slices,
+            formats: self.formats,
+            raises: self.raises,
+            patterns: self.patterns.into_iter().map(SharedPatternDesc::to_pattern).collect(),
+            variant_heads: self.variant_heads,
+            for_metas: self.for_metas,
+            finally_metas: self.finally_metas,
+            children: self.children,
+        }
     }
 }
 

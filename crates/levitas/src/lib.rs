@@ -40,6 +40,7 @@ pub use levitas_core::host::{
 /// Async poll result (SPEC 10.6); also exported as 'Poll'.
 pub use levitas_core::host::Poll;
 pub use levitas_core::host::{HostOp, HostOpContext, HostWaker, WakeHandler};
+pub use levitas_executor::{DedicatedThreadIsolateSpawner, IsolateJoinHandle, IsolateSpawner};
 use std::sync::Arc;
 pub use levitas_core::value::Number;
 
@@ -248,7 +249,9 @@ pub struct InterpreterBuilder {
     input: Option<Box<dyn Read>>,
     output: Option<Box<dyn Write>>,
     stdio: Option<Box<dyn ScriptStdio>>,
+    thread_safe_stdio: Option<Box<dyn ScriptStdio + Send>>,
     host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
+    isolate_spawner: Option<Arc<dyn IsolateSpawner>>,
 }
 
 impl Default for InterpreterBuilder {
@@ -268,7 +271,9 @@ impl InterpreterBuilder {
             input: None,
             output: None,
             stdio: None,
+            thread_safe_stdio: None,
             host_async_driver: None,
+            isolate_spawner: None,
         }
     }
 
@@ -365,6 +370,15 @@ impl InterpreterBuilder {
         self
     }
 
+    /// Provide thread-shareable stdio (SPEC 10.7): shared with child
+    /// isolates spawned by scripts, so prints/inputs in children use
+    /// the same handles (serialized per call). Takes precedence over
+    /// 'stdio'/'input'/'output'.
+    pub fn thread_safe_stdio(mut self, stdio: Box<dyn ScriptStdio + Send>) -> Self {
+        self.thread_safe_stdio = Some(stdio);
+        self
+    }
+
     /// Supply the host async-operation driver/reactor used to drive
     /// pending host operations and wake tasks (SPEC 10.6 embedding
     /// configuration; the CLI/runtime hook for e.g. a lazy timer
@@ -381,6 +395,29 @@ impl InterpreterBuilder {
     /// value instead of as an 'Arc'.
     pub fn with_host_async_driver<D: HostAsyncDriver + 'static>(mut self, driver: D) -> Self {
         self.host_async_driver = Some(Arc::new(driver));
+        self
+    }
+
+    /// Intercept isolate creation (SPEC 10.6/10.7): supply a spawner
+    /// that creates the OS thread for each spawned isolate, may
+    /// enforce limits, or may reject creation with a `HostError`
+    /// (failing `std.isolate.spawn` atomically). Configuration only:
+    /// no thread starts until a script spawns an isolate.
+    pub fn isolate_spawner(mut self, spawner: Arc<dyn IsolateSpawner>) -> Self {
+        self.isolate_spawner = Some(spawner);
+        self
+    }
+
+    /// Convenience form taking the spawner by value instead of `Arc`.
+    pub fn with_isolate_spawner<S: IsolateSpawner + 'static>(mut self, spawner: S) -> Self {
+        self.isolate_spawner = Some(Arc::new(spawner));
+        self
+    }
+
+    /// Remove a previously supplied isolate spawner (back to the
+    /// default dedicated-thread spawner).
+    pub fn clear_isolate_spawner(mut self) -> Self {
+        self.isolate_spawner = None;
         self
     }
 
@@ -418,8 +455,13 @@ impl InterpreterBuilder {
                 }
             }
         };
-        engine.set_stdio(stdio);
+        if let Some(thread_safe) = self.thread_safe_stdio {
+            engine.set_stdio_send(thread_safe);
+        } else {
+            engine.set_stdio(stdio);
+        }
         engine.set_host_async_driver(self.host_async_driver.clone());
+        engine.set_isolate_spawner(self.isolate_spawner.clone());
 
         let enabled: Vec<String> = match &self.bundled {
             BundledModules::None => Vec::new(),
@@ -533,6 +575,16 @@ impl Interpreter {
 
     pub fn has_host_async_driver(&self) -> bool {
         self.inner.has_host_async_driver()
+    }
+
+    /// The configured isolate spawner intercept, if any (default:
+    /// the dedicated-thread spawner is used).
+    pub fn isolate_spawner(&self) -> Option<&Arc<dyn IsolateSpawner>> {
+        self.inner.isolate_spawner()
+    }
+
+    pub fn has_isolate_spawner(&self) -> bool {
+        self.inner.has_isolate_spawner()
     }
 
     pub fn project_root(&self) -> &Path {

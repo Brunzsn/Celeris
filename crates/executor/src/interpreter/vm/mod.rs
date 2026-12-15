@@ -8,7 +8,8 @@ pub mod bytecode;
 pub mod compiler;
 mod runtime;
 
-pub use bytecode::Proto;
+pub use bytecode::{Proto, SharedProto};
+use crate::interpreter::isolates::IsolateShared;
 use levitas_core::error::RuntimeError;
 use levitas_core::value::Value;
 use std::rc::Rc;
@@ -77,6 +78,11 @@ pub(crate) enum TaskKind {
     /// Root-task module initialization: the resumable step machine in
     /// `TaskRuntime::init` drives dependency-first module bodies.
     ModuleInit,
+    /// A `std.isolate.spawn` parent handle (SPEC 10.7): the task runs
+    /// on a child OS thread; this runtime only records the shared
+    /// cancellation/join state until the thread-safe insertion queue
+    /// delivers the transferred outcome and the scheduler completes it.
+    External,
 }
 
 /// One owned-child record in an owner's attachment order (SPEC 6.7
@@ -182,6 +188,10 @@ pub(crate) struct TaskRuntime {
     /// not count them as user tasks for triggers or reclaimed counts
     /// and evicts completed ones silently instead of leaking them.
     pub internal: bool,
+    /// Non-None only for `std.isolate.spawn` parent handles: the
+    /// thread-safe cancellation signal and join state for the child
+    /// isolate thread (SPEC 10.7 cross-thread wakeups).
+    pub external: Option<std::sync::Arc<IsolateShared>>,
 }
 
 pub struct Frame {

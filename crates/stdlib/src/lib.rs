@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod builtins;
+mod isolate;
 mod cell;
 mod json;
 mod math;
@@ -12,6 +13,7 @@ pub use cell::std_cell_module;
 pub use json::{json_module, parse_json, stringify_json, MAX_DEPTH as JSON_MAX_DEPTH};
 pub use math::math_module;
 pub use methods::call_method_on_value;
+pub use isolate::std_isolate_module;
 pub use task::std_task_module;
 
 use levitas_core::NativeModule;
@@ -23,7 +25,7 @@ use levitas_core::NativeModule;
 /// bundled modules register themselves here, and the embedding
 /// builder's enable-all/subset selection picks them up.
 pub fn bundled_modules() -> Vec<NativeModule> {
-    vec![math_module(), json_module(), std_cell_module(), std_task_module()]
+    vec![math_module(), json_module(), std_cell_module(), std_task_module(), std_isolate_module()]
 }
 
 /// Names of the bundled modules in 'bundled_modules()', in registry order.

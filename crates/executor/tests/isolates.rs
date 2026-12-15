@@ -1,0 +1,1023 @@
+#![forbid(unsafe_code)]
+
+//! Parallel isolates (SPEC 10.7): `std.isolate.spawn` on dedicated OS
+//! threads with fresh heaps/module environments, atomic transfer
+//! validation, cross-thread result delivery, cancellation, and the
+//! embedding spawner intercept. Synchronization uses shared-host
+//! condvars/counters only (no sleeps); every blocking host wait has
+//! a bounded timeout that fails the test instead of hanging.
+
+use levitas_core::host::{
+    HostContext, HostDescriptor, HostError, HostType, NativeExport, NativeModule, NativeResult,
+};
+use levitas_core::{Arity, Value};
+use levitas_executor::{DedicatedThreadIsolateSpawner, Interpreter, IsolateSpawner};
+use levitas_syntax::{lexer, parser};
+use std::any::Any;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+fn serial_lock() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---- shared counter host type ------------------------------------------------
+
+struct SharedCounter {
+    value: Mutex<i64>,
+    changed: Condvar,
+}
+
+fn counter_get(_ctx: &mut dyn HostContext, c: &SharedCounter, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(*c.value.lock().unwrap()))
+}
+fn counter_inc(_ctx: &mut dyn HostContext, c: &SharedCounter, _args: &[Value]) -> NativeResult {
+    let mut v = c.value.lock().unwrap();
+    *v += 1;
+    let now = *v;
+    c.changed.notify_all();
+    Ok(Value::int(now))
+}
+fn counter_set(_ctx: &mut dyn HostContext, c: &SharedCounter, args: &[Value]) -> NativeResult {
+    let mut v = c.value.lock().unwrap();
+    *v = args[0].as_i64()?;
+    c.changed.notify_all();
+    Ok(Value::None)
+}
+fn counter_wait_until(_ctx: &mut dyn HostContext, c: &SharedCounter, args: &[Value]) -> NativeResult {
+    let target = args[0].as_i64()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut v = c.value.lock().unwrap();
+    while *v < target {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(HostError::host("wait_until timeout"));
+        }
+        let (guard, _) = c.changed.wait_timeout(v, remaining).unwrap();
+        v = guard;
+    }
+    Ok(Value::Bool(true))
+}
+fn shared_counter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<SharedCounter>::new("isocounter")
+        .shared()
+        .display(|c: &SharedCounter| format!("<isocounter {}>", c.value.lock().unwrap()))
+        .read_only_method("get", Arity::exact(0), counter_get)
+        .mutating_method("inc", Arity::exact(0), counter_inc)
+        .mutating_method("set", Arity::exact(1), counter_set)
+        .read_only_method("wait_until", Arity::exact(1), counter_wait_until)
+        .build()
+}
+fn make_shared_counter(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let n = if args.is_empty() { 0 } else { args[0].as_i64()? };
+    let desc = shared_counter_descriptor()?;
+    desc.wrap_shared_arc(Arc::new(SharedCounter { value: Mutex::new(n), changed: Condvar::new() }))
+}
+
+// ---- local / transfer counters ----------------------------------------------
+
+struct LocalCounter {
+    value: RefCell<i64>,
+}
+fn local_get(_ctx: &mut dyn HostContext, c: &LocalCounter, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(*c.value.borrow()))
+}
+fn local_inc(_ctx: &mut dyn HostContext, c: &LocalCounter, _args: &[Value]) -> NativeResult {
+    *c.value.borrow_mut() += 1;
+    Ok(Value::int(*c.value.borrow()))
+}
+fn local_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<LocalCounter>::new("localcounter")
+        .display(|c: &LocalCounter| format!("<localcounter {}>", c.value.borrow()))
+        .read_only_method("get", Arity::exact(0), local_get)
+        .mutating_method("inc", Arity::exact(0), local_inc)
+        .build()
+}
+fn make_local_counter(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let n = if args.is_empty() { 0 } else { args[0].as_i64()? };
+    local_descriptor()?.wrap(LocalCounter { value: RefCell::new(n) })
+}
+
+struct TransferPayload {
+    value: i64,
+}
+fn transfer_ok(c: &LocalCounter) -> Result<Arc<dyn Any + Send + Sync>, HostError> {
+    Ok(Arc::new(TransferPayload { value: *c.value.borrow() }))
+}
+fn transfer_failing(_c: &LocalCounter) -> Result<Arc<dyn Any + Send + Sync>, HostError> {
+    Err(HostError::value("transfer boom"))
+}
+fn restore_ok(payload: &dyn Any) -> Result<LocalCounter, HostError> {
+    let p = payload
+        .downcast_ref::<TransferPayload>()
+        .ok_or_else(|| HostError::host("bad transfer payload"))?;
+    Ok(LocalCounter { value: RefCell::new(p.value) })
+}
+fn transfer_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<LocalCounter>::new("transfercounter")
+        .display(|c: &LocalCounter| format!("<transfercounter {}>", c.value.borrow()))
+        .read_only_method("get", Arity::exact(0), local_get)
+        .mutating_method("inc", Arity::exact(0), local_inc)
+        .transfer(transfer_ok, restore_ok)
+        .build()
+}
+fn make_transfer_counter(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let n = if args.is_empty() { 0 } else { args[0].as_i64()? };
+    transfer_descriptor()?.wrap(LocalCounter { value: RefCell::new(n) })
+}
+fn failing_transfer_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<LocalCounter>::new("failingtransfer")
+        .transfer(transfer_failing, restore_ok)
+        .build()
+}
+fn make_failing_transfer(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    failing_transfer_descriptor()?.wrap(LocalCounter { value: RefCell::new(1) })
+}
+
+static CHANNEL_IDS: AtomicUsize = AtomicUsize::new(7000);
+fn make_channel_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    let id = CHANNEL_IDS.fetch_add(1, Ordering::SeqCst) as u64;
+    Ok(Value::channel(id))
+}
+
+fn iso_module() -> NativeModule {
+    NativeModule::new("myapp.iso")
+        .function("make_shared_counter", Arity::Range(0, Some(1)), make_shared_counter)
+        .function("make_local_counter", Arity::Range(0, Some(1)), make_local_counter)
+        .function("make_transfer_counter", Arity::Range(0, Some(1)), make_transfer_counter)
+        .function("make_failing_transfer", Arity::exact(0), make_failing_transfer)
+        .function("make_channel", Arity::exact(0), make_channel_fn)
+        .host_type(local_descriptor().expect("local descriptor"))
+        .host_type(transfer_descriptor().expect("transfer descriptor"))
+}
+
+// ---- fresh native state module ----------------------------------------------
+
+static BOOT_CALLS: AtomicUsize = AtomicUsize::new(0);
+static INSTANCE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn bump_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    let n = BOOT_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Value::int(n as i64))
+}
+fn add1_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    Ok(Value::int(args[0].as_i64()? + 1))
+}
+fn state_init_hook(_ctx: &mut dyn HostContext) -> Result<Vec<NativeExport>, HostError> {
+    let n = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(vec![
+        NativeExport::constant("instance", Value::int(n as i64)),
+        NativeExport::function("bump", Arity::exact(0), bump_fn),
+        NativeExport::function("add1", Arity::exact(1), add1_fn),
+    ])
+}
+fn state_module() -> NativeModule {
+    NativeModule::new("myapp.isostate").init(state_init_hook)
+}
+
+// ---- spawner fixtures ---------------------------------------------------------
+
+struct FailSpawner {
+    calls: Arc<AtomicUsize>,
+}
+impl IsolateSpawner for FailSpawner {
+    fn spawn_isolate_thread(
+        &self,
+        _job: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<levitas_executor::IsolateJoinHandle, HostError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(HostError::host("failed to create isolate thread"))
+    }
+}
+
+struct CountingSpawner {
+    calls: Arc<AtomicUsize>,
+}
+impl IsolateSpawner for CountingSpawner {
+    fn spawn_isolate_thread(
+        &self,
+        job: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<levitas_executor::IsolateJoinHandle, HostError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        DedicatedThreadIsolateSpawner::new().spawn_isolate_thread(job)
+    }
+}
+
+// ---- harness ------------------------------------------------------------------
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempProject {
+    dir: PathBuf,
+}
+impl TempProject {
+    fn new(name: &str) -> TempProject {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("levitas-isolates-{}-{}-{}", std::process::id(), name, n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp project");
+        TempProject { dir }
+    }
+    fn write(&self, rel: &str, contents: &str) {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(&path, contents).expect("write file");
+    }
+    fn entry(&self) -> PathBuf {
+        self.dir.join("main.lv")
+    }
+}
+impl Drop for TempProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
+    let tokens = lexer::lex(src).expect("lex");
+    parser::parse(tokens).expect("parse")
+}
+
+fn repl_interp() -> Interpreter {
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.register_native_module(iso_module()).expect("iso module");
+    interp.register_native_module(state_module()).expect("state module");
+    interp
+}
+
+fn eval_repr(interp: &mut Interpreter, src: &str) -> String {
+    let stmts = parse(src);
+    interp
+        .run_repl(&stmts)
+        .expect("script should run")
+        .expect("expected trailing value")
+        .repr()
+}
+
+fn run_project(name: &str, files: &[(&str, &str)]) -> (TempProject, Interpreter) {
+    let project = TempProject::new(name);
+    for (rel, contents) in files {
+        project.write(rel, contents);
+    }
+    let mut interp = repl_interp();
+    interp.run_entry_file(&project.entry()).expect("entry should run");
+    (project, interp)
+}
+
+// ---- tests --------------------------------------------------------------------
+
+#[test]
+fn basic_spawn_returns_transferred_result() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+function add(a, b) { return a + b }
+async function main() {
+    t = spawn(add, 20, 22)
+    kind = type(t)
+    return [kind, await t, await spawn(add, 1, 2)]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[\"task\", 42, 3]");
+}
+
+#[test]
+fn spawn_noncallable_exact_type_error() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+async function main() {
+    out = []
+    for bad in [42, "x", none, [1]] {
+        try { spawn(bad) } catch e { out.append([e.kind, e.message]) }
+    }
+    try { spawn(function(a) { return a }, a=1) } catch e { out.append([e.kind, e.message]) }
+    return out
+}
+await main()
+"#,
+    );
+    assert_eq!(
+        v,
+        "[[\"type\", \"std.isolate.spawn() first argument must be callable, got number\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got string\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got none\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got list\"], [\"arity\", \"native function std.isolate.spawn() does not accept keyword arguments\"]]"
+    );
+}
+
+#[test]
+fn spawn_native_and_builtin_callables_and_async_adoption() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.isostate import add1
+async function af(x) { return x + 1 }
+function wrap(x) { return af(x) }
+async function main() {
+    return [await spawn(add1, 41), await spawn(af, 41), await spawn(wrap, 41), await spawn(length, [1, 2, 3])]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[42, 42, 42, 3]");
+}
+
+#[test]
+fn child_cell_and_heap_mutations_are_isolated() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.cell import cell
+function cell_work(c, v) { c.set(c.get() + v); return c.get() }
+function list_work(xs) { xs.append(99); return xs }
+async function main() {
+    c = cell(10)
+    xs = [1, 2]
+    a = await spawn(cell_work, c, 5)
+    b = await spawn(list_work, xs)
+    return [a, c.get(), b, xs]
+}
+await main()
+"#,
+    );
+    // Cell copies are independent; list args copy by value.
+    assert_eq!(v, "[15, 10, [1, 2, 99], [1, 2]]");
+}
+
+#[test]
+fn result_transfer_preserves_cell_aliasing_and_cycles() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.cell import cell
+function make_pair() {
+    c = cell(0)
+    return [c, c]
+}
+function make_cycle() {
+    c = cell(none)
+    c.set([c])
+    return c
+}
+async function main() {
+    p = await spawn(make_pair)
+    same = p[0] == p[1]
+    p[0].set(9)
+    cyc = await spawn(make_cycle)
+    is_cycle = cyc.get()[0] == cyc
+    return [same, p[1].get(), is_cycle]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, 9, true]");
+}
+
+#[test]
+fn child_errors_propagate_kind_and_message() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+function boom() { throw "bang" }
+function divz() { return 1 / 0 }
+async function main() {
+    out = []
+    try { await spawn(boom) } catch e { out.append([e.kind, e.message]) }
+    try { await spawn(divz) } catch e { out.append([e.kind, e.message]) }
+    return out
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"user\", \"bang\"], [\"zero_division\", \"division by zero\"]]");
+}
+
+#[test]
+fn nontransferable_failures_are_atomic() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.iso import make_local_counter, make_failing_transfer, make_transfer_counter
+function ident(x) { return x }
+async function atask() { return 1 }
+async function main() {
+    out = []
+    local = make_local_counter(3)
+    try { await spawn(ident, local) } catch e { out.append([e.kind, e.message]) }
+    t = atask()
+    try { await spawn(ident, t) } catch e { out.append([e.kind, e.message]) }
+    failing = make_failing_transfer()
+    try { await spawn(ident, failing) } catch e { out.append([e.kind, e.message]) }
+    // No isolate/task leaked from the failures: a good spawn still works.
+    good = make_transfer_counter(5)
+    out.append(await spawn(ident, good.get()))
+    return out
+}
+await main()
+"#,
+    );
+    assert_eq!(
+        v,
+        "[[\"value\", \"cannot transfer host value across isolate boundary\"], [\"value\", \"cannot transfer task across isolate boundary\"], [\"value\", \"transfer boom\"], 5]"
+    );
+}
+
+#[test]
+fn shared_and_transfer_host_policies_across_isolates() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.iso import make_shared_counter, make_transfer_counter
+function shared_work(c) { c.inc(); c.inc(); return c.get() }
+function transfer_work(c) { c.inc(); return c.get() }
+async function main() {
+    s = make_shared_counter(10)
+    a = await spawn(shared_work, s)
+    b = s.get()
+    t = make_transfer_counter(5)
+    d = await spawn(transfer_work, t)
+    e = t.get()
+    return [a, b, d, e]
+}
+await main()
+"#,
+    );
+    // Shared: same resource (12 seen in parent). Transfer: independent
+    // local handle in the child (parent source still 5).
+    assert_eq!(v, "[12, 12, 6, 5]");
+}
+
+#[test]
+fn channel_handles_transfer_as_same_shared_channel() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.iso import make_channel
+function echo(x) { return x }
+async function main() {
+    ch = make_channel()
+    r = await spawn(echo, ch)
+    return [r == ch, type(r)]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, \"channel\"]");
+}
+
+#[test]
+fn result_local_host_value_fails_transfer_back() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.iso import make_local_counter
+function make_local() { return make_local_counter(1) }
+async function main() {
+    out = []
+    try { await spawn(make_local) } catch e { out.append([e.kind, e.message]) }
+    return out
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"value\", \"cannot transfer host value across isolate boundary\"]]");
+}
+
+#[test]
+fn parallel_isolates_synchronize_through_shared_counter() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    // Each worker increments, then blocks until both have incremented.
+    // Serial execution would deadlock into the bounded wait timeout.
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.iso import make_shared_counter
+function worker(c) { c.inc(); c.wait_until(2); return c.get() }
+async function main() {
+    c = make_shared_counter(0)
+    a = spawn(worker, c)
+    b = spawn(worker, c)
+    return [await a, await b, c.get()]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[2, 2, 2]");
+}
+
+#[test]
+fn nested_isolate_spawn_inside_child() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+function inner(x) { return x * 2 }
+async function outer(x) {
+    t = spawn(inner, x)
+    return await t
+}
+async function main() { return await spawn(outer, 21) }
+await main()
+"#,
+    );
+    assert_eq!(v, "42");
+}
+
+#[test]
+fn spawner_failure_is_atomic_and_hook_counts() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let calls = Arc::new(AtomicUsize::new(0));
+    interp.set_isolate_spawner(Some(Arc::new(FailSpawner { calls: calls.clone() })));
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+function f() { return 7 }
+async function main() {
+    out = []
+    try { await spawn(f) } catch e { out.append([e.kind, e.message]) }
+    return out
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"host\", \"failed to create isolate thread\"]]");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "spawner consulted exactly once");
+    // Clearing the intercept restores the default spawner.
+    interp.set_isolate_spawner(None);
+    let v = eval_repr(
+        &mut interp,
+        r#"
+async function main2() { return await spawn(f) }
+await main2()
+"#,
+    );
+    assert_eq!(v, "7");
+}
+
+#[test]
+fn counting_spawner_intercepts_successful_spawn() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let calls = Arc::new(AtomicUsize::new(0));
+    interp.set_isolate_spawner(Some(Arc::new(CountingSpawner { calls: calls.clone() })));
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+function f() { return 3 }
+async function main() { return await spawn(f) }
+await main()
+"#,
+    );
+    assert_eq!(v, "3");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cancel_child_cpu_loop_at_safepoint_and_thread_joined() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.task import cancel
+from myapp.iso import make_shared_counter
+function looper(c) {
+    c.inc()
+    while true { c.inc() }
+}
+async function main() {
+    c = make_shared_counter(0)
+    t = spawn(looper, c)
+    c.wait_until(1)
+    cancel(t)
+    out = []
+    try { await t } catch e { out.append([e.kind, e.message]) }
+    stopped = c.get()
+    spin = 0
+    while spin < 1000 { spin = spin + 1 }
+    return [out, stopped, c.get() == stopped]
+}
+await main()
+"#,
+    );
+    // The second element is only a progress count; equality with the
+    // final read proves the child thread was joined before the parent
+    // task completed (counter no longer moves).
+    let parsed: Vec<levitas_core::Value> = Vec::new();
+    let _ = parsed;
+    assert!(v.starts_with("[[[\"cancelled\", \"task cancelled\"]], "), "got {}", v);
+    assert!(v.ends_with(", true]"), "child counter must be stable after join: {}", v);
+}
+
+#[test]
+fn shielded_child_cleanup_completes_despite_cancel() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.task import cancel, shield
+from myapp.iso import make_shared_counter
+function cleanup(stage, release) {
+    stage.inc()
+    spin = 0
+    while release.get() == 0 { spin = spin + 1 }
+    stage.inc()
+    return none
+}
+async function child_main(stage, release) {
+    await shield(cleanup, stage, release)
+    return stage.get()
+}
+async function main() {
+    stage = make_shared_counter(0)
+    release = make_shared_counter(0)
+    t = spawn(child_main, stage, release)
+    stage.wait_until(1)
+    cancel(t)
+    release.set(1)
+    out = []
+    try { await t } catch e { out.append([e.kind, e.message]) }
+    return [out, stage.get()]
+}
+await main()
+"#,
+    );
+    // Shielded cleanup ran to completion (stage == 2) even though the
+    // unshielded child root was cancelled.
+    assert_eq!(v, "[[[\"cancelled\", \"task cancelled\"]], 2]");
+}
+
+#[test]
+fn cancelling_a_waiter_of_isolate_task() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.task import cancel, spawn as task_spawn
+from myapp.iso import make_shared_counter
+function looper(c) {
+    c.inc()
+    while true { c.inc() }
+}
+async function waiter(t) { return await t }
+async function main() {
+    c = make_shared_counter(0)
+    t = spawn(looper, c)
+    w = task_spawn(waiter(t))
+    c.wait_until(1)
+    cancel(w)
+    out = []
+    try { await w } catch e { out.append([e.kind, e.message]) }
+    cancel(t)
+    try { await t } catch e { out.append([e.kind, e.message]) }
+    stopped = c.get()
+    spin = 0
+    while spin < 1000 { spin = spin + 1 }
+    return [out, c.get() == stopped]
+}
+await main()
+"#,
+    );
+    assert_eq!(
+        v,
+        "[[[\"cancelled\", \"task cancelled\"], [\"cancelled\", \"task cancelled\"]], true]"
+    );
+}
+
+#[test]
+fn abnormal_scope_close_cancels_isolate_child() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.iso import make_shared_counter
+function looper(c) {
+    c.inc()
+    while true { c.inc() }
+}
+async function owner(c) {
+    t = spawn(looper, c)
+    c.wait_until(1)
+    throw "boom"
+}
+async function main() {
+    c = make_shared_counter(0)
+    out = []
+    try { await owner(c) } catch e { out.append([e.kind, e.message]) }
+    stopped = c.get()
+    spin = 0
+    while spin < 1000 { spin = spin + 1 }
+    return [out, c.get() == stopped]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[[\"user\", \"boom\"]], true]");
+}
+
+#[test]
+fn unobserved_isolate_error_fails_owner_at_scope_close() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+function boom() { throw "bang" }
+async function owner() {
+    t = spawn(boom)
+    return "ok"
+}
+async function main() {
+    out = []
+    try { await owner() } catch e { out.append([e.kind, e.message]) }
+    return out
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"user\", \"bang\"]]");
+}
+
+#[test]
+fn repeated_spawn_stress_no_leaked_tasks() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+function sq(x) { return x * x }
+async function main() {
+    total = 0
+    i = 0
+    while i < 30 {
+        total = total + await spawn(sq, i)
+        i = i + 1
+    }
+    return total
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "8555");
+    assert_eq!(interp.live_task_count(), 0, "completed isolate tasks must be evictable");
+}
+
+const LEAF: &str = "\
+from myapp.isostate import bump, instance\n\
+from std.cell import cell\n\
+boots = bump()\n\
+g = 10\n\
+cellbox = cell(0)\n\
+function info() { return [boots, instance, g, cellbox.get()] }\n\
+function set_g(v) { g = v }\n\
+function cell_set(v) { cellbox.set(v) }\n";
+
+#[test]
+fn module_env_transfer_fresh_native_no_top_level_rerun() {
+    let _serial = serial_lock();
+    let boots_before = BOOT_CALLS.load(Ordering::SeqCst);
+    let (_project, interp) = run_project(
+        "module-transfer",
+        &[
+            ("leaf.lv", LEAF),
+            (
+                "main.lv",
+                "\
+import leaf\n\
+from std.isolate import spawn\n\
+async function main() {\n\
+    parent_info = [leaf.info()[0], leaf.info()[1]]\n\
+    info = await spawn(leaf.info)\n\
+    a = await spawn(leaf.set_g, 555)\n\
+    b = await spawn(leaf.cell_set, 777)\n\
+    return [parent_info, info, leaf.g, leaf.cellbox.get()]\n\
+}\n\
+result = await main()\n",
+            ),
+        ],
+    );
+    let result = interp.get_global("result").expect("result global");
+    let boots_after = BOOT_CALLS.load(Ordering::SeqCst);
+    assert_eq!(boots_after, boots_before + 1, "leaf top-level ran once (parent only)");
+    // [parent boots, parent instance], [child boots, child instance, child g,
+    // child cell], parent g, parent cell. Child boots copied (no re-run),
+    // child instance freshly initialized (parent + 1), child mutations of
+    // leaf globals/cells do not leak back.
+    let items = result.as_list().expect("result list");
+    assert_eq!(items.len(), 4);
+    let parent_info = items[0].as_list().expect("parent info");
+    let child_info = items[1].as_list().expect("child info");
+    assert_eq!(parent_info[0], child_info[0], "boots copied without re-running top-level");
+    assert_eq!(
+        child_info[1].as_i64().unwrap(),
+        parent_info[1].as_i64().unwrap() + 1,
+        "child native instance freshly initialized"
+    );
+    assert_eq!(child_info[2], Value::int(10));
+    assert_eq!(child_info[3], Value::int(0));
+    assert_eq!(items[2], Value::int(10), "parent leaf.g unchanged by child");
+    assert_eq!(items[3], Value::int(0), "parent leaf cell unchanged by child");
+}
+
+#[test]
+fn unrelated_module_with_local_does_not_block_spawn() {
+    let _serial = serial_lock();
+    let (_project, interp) = run_project(
+        "unrelated",
+        &[
+            ("good.lv", "export_val = 7\nfunction f(x) { return x + export_val }\n"),
+            (
+                "bad.lv",
+                "from myapp.iso import make_local_counter\nbad = make_local_counter(1)\nfunction get_bad() { return bad }\n",
+            ),
+            (
+                "main.lv",
+                "\
+import good\n\
+import bad\n\
+from std.isolate import spawn\n\
+async function main() {\n\
+    out = []\n\
+    try { await spawn(bad.get_bad) } catch e { out.append([e.kind, e.message]) }\n\
+    out.append(await spawn(good.f, 35))\n\
+    return out\n\
+}\n\
+result = await main()\n",
+            ),
+        ],
+    );
+    let result = interp.get_global("result").expect("result global");
+    let items = result.as_list().expect("result list");
+    assert_eq!(items[0].as_list().unwrap()[0], Value::str("value"));
+    assert_eq!(
+        items[0].as_list().unwrap()[1],
+        Value::str("cannot transfer host value across isolate boundary")
+    );
+    assert_eq!(items[1], Value::int(42), "unrelated bad module must not block good spawn");
+}
+
+#[test]
+fn module_namespace_as_data_is_rejected() {
+    let _serial = serial_lock();
+    let (_project, interp) = run_project(
+        "namespace-data",
+        &[
+            ("leaf.lv", "value = 1\n"),
+            (
+                "main.lv",
+                "\
+import leaf\n\
+from std.isolate import spawn\n\
+function ident(x) { return x }\n\
+async function main() {\n\
+    out = []\n\
+    try { await spawn(ident, leaf) } catch e { out.append([e.kind, e.message]) }\n\
+    return out\n\
+}\n\
+result = await main()\n",
+            ),
+        ],
+    );
+    let result = interp.get_global("result").expect("result global");
+    let items = result.as_list().expect("result list");
+    let first = items[0].as_list().expect("error pair");
+    assert_eq!(first[0], Value::str("value"));
+    assert_eq!(first[1], Value::str("cannot transfer module namespace across isolate boundary"));
+}
+
+#[test]
+fn child_inherits_thread_safe_stdio_and_script_args() {
+    let _serial = serial_lock();
+    struct CaptureStdio {
+        out: Arc<Mutex<Vec<u8>>>,
+    }
+    impl levitas_core::host::ScriptStdio for CaptureStdio {
+        fn read_line(&mut self, _buf: &mut String) -> Result<usize, std::io::Error> {
+            Ok(0)
+        }
+        fn write(&mut self, text: &str) -> Result<(), std::io::Error> {
+            use std::io::Write as _;
+            self.out.lock().unwrap().write_all(text.as_bytes())
+        }
+        fn flush(&mut self) -> Result<(), std::io::Error> {
+            Ok(())
+        }
+    }
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let mut interp = repl_interp();
+    interp.set_script_args(vec!["a".to_string(), "b".to_string()]);
+    interp.set_stdio_send(Box::new(CaptureStdio { out: out.clone() }));
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+function say() { print("child"); return args() }
+async function main() {
+    print("parent")
+    return await spawn(say)
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[\"a\", \"b\"]", "child inherits script args");
+    let text = String::from_utf8(out.lock().unwrap().clone()).expect("utf8 output");
+    assert!(text.contains("parent"), "parent print captured: {:?}", text);
+    assert!(text.contains("child"), "child print inherits stdio: {:?}", text);
+}
+#[test]
+fn returned_record_and_enum_rebind_to_parent_type_identity() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+record Point { x, y }
+enum Color { Red, Green }
+function make_point() { return Point { x: 1, y: 2 } }
+function make_color() { return Color.Red }
+async function main() {
+    p = await spawn(make_point)
+    c = await spawn(make_color)
+    return [p == Point { x: 1, y: 2 }, c == Color.Red]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, true]");
+}
+#[test]
+fn spawn_returned_function_rebinds_to_parent_module() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    // Child creates a closure over a copied module global; the returned
+    // function must execute in the parent against the parent's global.
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+base = 100
+function make_adder(v) { return function(x) { return x + v + base } }
+async function main() {
+    adder = await spawn(make_adder, 5)
+    return adder(37)
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "142");
+}

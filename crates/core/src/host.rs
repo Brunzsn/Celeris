@@ -518,6 +518,17 @@ pub trait HostContext {
     fn task_scope(&mut self, _callable: &Value, _args: &[Value], _shielded: bool) -> NativeResult {
         Err(HostError::host("std.task.scope is not available in this host context"))
     }
+    /// Create a parallel isolate running `callable(args...)` on its own
+    /// thread and return the already-running parent task handle
+    /// (SPEC 10.7 `std.isolate.spawn`): the engine transfers the whole
+    /// graph atomically before creating the isolate, attaches the task
+    /// as an owned child of the current task, and delivers the child's
+    /// result/error through the parent's thread-safe insertion queue.
+    /// The default errors so minimal HostContext implementations keep
+    /// working; the engine overrides this.
+    fn isolate_spawn(&mut self, _callable: &Value, _args: &[Value]) -> NativeResult {
+        Err(HostError::host("std.isolate.spawn is not available in this host context"))
+    }
     fn interpreter_id(&self) -> u64;
     /// Write text to the interpreter's configured standard output
     /// (SPEC 10.6 embedding standard I/O). The default discards output so
