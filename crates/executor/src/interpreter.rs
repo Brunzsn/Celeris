@@ -3,10 +3,10 @@ use celeris_core::error::{err_kind, IResult, RuntimeError};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
 use celeris_core::host::{
     validate_exports, Callback, CallbackScope, HostContext, HostError, NativeExport, NativeResult,
-    NativeFnVal, NativeModule,
+    NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
 use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
-use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
+use celeris_stdlib::{call_builtin_with_stdio, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -294,6 +294,7 @@ pub struct Interpreter {
     project_root_override: Option<PathBuf>,
     module_cache: HashMap<String, usize>,
     native_modules: HashMap<String, NativeModule>,
+    stdio: Box<dyn ScriptStdio>,
     callback_scope: Rc<CallbackScope>,
     next_callback_id: u64,
     // Control flow (`return`/`break`/`continue`) raised inside a match
@@ -326,6 +327,7 @@ impl Interpreter {
             project_root_override: None,
             module_cache: HashMap::new(),
             native_modules: HashMap::new(),
+            stdio: Box::new(ProcessStdio::new()),
             callback_scope: Rc::new(RefCell::new(HashMap::new())),
             next_callback_id: 1,
             pending_flow: None,
@@ -349,15 +351,40 @@ impl Interpreter {
     /// interpreter (native functions, callbacks) are bound to it.
     pub fn interpreter_id(&self) -> u64 { self.id }
 
+    /// Replace the standard I/O handles used by 'print', 'input', and
+    /// standard-library I/O (SPEC 10.6). The default is the process
+    /// stdin/stdout.
+    pub fn set_stdio(&mut self, stdio: Box<dyn ScriptStdio>) {
+        self.stdio = stdio;
+    }
+
     /// Register a native module descriptor (SPEC 10.2/10.6). Registration
     /// only records the descriptor: no namespace is allocated and no
     /// module code runs until first import. Rejected for the reserved
     /// `std` namespace, duplicate module names, and structurally invalid
     /// descriptors (bad names, duplicate exports, bad arities).
     pub fn register_native_module(&mut self, module: NativeModule) -> Result<(), String> {
+        self.register_module(module, false)
+    }
+
+    /// Register a bundled 'std.*' module descriptor (SPEC 10.2/10.5).
+    /// This is the runtime's own registration path for the modules in
+    /// the bundled registry; embedder registration goes through
+    /// 'register_native_module', which rejects the reserved 'std'
+    /// namespace. Like native registration, this only records the
+    /// descriptor: nothing is materialized until first import.
+    pub fn register_bundled_module(&mut self, module: NativeModule) -> Result<(), String> {
+        self.register_module(module, true)
+    }
+
+    fn register_module(&mut self, module: NativeModule, bundled: bool) -> Result<(), String> {
         let name = module.name().to_string();
-        if name == "std" || name.starts_with("std.") {
+        let is_std = name == "std" || name.starts_with("std.");
+        if !bundled && is_std {
             return Err(format!("cannot register native module '{}': 'std' is reserved", name));
+        }
+        if bundled && !is_std {
+            return Err(format!("cannot register bundled module '{}': bundled modules live under 'std'", name));
         }
         module.validate()?;
         if self.native_modules.contains_key(&name) {
@@ -425,7 +452,12 @@ impl Interpreter {
 
     fn module_export_value(&self, mv: &ModuleVal, name: &str, line: usize) -> IResult<Value> {
         if let Some(env) = self.modules.get(mv.id) {
+            if env.identity != mv.identity {
+                return Err(err_kind(line, "host", "module belongs to a different interpreter"));
+            }
             if let Some(v) = env.exports.get(name) { return Ok(v.clone()); }
+        } else if !mv.identity.is_empty() {
+            return Err(err_kind(line, "host", "module belongs to a different interpreter"));
         }
         if name.starts_with('_') {
             Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
@@ -707,6 +739,7 @@ impl Interpreter {
                     captured,
                     captured_uninitialized,
                     module_id: self.active_module_id(),
+                    interpreter_id: self.id,
                 };
                 self.assign_var(name, Value::Function(Rc::new(func)), stmt.line)?;
                 Ok(Flow::Normal)
@@ -972,6 +1005,7 @@ impl Interpreter {
                     captured,
                     captured_uninitialized,
                     module_id: self.active_module_id(),
+                    interpreter_id: self.id,
                 };
                 Ok(Value::Function(Rc::new(func)))
             }
@@ -1752,13 +1786,29 @@ impl Interpreter {
         } else {
             find_project_root_from(&entry_dir)
         };
-        self.project_root = root.clone();
         let identity = canonical_identity(&canonical);
+        self.run_entry_inner(stmts, stem, identity, Some(canonical), root)
+    }
+
+    /// Run already-parsed source text as the entry module in the current
+    /// project-root environment (SPEC 10.6 embedding entry point). The
+    /// project root is the override set on this interpreter, or the
+    /// interpreter's current project root; 'display_name' names the
+    /// source in diagnostics and module identity.
+    pub fn run_parsed_source(&mut self, stmts: &[Stmt], display_name: &str) -> IResult<()> {
+        let root = self.project_root_override.clone().unwrap_or_else(|| self.project_root.clone());
+        let identity = format!("source:{}", display_name);
+        self.run_entry_inner(stmts, display_name.to_string(), identity, None, root)
+    }
+
+    fn run_entry_inner(&mut self, stmts: &[Stmt], stem: String, identity: String, canonical: Option<PathBuf>, root: PathBuf) -> IResult<()> {
+        let decls = extract_import_decls(stmts);
+        self.project_root = root.clone();
         {
             let env = &mut self.modules[0];
             env.display = stem.clone();
             env.identity = identity.clone();
-            env.canonical = Some(canonical.clone());
+            env.canonical = canonical;
             env.globals.clear();
             env.imports.clear();
             env.exports.clear();
@@ -1779,6 +1829,75 @@ impl Interpreter {
         self.init_module(&loaded, 0)
     }
 
+    /// Load a module by dotted name in this interpreter's project-root
+    /// environment (SPEC 10.6/9.2): resolve through the native registry
+    /// first, then the project-root file mapping, initialize it (and its
+    /// dependencies) once, and return its namespace value.
+    pub fn load_module_by_name(&mut self, dotted: &str) -> IResult<Value> {
+        if dotted.is_empty() || dotted.split('.').any(|seg| seg.is_empty() || !seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') || !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            return Err(err_kind(0, "value", format!("invalid module name '{}'", dotted)));
+        }
+        let root = self.project_root.clone();
+        let mut loaded: Vec<LoadedModule> = Vec::new();
+        let mut stack: Vec<LoadFrame> = Vec::new();
+        let result = (|| -> IResult<usize> {
+            let id = self.load_module_graph(&mut loaded, &mut stack, dotted, &root)?;
+            if self.modules[id].initialized {
+                return Ok(id);
+            }
+            for lm in loaded.iter() {
+                validate_import_decls(&lm.stmts, &lm.decls)?;
+            }
+            self.init_module(&loaded, id)?;
+            Ok(id)
+        })();
+        match result {
+            Ok(id) => Ok(self.namespace_value(id)),
+            Err(e) => {
+                for lm in &loaded {
+                    if !self.modules[lm.id].initialized {
+                        let stale: Vec<String> = self.module_cache.iter()
+                            .filter(|(_, v)| **v == lm.id)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for key in stale {
+                            self.module_cache.remove(&key);
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The entry/root module's binding for 'name' (its own globals first,
+    /// then its imported bindings), if any. Used by embedders to retrieve
+    /// function values defined by a run entry point.
+    pub fn get_global(&self, name: &str) -> Option<Value> {
+        let env = self.modules.get(0)?;
+        env.globals.get(name).or_else(|| env.imports.get(name)).cloned()
+    }
+
+    /// Read exported binding 'name' from a module namespace value owned
+    /// by this interpreter. A namespace belonging to another interpreter
+    /// is a catchable 'host' error (SPEC 10.6 identity rule).
+    pub fn module_export(&self, module: &Value, name: &str) -> IResult<Value> {
+        match module {
+            Value::Module(mv) => self.module_export_value(mv, name, 0),
+            other => Err(err_kind(0, "type", format!("{} is not a module", other.repr()))),
+        }
+    }
+
+    /// Call a function value from Rust with positional arguments only
+    /// (SPEC 10.6 'call_function'): omitted optional user-function
+    /// parameters take their defaults, and script errors cross the
+    /// boundary as 'HostError' with their original kind and message.
+    /// A function defined by a different interpreter (including one that
+    /// has been dropped) is a catchable 'host' error.
+    pub fn call_function(&mut self, func: &Value, args: &[Value]) -> NativeResult {
+        self.call_value(func, args.to_vec(), 0).map_err(HostError::from)
+    }
+
     /// Positional-only internal call (e.g. a `sort` key function): omitted
     /// optional parameters take their call-time defaults normally (§6.3).
     fn call_value(&mut self, func: &Value, args: Vec<Value>, line: usize) -> IResult<Value> {
@@ -1789,6 +1908,9 @@ impl Interpreter {
         match func {
             Value::Function(f) => {
                 let f = f.clone();
+                if f.interpreter_id != 0 && f.interpreter_id != self.id {
+                    return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
+                }
                 let display_name = f.name.clone().unwrap_or_else(|| "<function>".to_string());
                 // Function entry creates every static local slot uninitialized
                 // (SPEC §6.4); the function's own name and parameters are then
@@ -1879,7 +2001,7 @@ impl Interpreter {
                 if !args.keywords.is_empty() {
                     return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
                 }
-                call_builtin(&name.clone(), &args.positional, line, &self.script_args)
+                call_builtin_with_stdio(&name.clone(), &args.positional, line, &self.script_args, &mut *self.stdio)
             }
             other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
@@ -1903,6 +2025,15 @@ impl HostContext for EngineHostContext<'_> {
     }
     fn interpreter_id(&self) -> u64 {
         self.interp.id
+    }
+    fn write_stdout(&mut self, text: &str) -> Result<(), HostError> {
+        self.interp.stdio.write(text).map_err(|e| HostError::io(e.to_string()))
+    }
+    fn flush_stdout(&mut self) -> Result<(), HostError> {
+        self.interp.stdio.flush().map_err(|e| HostError::io(e.to_string()))
+    }
+    fn read_line(&mut self, buf: &mut String) -> Result<usize, HostError> {
+        self.interp.stdio.read_line(buf).map_err(|e| HostError::io(e.to_string()))
     }
 }
 

@@ -8,6 +8,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+celeris = { path = "crates/celeris" }
 celeris-core = { path = "crates/core" }
 celeris-diagnostics = { path = "crates/diagnostics" }
 celeris-stdlib = { path = "crates/stdlib" }

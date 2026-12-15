@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-use celeris_core::ast::Stmt;
 use celeris_diagnostics::Severity;
-use celeris_executor::Interpreter;
 use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -100,41 +98,28 @@ fn unknown_option(option: &str) -> i32 {
     2
 }
 
-fn parse_source(source: &str) -> Result<Vec<Stmt>, String> {
-    let tokens = celeris_core::lexer::lex(source).map_err(|e| e.to_string())?;
-    celeris_core::parser::parse(tokens).map_err(|e| e.to_string())
-}
-
 fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf>) -> i32 {
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error: cannot read '{}': {}", path.display(), e);
-            return 1;
-        }
-    };
-    let stmts = match parse_source(&source) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{}: {}", path.display(), e);
-            return 1;
-        }
-    };
-    let mut interp = Interpreter::new();
-    interp.set_script_args(script_args);
+    // The CLI is an embedder of the public 'celeris' crate: it enables
+    // every bundled module, passes script arguments and the project
+    // root through the builder, and renders uncaught errors as in
+    // SPEC 11.1 via the embedding error report.
+    let mut builder = celeris::Interpreter::builder()
+        .enable_all_bundled_modules()
+        .args(script_args);
     if let Some(root) = root_override {
-        interp.set_project_root(root);
+        builder = builder.project_root(root);
     }
-    let has_imports = stmts.iter().any(|s| matches!(s.kind, celeris_core::ast::StmtKind::Import { .. } | celeris_core::ast::StmtKind::FromImport { .. }));
-    let result = if has_imports {
-        interp.run_parsed_entry(path, &stmts)
-    } else {
-        interp.run(&stmts)
-    };
-    match result {
-        Ok(()) => 0,
+    let mut interp = match builder.build() {
+        Ok(interp) => interp,
         Err(e) => {
             eprintln!("Error: {}", e);
+            return 1;
+        }
+    };
+    match interp.run_file(path) {
+        Ok(()) => 0,
+        Err(report) => {
+            eprintln!("{}", report);
             1
         }
     }
