@@ -587,6 +587,7 @@ impl Interpreter {
                         state.value = None;
                         state.line = err.line;
                         state.error = Some(err);
+                        state.from_finally = false;
                         self.vm_frames[fi].ip = h.target as usize;
                     }
                 }
@@ -783,8 +784,9 @@ impl Interpreter {
 
     /// VM cancellation safepoint for the current task (SPEC 6.7):
     /// delivery only — it never schedules, yields, or reorders the
-    /// ready queue. Called at loop back-edges and synchronous
-    /// VM-function call boundaries.
+    /// ready queue. Called at loop back-edges (plain `OP_LOOP_JUMP`,
+    /// direct `continue`, and the final finally-dispatch `continue`
+    /// resume) and synchronous VM-function call boundaries.
     fn vm_check_safepoint(&self, line: usize) -> IResult<()> {
         match self.current_task {
             Some(key) => self.vm_check_task_cancelled(key, line),
@@ -2341,6 +2343,7 @@ impl Interpreter {
                 state.value = None;
                 state.error = None;
                 state.line = 0;
+                state.from_finally = false;
             }
             OP_SET_TRY_RETURN => {
                 let tid = a as usize;
@@ -2350,11 +2353,16 @@ impl Interpreter {
                 state.value = Some(value);
                 state.error = None;
                 state.line = line;
+                state.from_finally = false;
             }
             OP_SET_TRY_JUMP => {
                 let tid = a as usize;
                 let state = &mut self.vm_frames[fi].try_states[tid];
                 state.completion = if b == 1 { Completion::Break } else { Completion::Continue };
+                // Kind 3 is a continue lexically inside a finally body
+                // crossing an outer finally: it overrides pending
+                // cancellation at the final dispatch (SPEC 6.7).
+                state.from_finally = b == 3;
                 state.value = None;
                 state.error = None;
                 state.line = line;
@@ -2362,13 +2370,16 @@ impl Interpreter {
             OP_DISPATCH_FINALLY => {
                 let meta = &proto.finally_metas[a as usize];
                 let tid = meta.try_id as usize;
-                let (completion, value, err, state_line) = {
+                let (completion, value, err, state_line, from_finally) = {
                     let state = &mut self.vm_frames[fi].try_states[tid];
+                    let from_finally = state.from_finally;
+                    state.from_finally = false;
                     (
                         state.completion.clone(),
                         state.value.take(),
                         state.error.take(),
                         state.line,
+                        from_finally,
                     )
                 };
                 match completion {
@@ -2396,13 +2407,30 @@ impl Interpreter {
                         let outer_jump = meta.outer_jump.clone();
                         let target = if is_break { meta.break_target } else { meta.continue_target };
                         if let Some(outer) = outer_jump {
+                            // Intermediate finally in a chain: hand the
+                            // completion (and its provenance) to the
+                            // outer finally; the safepoint, if any, is
+                            // at the final dispatch that resumes the loop.
                             let state = &mut self.vm_frames[fi].try_states[outer.try_id as usize];
                             state.completion = completion;
                             state.value = None;
                             state.error = None;
                             state.line = state_line;
+                            state.from_finally = from_finally;
                             self.vm_frames[fi].ip = outer.finally_ip as usize;
                         } else if let Some(t) = target {
+                            // Final dispatch resume. A continue resume
+                            // is a loop back-edge: deliver pending
+                            // unmasked cancellation here (SPEC 6.7), so
+                            // `try { continue } finally {}` loops cannot
+                            // spin forever. Continues lexically inside
+                            // a finally body (`from_finally`) override
+                            // pending cancellation and skip the check;
+                            // break resumes exit the loop and are not
+                            // back-edges, so they never safepoint here.
+                            if !is_break && !from_finally {
+                                self.vm_check_safepoint(state_line)?;
+                            }
                             self.vm_frames[fi].ip = t as usize;
                         } else {
                             let flow = if is_break { VmFlow::Break } else { VmFlow::Continue };

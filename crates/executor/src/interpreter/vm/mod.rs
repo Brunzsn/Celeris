@@ -28,6 +28,12 @@ pub struct TryState {
     pub value: Option<Value>,
     pub error: Option<RuntimeError>,
     pub line: usize,
+    /// True only for a `continue` lexically inside a `finally` body
+    /// crossing an outer `finally` (SPEC 6.7): such a continue
+    /// overrides pending cancellation, so the final finally dispatch
+    /// must not safepoint it (unlike a try/catch-body continue, which
+    /// resumes at the loop header as a loop back-edge safepoint).
+    pub from_finally: bool,
 }
 
 impl Default for TryState {
@@ -37,6 +43,7 @@ impl Default for TryState {
             value: None,
             error: None,
             line: 0,
+            from_finally: false,
         }
     }
 }

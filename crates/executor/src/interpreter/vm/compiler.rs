@@ -998,7 +998,22 @@ impl<'a> FnCompiler<'a> {
             }
             StmtKind::Break | StmtKind::Continue => {
                 let is_break = matches!(stmt.kind, StmtKind::Break);
-                let kind = if is_break { 1 } else { 2 };
+                let kind = if is_break {
+                    1
+                } else if self
+                    .finally_body_loop_depths
+                    .last()
+                    .map(|&depth| self.loops.len() == depth)
+                    .unwrap_or(false)
+                {
+                    // Continue lexically inside a finally body: it
+                    // overrides pending cancellation even when it
+                    // crosses an outer finally (kind 3 carries that
+                    // provenance to the final dispatch).
+                    3
+                } else {
+                    2
+                };
                 let flow_op = if is_break { OP_FLOW_BREAK } else { OP_FLOW_CONTINUE };
                 let flow_line = if self.is_function { line } else { self.root_flow_line };
                 if let Some(loop_ctx) = self.loops.last() {

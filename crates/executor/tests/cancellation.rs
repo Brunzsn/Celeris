@@ -1429,3 +1429,271 @@ await main()
         "[\"user:original-error\", [\"child-start\", \"child-caught:cancelled\"]]"
     );
 }
+#[test]
+fn continue_in_try_crossing_finally_safepoints_at_dispatch_while() {
+    // Regression: a `continue` in a try body crossing its finally
+    // resumes at the loop header through OP_DISPATCH_FINALLY, bypassing
+    // the loop-body OP_LOOP_JUMP. The dispatch resume is a loop
+    // back-edge and must safepoint (bounded loop: without the check
+    // this ran all 100 iterations and completed normally).
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import cancel
+from std.cell import cell
+holder = cell(none)
+log = []
+async function victim() {
+    h = holder.get()
+    out = []
+    i = 0
+    try {
+        cancel(h)
+        while i < 100 {
+            i = i + 1
+            try { continue } finally { log.append("fin:" + string(i)) }
+        }
+    } catch e {
+        out.append(e.kind + ":" + string(i))
+    }
+    return out
+}
+async function main() {
+    v = victim()
+    holder.set(v)
+    r = await v
+    return [r, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"cancelled:1\"], [\"fin:1\"]]");
+}
+
+#[test]
+fn continue_in_try_crossing_finally_safepoints_at_dispatch_for() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import cancel
+from std.cell import cell
+holder = cell(none)
+log = []
+async function victim() {
+    h = holder.get()
+    out = []
+    total = 0
+    try {
+        cancel(h)
+        for x in [1, 2, 3, 4, 5] {
+            total = total + x
+            try { continue } finally { log.append("fin:" + string(x)) }
+        }
+    } catch e {
+        out.append(e.kind + ":" + string(total))
+    }
+    return out
+}
+async function main() {
+    v = victim()
+    holder.set(v)
+    r = await v
+    return [r, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"cancelled:1\"], [\"fin:1\"]]");
+}
+
+#[test]
+fn continue_in_catch_crossing_finally_safepoints_at_dispatch() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import cancel
+from std.cell import cell
+holder = cell(none)
+log = []
+async function victim() {
+    h = holder.get()
+    out = []
+    i = 0
+    try {
+        cancel(h)
+        while i < 100 {
+            i = i + 1
+            try { throw "skip-me" } catch e { continue } finally { log.append("fin:" + string(i)) }
+        }
+    } catch e {
+        out.append(e.kind + ":" + string(i))
+    }
+    return out
+}
+async function main() {
+    v = victim()
+    holder.set(v)
+    r = await v
+    return [r, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"cancelled:1\"], [\"fin:1\"]]");
+}
+
+#[test]
+fn continue_crossing_nested_finallys_safepoints_only_at_final_dispatch() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import cancel
+from std.cell import cell
+holder = cell(none)
+log = []
+async function victim() {
+    h = holder.get()
+    out = []
+    i = 0
+    try {
+        cancel(h)
+        while i < 100 {
+            i = i + 1
+            try {
+                try { continue } finally { log.append("inner-fin:" + string(i)) }
+            } finally { log.append("outer-fin:" + string(i)) }
+        }
+    } catch e {
+        out.append(e.kind + ":" + string(i))
+    }
+    return out
+}
+async function main() {
+    v = victim()
+    holder.set(v)
+    r = await v
+    return [r, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(
+        v,
+        "[[\"cancelled:1\"], [\"inner-fin:1\", \"outer-fin:1\"]]"
+    );
+}
+
+#[test]
+fn continue_inside_finally_crossing_outer_finally_still_overrides() {
+    // The continue is lexically inside the inner finally body, so it
+    // overrides pending cancellation (SPEC 6.7) even though it crosses
+    // the outer finally: the outer dispatch must not safepoint it.
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import cancel, yield_now
+from std.cell import cell
+holder = cell(none)
+log = []
+async function victim() {
+    h = holder.get()
+    i = 0
+    while i < 3 {
+        i = i + 1
+        try {
+            try { cancel(h); await yield_now() } finally { continue }
+        } finally { log.append("outer-fin:" + string(i)) }
+    }
+    return i
+}
+async function main() {
+    v = victim()
+    holder.set(v)
+    r = await v
+    return [r, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[3, [\"outer-fin:1\", \"outer-fin:2\", \"outer-fin:3\"]]");
+}
+
+#[test]
+fn continue_crossing_finally_in_shielded_task_is_masked() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import cancel, shield, spawn, yield_now
+log = []
+async function body() {
+    i = 0
+    while i < 3 {
+        i = i + 1
+        try { continue } finally { log.append("fin:" + string(i)) }
+    }
+    return i
+}
+async function main() {
+    sh = shield(body)
+    spawn(sh)
+    await yield_now()
+    cancel(sh)
+    r = await sh
+    return [r, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[3, [\"fin:1\", \"fin:2\", \"fin:3\"]]");
+}
+
+#[test]
+fn cancel_from_another_task_then_continue_through_finally_safepoints() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import cancel, shield, spawn, yield_now
+from std.cell import cell
+holder = cell(none)
+log = []
+async function cleanup() {
+    await yield_now()
+    return 8
+}
+async function victim() {
+    out = []
+    sh = shield(cleanup)
+    r = await sh
+    out.append("resumed:" + string(r))
+    i = 0
+    try {
+        while i < 100 {
+            i = i + 1
+            try { continue } finally { log.append("fin:" + string(i)) }
+        }
+    } catch e {
+        out.append(e.kind + ":" + string(i))
+    }
+    return out
+}
+async function main() {
+    v = victim()
+    holder.set(v)
+    spawn(v)
+    await yield_now()
+    cancel(v)
+    r = await v
+    return [r, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"resumed:8\", \"cancelled:1\"], [\"fin:1\"]]");
+}

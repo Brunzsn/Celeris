@@ -73,7 +73,7 @@ pub const OP_NO_MATCH: u8 = 53;        // a=value_reg
 
 pub const OP_SET_TRY_NORMAL: u8 = 54;  // a=try_id
 pub const OP_SET_TRY_RETURN: u8 = 55;  // a=try_id b=value_reg
-pub const OP_SET_TRY_JUMP: u8 = 56;    // a=try_id b=kind (1 break, 2 continue)
+pub const OP_SET_TRY_JUMP: u8 = 56;    // a=try_id b=kind (1 break, 2 continue, 3 continue-from-finally)
 pub const OP_DISPATCH_FINALLY: u8 = 57; // a=finally_meta_idx
 pub const OP_CLEAR_CAUGHT: u8 = 58;
 pub const OP_BIND_CAUGHT_LOCAL: u8 = 59;  // a=slot
