@@ -5,7 +5,7 @@
 use levitas::{
     Arity, AsyncNativeStart, BoxedStdio, Callback, ErrorReport, HostAsyncDriver, HostContext,
     HostDescriptor, HostError, HostOp, HostOpContext, HostType, HostWaker, Interpreter,
-    InterpreterBuilder, MethodKind, NativeModule, NativeResult, Number, Poll, Value,
+    InterpreterBuilder, LazyTimerDriver, MethodKind, NativeModule, NativeResult, Number, Poll, Value,
 };
 use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Write};
@@ -1189,7 +1189,7 @@ fn builder_host_async_driver_generic_and_clear() {
     assert!(cleared.host_async_driver().is_none());
 }
 
-// ---- async native materialization (executor bridge is next slice) ---------
+// ---- async native materialization and lazy execution ----------------------
 
 static ASYNC_PRODUCER_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1219,7 +1219,7 @@ fn asyncmod_module() -> NativeModule {
 }
 
 #[test]
-fn async_native_materializes_and_sync_call_is_clear_not_wired() {
+fn async_native_materializes_lazy_task_and_producer_runs_at_start() {
     ASYNC_PRODUCER_CALLS.store(0, Ordering::SeqCst);
     let (builder, out) = captured();
     let mut interp = builder
@@ -1240,28 +1240,27 @@ fn async_native_materializes_and_sync_call_is_clear_not_wired() {
         other => panic!("expected native function, got {}", other.type_name()),
     }
 
-    // call_function: arity is checked by the bridge contract first;
-    // a well-formed call surfaces the deferred bridge, never a fake task.
+    // call_function: arity is checked at the call site; a well-formed
+    // call returns a new unstarted lazy task, producer not yet run.
     let err = interp.call_function(&later, &[]).unwrap_err();
     assert_eq!(err.kind(), "arity");
-    let err = interp.call_function(&later, &[Value::int(41)]).unwrap_err();
-    assert_eq!(err.kind(), "host");
-    assert!(err.message().contains("is not wired yet"), "{}", err.message());
+    assert_eq!(err.message(), "later() expects 1 argument(s), got 0");
+    let task = interp.call_function(&later, &[Value::int(41)]).expect("async call returns a task");
+    assert_eq!(task.type_name(), "task");
     assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 0, "producer must not run outside task start");
 
-    // Script surface: import, type/display, sync exports unaffected,
-    // async call is a catchable host error (producer still not run).
+    // Script surface: import, type/display, sync exports unaffected;
+    // calling returns a lazy task, awaiting runs the producer once.
     interp
         .run_source(
-            "import myapp.asyncmod\nprint(type(asyncmod.later))\nprint(asyncmod.later)\n             try { asyncmod.later(1) } catch e { print(e.kind); print(e.message) }\n             try { asyncmod.later() } catch e { print(e.kind); print(e.message) }\n             print(asyncmod.ping())\n",
+            "import myapp.asyncmod\nprint(type(asyncmod.later))\nprint(asyncmod.later)\n             t = asyncmod.later(41)\nprint(type(t))\nprint(await t)\n             try { asyncmod.later() } catch e { print(e.kind); print(e.message) }\n             print(asyncmod.ping())\n",
         )
         .expect("run asyncmod script");
     let text = out.text();
-    assert!(text.starts_with("function\n<native myapp.asyncmod.later>\nhost\n"), "{}", text);
-    assert!(text.contains("is not wired yet"), "{}", text);
+    assert!(text.starts_with("function\n<native myapp.asyncmod.later>\ntask\n41\n"), "{}", text);
     assert!(text.contains("arity\nlater() expects 1 argument(s), got 0\n"), "{}", text);
     assert!(text.ends_with("7\n"), "{}", text);
-    assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 1, "producer runs once, at task start");
 }
 
 struct AsyncThing {
@@ -1285,7 +1284,7 @@ fn hostthings_module() -> NativeModule {
 }
 
 #[test]
-fn async_host_method_descriptor_and_sync_call_not_wired() {
+fn async_host_method_descriptor_and_lazy_task_call() {
     let desc = HostType::<AsyncThing>::new("async_thing")
         .async_method("fetch", Arity::exact(1), thing_fetch)
         .build()
@@ -1298,9 +1297,30 @@ fn async_host_method_descriptor_and_sync_call_not_wired() {
     let mut interp = builder.native_module(hostthings_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hostthings\nthing = hostthings.make()\n             try { thing.fetch(1) } catch e { print(e.kind); print(e.message) }\n",
+            "import myapp.hostthings\nthing = hostthings.make()\nt = thing.fetch(1)\nprint(type(t))\nprint(await t)\n             try { thing.fetch() } catch e { print(e.kind); print(e.message) }\n",
         )
         .expect("run hostthings");
     let text = out.text();
-    assert!(text.starts_with("host\nasync host method 'fetch' on 'async_thing' is not wired yet"), "{}", text);
+    assert_eq!(text, "task\n11\narity\nfetch() expects 1 argument(s), got 0\n", "{}", text);
+}
+
+#[test]
+fn builder_lazy_timer_driver_powers_std_time_sleep() {
+    let (builder, out) = captured();
+    let driver = Arc::new(LazyTimerDriver::new());
+    assert!(!driver.thread_started(), "constructing the driver starts no thread");
+    let mut interp = builder
+        .enable_bundled_module("std.time")
+        .host_async_driver(driver.clone() as Arc<dyn HostAsyncDriver>)
+        .build()
+        .expect("build with lazy timer driver");
+    assert!(!driver.thread_started(), "building starts no thread");
+    interp.run_source("print(1 + 1)\n").expect("sync script");
+    assert!(!driver.thread_started(), "sync scripts start no timer thread");
+    interp
+        .run_source("import std.time\nprint(type(time.sleep))\nprint(time.unix() > 0)\nawait time.sleep(15)\nprint(\"slept\")\n")
+        .expect("sleep script");
+    assert_eq!(out.text(), "2\nfunction\ntrue\nslept\n");
+    assert!(driver.thread_started(), "first sleep starts the timer thread");
+    assert_eq!(driver.pending_wakes(), 0);
 }

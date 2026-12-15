@@ -3,7 +3,7 @@
 
 use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
-use super::{ChildEntry, Completion, Frame, InitStep, ModuleInitProgress, PendingAwait, Proto, TaskKind, TaskRuntime, TaskState, TryState};
+use super::{ChildEntry, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TryState};
 use super::super::{
     call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
@@ -11,7 +11,7 @@ use super::super::{
 use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
 use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
-use levitas_core::host::{HostError, NativeResult};
+use levitas_core::host::{AsyncNativeStart, HostError, HostOpContext, HostWaker, NativeFnVal, NativeResult, Poll};
 use levitas_core::value::{
     validate_map_key, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
@@ -686,6 +686,7 @@ impl Interpreter {
             waiters: Vec::new(),
             outcome: None,
             pending_await: None,
+            host_op: None,
             body_outcome: None,
             pending_cancelled: false,
             shielded: false,
@@ -806,6 +807,21 @@ impl Interpreter {
     /// operation uses to detach without consuming a message. Returns
     /// whether the task was woken.
     pub(in crate::interpreter) fn vm_wake_cancelled_waiter(&mut self, key: usize) -> bool {
+        // Async host operation (SPEC 10.6): a task suspended on a pending
+        // operation with an unmasked request is requeued so its next
+        // slice cancels/drops the operation and resumes cancelled.
+        // Shielded tasks keep their in-flight operation untouched.
+        let host_suspended = match self.tasks.get(&key) {
+            Some(runtime) => {
+                let t = runtime.borrow();
+                !matches!(t.state, TaskState::Completed) && t.pending_cancelled && !t.shielded && t.host_op.is_some()
+            }
+            None => false,
+        };
+        if host_suspended {
+            self.vm_enqueue_task(key);
+            return true;
+        }
         let (target_key, line) = {
             let runtime = match self.tasks.get(&key) {
                 Some(r) => r.clone(),
@@ -981,7 +997,7 @@ impl Interpreter {
     /// its frames/kind, wake waiters FIFO at the ready tail, record the
     /// outcome in the owner's bookkeeping, and let the owner close.
     pub(in crate::interpreter) fn vm_complete_task(&mut self, key: usize, outcome: Result<Value, RuntimeError>) {
-        let (owner, waiters, frames) = {
+        let (owner, waiters, frames, pending_host_op) = {
             let runtime = match self.tasks.get(&key) {
                 Some(r) => r.clone(),
                 None => return,
@@ -995,6 +1011,7 @@ impl Interpreter {
             t.kind = TaskKind::Orphan;
             t.init = None;
             t.pending_await = None;
+            let pending_host_op = t.host_op.take();
             t.body_outcome = None;
             // Release this task's own scope bookkeeping; its cached
             // outcome stays in `t.outcome` for reachable handles.
@@ -1005,10 +1022,19 @@ impl Interpreter {
             t.close_final = None;
             t.cancel_at_start = false;
             let frames = std::mem::take(&mut t.frames);
-            (t.owner, std::mem::take(&mut t.waiters), frames)
+            (t.owner, std::mem::take(&mut t.waiters), frames, pending_host_op)
         };
         for frame in frames {
             self.vm_recycle_frame(frame);
+        }
+        if let Some(mut pending) = pending_host_op {
+            // Deterministic release (SPEC 10.6): a task completing with
+            // an operation still attached cancels and drops it after
+            // detaching its driver registration; stale wakes are then
+            // ignored by generation.
+            pending.op.cancel();
+            self.vm_unregister_host_waker(&pending.waker);
+            drop(pending);
         }
         if let Some(owner_key) = owner {
             if let Some(runtime) = self.tasks.get(&owner_key).cloned() {
@@ -1187,6 +1213,8 @@ impl Interpreter {
             Init(ModuleInitProgress),
             Instant(Result<Value, RuntimeError>),
             Invoke { callable: Value, args: Vec<Value> },
+            HostOp(HostOpStart),
+            HostOpResume,
             Adopt,
             External,
         }
@@ -1206,6 +1234,11 @@ impl Interpreter {
                 let progress = t.init.take().expect("module init progress");
                 let frames = std::mem::take(&mut t.frames);
                 (Start::Init(progress), frames, pending, false)
+            } else if t.host_op.is_some() {
+                // Resuming a task suspended on a pending host operation:
+                // the slice polls the operation (or cancels it when an
+                // unmasked cancellation request is pending).
+                (Start::HostOpResume, Vec::new(), pending, false)
             } else if adopt_pending {
                 // A scope/shield task resuming from adopting its
                 // callable's returned task: no frames run; the delivery
@@ -1224,6 +1257,7 @@ impl Interpreter {
                         t.frames = vec![frame];
                         (Start::Frames, std::mem::take(&mut t.frames), pending, cancel_at_start)
                     }
+                    TaskKind::HostOp(start) => (Start::HostOp(start), Vec::new(), pending, cancel_at_start),
                     TaskKind::Invoke { callable, args } => {
                         (Start::Invoke { callable, args }, Vec::new(), pending, cancel_at_start)
                     }
@@ -1368,6 +1402,8 @@ impl Interpreter {
                     }
                 }
             }
+            Start::HostOp(start) => self.vm_run_host_op_start(key, start),
+            Start::HostOpResume => self.vm_poll_host_op(key),
             Start::Adopt => unreachable!("adoption resumption handled above"),
             Start::Instant(_) => unreachable!("instant starts returned above"),
             Start::External => unreachable!("external starts returned above"),
@@ -1400,6 +1436,146 @@ impl Interpreter {
             // forced root; abandoned cycles elsewhere are reclaimed.
             self.scoped_cycle_safepoint();
         }
+    }
+
+    /// Detach a waker from the configured driver, if any (SPEC 10.6).
+    fn vm_unregister_host_waker(&self, waker: &HostWaker) {
+        if let Some(driver) = &self.host_async_driver {
+            driver.unregister_waker(waker);
+        }
+    }
+
+    /// Poll the pending host operation of `key` once (SPEC 10.6): the
+    /// operation is taken out of its runtime first, so no engine locks
+    /// or borrows are held across `poll`, and `poll` receives only the
+    /// engine-neutral `HostOpContext` (no way back into the engine).
+    /// An unmasked pending cancellation is delivered here: cancel,
+    /// unregister, drop, resume cancelled. Shielded tasks poll normally.
+    fn vm_poll_host_op(&mut self, key: usize) -> SliceResult {
+        let pending = {
+            let runtime = match self.tasks.get(&key) {
+                Some(r) => r.clone(),
+                None => return SliceResult::Failed(err_kind(0, "task", "internal error: host-operation task vanished")),
+            };
+            runtime.borrow_mut().host_op.take()
+        };
+        let Some(mut pending) = pending else {
+            return SliceResult::Failed(err_kind(0, "task", "internal error: host-operation task resumed without a pending operation"));
+        };
+        let line = pending.line;
+        if self.vm_task_unmasked_pending(key) {
+            pending.op.cancel();
+            self.vm_unregister_host_waker(&pending.waker);
+            drop(pending);
+            return SliceResult::Failed(Self::vm_cancelled_error(line));
+        }
+        let context = HostOpContext::with_driver(pending.waker.clone(), self.host_async_driver.clone());
+        match pending.op.poll(&context) {
+            Poll::Ready(Ok(value)) => {
+                self.vm_unregister_host_waker(&pending.waker);
+                drop(pending);
+                self.register_cells_deep(&value);
+                self.host_return_safepoint();
+                SliceResult::Finished(value)
+            }
+            Poll::Ready(Err(e)) => {
+                self.vm_unregister_host_waker(&pending.waker);
+                drop(pending);
+                SliceResult::Failed(host_err(line, &e))
+            }
+            Poll::Pending => {
+                self.vm_task_runtime(key).borrow_mut().host_op = Some(pending);
+                SliceResult::Suspended
+            }
+        }
+    }
+
+    /// Start a lazy async host-operation task (SPEC 10.6): check for an
+    /// unmasked pending cancellation before invoking the producer, run
+    /// the producer once with a normal `HostContext` (it may call back
+    /// into script while no runtime borrow is held), then complete on a
+    /// ready result or attach the pending operation and poll it once.
+    fn vm_run_host_op_start(&mut self, key: usize, start: HostOpStart) -> SliceResult {
+        let line = match &start {
+            HostOpStart::Native { line, .. } => *line,
+            HostOpStart::HostMethod { line, .. } => *line,
+        };
+        if self.vm_task_unmasked_pending(key) {
+            return SliceResult::Failed(Self::vm_cancelled_error(line));
+        }
+        let started = match &start {
+            HostOpStart::Native { func, args, .. } => {
+                let mut ctx = self.host_context(line);
+                func.start_async(&mut ctx, args)
+            }
+            HostOpStart::HostMethod { receiver, method, args, .. } => {
+                let host = match receiver {
+                    Value::Host(h) => h.clone(),
+                    _ => return SliceResult::Failed(err_kind(line, "host", "async host method receiver is not a host value")),
+                };
+                let mut ctx = self.host_context(line);
+                host.start_async_method(&mut ctx, method, args)
+            }
+        };
+        drop(start);
+        match started {
+            Err(e) => SliceResult::Failed(host_err(line, &e)),
+            Ok(AsyncNativeStart::Ready(Ok(value))) => {
+                self.register_cells_deep(&value);
+                self.host_return_safepoint();
+                SliceResult::Finished(value)
+            }
+            Ok(AsyncNativeStart::Ready(Err(e))) => SliceResult::Failed(host_err(line, &e)),
+            Ok(AsyncNativeStart::Pending(op)) => {
+                if self.vm_task_unmasked_pending(key) {
+                    let mut op = op;
+                    op.cancel();
+                    drop(op);
+                    return SliceResult::Failed(Self::vm_cancelled_error(line));
+                }
+                let generation = self.next_host_op_generation;
+                self.next_host_op_generation += 1;
+                let queue = self.host_wakes.clone();
+                let external_queue = self.external_queue.clone();
+                // Unified cross-thread wake discipline (SPEC 10.6/10.7):
+                // besides recording the host wake, bump the external
+                // queue generation so a scheduler blocked in
+                // `wait_for_change_since` wakes for host completions
+                // exactly as it does for isolate completions/cancels.
+                let waker = HostWaker::from_fn(move || {
+                    queue.push(key, generation);
+                    external_queue.notify_all();
+                });
+                let pending = PendingHostOp { op, waker, generation, line };
+                self.vm_task_runtime(key).borrow_mut().host_op = Some(pending);
+                self.vm_poll_host_op(key)
+            }
+        }
+    }
+
+    /// Move wakes fired from any thread into the FIFO ready queue
+    /// (SPEC 10.6/6.7): stale generations and completed tasks are
+    /// ignored, and each task is enqueued at most once.
+    fn vm_drain_host_wakes(&mut self) {
+        for (key, generation) in self.host_wakes.take_all() {
+            let valid = match self.tasks.get(&key) {
+                Some(runtime) => {
+                    let t = runtime.borrow();
+                    !matches!(t.state, TaskState::Completed)
+                        && t.host_op.as_ref().map(|p| p.generation == generation).unwrap_or(false)
+                }
+                None => false,
+            };
+            if valid {
+                self.vm_enqueue_task(key);
+            }
+        }
+    }
+
+    /// Whether any task is suspended on a pending host operation (and
+    /// can therefore still make progress when a wake arrives).
+    fn vm_has_pending_host_ops(&self) -> bool {
+        self.tasks.values().any(|r| matches!(r.try_borrow().map(|t| t.host_op.is_some()), Ok(true)))
     }
 
     /// Adoption for scope/shield tasks (SPEC 6.7): the callable
@@ -1566,25 +1742,31 @@ impl Interpreter {
                 final_outcome = Some(outcome);
                 break;
             }
-            // Cross-thread completions (SPEC 10.7): drain the insertion
-            // queue whenever it holds events, and block on it when no
-            // local task is ready but external isolate work is pending.
-            // Waiting since the generation snapshot taken at the top
-            // of this iteration (before the cancellation check) makes
-            // a lost wake impossible for both cancellation requests
-            // and event pushes landing in the wait window.
+            // Cross-thread completions (SPEC 10.7) and host-operation
+            // wakes (SPEC 10.6) share one blocked-wait discipline:
+            // drain both insertion queues whenever they hold entries,
+            // and block on the external queue's condvar when no local
+            // task is ready but external isolate work is pending or a
+            // host operation is pending. Host wakers also bump the
+            // external generation (see vm_run_host_op_start), so a
+            // host wake, isolate completion, or cancellation signal
+            // landing in the wait window flips the generation snapshot
+            // taken at the top of this iteration and the wait returns
+            // immediately -- no missed wake, no busy spin.
+            self.vm_drain_host_wakes();
             if self.external_queue.has_events() {
                 self.process_external_events();
                 continue;
             }
-            let Some(key) = self.ready_queue.pop_front() else {
-                if self.external_queue.pending_count() > 0 {
+            if self.ready_queue.is_empty() {
+                if self.external_queue.pending_count() > 0 || self.vm_has_pending_host_ops() {
                     self.external_queue.wait_for_change_since(external_generation);
                     continue;
                 }
                 final_outcome = Some(Err(err_kind(0, "task", "deadlock: no ready tasks")));
                 break;
-            };
+            }
+            let key = self.ready_queue.pop_front().expect("ready queue checked non-empty");
             self.queued_tasks.remove(&key);
             let completed = matches!(self.tasks.get(&key), Some(r) if matches!(r.borrow().state, TaskState::Completed));
             if completed {
@@ -1777,6 +1959,31 @@ impl Interpreter {
         }
         self.vm_enqueue_task(key);
         Ok(task.clone())
+    }
+
+    /// Create the unstarted lazy task for an async native function call
+    /// (SPEC 10.6): arity/keyword checks already ran at the call site;
+    /// the producer runs only when this task starts.
+    pub(in crate::interpreter) fn engine_make_async_native_task(
+        &mut self,
+        func: Rc<NativeFnVal>,
+        args: Vec<Value>,
+        line: usize,
+    ) -> Value {
+        self.vm_make_task(TaskKind::HostOp(HostOpStart::Native { func, args, line }), false)
+    }
+
+    /// Create the unstarted lazy task for an async host-method call
+    /// (SPEC 10.6): arity/closed checks already ran at the call site;
+    /// the producer runs only when this task starts.
+    pub(in crate::interpreter) fn engine_make_async_host_method_task(
+        &mut self,
+        receiver: Value,
+        method: String,
+        args: Vec<Value>,
+        line: usize,
+    ) -> Value {
+        self.vm_make_task(TaskKind::HostOp(HostOpStart::HostMethod { receiver, method, args, line }), false)
     }
 
     /// Engine side of `std.task.yield_now` (SPEC 6.7): a fresh unstarted

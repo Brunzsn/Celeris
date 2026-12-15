@@ -2,14 +2,14 @@
 
 //! Integration tests for the async host-operation ABI (SPEC 10.6):
 //! Poll/HostOp/HostWaker, async native producers, async descriptor
-//! methods, and the engine-neutral driver hook. The executor bridge
-//! that drives these from scripts is the next slice, so here a stub
-//! context drives the state machine by hand exactly as that bridge
-//! will: arity-checked producer at start, then poll/cancel.
+//! methods, and the engine-neutral driver hook. A stub context drives
+//! the state machine by hand exactly as the executor bridge does:
+//! arity-checked producer at start, then poll/cancel. Script-level
+//! execution is covered by the executor async-host-operation tests.
 
 use levitas_core::host::{
     AsyncHostMethodFn, AsyncNativeFn, AsyncNativeStart, BoxedHostOp, Callback, HostAsyncDriver,
-    HostContext, HostError, HostOp, HostOpContext, HostType, HostWaker, MethodKind, NativeExport,
+    HostContext, HostError, HostOp, HostOpContext, HostType, HostWaker, LazyTimerDriver, MethodKind, NativeExport,
     NativeFnVal, NativeModule, NativeResult, Poll, ReadyHostOp,
 };
 use levitas_core::Value;
@@ -319,11 +319,11 @@ fn async_host_method_descriptor_classification_and_start() {
     };
     let mut ctx = StubCtx;
 
-    // Synchronous call path refuses async methods clearly (executor
-    // bridge is next slice) instead of running the producer.
+    // Synchronous call path refuses async methods clearly (the executor
+    // bridge creates the lazy task instead) without running the producer.
     let err = host.call_method(&mut ctx, "fetch", &[Value::int(1)]).unwrap_err();
     assert_eq!(err.kind(), "host");
-    assert!(err.message().contains("not wired yet"), "{}", err.message());
+    assert!(err.message().contains("cannot be called synchronously"), "{}", err.message());
 
     // Sync methods are unaffected.
     assert_eq!(host.call_method(&mut ctx, "get", &[]).expect("get"), Value::int(10));
@@ -429,4 +429,21 @@ fn host_op_context_driver_hooks_and_no_driver_errors() {
     let err = bare.schedule_wake_after(Duration::from_millis(1)).unwrap_err();
     assert_eq!(err.kind(), "host");
     bare.unregister_pending(); // no driver: harmless no-op
+}
+
+#[test]
+fn lazy_timer_driver_oversized_delay_errors_without_panic_or_thread() {
+    let driver = LazyTimerDriver::new();
+    assert!(!driver.thread_started());
+    let err = driver
+        .schedule_wake(Duration::from_secs(u64::MAX), HostWaker::noop())
+        .unwrap_err();
+    assert_eq!(err.kind(), "value");
+    assert!(err.message().contains("too large"), "{}", err.message());
+    assert!(!driver.thread_started(), "failed schedule must not start the thread");
+    assert_eq!(driver.pending_wakes(), 0);
+    // Bare registration inherits the trait default error: the timer
+    // driver only wakes on scheduled deadlines.
+    let err = driver.register_waker(&HostWaker::noop()).unwrap_err();
+    assert_eq!(err.kind(), "host");
 }

@@ -13,16 +13,12 @@
 //!
 //! Async host operations (SPEC 10.6): 'InterpreterBuilder'
 //! accepts an optional host async-operation driver/reactor
-//! ('host_async_driver') used later to drive pending host
-//! operations and wake tasks. This slice is configuration only:
-//! the builder forwards the handle to the executor, which stores
-//! it untouched — no threads or background work start, and the
-//! default (no driver) runs synchronous scripts exactly as before
-//! (SPEC 13.3). The executor suspension bridge that polls pending
-//! 'HostOp's through the driver, and the first concrete user
-//! ('std.time.sleep' with a lazy timer driver), land in the next
-//! slice; until then, calling an async native value surfaces a
-//! clear "not wired yet" host error rather than fake behaviour.
+//! ('host_async_driver'); the executor bridge hands it to pending
+//! 'HostOp's and wakes suspended tasks through it. No threads or
+//! background work start at build time, and the default (no driver)
+//! runs synchronous scripts exactly as before (SPEC 13.3). The
+//! std-only 'LazyTimerDriver' backs 'std.time.sleep' and creates its
+//! thread only when a sleep is first scheduled.
 
 use levitas_core::error::RuntimeError;
 use levitas_syntax::ast::Stmt;
@@ -33,7 +29,7 @@ use std::path::{Path, PathBuf};
 pub use levitas_core::error::IResult;
 pub use levitas_core::host::{
     ready_host_op, Arity, AsyncHostMethodFn, AsyncNativeFn, AsyncNativeStart, BoxedHostOp,
-    BoxedStdio, Callback, HostAsyncDriver, HostContext, HostDescriptor, HostError, HostType,
+    BoxedStdio, Callback, HostAsyncDriver, HostContext, HostDescriptor, HostError, HostType, LazyTimerDriver,
     HostValue, MethodKind, NativeExport, NativeModule, NativeResult, ProcessStdio, ReadyHostOp,
     ScriptStdio,
 };
@@ -382,10 +378,12 @@ impl InterpreterBuilder {
     /// Supply the host async-operation driver/reactor used to drive
     /// pending host operations and wake tasks (SPEC 10.6 embedding
     /// configuration; the CLI/runtime hook for e.g. a lazy timer
-    /// driver). Configuration only in this slice: the handle is
-    /// forwarded to the executor and stored; nothing is polled,
-    /// spawned, or started at build time. The default is no driver,
-    /// which is all synchronous scripts need (SPEC 13.3).
+    /// driver). The handle is forwarded to the executor; nothing is
+    /// polled, spawned, or started at build time. The default is no
+    /// driver, which is all synchronous scripts need (SPEC 13.3) and
+    /// suffices for operations that complete via their waker or
+    /// immediately; timer-backed operations such as 'std.time.sleep'
+    /// need a driver such as 'LazyTimerDriver'.
     pub fn host_async_driver(mut self, driver: Arc<dyn HostAsyncDriver>) -> Self {
         self.host_async_driver = Some(driver);
         self
@@ -566,9 +564,8 @@ impl Interpreter {
 
     /// The configured host async-operation driver, if any (default:
     /// none). Surfacing the default here lets embedders/tests verify
-    /// configuration without running a script; the driver is used
-    /// by the next slice's executor bridge to drive pending
-    /// 'HostOp's.
+    /// configuration without running a script; the executor bridge
+    /// hands the driver to pending 'HostOp's.
     pub fn host_async_driver(&self) -> Option<&Arc<dyn HostAsyncDriver>> {
         self.inner.host_async_driver()
     }

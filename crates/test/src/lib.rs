@@ -57,6 +57,7 @@ pub fn run_file(path: &Path, name: String) -> TestOutcome {
             .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
         let stmts = levitas_syntax::parse_source(&source).map_err(|e| e.to_string())?;
         let mut interp = Interpreter::new();
+        interp.set_host_async_driver(Some(std::sync::Arc::new(levitas_core::LazyTimerDriver::new())));
         interp.register_bundled_modules().map_err(|e| e)?;
         interp.run(&stmts).map_err(|e| e.to_string())?;
         Ok(())

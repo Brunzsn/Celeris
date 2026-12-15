@@ -14,6 +14,9 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
     println!("lv {} - type 'exit' to quit, multi-line blocks are joined automatically", version);
     let mut interp = Interpreter::new();
     // The CLI enables all bundled modules (SPEC 10.6), including in the REPL.
+    // Lazy std timer driver (SPEC 10.5/13.3): thread starts only when
+    // a std.time.sleep wakeup is scheduled; joining happens on drop.
+    interp.set_host_async_driver(Some(std::sync::Arc::new(levitas_core::LazyTimerDriver::new())));
     if let Err(e) = interp.register_bundled_modules() {
         eprintln!("Error: {}", e);
         return 1;

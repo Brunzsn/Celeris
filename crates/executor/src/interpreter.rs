@@ -230,10 +230,10 @@ pub struct Interpreter {
     module_cache: HashMap<String, usize>,
     native_modules: HashMap<String, NativeModule>,
     /// Configured host async-operation driver/reactor (SPEC 10.6
-    /// embedding config). Stored only in this slice: the executor
-    /// suspension bridge (next slice) will hand it to `HostOp`s via
-    /// `HostOpContext`. `None` (the default) starts no threads and
-    /// costs nothing for synchronous scripts (SPEC 13.3).
+    /// embedding config): handed to pending `HostOp`s via
+    /// `HostOpContext` by the executor bridge. `None` (the default)
+    /// starts no threads and costs nothing for synchronous scripts
+    /// (SPEC 13.3); operations needing a driver then fail clearly.
     host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
     stdio: StdioHandle,
     /// Configured isolate thread spawner (SPEC 10.6/10.7 embedding
@@ -282,6 +282,12 @@ pub struct Interpreter {
     tasks: HashMap<usize, Rc<RefCell<vm::TaskRuntime>>>,
     ready_queue: std::collections::VecDeque<usize>,
     queued_tasks: HashSet<usize>,
+    /// Thread-safe wake insertion queue for pending host operations
+    /// (SPEC 10.6): wakers fired from any thread push (task key,
+    /// generation) here; the scheduler drains it into the FIFO ready
+    /// queue and blocks on it when no task is ready.
+    host_wakes: Arc<vm::HostWakeQueue>,
+    next_host_op_generation: u64,
     current_task: Option<usize>,
     active_slice_base: Option<usize>,
     driving: bool,
@@ -322,6 +328,8 @@ impl Interpreter {
             tasks: HashMap::new(),
             ready_queue: std::collections::VecDeque::new(),
             queued_tasks: HashSet::new(),
+            host_wakes: vm::HostWakeQueue::new(),
+            next_host_op_generation: 1,
             current_task: None,
             active_slice_base: None,
             driving: false,
@@ -363,10 +371,9 @@ impl Interpreter {
     }
 
     /// Supply the host async-operation driver/reactor (SPEC 10.6
-    /// embedding configuration). Configuration only in this slice:
-    /// storing the handle starts no threads or background work; the
-    /// next slice's executor bridge will drive pending `HostOp`s
-    /// through it.
+    /// embedding configuration). Storing the handle starts no threads
+    /// or background work; the executor bridge hands it to pending
+    /// `HostOp`s through `HostOpContext`.
     pub fn set_host_async_driver(&mut self, driver: Option<Arc<dyn HostAsyncDriver>>) {
         self.host_async_driver = driver;
     }
@@ -914,7 +921,7 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Enable every bundled standard-library module (std.math, std.json, std.cell, std.task)
+    /// Enable every bundled standard-library module (std.math, std.json, std.cell, std.task, std.time)
     /// by registering their descriptors (SPEC 10.5/10.6). The CLI enables
     /// all bundled modules this way; an embedder may instead register a
     /// subset via register_bundled_module. An interpreter created with
@@ -959,6 +966,17 @@ impl Interpreter {
             Value::Host(h) => h.clone(),
             other => return Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
         };
+        if let Value::Host(h) = receiver {
+            if h.is_async_method(method) {
+                // Async host method (SPEC 10.6): arity/closed checks run
+                // at the call site now; the producer runs only when the
+                // returned lazy task starts. Keywords were rejected by
+                // the caller paths before dispatch (positional-only).
+                h.check_async_method_call(method, args.len()).map_err(|e| host_err(line, &e))?;
+                for arg in args { self.register_cells_deep(arg); }
+                return Ok(self.engine_make_async_host_method_task(receiver.clone(), method.to_string(), args.to_vec(), line));
+            }
+        }
         let mut ctx = self.host_context(line);
         let result = host.call_method(&mut ctx, method, args).map_err(|e| host_err(line, &e));
         if let Ok(value) = &result {
@@ -1213,8 +1231,8 @@ impl Interpreter {
                         exports.insert(name, value);
                     }
                     // Async native values materialize as ordinary
-                    // native function values (SPEC 10.6); only their
-                    // *call* awaits the next slice's executor bridge.
+                    // native function values (SPEC 10.6); calling them
+                    // returns a lazy task via the executor bridge.
                     NativeExport::AsyncFunction { name, arity, func } => {
                         let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async(
                             dotted.to_string(),
@@ -1522,19 +1540,12 @@ impl Interpreter {
                 }
                 nf.arity.check(&nf.name, args.positional.len()).map_err(|e| host_err(line, &e))?;
                 if nf.is_async() {
-                    // No fake task: until the executor suspension
-                    // bridge lands (next slice), an async native call
-                    // is a clear, catchable host error. The producer
-                    // is NOT invoked here — it may only run at task
-                    // start inside that bridge.
-                    return Err(err_kind(
-                        line,
-                        "host",
-                        format!(
-                            "async native function {} is not wired yet: executor async host-operation bridge lands in next slice",
-                            nf.qualified_name()
-                        ),
-                    ));
+                    // Lazy async native call (SPEC 10.6): callee/args
+                    // were already evaluated in ordinary order and
+                    // arity/keyword checks ran above at the call site;
+                    // the producer runs only when the returned task
+                    // starts.
+                    return Ok(self.engine_make_async_native_task(nf.clone(), args.positional.clone(), line));
                 }
                 let mut ctx = self.host_context(line);
                 let result = (nf.func)(&mut ctx, &args.positional).map_err(|e| host_err(line, &e));
@@ -1647,6 +1658,9 @@ fn clear_task_runtime(runtime: &Rc<RefCell<vm::TaskRuntime>>) {
         t.outcome = None;
         t.body_outcome = None;
         t.pending_await = None;
+        if let Some(mut pending) = t.host_op.take() {
+            pending.op.cancel();
+        }
         t.init = None;
         t.waiters.clear();
         t.children.clear();
@@ -1743,6 +1757,12 @@ impl CycleNode {
                 }
                 if let vm::TaskKind::VmFrame(frame) = &t.kind {
                     for_each_frame_child(frame, f);
+                }
+                if let vm::TaskKind::HostOp(start) = &t.kind {
+                    match start {
+                        vm::HostOpStart::Native { args, .. } => { for a in args { f(a); } }
+                        vm::HostOpStart::HostMethod { receiver, args, .. } => { f(receiver); for a in args { f(a); } }
+                    }
                 }
                 if let Some(Ok(value)) = &t.outcome {
                     f(value);
