@@ -486,6 +486,12 @@ fn is_native_module(interp: &Interpreter, id: usize) -> bool {
 fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value) -> Result<(), HostError> {
     match value {
         Value::VmFunction(func) => {
+            // A foreign function indexes another interpreter's proto
+            // and module tables; its ids are meaningless here (the
+            // same ownership rule as calling one, SPEC 10.6).
+            if func.interpreter_id != interp.id {
+                return Err(HostError::host("cannot transfer function from a different interpreter"));
+            }
             let ptr = Rc::as_ptr(func) as usize;
             if !st.visited.insert(ptr) {
                 return Ok(());
@@ -836,13 +842,25 @@ impl Interpreter {
         for export in declared {
             match export {
                 NativeExport::Function { name, arity, func } => {
-                    let value = Value::NativeFunction(Rc::new(NativeFnVal {
-                        module: dotted.to_string(),
-                        name: name.clone(),
+                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
+                        dotted.to_string(),
+                        name.clone(),
                         arity,
                         func,
-                        interpreter_id: self.id,
-                    }));
+                        self.id,
+                    )));
+                    exports.insert(name, value);
+                }
+                // Async native values materialize as ordinary native
+                // function values, mirroring load_module_graph (SPEC 10.6).
+                NativeExport::AsyncFunction { name, arity, func } => {
+                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async(
+                        dotted.to_string(),
+                        name.clone(),
+                        arity,
+                        func,
+                        self.id,
+                    )));
                     exports.insert(name, value);
                 }
                 NativeExport::Constant { name, value } => {

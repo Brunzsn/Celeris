@@ -7,7 +7,8 @@
 //! transferred callable there.
 
 use levitas_core::host::{
-    HostContext, HostDescriptor, HostError, HostType, NativeExport, NativeModule, NativeResult,
+    AsyncNativeStart, HostContext, HostDescriptor, HostError, HostType, NativeExport,
+    NativeModule, NativeResult,
 };
 use levitas_core::{Arity, HostError as CoreHostError, Value};
 use levitas_executor::{FreshInterpreterTransfer, Interpreter, PreparedModuleTransfer};
@@ -38,12 +39,17 @@ fn add1_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     Ok(Value::int(args[0].as_i64()? + 1))
 }
 
+fn async_echo_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
+    Ok(AsyncNativeStart::Ready(Ok(Value::int(args[0].as_i64()?))))
+}
+
 fn state_init_hook(_ctx: &mut dyn HostContext) -> Result<Vec<NativeExport>, HostError> {
     let n = STATE_INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
     Ok(vec![
         NativeExport::constant("instance", Value::int(n as i64)),
         NativeExport::function("add1", Arity::Exact(1), add1_fn),
         NativeExport::function("bump", Arity::Exact(0), bump_fn),
+        NativeExport::async_function("async_echo", Arity::Exact(1), async_echo_fn),
     ])
 }
 
@@ -300,7 +306,7 @@ fn cells_copied_independent_with_identity_and_cycles() {
         "cells",
         &[(
             "main.lv",
-            "from std.cell import cell\nc = cell(10)\nc2 = c\nloop_cell = cell(none)\nloop_cell.set(loop_cell)\nfunction inc() { c.set(c.get() + 1); return c.get() }\nfunction read() { return c.get() }\nfunction bump(shared) { shared.set(shared.get() + 1); return [shared.get(), shared == c, shared == c2] }\nfunction cycle_ok() { return loop_cell.get() == loop_cell }\nfunction probe(shared) { return [shared == c, c == c2, c.get(), shared.get()] }\n", 
+            "from std.cell import cell\nc = cell(10)\nc2 = c\nloop_cell = cell(none)\nloop_cell.set(loop_cell)\nfunction inc() { c.set(c.get() + 1); return c.get() }\nfunction read() { return c.get() }\nfunction bump(shared) { shared.set(shared.get() + 1); return [shared.get(), shared == c, shared == c2] }\nfunction cycle_ok() { return loop_cell.get() == loop_cell }\nfunction probe(shared) { return [shared == c, c == c2, c.get(), shared.get()] }\n",
         )],
         |i| {
             i.register_bundled_modules().expect("bundled modules");
@@ -533,6 +539,20 @@ fn native_module_fresh_init_per_destination_and_lazy_unreferenced() {
         }
         other => panic!("expected native function, got {}", other),
     }
+    // Async native exports rebind to the destination's async value.
+    let async_echo = source.module_export(&state_ns, "async_echo").expect("async_echo");
+    let mut fresh4 = source.transfer_call_to_fresh_interpreter(&async_echo, &[Value::int(41)], |i| {
+        i.register_native_module(state_module()).expect("state in dest");
+    }).expect("transfer async_echo");
+    let fresh4_id = fresh4.interpreter().interpreter_id();
+    match fresh4.callable() {
+        Value::NativeFunction(func) => {
+            assert!(func.is_async(), "destination async_echo must be async");
+            assert_eq!(func.interpreter_id, fresh4_id);
+            assert_eq!(func.name, "async_echo");
+        }
+        other => panic!("expected native function, got {}", other),
+    }
     let dest_state_ns = fresh3.interpreter().load_module_by_name("myapp.state").expect("dest state ns");
     let dest_add1 = fresh3.interpreter().module_export(&dest_state_ns, "add1").expect("dest add1");
     assert_eq!(dest_add1, *fresh3.callable(), "transferred handle is the dest namespace export");
@@ -558,6 +578,15 @@ fn callable_validation_task_rejection_program_check_and_builtin() {
     let err = prepare_err(&source, &ns, &[]);
     assert_eq!(err.kind(), "type");
     assert_eq!(err.message(), "std.isolate.spawn() first argument must be callable, got module");
+
+    // A function from another interpreter indexes a foreign proto /
+    // module table and cannot be prepared here.
+    let mut other = Interpreter::new();
+    other.run_entry_file(&_project.entry()).expect("other entry");
+    let foreign = global(&other, "f");
+    let err = prepare_err(&source, &foreign, &[]);
+    assert_eq!(err.kind(), "host");
+    assert_eq!(err.message(), "cannot transfer function from a different interpreter");
 
     let err = prepare_err(&source, &f, &[Value::task(4242)]);
     assert_eq!(err.kind(), "value");
