@@ -11,4 +11,4 @@ pub use host::{
     HostMethodInfo, HostPropertyFn, HostType, HostValue, MethodKind, NativeExport, NativeFnVal,
     NativeModule, NativeResult, ProcessStdio, ScriptStdio,
 };
-pub use value::{CellVal, EnumTypeVal, EnumVal, EnumVariantVal, ErrorVal, ModuleVal, Number, RecordTypeVal, RecordVal, Value, VmFunctionVal};
+pub use value::{CellVal, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, ErrorVal, ModuleVal, Number, RecordTypeVal, RecordVal, TaskVal, Value, VmFunctionVal};

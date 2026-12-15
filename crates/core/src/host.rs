@@ -19,6 +19,9 @@ pub const KIND_TYPE: &str = "type";
 pub const KIND_VALUE: &str = "value";
 pub const KIND_ARITY: &str = "arity";
 pub const KIND_PARSE: &str = "parse";
+pub const KIND_TASK: &str = "task";
+pub const KIND_CHANNEL: &str = "channel";
+pub const KIND_CANCELLED: &str = "cancelled";
 
 /// An error crossing the native boundary. Returning it from a native
 /// callable raises a catchable script error value with the same kind
@@ -41,6 +44,12 @@ impl HostError {
     pub fn value(message: impl Into<String>) -> Self { Self::new(KIND_VALUE, message) }
     pub fn arity(message: impl Into<String>) -> Self { Self::new(KIND_ARITY, message) }
     pub fn parse(message: impl Into<String>) -> Self { Self::new(KIND_PARSE, message) }
+    pub fn task(message: impl Into<String>) -> Self { Self::new(KIND_TASK, message) }
+    pub fn channel(message: impl Into<String>) -> Self { Self::new(KIND_CHANNEL, message) }
+    pub fn cancelled(message: impl Into<String>) -> Self { Self::new(KIND_CANCELLED, message) }
+    /// The cooperative-cancellation error (SPEC 6.7/10.6): kind
+    /// `"cancelled"`, message `task cancelled`.
+    pub fn task_cancelled() -> Self { Self::cancelled("task cancelled") }
 
     pub fn kind(&self) -> &str { &self.kind }
     pub fn message(&self) -> &str { &self.message }
@@ -859,5 +868,27 @@ mod tests {
             (Value::float(1.0), Value::str("b")),
         ]).unwrap();
         assert_eq!(m.repr(), "{1: \"b\"}");
+    }
+
+    #[test]
+    fn task_channel_cancelled_kinds_and_constructors() {
+        assert_eq!(KIND_TASK, "task");
+        assert_eq!(KIND_CHANNEL, "channel");
+        assert_eq!(KIND_CANCELLED, "cancelled");
+        let e = HostError::task("task has already started");
+        assert_eq!(e.kind(), "task");
+        assert_eq!(e.message(), "task has already started");
+        assert_eq!(e.to_value(), Value::error("task", "task has already started"));
+        let e = HostError::channel("send on closed channel");
+        assert_eq!(e.kind(), "channel");
+        assert_eq!(e.message(), "send on closed channel");
+        let e = HostError::cancelled("task cancelled");
+        assert_eq!(e.kind(), "cancelled");
+        assert_eq!(e.message(), "task cancelled");
+        let e = HostError::task_cancelled();
+        assert_eq!(e.kind(), "cancelled");
+        assert_eq!(e.message(), "task cancelled");
+        assert_eq!(HostError::value("x").kind(), "value");
+        assert_eq!(HostError::type_error("x").kind(), "type");
     }
 }

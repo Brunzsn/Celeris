@@ -189,3 +189,40 @@ fn to_float(value: &Value, line: usize) -> IResult<f64> {
         other => Err(err_kind(line, "type", format!("cannot convert {} to float", other.type_name()))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task() -> Value { Value::task(1) }
+    fn channel() -> Value { Value::channel(1) }
+
+    #[test]
+    fn task_and_channel_builtins() {
+        assert_eq!(call_builtin("type", &[task()], 1, &[]).unwrap(), Value::str("task"));
+        assert_eq!(call_builtin("type", &[channel()], 1, &[]).unwrap(), Value::str("channel"));
+        assert_eq!(call_builtin("string", &[task()], 1, &[]).unwrap(), Value::str("<task>"));
+        assert_eq!(call_builtin("string", &[channel()], 1, &[]).unwrap(), Value::str("<channel>"));
+        assert_eq!(call_builtin("boolean", &[task()], 1, &[]).unwrap(), Value::Bool(true));
+        assert_eq!(call_builtin("boolean", &[channel()], 1, &[]).unwrap(), Value::Bool(true));
+        let e = call_builtin("length", &[task()], 1, &[]).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("type", "length() of <task> (type task)"));
+        let e = call_builtin("length", &[channel()], 1, &[]).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("type", "length() of <channel> (type channel)"));
+        let e = call_builtin("integer", &[task()], 1, &[]).unwrap_err();
+        assert_eq!(e.msg, "cannot convert task to integer");
+        let e = call_builtin("float", &[channel()], 1, &[]).unwrap_err();
+        assert_eq!(e.msg, "cannot convert channel to float");
+        let e = call_builtin("bytes", &[task()], 1, &[]).unwrap_err();
+        assert_eq!(e.msg, "cannot convert task to bytes");
+        let e = call_builtin("abs", &[channel()], 1, &[]).unwrap_err();
+        assert_eq!(e.msg, "abs() argument must be a number, got channel");
+        let e = call_builtin("enumerate", &[task()], 1, &[]).unwrap_err();
+        assert_eq!(e.msg, "enumerate() expects a list, string, map or bytes, got task");
+        let e = call_builtin("min", &[task(), Value::int(1)], 1, &[]).unwrap_err();
+        assert_eq!(e.msg, "cannot compare number and task");
+        let e = call_builtin("max", &[Value::int(1), channel()], 1, &[]).unwrap_err();
+        assert_eq!(e.msg, "cannot compare channel and number");
+    }
+}
+
