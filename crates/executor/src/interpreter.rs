@@ -6,7 +6,7 @@ use celeris_core::host::{
     NativeFnVal, NativeModule,
 };
 use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
-use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
+use celeris_stdlib::{bundled_modules, call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -364,6 +364,35 @@ impl Interpreter {
             return Err(format!("cannot register native module '{}': already registered", name));
         }
         self.native_modules.insert(name, module);
+        Ok(())
+    }
+
+    /// Register a bundled standard-library module descriptor (SPEC 10.2/10.5).
+    /// Privileged counterpart of register_native_module for modules
+    /// supplied by celeris-stdlib itself: embedder registration through
+    /// register_native_module still rejects the reserved std namespace.
+    /// Bundled descriptors must live under std; registration only records
+    /// the descriptor, materializing lazily on first import.
+    pub fn register_bundled_native_module(&mut self, module: NativeModule) -> Result<(), String> {
+        let name = module.name().to_string();
+        if name != "std" && !name.starts_with("std.") {
+            return Err(format!("cannot register bundled native module '{}': bundled modules must be under 'std'", name));
+        }
+        module.validate()?;
+        if self.native_modules.contains_key(&name) {
+            return Err(format!("cannot register bundled native module '{}': already registered", name));
+        }
+        self.native_modules.insert(name, module);
+        Ok(())
+    }
+
+    /// Enable every bundled standard-library module (SPEC 10.6: the CLI
+    /// binary enables all). Descriptor-only and lazy: no namespace is
+    /// allocated and no module code runs until first import.
+    pub fn register_all_bundled_modules(&mut self) -> Result<(), String> {
+        for module in bundled_modules() {
+            self.register_bundled_native_module(module)?;
+        }
         Ok(())
     }
 
