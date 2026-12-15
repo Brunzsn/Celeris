@@ -5,8 +5,9 @@
 //! enabled (the CLI does the same; see the CLI end-to-end tests).
 
 use celeris_core::{
-    Arity, HostContext, HostError, HostType, NativeModule, NativeResult, Value, lexer, parser,
+    Arity, HostContext, HostError, HostType, NativeModule, NativeResult, Value,
 };
+use celeris_syntax::{lexer, parser};
 use celeris_executor::Interpreter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,7 +49,7 @@ impl Drop for TempProject {
     }
 }
 
-fn parse(src: &str) -> Vec<celeris_core::ast::Stmt> {
+fn parse(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
 }

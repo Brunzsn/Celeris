@@ -3,7 +3,8 @@
 //! Programs run through the lexer, parser, and tree-walking interpreter;
 //! the trailing expression statement's value is the test result.
 
-use celeris_core::{lexer, parser, Value};
+use celeris_core::Value;
+use celeris_syntax::{lexer, parser};
 use celeris_executor::Interpreter;
 
 fn run(source: &str) -> Result<Value, String> {

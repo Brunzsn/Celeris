@@ -1,4 +1,4 @@
-use crate::value::Number;
+use crate::number::Number;
 
 #[derive(Debug, Clone)]
 pub enum FormattedPart {

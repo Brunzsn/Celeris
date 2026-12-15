@@ -1,9 +1,7 @@
-use celeris_core::ast::{AssignOp, BinaryOp, Expr, ExprKind, FormattedPart, Stmt, StmtKind};
-use celeris_core::lexer;
-use celeris_core::parser;
-use celeris_diagnostics::Diagnostic;
-use celeris_resolver::find_undefined;
+use celeris_analysis::analyze;
+use celeris_diagnostics::{Diagnostic, SourceMap};
 use celeris_stdlib::is_builtin;
+use celeris_syntax::ast::{AssignOp, BinaryOp, Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
 
 /// Lint one source file without executing it.
 ///
@@ -14,107 +12,104 @@ use celeris_stdlib::is_builtin;
 /// - `empty-block`: a function, loop, or `if` branch has an empty body
 /// - `float-equality`: an equality comparison involves a fractional literal
 pub fn lint_source(source: &str) -> Vec<Diagnostic> {
-    let tokens = match lexer::lex(source) {
-        Ok(tokens) => tokens,
-        Err(e) => return vec![Diagnostic::error(Some("syntax"), e.line, e.col, e.msg)],
+    let parsed = match celeris_syntax::parse_tool(source) {
+        Ok(parsed) => parsed,
+        Err(e) => return vec![Diagnostic::error(Some("syntax"), e.span, e.message)],
     };
-    let stmts = match parser::parse(tokens) {
-        Ok(stmts) => stmts,
-        Err(e) => return vec![Diagnostic::error(Some("syntax"), e.line, e.col, e.msg)],
-    };
-    lint_stmts(&stmts)
+    let map = SourceMap::new(source);
+    lint_stmts(&parsed.stmts, &map)
 }
 
-pub fn lint_stmts(stmts: &[Stmt]) -> Vec<Diagnostic> {
+/// Lint an already parsed statement list against its source map. Tooling
+/// calls `lint_source`; this entry point is used by in-memory tool drivers.
+pub fn lint_stmts(stmts: &[Stmt], map: &SourceMap<'_>) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    check_control_flow(stmts, 0, 0, &mut diagnostics);
-    lint_block(stmts, &mut diagnostics);
-    for var in find_undefined(stmts, is_builtin) {
+    check_control_flow(stmts, 0, 0, map, &mut diagnostics);
+    lint_block(stmts, map, &mut diagnostics);
+    let analysis = analyze(stmts, is_builtin);
+    for var in analysis.undefined {
         diagnostics.push(Diagnostic::error(
             Some("undefined-variable"),
-            var.line,
-            1,
+            map.span_at(var.line, 1),
             format!("undefined variable '{}'", var.name),
         ));
     }
     diagnostics
 }
 
-fn lint_block(stmts: &[Stmt], out: &mut Vec<Diagnostic>) {
+fn lint_block(stmts: &[Stmt], map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
-            StmtKind::Expr(expr) => lint_expr(expr, out),
+            StmtKind::Expr(expr) => lint_expr(expr, map, out),
             StmtKind::Assign { target, op, value } => {
                 match &target.kind {
-                    ExprKind::List(_) if *op == AssignOp::Set => check_pattern_names(target, out),
-                    ExprKind::Var(name) => check_binding_name(name, target.line, out),
+                    ExprKind::List(_) if *op == AssignOp::Set => check_pattern_names(target, map, out),
+                    ExprKind::Var(name) => check_binding_name(name, target.line, map, out),
                     _ => {}
                 }
-                lint_expr(target, out);
-                lint_expr(value, out);
+                lint_expr(target, map, out);
+                lint_expr(value, map, out);
             }
             StmtKind::If { cond, then_body, else_body } => {
-                lint_expr(cond, out);
+                lint_expr(cond, map, out);
                 if then_body.is_empty() {
                     out.push(Diagnostic::warning(
                         Some("empty-block"),
-                        stmt.line,
-                        1,
+                        map.span_at(stmt.line, 1),
                         "empty if branch",
                     ));
                 }
-                lint_block(then_body, out);
-                lint_block(else_body, out);
+                lint_block(then_body, map, out);
+                lint_block(else_body, map, out);
             }
             StmtKind::While { cond, body } => {
-                lint_expr(cond, out);
+                lint_expr(cond, map, out);
                 if body.is_empty() {
-                    out.push(Diagnostic::warning(Some("empty-block"), stmt.line, 1, "empty while loop body"));
+                    out.push(Diagnostic::warning(Some("empty-block"), map.span_at(stmt.line, 1), "empty while loop body"));
                 }
-                lint_block(body, out);
+                lint_block(body, map, out);
             }
             StmtKind::For { pattern, iter, body } => {
-                check_pattern_names(pattern, out);
-                lint_expr(iter, out);
+                check_pattern_names(pattern, map, out);
+                lint_expr(iter, map, out);
                 if body.is_empty() {
-                    out.push(Diagnostic::warning(Some("empty-block"), stmt.line, 1, "empty for loop body"));
+                    out.push(Diagnostic::warning(Some("empty-block"), map.span_at(stmt.line, 1), "empty for loop body"));
                 }
-                lint_block(body, out);
+                lint_block(body, map, out);
             }
             StmtKind::FnDef { name, params, body } => {
-                check_binding_name(name, stmt.line, out);
+                check_binding_name(name, stmt.line, map, out);
                 for param in params {
-                    check_binding_name(&param.name, stmt.line, out);
+                    check_binding_name(&param.name, stmt.line, map, out);
                     if let Some(default) = &param.default {
-                        lint_expr(default, out);
+                        lint_expr(default, map, out);
                     }
                 }
                 if body.is_empty() {
                     out.push(Diagnostic::warning(
                         Some("empty-block"),
-                        stmt.line,
-                        1,
+                        map.span_at(stmt.line, 1),
                         format!("function '{}' has an empty body", name),
                     ));
                 }
-                lint_block(body, out);
+                lint_block(body, map, out);
             }
-            StmtKind::EnumDecl { name, .. } => check_binding_name(name, stmt.line, out),
+            StmtKind::EnumDecl { name, .. } => check_binding_name(name, stmt.line, map, out),
             StmtKind::RecordDecl { .. } => {}
             StmtKind::Try { try_body, catch_body, finally_body, .. } => {
-                lint_block(try_body, out);
+                lint_block(try_body, map, out);
                 if let Some(body) = catch_body {
-                    lint_block(body, out);
+                    lint_block(body, map, out);
                 }
                 if let Some(body) = finally_body {
-                    lint_block(body, out);
+                    lint_block(body, map, out);
                 }
             }
-            StmtKind::Throw(expr) => lint_expr(expr, out),
+            StmtKind::Throw(expr) => lint_expr(expr, map, out),
             StmtKind::Return(expr) => {
                 if let Some(expr) = expr {
-                    lint_expr(expr, out);
+                    lint_expr(expr, map, out);
                 }
             }
             StmtKind::Break | StmtKind::Continue => {}
@@ -122,95 +117,94 @@ fn lint_block(stmts: &[Stmt], out: &mut Vec<Diagnostic>) {
     }
 }
 
-fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
+fn lint_expr(expr: &Expr, map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
     match &expr.kind {
         ExprKind::List(items) => {
             for item in items {
-                lint_expr(item, out);
+                lint_expr(item, map, out);
             }
         }
         ExprKind::Map(pairs) => {
             for (key, value) in pairs {
-                lint_expr(key, out);
-                lint_expr(value, out);
+                lint_expr(key, map, out);
+                lint_expr(value, map, out);
             }
         }
-        ExprKind::Unary(_, operand) => lint_expr(operand, out),
+        ExprKind::Unary(_, operand) => lint_expr(operand, map, out),
         ExprKind::Binary(op, left, right) => {
             if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
                 && (is_fractional_literal(left) || is_fractional_literal(right))
             {
                 out.push(Diagnostic::warning(
                     Some("float-equality"),
-                    expr.line,
-                    1,
+                    map.span_at(expr.line, 1),
                     "equality comparison with a fractional float literal (floats are rarely exactly equal)",
                 ));
             }
-            lint_expr(left, out);
-            lint_expr(right, out);
+            lint_expr(left, map, out);
+            lint_expr(right, map, out);
         }
         ExprKind::Call(callee, args) => {
-            lint_expr(callee, out);
+            lint_expr(callee, map, out);
             for arg in args {
-                lint_expr(&arg.expr, out);
+                lint_expr(&arg.expr, map, out);
             }
         }
         ExprKind::Index(object, index) => {
-            lint_expr(object, out);
-            lint_expr(index, out);
+            lint_expr(object, map, out);
+            lint_expr(index, map, out);
         }
         ExprKind::Slice { object, start, stop, step } => {
-            lint_expr(object, out);
+            lint_expr(object, map, out);
             for part in [start, stop, step].into_iter().flatten() {
-                lint_expr(part, out);
+                lint_expr(part, map, out);
             }
         }
-        ExprKind::Get(object, _) => lint_expr(object, out),
-        ExprKind::Paren(inner) => lint_expr(inner, out),
+        ExprKind::Get(object, _) => lint_expr(object, map, out),
+        ExprKind::Paren(inner) => lint_expr(inner, map, out),
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
-            lint_expr(cond, out);
-            lint_expr(then_expr, out);
-            lint_expr(else_expr, out);
+            lint_expr(cond, map, out);
+            lint_expr(then_expr, map, out);
+            lint_expr(else_expr, map, out);
         }
         ExprKind::Construct { head, fields } => {
-            lint_expr(head, out);
+            lint_expr(head, map, out);
             for (_, value) in fields {
-                lint_expr(value, out);
+                lint_expr(value, map, out);
             }
         }
         ExprKind::Function { name, params, body } => {
             if let Some(name) = name {
-                check_binding_name(name, expr.line, out);
+                check_binding_name(name, expr.line, map, out);
             }
             for param in params {
-                check_binding_name(&param.name, expr.line, out);
+                check_binding_name(&param.name, expr.line, map, out);
                 if let Some(default) = &param.default {
-                    lint_expr(default, out);
+                    lint_expr(default, map, out);
                 }
             }
             if body.is_empty() {
-                out.push(Diagnostic::warning(Some("empty-block"), expr.line, 1, "function has an empty body"));
+                out.push(Diagnostic::warning(Some("empty-block"), map.span_at(expr.line, 1), "function has an empty body"));
             }
-            lint_block(body, out);
+            lint_block(body, map, out);
         }
 
         ExprKind::Match { scrutinee, arms } => {
-            lint_expr(scrutinee, out);
+            lint_expr(scrutinee, map, out);
             for arm in arms {
                 if let Some(guard) = &arm.guard {
-                    lint_expr(guard, out);
+                    lint_expr(guard, map, out);
                 }
                 match &arm.body {
-                    celeris_core::ast::MatchBody::Expr(e) => lint_expr(e, out),
-                    celeris_core::ast::MatchBody::Block(stmts) => lint_block(stmts, out),
+                    MatchBody::Expr(e) => lint_expr(e, map, out),
+                    MatchBody::Block(stmts) => lint_block(stmts, map, out),
                 }
             }
         }
         ExprKind::FormattedString(parts) => {
             for part in parts {
                 if let FormattedPart::Expr(e) = part {
-                    lint_expr(e, out);
+                    lint_expr(e, map, out);
                 }
             }
         }
@@ -223,23 +217,22 @@ fn lint_expr(expr: &Expr, out: &mut Vec<Diagnostic>) {
     }
 }
 
-fn check_binding_name(name: &str, line: usize, out: &mut Vec<Diagnostic>) {
+fn check_binding_name(name: &str, line: usize, map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
     if is_builtin(name) {
         out.push(Diagnostic::warning(
             Some("shadowed-builtin"),
-            line,
-            1,
+            map.span_at(line, 1),
             format!("binding '{}' shadows a builtin", name),
         ));
     }
 }
 
-fn check_pattern_names(pattern: &Expr, out: &mut Vec<Diagnostic>) {
+fn check_pattern_names(pattern: &Expr, map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
     match &pattern.kind {
-        ExprKind::Var(name) => check_binding_name(name, pattern.line, out),
+        ExprKind::Var(name) => check_binding_name(name, pattern.line, map, out),
         ExprKind::List(items) => {
             for item in items {
-                check_pattern_names(item, out);
+                check_pattern_names(item, map, out);
             }
         }
         _ => {}
@@ -248,69 +241,68 @@ fn check_pattern_names(pattern: &Expr, out: &mut Vec<Diagnostic>) {
 
 fn is_fractional_literal(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::NumberLit(celeris_core::value::Number::Float(f)) => f.is_finite() && f.fract() != 0.0,
+        ExprKind::NumberLit(celeris_syntax::Number::Float(f)) => f.is_finite() && f.fract() != 0.0,
         _ => false,
     }
 }
 
-fn check_control_flow(stmts: &[Stmt], function_depth: usize, loop_depth: usize, out: &mut Vec<Diagnostic>) {
+fn check_control_flow(stmts: &[Stmt], function_depth: usize, loop_depth: usize, map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
     for stmt in stmts {
-        check_stmt_control_flow(stmt, function_depth, loop_depth, out);
+        check_stmt_control_flow(stmt, function_depth, loop_depth, map, out);
     }
 }
 
-fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize, out: &mut Vec<Diagnostic>) {
+fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize, map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
     match &stmt.kind {
         StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
-        StmtKind::Expr(expr) => check_expr_control_flow(expr, function_depth, loop_depth, out),
+        StmtKind::Expr(expr) => check_expr_control_flow(expr, function_depth, loop_depth, map, out),
         StmtKind::Assign { target, value, .. } => {
-            check_expr_control_flow(target, function_depth, loop_depth, out);
-            check_expr_control_flow(value, function_depth, loop_depth, out);
+            check_expr_control_flow(target, function_depth, loop_depth, map, out);
+            check_expr_control_flow(value, function_depth, loop_depth, map, out);
         }
         StmtKind::If { cond, then_body, else_body } => {
-            check_expr_control_flow(cond, function_depth, loop_depth, out);
-            check_control_flow(then_body, function_depth, loop_depth, out);
-            check_control_flow(else_body, function_depth, loop_depth, out);
+            check_expr_control_flow(cond, function_depth, loop_depth, map, out);
+            check_control_flow(then_body, function_depth, loop_depth, map, out);
+            check_control_flow(else_body, function_depth, loop_depth, map, out);
         }
         StmtKind::While { cond, body } => {
-            check_expr_control_flow(cond, function_depth, loop_depth, out);
-            check_control_flow(body, function_depth, loop_depth + 1, out);
+            check_expr_control_flow(cond, function_depth, loop_depth, map, out);
+            check_control_flow(body, function_depth, loop_depth + 1, map, out);
         }
         StmtKind::For { iter, body, .. } => {
-            check_expr_control_flow(iter, function_depth, loop_depth, out);
-            check_control_flow(body, function_depth, loop_depth + 1, out);
+            check_expr_control_flow(iter, function_depth, loop_depth, map, out);
+            check_control_flow(body, function_depth, loop_depth + 1, map, out);
         }
         StmtKind::RecordDecl { .. } => {}
         StmtKind::FnDef { params, body, .. } => {
             // Parameter defaults are evaluated inside the function frame.
             for param in params {
                 if let Some(default) = &param.default {
-                    check_expr_control_flow(default, function_depth + 1, 0, out);
+                    check_expr_control_flow(default, function_depth + 1, 0, map, out);
                 }
             }
-            check_control_flow(body, function_depth + 1, 0, out);
+            check_control_flow(body, function_depth + 1, 0, map, out);
         }
         StmtKind::Try { try_body, catch_body, finally_body, .. } => {
-            check_control_flow(try_body, function_depth, loop_depth, out);
+            check_control_flow(try_body, function_depth, loop_depth, map, out);
             if let Some(body) = catch_body {
-                check_control_flow(body, function_depth, loop_depth, out);
+                check_control_flow(body, function_depth, loop_depth, map, out);
             }
             if let Some(body) = finally_body {
-                check_control_flow(body, function_depth, loop_depth, out);
+                check_control_flow(body, function_depth, loop_depth, map, out);
             }
         }
-        StmtKind::Throw(expr) => check_expr_control_flow(expr, function_depth, loop_depth, out),
+        StmtKind::Throw(expr) => check_expr_control_flow(expr, function_depth, loop_depth, map, out),
         StmtKind::Return(expr) => {
             if function_depth == 0 {
                 out.push(Diagnostic::error(
                     Some("misplaced-control-flow"),
-                    stmt.line,
-                    1,
+                    map.span_at(stmt.line, 1),
                     "'return' outside a function",
                 ));
             }
             if let Some(expr) = expr {
-                check_expr_control_flow(expr, function_depth, loop_depth, out);
+                check_expr_control_flow(expr, function_depth, loop_depth, map, out);
             }
         }
         StmtKind::EnumDecl { .. } => {}
@@ -318,8 +310,7 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
             if loop_depth == 0 {
                 out.push(Diagnostic::error(
                     Some("misplaced-control-flow"),
-                    stmt.line,
-                    1,
+                    map.span_at(stmt.line, 1),
                     "'break' outside a loop",
                 ));
             }
@@ -328,8 +319,7 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
             if loop_depth == 0 {
                 out.push(Diagnostic::error(
                     Some("misplaced-control-flow"),
-                    stmt.line,
-                    1,
+                    map.span_at(stmt.line, 1),
                     "'continue' outside a loop",
                 ));
             }
@@ -337,77 +327,77 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
     }
 }
 
-fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize, out: &mut Vec<Diagnostic>) {
+fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize, map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
     match &expr.kind {
         ExprKind::List(items) => {
             for item in items {
-                check_expr_control_flow(item, function_depth, loop_depth, out);
+                check_expr_control_flow(item, function_depth, loop_depth, map, out);
             }
         }
         ExprKind::Map(pairs) => {
             for (key, value) in pairs {
-                check_expr_control_flow(key, function_depth, loop_depth, out);
-                check_expr_control_flow(value, function_depth, loop_depth, out);
+                check_expr_control_flow(key, function_depth, loop_depth, map, out);
+                check_expr_control_flow(value, function_depth, loop_depth, map, out);
             }
         }
-        ExprKind::Unary(_, operand) => check_expr_control_flow(operand, function_depth, loop_depth, out),
+        ExprKind::Unary(_, operand) => check_expr_control_flow(operand, function_depth, loop_depth, map, out),
         ExprKind::Binary(_, left, right) => {
-            check_expr_control_flow(left, function_depth, loop_depth, out);
-            check_expr_control_flow(right, function_depth, loop_depth, out);
+            check_expr_control_flow(left, function_depth, loop_depth, map, out);
+            check_expr_control_flow(right, function_depth, loop_depth, map, out);
         }
         ExprKind::Call(callee, args) => {
-            check_expr_control_flow(callee, function_depth, loop_depth, out);
+            check_expr_control_flow(callee, function_depth, loop_depth, map, out);
             for arg in args {
-                check_expr_control_flow(&arg.expr, function_depth, loop_depth, out);
+                check_expr_control_flow(&arg.expr, function_depth, loop_depth, map, out);
             }
         }
         ExprKind::Index(object, index) => {
-            check_expr_control_flow(object, function_depth, loop_depth, out);
-            check_expr_control_flow(index, function_depth, loop_depth, out);
+            check_expr_control_flow(object, function_depth, loop_depth, map, out);
+            check_expr_control_flow(index, function_depth, loop_depth, map, out);
         }
         ExprKind::Slice { object, start, stop, step } => {
-            check_expr_control_flow(object, function_depth, loop_depth, out);
+            check_expr_control_flow(object, function_depth, loop_depth, map, out);
             for part in [start, stop, step].into_iter().flatten() {
-                check_expr_control_flow(part, function_depth, loop_depth, out);
+                check_expr_control_flow(part, function_depth, loop_depth, map, out);
             }
         }
-        ExprKind::Get(object, _) => check_expr_control_flow(object, function_depth, loop_depth, out),
-        ExprKind::Paren(inner) => check_expr_control_flow(inner, function_depth, loop_depth, out),
+        ExprKind::Get(object, _) => check_expr_control_flow(object, function_depth, loop_depth, map, out),
+        ExprKind::Paren(inner) => check_expr_control_flow(inner, function_depth, loop_depth, map, out),
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
-            check_expr_control_flow(cond, function_depth, loop_depth, out);
-            check_expr_control_flow(then_expr, function_depth, loop_depth, out);
-            check_expr_control_flow(else_expr, function_depth, loop_depth, out);
+            check_expr_control_flow(cond, function_depth, loop_depth, map, out);
+            check_expr_control_flow(then_expr, function_depth, loop_depth, map, out);
+            check_expr_control_flow(else_expr, function_depth, loop_depth, map, out);
         }
         ExprKind::Construct { head, fields } => {
-            check_expr_control_flow(head, function_depth, loop_depth, out);
+            check_expr_control_flow(head, function_depth, loop_depth, map, out);
             for (_, value) in fields {
-                check_expr_control_flow(value, function_depth, loop_depth, out);
+                check_expr_control_flow(value, function_depth, loop_depth, map, out);
             }
         }
         ExprKind::Function { params, body, .. } => {
             for param in params {
                 if let Some(default) = &param.default {
-                    check_expr_control_flow(default, function_depth + 1, 0, out);
+                    check_expr_control_flow(default, function_depth + 1, 0, map, out);
                 }
             }
-            check_control_flow(body, function_depth + 1, 0, out);
+            check_control_flow(body, function_depth + 1, 0, map, out);
         }
         ExprKind::Match { scrutinee, arms } => {
-            check_expr_control_flow(scrutinee, function_depth, loop_depth, out);
+            check_expr_control_flow(scrutinee, function_depth, loop_depth, map, out);
             for arm in arms {
                 if let Some(guard) = &arm.guard {
-                    check_expr_control_flow(guard, function_depth, loop_depth, out);
+                    check_expr_control_flow(guard, function_depth, loop_depth, map, out);
                 }
                 match &arm.body {
-                    celeris_core::ast::MatchBody::Expr(e) => check_expr_control_flow(e, function_depth, loop_depth, out),
-                    celeris_core::ast::MatchBody::Block(stmts) => check_control_flow(stmts, function_depth, loop_depth, out),
+                    MatchBody::Expr(e) => check_expr_control_flow(e, function_depth, loop_depth, map, out),
+                    MatchBody::Block(stmts) => check_control_flow(stmts, function_depth, loop_depth, map, out),
                 }
             }
         }
         ExprKind::FormattedString(parts) => {
             for part in parts {
                 if let FormattedPart::Expr(e) = part {
-                    check_expr_control_flow(e, function_depth, loop_depth, out);
+                    check_expr_control_flow(e, function_depth, loop_depth, map, out);
                 }
             }
         }

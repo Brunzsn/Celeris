@@ -2,3 +2,6 @@
 name = "celeris-core"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+celeris-syntax.workspace = true

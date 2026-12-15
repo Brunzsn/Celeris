@@ -1,4 +1,5 @@
-use celeris_core::ast::*;
+use celeris_analysis::bindings::{collect_block_bindings, collect_function_locals};
+use celeris_syntax::ast::*;
 use celeris_core::error::{err_kind, IResult, RuntimeError};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
 use celeris_core::host::{
@@ -122,175 +123,6 @@ fn uninitialized_error(line: usize, name: &str) -> RuntimeError {
 
 fn captured_mutation_error(line: usize, name: &str) -> RuntimeError {
     err_kind(line, "immutable", format!("cannot mutate captured binding '{}' (captured by value; use a cell)", name))
-}
-
-fn collect_pattern_bindings(pattern: &Expr, bound: &mut HashSet<String>) {
-    match &pattern.kind {
-        ExprKind::Var(name) => {
-            bound.insert(name.clone());
-        }
-        ExprKind::List(items) => {
-            for item in items {
-                collect_pattern_bindings(item, bound);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::Assign { target, op, value } => {
-                match &target.kind {
-                    ExprKind::Var(name) => {
-                        bound.insert(name.clone());
-                    }
-                    ExprKind::List(_) if *op == AssignOp::Set => collect_pattern_bindings(target, bound),
-                    _ => {}
-                }
-                collect_match_bindings_in_expr(value, bound);
-            }
-            StmtKind::If { cond, then_body, else_body } => {
-                collect_match_bindings_in_expr(cond, bound);
-                collect_block_bindings(then_body, bound);
-                collect_block_bindings(else_body, bound);
-            }
-            StmtKind::While { cond, body } => {
-                collect_match_bindings_in_expr(cond, bound);
-                collect_block_bindings(body, bound);
-            }
-            StmtKind::For { pattern, iter, body } => {
-                collect_pattern_bindings(pattern, bound);
-                collect_match_bindings_in_expr(iter, bound);
-                collect_block_bindings(body, bound);
-            }
-            StmtKind::FnDef { name, .. } => {
-                bound.insert(name.clone());
-            }
-            StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
-                if let Some(name) = catch_binding {
-                    bound.insert(name.clone());
-                }
-                collect_block_bindings(try_body, bound);
-                if let Some(body) = catch_body {
-                    collect_block_bindings(body, bound);
-                }
-                if let Some(body) = finally_body {
-                    collect_block_bindings(body, bound);
-                }
-            }
-            StmtKind::EnumDecl { name, .. } => {
-                bound.insert(name.clone());
-            }
-            StmtKind::RecordDecl { name, .. } => {
-                bound.insert(name.clone());
-            }
-            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
-            StmtKind::Expr(expr) => collect_match_bindings_in_expr(expr, bound),
-            StmtKind::Return(Some(expr)) => collect_match_bindings_in_expr(expr, bound),
-            StmtKind::Throw(expr) => collect_match_bindings_in_expr(expr, bound),
-            StmtKind::Break | StmtKind::Continue | StmtKind::Return(None) => {}
-        }
-    }
-}
-
-/// Collect names bound by match patterns anywhere in an expression
-/// (SPEC 6.6: pattern bindings are function-wide locals). Nested
-/// function bodies are not descended into; they collect their own locals.
-fn collect_match_bindings_in_expr(expr: &Expr, bound: &mut HashSet<String>) {
-    match &expr.kind {
-        ExprKind::Match { scrutinee, arms } => {
-            collect_match_bindings_in_expr(scrutinee, bound);
-            for arm in arms {
-                collect_match_pattern_bindings(&arm.pattern, bound);
-                if let Some(guard) = &arm.guard {
-                    collect_match_bindings_in_expr(guard, bound);
-                }
-                match &arm.body {
-                    MatchBody::Expr(e) => collect_match_bindings_in_expr(e, bound),
-                    MatchBody::Block(stmts) => collect_block_bindings(stmts, bound),
-                }
-            }
-        }
-        ExprKind::List(items) => {
-            for item in items { collect_match_bindings_in_expr(item, bound); }
-        }
-        ExprKind::Map(pairs) => {
-            for (k, v) in pairs {
-                collect_match_bindings_in_expr(k, bound);
-                collect_match_bindings_in_expr(v, bound);
-            }
-        }
-        ExprKind::Unary(_, operand) => collect_match_bindings_in_expr(operand, bound),
-        ExprKind::Binary(_, left, right) => {
-            collect_match_bindings_in_expr(left, bound);
-            collect_match_bindings_in_expr(right, bound);
-        }
-        ExprKind::Call(callee, args) => {
-            collect_match_bindings_in_expr(callee, bound);
-            for arg in args { collect_match_bindings_in_expr(&arg.expr, bound); }
-        }
-        ExprKind::Index(object, index) => {
-            collect_match_bindings_in_expr(object, bound);
-            collect_match_bindings_in_expr(index, bound);
-        }
-        ExprKind::Slice { object, start, stop, step } => {
-            collect_match_bindings_in_expr(object, bound);
-            for part in [start, stop, step].into_iter().flatten() {
-                collect_match_bindings_in_expr(part, bound);
-            }
-        }
-        ExprKind::Get(object, _) => collect_match_bindings_in_expr(object, bound),
-        ExprKind::IfExpr { cond, then_expr, else_expr } => {
-            collect_match_bindings_in_expr(cond, bound);
-            collect_match_bindings_in_expr(then_expr, bound);
-            collect_match_bindings_in_expr(else_expr, bound);
-        }
-        ExprKind::Construct { fields, .. } => {
-            for (_, value) in fields { collect_match_bindings_in_expr(value, bound); }
-        }
-        ExprKind::FormattedString(parts) => {
-            for part in parts {
-                if let FormattedPart::Expr(e) = part {
-                    collect_match_bindings_in_expr(e, bound);
-                }
-            }
-        }
-        ExprKind::Paren(inner) => collect_match_bindings_in_expr(inner, bound),
-        ExprKind::Var(_) | ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) | ExprKind::BytesLit(_) | ExprKind::Function { .. } => {}
-    }
-}
-
-fn collect_match_pattern_bindings(pattern: &Pattern, bound: &mut HashSet<String>) {
-    match pattern {
-        Pattern::Binding(name) => { bound.insert(name.clone()); }
-        Pattern::Variant { fields, .. } => {
-            for (_, sub) in fields { collect_match_pattern_bindings(sub, bound); }
-        }
-        _ => {}
-    }
-}
-
-/// Statically determine every local name of a function (SPEC §6.4): parameters,
-/// the function's own name, and every name bound anywhere in the body by a
-/// bare or compound assignment, destructuring assignment, for pattern,
-/// catch binding (SPEC §6.2/§6.4), match pattern binding (SPEC §6.6), or nested function definition,
-/// recursively through nested blocks, loops, and try/catch/finally bodies.
-/// Names bound inside a nested function body belong to that nested function.
-fn collect_function_locals(name: Option<&str>, params: &[Param], body: &[Stmt]) -> HashSet<String> {
-    let mut locals = HashSet::new();
-    if let Some(name) = name {
-        locals.insert(name.to_string());
-    }
-    locals.extend(params.iter().map(|p| p.name.clone()));
-    for p in params {
-        if let Some(default) = &p.default {
-            collect_match_bindings_in_expr(default, &mut locals);
-        }
-    }
-    collect_block_bindings(body, &mut locals);
-    locals
 }
 
 #[derive(Clone)]
@@ -2005,12 +1837,8 @@ impl Interpreter {
                 return Err(err_kind(0, "io", format!("cannot read module '{}' ({}): {}", dotted, mapped.display(), e)));
             }
         };
-        let stmts = (|| -> IResult<Vec<Stmt>> {
-            let tokens = celeris_core::lexer::lex(&source)
-                .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.msg)))?;
-            celeris_core::parser::parse(tokens)
-                .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.msg)))
-        })()?;
+        let stmts = celeris_syntax::parse_source(&source)
+            .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.message)))?;
         let id = self.modules.len();
         self.modules.push(ModuleEnv {
             display: dotted.to_string(),
@@ -2094,10 +1922,8 @@ impl Interpreter {
     pub fn run_entry_file(&mut self, path: &Path) -> IResult<()> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| err_kind(0, "io", format!("cannot read '{}': {}", path.display(), e)))?;
-        let tokens = celeris_core::lexer::lex(&source)
-            .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", path.display(), e.line, e.col, e.msg)))?;
-        let stmts = celeris_core::parser::parse(tokens)
-            .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", path.display(), e.line, e.col, e.msg)))?;
+        let stmts = celeris_syntax::parse_source(&source)
+            .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", path.display(), e.line, e.col, e.message)))?;
         self.run_parsed_entry(path, &stmts)
     }
 
@@ -2763,7 +2589,8 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
 mod tests {
     use super::*;
     use celeris_core::value::Number;
-    use celeris_core::{lexer, parser, RuntimeError};
+    use celeris_core::RuntimeError;
+    use celeris_syntax::{lexer, parser};
 
     fn run_source(source: &str) -> IResult<Option<Value>> {
         let tokens = lexer::lex(source).map_err(|e| RuntimeError::new(0, e.to_string()))?;

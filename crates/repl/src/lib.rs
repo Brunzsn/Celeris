@@ -1,5 +1,5 @@
-use celeris_core::ast::Stmt;
-use celeris_core::{lexer, parser, Value};
+use celeris_core::Value;
+use celeris_syntax::ast::Stmt;
 use celeris_executor::Interpreter;
 use std::io::Write;
 
@@ -77,8 +77,7 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
 }
 
 fn parse_source_full(source: &str) -> Result<Vec<Stmt>, (String, bool)> {
-    let tokens = lexer::lex(source).map_err(|e| (e.to_string(), e.is_eof))?;
-    parser::parse(tokens).map_err(|e| (e.to_string(), e.is_eof))
+    celeris_syntax::parse_source(source).map_err(|e| (e.to_string(), e.is_eof))
 }
 
 #[cfg(test)]

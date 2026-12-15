@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::lexer::{describe, FStrPart, Token, TokenKind};
-use crate::value::Number;
+use crate::number::Number;
+use celeris_diagnostics::Span;
 use std::fmt;
 use std::mem::discriminant;
 
@@ -9,6 +10,7 @@ pub struct ParseError {
     pub msg: String,
     pub line: usize,
     pub col: usize,
+    pub span: Span,
     pub is_eof: bool,
 }
 
@@ -96,7 +98,29 @@ impl Parser {
     }
     fn error(&self, msg: impl Into<String>) -> ParseError {
         let tok = self.peek();
-        ParseError { msg: msg.into(), line: tok.line, col: tok.col, is_eof: matches!(tok.kind, TokenKind::Eof) }
+        ParseError {
+            msg: msg.into(),
+            line: tok.line,
+            col: tok.col,
+            span: tok.span,
+            is_eof: matches!(tok.kind, TokenKind::Eof),
+        }
+    }
+    fn error_at(&self, tok: &Token, msg: impl Into<String>) -> ParseError {
+        ParseError {
+            msg: msg.into(),
+            line: tok.line,
+            col: tok.col,
+            span: tok.span,
+            is_eof: matches!(tok.kind, TokenKind::Eof),
+        }
+    }
+    fn prev_span(&self) -> Span {
+        if self.pos == 0 {
+            self.tokens.first().map(|t| t.span).unwrap_or_default()
+        } else {
+            self.tokens.get(self.pos - 1).map(|t| t.span).unwrap_or_default()
+        }
     }
     fn expect(&mut self, kind: &TokenKind, what: &str) -> PResult<Token> {
         if self.suppress_newlines > 0 { self.skip_newlines(); }
@@ -238,14 +262,14 @@ impl Parser {
             TokenKind::RecordKw => {
                 if !top_level {
                     let tok = self.peek().clone();
-                    return Err(ParseError { msg: "record declarations are only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                    return Err(self.error_at(&tok, "record declarations are only allowed at the top level"));
                 }
                 self.parse_record_decl(line)
             }
             TokenKind::EnumKw => {
                 if !top_level {
                     let tok = self.peek().clone();
-                    return Err(ParseError { msg: "enum declarations are only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                    return Err(self.error_at(&tok, "enum declarations are only allowed at the top level"));
                 }
                 self.parse_enum_decl(line)
             }
@@ -265,7 +289,13 @@ impl Parser {
                     // Parse just the list literal: a full expression would swallow the loop's `in` as membership.
                     let parsed = self.parse_primary()?;
                     if !Self::valid_pattern(&parsed) {
-                        return Err(ParseError { msg: "invalid loop pattern (expected a name or [names])".to_string(), line: pat_line, col: 1, is_eof: false });
+                        return Err(ParseError {
+                            msg: "invalid loop pattern (expected a name or [names])".to_string(),
+                            line: pat_line,
+                            col: 1,
+                            span: self.prev_span(),
+                            is_eof: false,
+                        });
                     }
                     Box::new(parsed)
                 } else {
@@ -284,21 +314,21 @@ impl Parser {
             TokenKind::ImportKw => {
                 let tok = self.peek().clone();
                 if !top_level {
-                    return Err(ParseError { msg: "'import' is only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                    return Err(self.error_at(&tok, "'import' is only allowed at the top level"));
                 }
                 self.advance();
                 let module = self.parse_dotted_name()?;
                 let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
                 if self.check(&TokenKind::Comma) {
                     let t = self.peek().clone();
-                    return Err(ParseError { msg: "expected end of import declaration, found ','".to_string(), line: t.line, col: t.col, is_eof: false });
+                    return Err(self.error_at(&t, "expected end of import declaration, found ','"));
                 }
                 Ok(Stmt { line, kind: StmtKind::Import { module, alias } })
             }
             TokenKind::FromKw => {
                 let tok = self.peek().clone();
                 if !top_level {
-                    return Err(ParseError { msg: "'from' is only allowed at the top level".to_string(), line: tok.line, col: tok.col, is_eof: false });
+                    return Err(self.error_at(&tok, "'from' is only allowed at the top level"));
                 }
                 self.advance();
                 let module = self.parse_dotted_name()?;
@@ -372,7 +402,13 @@ impl Parser {
                     match &expr.kind {
                         ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) => {}
                         ExprKind::List(_) if op == AssignOp::Set && Self::valid_pattern(&expr) => {}
-                        _ => return Err(ParseError { msg: "invalid assignment target".to_string(), line: assign_line, col: 1, is_eof: false }),
+                        _ => return Err(ParseError {
+                            msg: "invalid assignment target".to_string(),
+                            line: assign_line,
+                            col: 1,
+                            span: self.peek().span,
+                            is_eof: false,
+                        }),
                     }
                     self.skip_newlines();
                     let value = self.parse_expr()?;
@@ -501,7 +537,13 @@ impl Parser {
         let tok = self.peek().clone();
         match tok.kind.clone() {
             TokenKind::Ident(name) => { self.advance(); Ok(name) }
-            other => Err(ParseError { msg: format!("expected {}, found {}", what, describe(&other)), line: tok.line, col: tok.col, is_eof: matches!(other, TokenKind::Eof) }),
+            other => Err(ParseError {
+                msg: format!("expected {}, found {}", what, describe(&other)),
+                line: tok.line,
+                col: tok.col,
+                span: tok.span,
+                is_eof: matches!(other, TokenKind::Eof),
+            }),
         }
     }
 
@@ -528,7 +570,7 @@ impl Parser {
                     other => return Err(self.error(format!("expected field name in record {}, found {}", name, describe(&other)))),
                 };
                 if fields.contains(&field) {
-                    return Err(ParseError { msg: format!("duplicate field '{}' in record {}", field, name), line: field_tok.line, col: field_tok.col, is_eof: false });
+                    return Err(self.error_at(&field_tok, format!("duplicate field '{}' in record {}", field, name)));
                 }
                 fields.push(field);
                 if !self.eat(&TokenKind::Comma) { break; }
@@ -633,7 +675,7 @@ impl Parser {
                     other => return Err(self.error(format!("expected parameter name, found {}", describe(&other)))),
                 };
                 if params.iter().any(|p| p.name == name) {
-                    return Err(ParseError { msg: format!("duplicate parameter '{}'", name), line: name_tok.line, col: name_tok.col, is_eof: false });
+                    return Err(self.error_at(&name_tok, format!("duplicate parameter '{}'", name)));
                 }
                 let default = if self.eat(&TokenKind::Assign) {
                     seen_default = true;
@@ -642,7 +684,7 @@ impl Parser {
                 } else {
                     if seen_default {
                         let prev = params.last().map(|p| p.name.clone()).unwrap_or_default();
-                        return Err(ParseError { msg: format!("required parameter '{}' cannot follow parameter '{}' with a default value", name, prev), line: name_tok.line, col: name_tok.col, is_eof: false });
+                        return Err(self.error_at(&name_tok, format!("required parameter '{}' cannot follow parameter '{}' with a default value", name, prev)));
                     }
                     None
                 };
@@ -926,7 +968,7 @@ impl Parser {
                                 self.advance(); // '='
                                 self.skip_newlines();
                                 if keyword_names.contains(&name) {
-                                    return Err(ParseError { msg: format!("duplicate keyword argument '{}'", name), line: name_tok.line, col: name_tok.col, is_eof: false });
+                                    return Err(self.error_at(&name_tok, format!("duplicate keyword argument '{}'", name)));
                                 }
                                 keyword_names.push(name.clone());
                                 seen_keyword = true;
@@ -935,7 +977,7 @@ impl Parser {
                             } else {
                                 if seen_keyword {
                                     let tok = self.peek().clone();
-                                    return Err(ParseError { msg: "positional argument follows keyword argument".to_string(), line: tok.line, col: tok.col, is_eof: matches!(tok.kind, TokenKind::Eof) });
+                                    return Err(self.error_at(&tok, "positional argument follows keyword argument"));
                                 }
                                 let value = self.parse_delimited_expr()?;
                                 args.push(CallArg { keyword: None, expr: value });
@@ -1184,10 +1226,7 @@ impl Parser {
             }
             TokenKind::Str(s) => { self.advance(); Ok(Pattern::StrLit(s)) }
             TokenKind::Bytes(data) => { self.advance(); Ok(Pattern::BytesLit(data)) }
-            other => Err(ParseError {
-                msg: format!("expected pattern, found {}", describe(&other)),
-                line: tok.line, col: tok.col, is_eof: matches!(other, TokenKind::Eof),
-            }),
+            other => Err(self.error_at(&tok, format!("expected pattern, found {}", describe(&other)))),
         }
     }
     /// Convert a lexed formatted string token into an AST node: literal
@@ -1198,27 +1237,37 @@ impl Parser {
         for part in parts {
             match part {
                 FStrPart::Text(s) => out.push(FormattedPart::Text(s)),
-                FStrPart::UnmatchedBrace { line, col } => {
+                FStrPart::UnmatchedBrace { line, col, span } => {
                     return Err(ParseError {
                         msg: "unmatched '}' in formatted string (use '}}' for a literal brace)".to_string(),
-                        line, col, is_eof: false,
+                        line,
+                        col,
+                        span,
+                        is_eof: false,
                     });
                 }
-                FStrPart::Unterminated { line, col, is_eof } => {
+                FStrPart::Unterminated { line, col, span, is_eof } => {
                     return Err(ParseError {
                         msg: "unterminated interpolation in formatted string".to_string(),
-                        line, col, is_eof,
+                        line,
+                        col,
+                        span,
+                        is_eof,
                     });
                 }
-                FStrPart::Expr { tokens, line, col, end_line, end_col } => {
+                FStrPart::Expr { tokens, line, col, end_line, end_col, span } => {
                     if tokens.is_empty() {
                         return Err(ParseError {
                             msg: "empty interpolation in formatted string".to_string(),
-                            line, col, is_eof: false,
+                            line,
+                            col,
+                            span,
+                            is_eof: false,
                         });
                     }
                     let mut sub_tokens = tokens;
-                    sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col });
+                    let eof_span = sub_tokens.last().map(|t| Span::point(t.span.end)).unwrap_or(span);
+                    sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col, span: eof_span });
                     let mut sub = Parser { tokens: sub_tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0 };
                     let expr = sub.parse_expr()?;
                     sub.expect(&TokenKind::Eof, "end of input")?;
@@ -1336,7 +1385,10 @@ impl Parser {
             TokenKind::If => self.parse_if_expr(line),
             other => Err(ParseError {
                 msg: format!("expected expression, found {}", describe(&other)),
-                line, col: tok.col, is_eof: matches!(other, TokenKind::Eof),
+                line,
+                col: tok.col,
+                span: tok.span,
+                is_eof: matches!(other, TokenKind::Eof),
             }),
         }
     }
@@ -1474,7 +1526,7 @@ mod tests {
         let ExprKind::IfExpr { else_expr, .. } = &value.kind else { panic!("expected if expression") };
         let ExprKind::IfExpr { cond, else_expr, .. } = &else_expr.kind else { panic!("expected nested if expression for elif") };
         assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "b"));
-        assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == crate::value::Number::Float(3.0)));
+        assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == crate::number::Number::Float(3.0)));
     }
 
     #[test]
@@ -1837,7 +1889,7 @@ mod tests {
         let stmts = parse_ok("x = (10\n+ 5)\n");
         assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::Binary(BinaryOp::Add, _, _)));
         let stmts = parse_ok("x = (\n\n5\n)\n");
-        assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::NumberLit(crate::value::Number::Int(5))));
+        assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::NumberLit(crate::number::Number::Int(5))));
         let stmts = parse_ok("x = (\nnot false)\n");
         assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::Unary(UnaryOp::Not, _)));
         // Inside parens a call postfix on the next line still continues.
@@ -1884,7 +1936,7 @@ mod tests {
         // A bare .5 is a number literal starting a new statement, not a fluent Get.
         let stmts = parse_ok("x = 1\n.5\ny = 2\n");
         assert_eq!(stmts.len(), 3);
-        assert!(matches!(expr_stmt(&stmts[1]).kind, ExprKind::NumberLit(crate::value::Number::Float(0.5))));
+        assert!(matches!(expr_stmt(&stmts[1]).kind, ExprKind::NumberLit(crate::number::Number::Float(0.5))));
     }
 
     #[test]
@@ -1914,7 +1966,7 @@ mod tests {
         }
         // if-expression else on the next line
         let stmts = parse_ok("x = if true { 1 }\nelse { 2 }\n");
-        assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { else_expr, .. } if matches!(else_expr.kind, ExprKind::NumberLit(crate::value::Number::Int(2)))));
+        assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { else_expr, .. } if matches!(else_expr.kind, ExprKind::NumberLit(crate::number::Number::Int(2)))));
     }
 
     #[test]
@@ -1966,7 +2018,7 @@ mod tests {
         let body = first_fn_body(&stmts);
         assert_eq!(body.len(), 2);
         assert!(return_value(&body[0]).is_none());
-        assert!(matches!(expr_stmt(&body[1]).kind, ExprKind::NumberLit(crate::value::Number::Int(5))));
+        assert!(matches!(expr_stmt(&body[1]).kind, ExprKind::NumberLit(crate::number::Number::Int(5))));
         // Blank lines after return still mean no value.
         let stmts = parse_ok("function f() {\n return\n\n 5\n}\n");
         assert!(return_value(&first_fn_body(&stmts)[0]).is_none());
@@ -2070,8 +2122,8 @@ mod tests {
     fn if_expression_line_breaks() {
         let stmts = parse_ok("x = if true {\n 10\n}\nelse {\n 20\n}\n");
         assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { then_expr, else_expr, .. }
-            if matches!(then_expr.kind, ExprKind::NumberLit(crate::value::Number::Int(10)))
-            && matches!(else_expr.kind, ExprKind::NumberLit(crate::value::Number::Int(20)))));
+            if matches!(then_expr.kind, ExprKind::NumberLit(crate::number::Number::Int(10)))
+            && matches!(else_expr.kind, ExprKind::NumberLit(crate::number::Number::Int(20)))));
         // Trailing operator inside a branch continues the branch expression.
         let stmts = parse_ok("x = if true { 1 +\n2 } else { 3 }\n");
         assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { then_expr, .. }

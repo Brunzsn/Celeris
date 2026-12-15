@@ -1,9 +1,9 @@
 //! Formatted string literals (SPEC §2.6): lexing, interpolation parsing,
 //! evaluation order, Display conversion, and exact error cases.
 
-use celeris_core::lexer::{lex, TokenKind};
-use celeris_core::parser;
 use celeris_core::Value;
+use celeris_syntax::lexer::{lex, TokenKind};
+use celeris_syntax::parser;
 use celeris_executor::Interpreter;
 
 fn run(source: &str) -> Result<Option<Value>, String> {
@@ -30,14 +30,14 @@ fn eval_str(source: &str) -> String {
     }
 }
 
-fn lex_error(source: &str) -> celeris_core::lexer::LexError {
+fn lex_error(source: &str) -> celeris_syntax::lexer::LexError {
     match lex(source) {
         Err(e) => e,
         Ok(toks) => panic!("expected lex error from {source:?}, got tokens {toks:?}"),
     }
 }
 
-fn parse_error(source: &str) -> celeris_core::parser::ParseError {
+fn parse_error(source: &str) -> celeris_syntax::parser::ParseError {
     let tokens = lex(source).unwrap_or_else(|e| panic!("expected lex success for {source:?}, got {e}"));
     match parser::parse(tokens) {
         Err(e) => e,

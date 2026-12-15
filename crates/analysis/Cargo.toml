@@ -1,7 +1,7 @@
 [package]
-name = "celeris-resolver"
+name = "celeris-analysis"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-celeris-core.workspace = true
+celeris-syntax.workspace = true

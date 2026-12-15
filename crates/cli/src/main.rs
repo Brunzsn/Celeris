@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use celeris_diagnostics::Severity;
+use celeris_diagnostics::{Severity, SourceMap};
 use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -320,9 +320,10 @@ fn cmd_lint(rest: &[String]) -> i32 {
                 continue;
             }
         };
+        let source_map = SourceMap::new(&source);
         let diagnostics = celeris_lint::lint_source(&source);
         for diagnostic in &diagnostics {
-            eprintln!("{}", diagnostic.render(&display));
+            eprintln!("{}", diagnostic.render(&display, &source_map));
             if diagnostic.severity == Severity::Error || (deny_warnings && diagnostic.severity == Severity::Warning) {
                 failed = true;
             }
@@ -433,6 +434,7 @@ fn cmd_fmt(rest: &[String]) -> i32 {
                 continue;
             }
         };
+        let source_map = SourceMap::new(&source);
         match celeris_fmt::format_source(&source) {
             Ok(formatted) => {
                 if formatted != source {
@@ -446,7 +448,7 @@ fn cmd_fmt(rest: &[String]) -> i32 {
                 }
             }
             Err(diagnostic) => {
-                eprintln!("{}", diagnostic.render(&display));
+                eprintln!("{}", diagnostic.render(&display, &source_map));
                 failed = true;
             }
         }

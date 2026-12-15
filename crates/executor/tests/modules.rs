@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-use celeris_core::{lexer, parser, NativeModule, Number, Value};
+use celeris_core::{NativeModule, Number, Value};
+use celeris_syntax::{lexer, parser};
 use celeris_executor::Interpreter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,7 +58,7 @@ fn run_project_err(name: &str, files: &[(&str, &str)]) -> (TempProject, String) 
     (project, err.to_string())
 }
 
-fn parse(src: &str) -> Vec<celeris_core::ast::Stmt> {
+fn parse(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
 }

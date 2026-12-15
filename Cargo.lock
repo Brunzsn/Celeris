@@ -9,6 +9,14 @@ dependencies = [
  "celeris-core",
  "celeris-executor",
  "celeris-stdlib",
+ "celeris-syntax",
+]
+
+[[package]]
+name = "celeris-analysis"
+version = "0.1.0"
+dependencies = [
+ "celeris-syntax",
 ]
 
 [[package]]
@@ -32,6 +40,9 @@ dependencies = [
 [[package]]
 name = "celeris-core"
 version = "0.1.0"
+dependencies = [
+ "celeris-syntax",
+]
 
 [[package]]
 name = "celeris-diagnostics"
@@ -41,26 +52,28 @@ version = "0.1.0"
 name = "celeris-executor"
 version = "0.1.0"
 dependencies = [
+ "celeris-analysis",
  "celeris-core",
  "celeris-stdlib",
+ "celeris-syntax",
 ]
 
 [[package]]
 name = "celeris-fmt"
 version = "0.1.0"
 dependencies = [
- "celeris-core",
  "celeris-diagnostics",
+ "celeris-syntax",
 ]
 
 [[package]]
 name = "celeris-lint"
 version = "0.1.0"
 dependencies = [
- "celeris-core",
+ "celeris-analysis",
  "celeris-diagnostics",
- "celeris-resolver",
  "celeris-stdlib",
+ "celeris-syntax",
 ]
 
 [[package]]
@@ -69,13 +82,7 @@ version = "0.1.0"
 dependencies = [
  "celeris-core",
  "celeris-executor",
-]
-
-[[package]]
-name = "celeris-resolver"
-version = "0.1.0"
-dependencies = [
- "celeris-core",
+ "celeris-syntax",
 ]
 
 [[package]]
@@ -86,9 +93,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "celeris-syntax"
+version = "0.1.0"
+dependencies = [
+ "celeris-diagnostics",
+]
+
+[[package]]
 name = "celeris-test"
 version = "0.1.0"
 dependencies = [
  "celeris-core",
  "celeris-executor",
+ "celeris-syntax",
 ]

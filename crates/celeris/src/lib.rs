@@ -11,9 +11,8 @@
 //! Rust. All of this is a thin layer over the executor and the host
 //! contract in 'celeris-core'; there are no external dependencies.
 
-use celeris_core::ast::Stmt;
 use celeris_core::error::RuntimeError;
-use celeris_core::{lexer, parser};
+use celeris_syntax::ast::Stmt;
 pub use celeris_core::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -426,16 +425,9 @@ impl InterpreterBuilder {
 }
 
 fn parse_with_report(source: &str, display: &str) -> Result<Vec<Stmt>, ErrorReport> {
-    let tokens = lexer::lex(source).map_err(|e| ErrorReport {
+    celeris_syntax::parse_source(source).map_err(|e| ErrorReport {
         kind: "parse".to_string(),
-        message: e.msg,
-        line: e.line,
-        column: e.col,
-        path: Some(display.to_string()),
-    })?;
-    parser::parse(tokens).map_err(|e| ErrorReport {
-        kind: "parse".to_string(),
-        message: e.msg,
+        message: e.message,
         line: e.line,
         column: e.col,
         path: Some(display.to_string()),

@@ -1,4 +1,4 @@
-use crate::ast::{BinaryOp, UnaryOp};
+use celeris_syntax::ast::{BinaryOp, UnaryOp};
 use crate::error::{err_kind, IResult};
 use crate::value::{map_get, numbers_cmp, validate_map_key, Number, Value};
 use std::cmp::Ordering;

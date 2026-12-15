@@ -1,4 +1,5 @@
-use celeris_core::{lexer, parser, RuntimeError, Value};
+use celeris_core::{RuntimeError, Value};
+use celeris_syntax::{lexer, parser};
 use celeris_executor::Interpreter;
 
 fn run_source(source: &str) -> Result<Option<Value>, RuntimeError> {

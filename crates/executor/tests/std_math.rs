@@ -8,7 +8,8 @@
 //! tests run in REPL chunks with the import in its own chunk first, like
 //! the existing module REPL tests.
 
-use celeris_core::{NativeModule, lexer, parser};
+use celeris_core::NativeModule;
+use celeris_syntax::{lexer, parser};
 use celeris_executor::Interpreter;
 use celeris_stdlib::bundled_modules;
 use std::path::PathBuf;
@@ -51,7 +52,7 @@ impl Drop for TempProject {
     }
 }
 
-fn parse(src: &str) -> Vec<celeris_core::ast::Stmt> {
+fn parse(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
 }

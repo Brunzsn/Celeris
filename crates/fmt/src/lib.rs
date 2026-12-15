@@ -1,15 +1,18 @@
-use celeris_core::{lexer, parser};
 use celeris_diagnostics::Diagnostic;
 
 /// Format one Celeris source file.
 ///
-/// The initial formatter is conservative and semantics-preserving: it
-/// validates the syntax, normalizes line endings to LF, strips trailing
-/// whitespace, collapses runs of blank lines, and ensures a single trailing
-/// newline. Full canonical layout is incremental future work.
+/// Formatting is a pure syntax consumer: it validates through the tooling
+/// parse path (which retains trivia for the future full-fidelity CST
+/// formatter) and never runs semantic analysis, resolver, or evaluation.
+///
+/// The current layout pass is conservative and semantics-preserving: it
+/// normalizes line endings to LF, strips trailing whitespace, collapses runs
+/// of blank lines, and ensures a single trailing newline. Canonical layout
+/// over the lossless syntax tree is incremental future work.
 pub fn format_source(source: &str) -> Result<String, Diagnostic> {
-    let tokens = lexer::lex(source).map_err(|e| Diagnostic::error(Some("syntax"), e.line, e.col, e.msg))?;
-    parser::parse(tokens).map_err(|e| Diagnostic::error(Some("syntax"), e.line, e.col, e.msg))?;
+    celeris_syntax::parse_tool(source)
+        .map_err(|e| Diagnostic::error(Some("syntax"), e.span, e.message))?;
     Ok(normalize(source))
 }
 

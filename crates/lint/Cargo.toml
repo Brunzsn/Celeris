@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-celeris-core.workspace = true
+celeris-syntax.workspace = true
+celeris-analysis.workspace = true
 celeris-diagnostics.workspace = true
 celeris-stdlib.workspace = true
-celeris-resolver.workspace = true

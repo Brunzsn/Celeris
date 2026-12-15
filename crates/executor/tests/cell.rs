@@ -3,7 +3,8 @@
 use celeris_core::host::{
     Callback, HostContext, HostDescriptor, HostError, HostType, NativeModule, NativeResult,
 };
-use celeris_core::{lexer, parser, Arity, RuntimeError, Value};
+use celeris_core::{Arity, RuntimeError, Value};
+use celeris_syntax::{lexer, parser};
 use celeris_executor::Interpreter;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -187,7 +188,7 @@ impl Drop for TempProject {
     }
 }
 
-fn parse(src: &str) -> Vec<celeris_core::ast::Stmt> {
+fn parse(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
 }
