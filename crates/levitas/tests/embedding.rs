@@ -3,14 +3,17 @@
 //! Integration tests for the public embedding API (SPEC 10.6).
 
 use levitas::{
-    Arity, BoxedStdio, Callback, ErrorReport, HostContext, HostDescriptor, HostError, HostType,
-    Interpreter, InterpreterBuilder, NativeModule, NativeResult, Number, Value,
+    Arity, AsyncNativeStart, BoxedStdio, Callback, ErrorReport, HostAsyncDriver, HostContext,
+    HostDescriptor, HostError, HostOp, HostOpContext, HostType, HostWaker, Interpreter,
+    InterpreterBuilder, MethodKind, NativeModule, NativeResult, Number, Poll, Value,
 };
 use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1102,4 +1105,202 @@ fn builder_bundled_selection_includes_std_cell() {
     // None (default): std.cell is not-found like any other std module.
     let mut none = Interpreter::builder().build().expect("build none");
     assert!(none.run_source("import std.cell\n").is_err());
+}
+
+// ---- async host-operation driver configuration (SPEC 10.6) ---------------
+
+#[derive(Clone, Default)]
+struct FakeDriver {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl HostAsyncDriver for FakeDriver {
+    fn name(&self) -> &str {
+        "fake-levitas-driver"
+    }
+    fn register_waker(&self, waker: &HostWaker) -> Result<(), HostError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("register:{}", waker.identity() != 0));
+        Ok(())
+    }
+    fn schedule_wake(&self, delay: Duration, _waker: HostWaker) -> Result<(), HostError> {
+        self.calls.lock().unwrap().push(format!("schedule:{}", delay.as_millis()));
+        Ok(())
+    }
+    fn unregister_waker(&self, _waker: &HostWaker) {
+        self.calls.lock().unwrap().push("unregister".to_string());
+    }
+}
+
+#[test]
+fn builder_host_async_driver_default_none_and_configured() {
+    // Default: no driver, no startup work needed for sync scripts.
+    let (builder, out) = captured();
+    let mut interp = builder.build().expect("build default");
+    assert!(!interp.has_host_async_driver());
+    assert!(interp.host_async_driver().is_none());
+    interp.run_source("print(\"sync ok\")\n").expect("sync run");
+    assert_eq!(out.text(), "sync ok\n");
+    assert!(!Interpreter::new().has_host_async_driver());
+
+    // Configured via Arc<dyn HostAsyncDriver>: surfaced, named, usable.
+    let fake = FakeDriver::default();
+    let calls = fake.calls.clone();
+    let (builder, out2) = captured();
+    let mut interp = builder
+        .host_async_driver(Arc::new(fake))
+        .build()
+        .expect("build with driver");
+    assert!(interp.has_host_async_driver());
+    let driver = interp.host_async_driver().expect("driver surfaced");
+    assert_eq!(driver.name(), "fake-levitas-driver");
+    driver.register_waker(&HostWaker::noop()).expect("register");
+    driver.schedule_wake(Duration::from_millis(5), HostWaker::noop()).expect("schedule");
+    driver.unregister_waker(&HostWaker::noop());
+    assert_eq!(
+        calls.lock().unwrap().clone(),
+        vec!["register:true".to_string(), "schedule:5".to_string(), "unregister".to_string()]
+    );
+    // Sync scripts still run unchanged with a driver configured.
+    interp.run_source("print(\"with driver\")\n").expect("sync run with driver");
+    assert_eq!(out2.text(), "with driver\n");
+}
+
+#[test]
+fn builder_host_async_driver_generic_and_clear() {
+    let fake = FakeDriver::default();
+    let calls = fake.calls.clone();
+    let interp = Interpreter::builder()
+        .with_host_async_driver(fake)
+        .build()
+        .expect("build generic");
+    assert!(interp.has_host_async_driver());
+    assert_eq!(interp.host_async_driver().expect("driver").name(), "fake-levitas-driver");
+    assert!(calls.lock().unwrap().is_empty());
+
+    let cleared = Interpreter::builder()
+        .host_async_driver(Arc::new(FakeDriver::default()))
+        .clear_host_async_driver()
+        .build()
+        .expect("build cleared");
+    assert!(!cleared.has_host_async_driver());
+    assert!(cleared.host_async_driver().is_none());
+}
+
+// ---- async native materialization (executor bridge is next slice) ---------
+
+static ASYNC_PRODUCER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct LaterOp {
+    owned: i64,
+}
+impl HostOp for LaterOp {
+    fn poll(&mut self, _context: &HostOpContext) -> Poll<NativeResult> {
+        Poll::Ready(Ok(Value::int(self.owned)))
+    }
+}
+
+fn later_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
+    ASYNC_PRODUCER_CALLS.fetch_add(1, Ordering::SeqCst);
+    let owned = args[0].as_i64()?;
+    Ok(AsyncNativeStart::Pending(Box::new(LaterOp { owned })))
+}
+
+fn ping_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(7))
+}
+
+fn asyncmod_module() -> NativeModule {
+    NativeModule::new("myapp.asyncmod")
+        .async_function("later", Arity::exact(1), later_fn)
+        .function("ping", Arity::exact(0), ping_fn)
+}
+
+#[test]
+fn async_native_materializes_and_sync_call_is_clear_not_wired() {
+    ASYNC_PRODUCER_CALLS.store(0, Ordering::SeqCst);
+    let (builder, out) = captured();
+    let mut interp = builder
+        .native_module(asyncmod_module())
+        .build()
+        .expect("build with async module");
+
+    // Metadata/materialization through the Rust embedding surface.
+    let ns = interp.load_module("myapp.asyncmod").expect("load asyncmod");
+    let later = interp.get_module_export(&ns, "later").expect("later export");
+    assert_eq!(later.type_name(), "function");
+    assert_eq!(later.repr(), "<native myapp.asyncmod.later>");
+    match &later {
+        Value::NativeFunction(nf) => {
+            assert!(nf.is_async());
+            assert_eq!(nf.arity, Arity::exact(1));
+        }
+        other => panic!("expected native function, got {}", other.type_name()),
+    }
+
+    // call_function: arity is checked by the bridge contract first;
+    // a well-formed call surfaces the deferred bridge, never a fake task.
+    let err = interp.call_function(&later, &[]).unwrap_err();
+    assert_eq!(err.kind(), "arity");
+    let err = interp.call_function(&later, &[Value::int(41)]).unwrap_err();
+    assert_eq!(err.kind(), "host");
+    assert!(err.message().contains("is not wired yet"), "{}", err.message());
+    assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 0, "producer must not run outside task start");
+
+    // Script surface: import, type/display, sync exports unaffected,
+    // async call is a catchable host error (producer still not run).
+    interp
+        .run_source(
+            "import myapp.asyncmod\nprint(type(asyncmod.later))\nprint(asyncmod.later)\n             try { asyncmod.later(1) } catch e { print(e.kind); print(e.message) }\n             try { asyncmod.later() } catch e { print(e.kind); print(e.message) }\n             print(asyncmod.ping())\n",
+        )
+        .expect("run asyncmod script");
+    let text = out.text();
+    assert!(text.starts_with("function\n<native myapp.asyncmod.later>\nhost\n"), "{}", text);
+    assert!(text.contains("is not wired yet"), "{}", text);
+    assert!(text.contains("arity\nlater() expects 1 argument(s), got 0\n"), "{}", text);
+    assert!(text.ends_with("7\n"), "{}", text);
+    assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 0);
+}
+
+struct AsyncThing {
+    value: i64,
+}
+
+fn thing_fetch(_ctx: &mut dyn HostContext, t: &AsyncThing, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
+    let owned = t.value + args[0].as_i64()?;
+    Ok(AsyncNativeStart::Pending(Box::new(LaterOp { owned })))
+}
+
+fn make_async_thing(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    HostType::<AsyncThing>::new("async_thing")
+        .async_method("fetch", Arity::exact(1), thing_fetch)
+        .build()?
+        .wrap(AsyncThing { value: 10 })
+}
+
+fn hostthings_module() -> NativeModule {
+    NativeModule::new("myapp.hostthings").function("make", Arity::exact(0), make_async_thing)
+}
+
+#[test]
+fn async_host_method_descriptor_and_sync_call_not_wired() {
+    let desc = HostType::<AsyncThing>::new("async_thing")
+        .async_method("fetch", Arity::exact(1), thing_fetch)
+        .build()
+        .expect("descriptor");
+    assert_eq!(desc.method_kind("fetch"), Some(MethodKind::Async));
+    assert!(desc.is_async_method("fetch"));
+    assert_eq!(desc.async_method_names(), vec!["fetch".to_string()]);
+
+    let (builder, out) = captured();
+    let mut interp = builder.native_module(hostthings_module()).build().expect("build");
+    interp
+        .run_source(
+            "import myapp.hostthings\nthing = hostthings.make()\n             try { thing.fetch(1) } catch e { print(e.kind); print(e.message) }\n",
+        )
+        .expect("run hostthings");
+    let text = out.text();
+    assert!(text.starts_with("host\nasync host method 'fetch' on 'async_thing' is not wired yet"), "{}", text);
 }

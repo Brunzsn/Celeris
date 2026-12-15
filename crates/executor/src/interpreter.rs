@@ -3,8 +3,8 @@ use levitas_syntax::ast::*;
 use levitas_core::error::{err_kind, IResult, RuntimeError};
 use levitas_core::ops::{compare_values, resolve_index, to_byte};
 use levitas_core::host::{
-    validate_exports, Callback, CallbackScope, HostContext, HostError, NativeExport, NativeResult,
-    NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
+    validate_exports, Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
+    NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
 use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumVal, ModuleVal, RecordVal, Value, VmFunctionVal};
 use levitas_stdlib::call_builtin_with_stdio;
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 pub mod vm;
 
@@ -155,6 +156,12 @@ pub struct Interpreter {
     project_root_override: Option<PathBuf>,
     module_cache: HashMap<String, usize>,
     native_modules: HashMap<String, NativeModule>,
+    /// Configured host async-operation driver/reactor (SPEC 10.6
+    /// embedding config). Stored only in this slice: the executor
+    /// suspension bridge (next slice) will hand it to `HostOp`s via
+    /// `HostOpContext`. `None` (the default) starts no threads and
+    /// costs nothing for synchronous scripts (SPEC 13.3).
+    host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
     stdio: Box<dyn ScriptStdio>,
     callback_scope: Rc<CallbackScope>,
     next_callback_id: u64,
@@ -203,6 +210,7 @@ impl Interpreter {
             project_root_override: None,
             module_cache: HashMap::new(),
             native_modules: HashMap::new(),
+            host_async_driver: None,
             stdio: Box::new(ProcessStdio::new()),
             callback_scope: Rc::new(RefCell::new(HashMap::new())),
             next_callback_id: 1,
@@ -245,6 +253,23 @@ impl Interpreter {
     /// stdin/stdout.
     pub fn set_stdio(&mut self, stdio: Box<dyn ScriptStdio>) {
         self.stdio = stdio;
+    }
+
+    /// Supply the host async-operation driver/reactor (SPEC 10.6
+    /// embedding configuration). Configuration only in this slice:
+    /// storing the handle starts no threads or background work; the
+    /// next slice's executor bridge will drive pending `HostOp`s
+    /// through it.
+    pub fn set_host_async_driver(&mut self, driver: Option<Arc<dyn HostAsyncDriver>>) {
+        self.host_async_driver = driver;
+    }
+
+    pub fn host_async_driver(&self) -> Option<&Arc<dyn HostAsyncDriver>> {
+        self.host_async_driver.as_ref()
+    }
+
+    pub fn has_host_async_driver(&self) -> bool {
+        self.host_async_driver.is_some()
     }
 
     /// Register a native module descriptor (SPEC 10.2/10.6). Registration
@@ -793,13 +818,26 @@ impl Interpreter {
             for export in declared {
                 match export {
                     NativeExport::Function { name, arity, func } => {
-                        let value = Value::NativeFunction(Rc::new(NativeFnVal {
-                            module: dotted.to_string(),
-                            name: name.clone(),
+                        let value = Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
+                            dotted.to_string(),
+                            name.clone(),
                             arity,
                             func,
-                            interpreter_id: self.id,
-                        }));
+                            self.id,
+                        )));
+                        exports.insert(name, value);
+                    }
+                    // Async native values materialize as ordinary
+                    // native function values (SPEC 10.6); only their
+                    // *call* awaits the next slice's executor bridge.
+                    NativeExport::AsyncFunction { name, arity, func } => {
+                        let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async(
+                            dotted.to_string(),
+                            name.clone(),
+                            arity,
+                            func,
+                            self.id,
+                        )));
                         exports.insert(name, value);
                     }
                     NativeExport::Constant { name, value } => {
@@ -1097,6 +1135,21 @@ impl Interpreter {
                     return Err(err_kind(line, "host", format!("cannot call native function {} from a different interpreter", nf.qualified_name())));
                 }
                 nf.arity.check(&nf.name, args.positional.len()).map_err(|e| host_err(line, &e))?;
+                if nf.is_async() {
+                    // No fake task: until the executor suspension
+                    // bridge lands (next slice), an async native call
+                    // is a clear, catchable host error. The producer
+                    // is NOT invoked here — it may only run at task
+                    // start inside that bridge.
+                    return Err(err_kind(
+                        line,
+                        "host",
+                        format!(
+                            "async native function {} is not wired yet: executor async host-operation bridge lands in next slice",
+                            nf.qualified_name()
+                        ),
+                    ));
+                }
                 let mut ctx = self.host_context(line);
                 let result = (nf.func)(&mut ctx, &args.positional).map_err(|e| host_err(line, &e));
                 if let Ok(value) = &result {
