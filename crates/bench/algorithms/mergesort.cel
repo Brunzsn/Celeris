@@ -1,5 +1,3 @@
-from lib.harness import run_bench
-
 function merge_sort(values) {
   if length(values) <= 1 {
     return values
@@ -49,4 +47,40 @@ function run_once() {
   return f"{length(sorted)} {first} {last} {checksum}"
 }
 
-run_bench(run_once)
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}
