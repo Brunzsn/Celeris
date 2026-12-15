@@ -342,5 +342,59 @@ mod tests {
         let e = call_method_on_value(&mut t, "length", &[], 4).unwrap_err();
         assert_eq!(e.msg, "task has no method 'length'");
     }
-}
+    #[test]
+    fn direct_channel_close_drains_buffered_and_wakes_waiters() {
+        // Direct stdlib callers (SPEC 10.7): close() through
+        // call_method_on_value runs the same thread-safe core close
+        // the executor intercepts to add its graph-sweep hook --
+        // waiters wake with their closed outcomes, buffered messages
+        // still drain FIFO, and repeated close is idempotent. The
+        // executor's sweep/wake-drain hooks remain the interpreter's
+        // (it intercepts channel methods first on script paths).
+        use levitas_core::TransferSnapshot;
+        use levitas_core::channel::{TryReceive, WaitOutcome};
 
+        let mut buffered = Value::channel_with_capacity(7701, 1);
+        let shared = buffered.as_channel_shared().expect("channel receiver");
+        let snap = TransferSnapshot::from_value(&Value::int(41)).expect("snapshot");
+        assert!(matches!(
+            shared.try_send(snap, false).expect("send commits"),
+            levitas_core::channel::TrySend::Committed
+        ));
+        assert_eq!(
+            call_method_on_value(&mut buffered, "close", &[], 1).expect("close"),
+            Value::None
+        );
+        assert_eq!(
+            call_method_on_value(&mut buffered, "close", &[], 1).expect("repeated close"),
+            Value::None
+        );
+        assert!(shared.is_closed());
+        match shared.try_receive(false).expect("drain first") {
+            TryReceive::Received(snapshot) => {
+                let value = snapshot.materialize_default().expect("materialize");
+                assert_eq!(value, Value::int(41));
+            }
+            other => panic!("expected buffered message to drain, got {other:?}"),
+        }
+        match shared.try_receive(false).expect("drained receive") {
+            TryReceive::ClosedEmpty => {}
+            other => panic!("expected ClosedEmpty after drain, got {other:?}"),
+        }
+
+        let mut rendezvous = Value::channel_with_capacity(7702, 0);
+        let shared2 = rendezvous.as_channel_shared().expect("channel receiver");
+        let token = match shared2.try_receive(false).expect("registers waiter") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected waiting receiver, got {other:?}"),
+        };
+        call_method_on_value(&mut rendezvous, "close", &[], 1).expect("close wakes waiter");
+        match token.take_completion() {
+            Some(WaitOutcome::ClosedEmpty { .. }) => {}
+            other => panic!("expected ClosedEmpty wake, got {other:?}"),
+        }
+        // Executor-only async methods still refuse direct callers.
+        let err = call_method_on_value(&mut rendezvous, "send", &[Value::int(1)], 1).unwrap_err();
+        assert_eq!(err.kind, "host");
+    }
+}

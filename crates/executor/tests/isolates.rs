@@ -1311,6 +1311,31 @@ await main()
     assert_eq!(v, "142");
 }
 #[test]
+fn spawn_returned_named_function_is_parent_binding() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    // A named module function returned from a child isolate resolves
+    // through the parent's module environment: the returned handle
+    // is identical to the parent's own binding and reads the
+    // parent's globals (same transfer semantics as channel sends).
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+base = 100
+function addbase(x) { return x + base }
+function maker() { return addbase }
+async function main() {
+    f = await spawn(maker)
+    return [f == addbase, f(37)]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, 137]");
+}
+
+#[test]
 fn child_panic_is_contained_as_host_error() {
     let _serial = serial_lock();
     let mut interp = repl_interp();

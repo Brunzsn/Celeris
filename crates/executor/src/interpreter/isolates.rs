@@ -394,6 +394,12 @@ pub(crate) struct IsolateChildConfig {
     /// cross-isolate channel cycles mark/sweep against one graph
     /// no matter which isolate releases the last external reference.
     channel_graph: Arc<ChannelGraph>,
+    /// The spawn tree's shared module-alias registry: the child
+    /// records its parent->child steps into the same registry the
+    /// parent (and any grandparent) reads, so alias resolution can
+    /// follow a function handed across multiple isolate hops over a
+    /// shared channel back to the receiving isolate's environment.
+    module_aliases: Arc<Mutex<HashMap<(u64, usize, u64), usize>>>,
 }
 
 impl Interpreter {
@@ -411,6 +417,7 @@ impl Interpreter {
             stdio: self.stdio.shared_arc(),
             isolate_spawner: self.isolate_spawner.clone(),
             channel_graph: self.channel_graph(),
+            module_aliases: self.module_aliases.clone(),
         }
     }
 
@@ -430,6 +437,7 @@ impl Interpreter {
         dest.set_host_async_driver(config.host_async_driver);
         dest.set_isolate_spawner(config.isolate_spawner);
         dest.set_channel_graph(config.channel_graph);
+        dest.module_aliases = config.module_aliases;
         for shared in config.native_modules {
             let module = shared.into_native_module();
             if module.name().starts_with("std.") {
@@ -499,7 +507,12 @@ impl Interpreter {
             // through the parent's copied module environments.
             if event.child_interpreter_id != 0 {
                 for (child_mod, parent_mod) in &event.reverse_modules {
-                    self.module_aliases.insert((event.child_interpreter_id, *child_mod), *parent_mod);
+                    self.record_module_alias(
+                        event.child_interpreter_id,
+                        *child_mod,
+                        self.id,
+                        *parent_mod,
+                    );
                 }
             }
             let outcome: Result<Value, RuntimeError> = match event.outcome {
@@ -590,11 +603,38 @@ impl Interpreter {
         // Freshly initialize (once) in this isolate each native module
         // the result references, then rebind by module/export identity.
         let mut native_names: Vec<String> = Vec::new();
+        let mut env_bound: HashMap<(usize, String, usize), Value> = HashMap::new();
         for node in snapshot.nodes() {
-            if let TransferNode::NativeFunction(identity) = node {
-                if !native_names.contains(&identity.module) {
-                    native_names.push(identity.module.clone());
+            match node {
+                TransferNode::NativeFunction(identity) => {
+                    if !native_names.contains(&identity.module) {
+                        native_names.push(identity.module.clone());
+                    }
                 }
+                TransferNode::VmFunction { identity, captures } => {
+                    // A capture-free named function that is bound in
+                    // the parent module environment (the same proto)
+                    // resolves to that very binding, preserving handle
+                    // identity with the parent's own function — the
+                    // same transfer semantics as channel messages
+                    // (SPEC 10.7 applies one transfer discipline to
+                    // results and channel sends alike).
+                    if captures.is_empty() {
+                        if let Some(name) = &identity.name {
+                            if let Some(dest_module) =
+                                reverse_modules.get(&identity.module_id).copied()
+                            {
+                                if let Some(bound) =
+                                    self.env_bound_function(dest_module, name, identity.proto_id)
+                                {
+                                    env_bound
+                                        .insert((dest_module, name.clone(), identity.proto_id), bound);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let mut native_exports: HashMap<String, HashMap<String, Value>> = HashMap::new();
@@ -606,6 +646,7 @@ impl Interpreter {
         let resolver = ReturnResolver {
             dest_interpreter_id: self.id,
             reverse_modules: reverse_modules.clone(),
+            env_bound,
             native_exports,
             record_types,
             enum_types,
@@ -657,17 +698,23 @@ impl Interpreter {
         // over shared channels BEFORE its completion event is
         // processed rebind correctly; the authoritative
         // reverse_modules at completion overwrite these entries.
-        // Only the child-module-id to parent-module-id direction is
-        // recorded: both directions share the (interpreter, module)
-        // key space, and inserting the parent direction too lets a
-        // later source id overwrite an earlier predicted child id
-        // (source ids and predicted dest ids overlap numerically),
-        // rebinding channel-sent functions to the wrong parent module.
-        // A spawner failure removes the entries again (below), so a
-        // failed spawn leaves no stale aliases behind.
+        // Both directions are recorded, keyed by destination isolate
+        // as well as source: with the destination in the key the two
+        // directions (and later hops to grandchildren) cannot collide
+        // even though source ids and predicted dest ids overlap
+        // numerically. A spawner failure removes the entries again
+        // (below), so a failed spawn leaves no stale aliases behind.
         let child_interpreter_id = super::next_interpreter_id();
         for (index, source_id) in prepared.source_module_ids().iter().enumerate() {
-            self.module_aliases.insert((child_interpreter_id, index + 1), *source_id);
+            // Both directions, keyed by the predicted child module id:
+            // functions the child sends back over shared channels
+            // before its completion event is processed resolve through
+            // the parent's copies, and functions the parent sends the
+            // child resolve through the child's copies. The registry
+            // is shared down the spawn tree, so a grandchild's records
+            // extend these chains transitively.
+            self.record_module_alias(child_interpreter_id, index + 1, self.id, *source_id);
+            self.record_module_alias(self.id, *source_id, child_interpreter_id, index + 1);
         }
         let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
             run_child_isolate(
@@ -694,8 +741,11 @@ impl Interpreter {
             Err(e) => {
                 // Atomic failure: drop the predicted aliases recorded
                 // above so repeated failed spawns cannot grow the map
-                // with entries keyed by never-reused child ids.
-                self.module_aliases.retain(|(src, _), _| *src != child_interpreter_id);
+                // with entries keyed by never-reused child ids. Edges
+                // are keyed by (source, module, destination), and the
+                // predicted parent->child edges carry the child id as
+                // destination, so retention must exclude both roles.
+                self.clear_module_aliases_for_isolate(child_interpreter_id);
                 return Err(e);
             }
         };
@@ -827,7 +877,7 @@ fn run_child_isolate_inner(
     // later sends over shared channels rebind through this child's
     // copied module environments (channel transfer resolver).
     for (source_id, dest_id) in transfer.module_map() {
-        child.module_aliases.insert((parent_interpreter_id, *source_id), *dest_id);
+        child.record_module_alias(parent_interpreter_id, *source_id, child.id, *dest_id);
     }
     let (callable, args) = transfer.into_parts();
     let handle = child.vm_make_task(
@@ -890,6 +940,12 @@ fn variants_match(a: &[EnumVariantVal], b: &[EnumVariantVal]) -> bool {
 struct ReturnResolver {
     dest_interpreter_id: u64,
     reverse_modules: HashMap<usize, usize>,
+    /// Destination (parent) module-environment bindings for
+    /// capture-free named functions, keyed by (parent module id,
+    /// name, proto id): materializing such a function returns this
+    /// very value, so the returned handle is identical to the
+    /// parent's own binding.
+    env_bound: HashMap<(usize, String, usize), Value>,
     native_exports: HashMap<String, HashMap<String, Value>>,
     record_types: Vec<(RecordTypeKey, Rc<RecordTypeVal>)>,
     enum_types: Vec<(EnumTypeKey, Rc<EnumTypeVal>)>,
@@ -912,6 +968,26 @@ impl TransferResolver for ReturnResolver {
             .find(|(k, _)| k.name == key.name && variants_match(&k.variants, &key.variants))
             .map(|(_, t)| t.clone())
             .unwrap_or_else(|| key.to_type()))
+    }
+
+    fn resolve_named_module_function(
+        &self,
+        identity: &VmFunctionIdentity,
+        captures: &[Option<Value>],
+    ) -> Result<Option<Value>, HostError> {
+        if !captures.is_empty() {
+            return Ok(None);
+        }
+        let Some(name) = &identity.name else {
+            return Ok(None);
+        };
+        let Some(dest_module) = self.reverse_modules.get(&identity.module_id).copied() else {
+            return Ok(None);
+        };
+        Ok(self
+            .env_bound
+            .get(&(dest_module, name.clone(), identity.proto_id))
+            .cloned())
     }
 
     fn resolve_vm_function(

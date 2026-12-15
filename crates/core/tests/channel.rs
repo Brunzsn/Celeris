@@ -1279,3 +1279,100 @@ fn token_clone_drop_only_last_owner_cancels() {
     );
     assert_eq!(ch.external_ref_count(), 1);
 }
+
+#[test]
+fn cancelled_flag_beats_closed_and_consumes_nothing() {
+    // Cancellation is checked before commit/registration (SPEC 6.7):
+    // even on a closed channel the caller sees Cancelled, and on an
+    // open channel with a queued message nothing is consumed.
+    let closed = chan(9101, 1);
+    assert!(closed.close());
+    let err = closed
+        .try_send(snap_int(1), true)
+        .expect_err("cancelled send on closed channel");
+    assert_eq!(err, ChannelOpError::Cancelled);
+    let err = closed
+        .try_receive(true)
+        .expect_err("cancelled receive on closed channel");
+    assert_eq!(err, ChannelOpError::Cancelled);
+    assert_eq!(closed.queued_count(), 0);
+
+    let open = chan(9102, 1);
+    assert!(matches!(
+        open.try_send(snap_int(41), false).expect("commit"),
+        TrySend::Committed
+    ));
+    let err = open
+        .try_receive(true)
+        .expect_err("cancelled receive must not consume");
+    assert_eq!(err, ChannelOpError::Cancelled);
+    let err = open
+        .try_send(snap_int(42), true)
+        .expect_err("cancelled send must not enqueue");
+    assert_eq!(err, ChannelOpError::Cancelled);
+    assert_eq!(received_value(&open), Value::int(41));
+    assert_eq!(open.queued_count(), 0);
+}
+
+#[test]
+fn peek_preserves_queue_identity_and_internal_edges() {
+    // Peek is advisory materialization support only: it must not
+    // consume, convert edges, or change counts, and its clone drop
+    // must not release the queued snapshot's internal edge.
+    let carrier = chan(9201, 1);
+    let target = chan(9202, 0);
+    let held = Value::channel_with_shared(target.clone());
+    assert!(matches!(
+        carrier.try_send(snap(&held), false).expect("commit"),
+        TrySend::Committed
+    ));
+    assert_eq!(target.internal_ref_count(), 1, "queued snapshot edge");
+    let ext_before = target.external_ref_count();
+    let peeked = carrier.peek_receive_snapshot().expect("head message");
+    let peek_id = peeked.id();
+    assert_eq!(carrier.queued_count(), 1);
+    assert_eq!(target.internal_ref_count(), 1, "peek does not convert");
+    assert_eq!(target.external_ref_count(), ext_before);
+    drop(peeked);
+    assert_eq!(carrier.queued_count(), 1);
+    assert_eq!(
+        target.internal_ref_count(),
+        1,
+        "peek clone drop releases nothing"
+    );
+
+    match carrier.try_receive(false).expect("receive") {
+        TryReceive::Received(snapshot) => {
+            assert_eq!(snapshot.id(), peek_id, "same snapshot the peek saw");
+            assert_eq!(target.internal_ref_count(), 0, "delivery converts the edge");
+            assert_eq!(target.external_ref_count(), ext_before + 1);
+            let value = materialize(&snapshot);
+            let got = value.as_channel_shared().expect("channel value");
+            assert!(Arc::ptr_eq(&got, &target));
+        }
+        other => panic!("expected Received, got {other:?}"),
+    }
+}
+
+#[test]
+fn repeated_close_is_idempotent_at_core() {
+    let ch = chan(9301, 0);
+    let token = waiting_receive(&ch);
+    assert!(ch.close(), "first close transitions");
+    assert!(!ch.close(), "repeated close is a no-op");
+    assert!(!ch.close(), "repeated close stays a no-op");
+    match token.take_completion() {
+        Some(WaitOutcome::ClosedEmpty { endpoint_index: 0 }) => {}
+        other => panic!("expected ClosedEmpty(0), got {other:?}"),
+    }
+    let err = ch
+        .try_send(snap_int(1), false)
+        .expect_err("send after close");
+    assert_eq!(err, ChannelOpError::SendOnClosed);
+    assert_eq!(err.kind(), "channel");
+    assert_eq!(err.message(), "send on closed channel");
+    match ch.try_receive(false).expect("closed-empty receive") {
+        TryReceive::ClosedEmpty => {}
+        _ => panic!("expected ClosedEmpty"),
+    }
+}

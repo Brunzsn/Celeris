@@ -340,11 +340,26 @@ fn channel_free_script_registers_nothing() {
     let _guard = serial_lock();
     reset_created();
     let mut interp = repl_interp();
-    run_ok(&mut interp, "xs = [1, 2, 3]
-xs.append(4)
-");
+    assert!(
+        interp.channel_graph_if_initialized().is_none(),
+        "no graph before any channel exists"
+    );
+    run_ok(&mut interp, "xs = [1, 2, 3]\nxs.append(4)\n");
     assert_eq!(interp.live_channel_count(), 0);
-    assert_eq!(interp.channel_graph().registered_count(), 0);
+    // The zero-cost gate (SPEC 10.7/13.3): a channel-free script
+    // never initializes the channel graph, and explicitly collecting
+    // on such an isolate sweeps nothing without initializing it.
+    assert!(
+        interp.channel_graph_if_initialized().is_none(),
+        "channel-free script must not initialize the channel graph"
+    );
+    let report = interp.collect_channel_graph();
+    assert_eq!(report.channels_swept, 0);
+    assert_eq!(report.buffered_dropped, 0);
+    assert!(
+        interp.channel_graph_if_initialized().is_none(),
+        "collecting a channel-free isolate must not initialize the graph"
+    );
     assert_eq!(interp.scoped_sweep_count(), 0);
     assert_eq!(created_len(), 0);
 }
@@ -421,4 +436,34 @@ ch = make_channel()
     };
     assert_eq!(shared.external_ref_count(), 0, "Drop released the tracked wrapper");
     assert!(shared.is_swept(), "Drop swept the graph");
+}
+
+#[test]
+fn host_held_wrapper_keeps_channel_until_host_drop_and_prunes() {
+    let _guard = serial_lock();
+    reset_created();
+    let mut interp = repl_interp();
+    // The host (test) retains the returned wrapper outside the
+    // isolate after the script global is dropped: the wrapper is
+    // still alive, so the prune must not release its reference.
+    run_ok(
+        &mut interp,
+        "from myapp.ccoll import make_channel\nch = make_channel()\n",
+    );
+    let held = interp.get_global("ch").expect("host-held channel value");
+    let shared = created_at(0);
+    assert_eq!(shared.external_ref_count(), 1);
+    run_ok(&mut interp, "ch = none\n");
+    assert_eq!(interp.live_channel_count(), 1, "host-held wrapper is alive");
+    assert_eq!(shared.external_ref_count(), 1);
+    assert!(!shared.is_swept());
+    drop(held);
+    assert_eq!(
+        interp.live_channel_count(),
+        0,
+        "host drop prunes the wrapper"
+    );
+    assert_eq!(shared.external_ref_count(), 0);
+    assert!(shared.is_swept());
+    assert_eq!(interp.channel_graph().registered_count(), 0);
 }
