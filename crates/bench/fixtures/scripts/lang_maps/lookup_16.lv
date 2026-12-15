@@ -1,0 +1,12 @@
+function run() {
+  m = {}
+  for i in range(16) {
+    m[i] = i * 2
+  }
+  s = 0
+  for i in range(10000) {
+    s += m[i % 16]
+  }
+  return s
+}
+run()

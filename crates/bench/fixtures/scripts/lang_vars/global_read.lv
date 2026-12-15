@@ -1,0 +1,9 @@
+G = 7
+function run() {
+  s = 0
+  for i in range(20000) {
+    s += G
+  }
+  return s
+}
+run()

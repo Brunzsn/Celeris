@@ -1,0 +1,12 @@
+function apply(f, x) {
+  return f(x)
+}
+function run() {
+  g = x => x + 1
+  s = 0
+  for i in range(10000) {
+    s += apply(g, i)
+  }
+  return s
+}
+run()

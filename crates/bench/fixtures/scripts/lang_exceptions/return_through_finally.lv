@@ -1,0 +1,16 @@
+function f(x) {
+  try {
+    if x > 0 { return x }
+    return 0
+  } finally {
+    t = 1
+  }
+}
+function run() {
+  s = 0
+  for i in range(5000) {
+    s += f(i % 2)
+  }
+  return s
+}
+run()

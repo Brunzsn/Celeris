@@ -1,0 +1,10 @@
+import bench.host as h
+c = h.counter(0)
+function run() {
+  s = 0
+  for i in range(5000) {
+    s += c.add(1)
+  }
+  return s
+}
+run()

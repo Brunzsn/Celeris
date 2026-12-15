@@ -1,0 +1,8 @@
+function run() {
+  s = ""
+  for i in range(10000) {
+    s = f"value={i}"
+  }
+  return s
+}
+run()

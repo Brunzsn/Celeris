@@ -1,0 +1,8 @@
+function run() {
+  b = b""
+  for i in range(5000) {
+    b = b"ab" + b"cd"
+  }
+  return length(b)
+}
+run()

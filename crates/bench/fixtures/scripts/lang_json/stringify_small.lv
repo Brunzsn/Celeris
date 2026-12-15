@@ -1,0 +1,11 @@
+from std.json import stringify
+function run() {
+  v = {"a": 1, "b": [true, false, none], "c": "text"}
+  s = 0
+  for i in range(1000) {
+    text = stringify(v)
+    s += length(text)
+  }
+  return s
+}
+run()

@@ -1,0 +1,10 @@
+function run() {
+  b = b"abcdefghijklmnopqrstuvwxyz012345"
+  s = 0
+  for r in range(1000) {
+    pairs = enumerate(b)
+    s += length(pairs)
+  }
+  return s
+}
+run()

@@ -1,0 +1,8 @@
+function run() {
+  xs = range(64)
+  for i in range(10000) {
+    xs[i % 64] = i
+  }
+  return xs[0]
+}
+run()

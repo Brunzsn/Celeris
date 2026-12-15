@@ -1,0 +1,12 @@
+function run() {
+  s = 0
+  for i in range(5000) {
+    try {
+      s += 1
+    } catch e {
+      s += 100
+    }
+  }
+  return s
+}
+run()

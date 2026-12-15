@@ -1,0 +1,9 @@
+from std.cell import cell
+function make_cycle() {
+  c = cell(none)
+  f = () => c
+  c.set(f)
+}
+for i in range(100) {
+  make_cycle()
+}

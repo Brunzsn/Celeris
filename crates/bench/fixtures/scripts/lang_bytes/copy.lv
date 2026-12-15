@@ -1,0 +1,9 @@
+function run() {
+  b = b"abcdefghijklmnopqrstuvwxyz"
+  c = b""
+  for i in range(10000) {
+    c = b.copy()
+  }
+  return length(c)
+}
+run()

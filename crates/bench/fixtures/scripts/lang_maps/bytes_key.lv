@@ -1,0 +1,9 @@
+function run() {
+  m = {b"a": 1, b"b": 2, b"c": 3, b"d": 4}
+  s = 0
+  for i in range(10000) {
+    s += m[b"c"]
+  }
+  return s
+}
+run()

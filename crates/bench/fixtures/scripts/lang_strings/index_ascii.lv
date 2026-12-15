@@ -1,0 +1,9 @@
+function run() {
+  s = "abcdefghijklmnopqrstuvwxyz"
+  c = ""
+  for i in range(20000) {
+    c = s[i % 26]
+  }
+  return c
+}
+run()

@@ -1,0 +1,9 @@
+function run() {
+  name = "fox"
+  s = ""
+  for i in range(5000) {
+    s = f"{i}:{i + 1}:{name}:{i * 2}"
+  }
+  return s
+}
+run()

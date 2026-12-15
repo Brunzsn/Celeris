@@ -1,0 +1,14 @@
+function make(a, b, c, d) {
+  return function() {
+    return a + b + c + d
+  }
+}
+function run() {
+  f = make(1, 2, 3, 4)
+  s = 0
+  for i in range(10000) {
+    s += f()
+  }
+  return s
+}
+run()

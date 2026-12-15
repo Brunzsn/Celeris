@@ -1,0 +1,13 @@
+function run() {
+  m = {}
+  for i in range(64) {
+    m[i] = i
+  }
+  s = 0
+  for i in range(300) {
+    its = m.items()
+    s += length(its)
+  }
+  return s
+}
+run()

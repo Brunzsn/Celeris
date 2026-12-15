@@ -1,0 +1,12 @@
+from std.cell import cell
+function run() {
+  c = cell(1)
+  s = 0
+  for i in range(5000) {
+    d = c.copy()
+    d.set(i)
+    s += c.get()
+  }
+  return s
+}
+run()

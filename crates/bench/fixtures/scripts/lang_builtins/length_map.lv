@@ -1,0 +1,12 @@
+function run() {
+  m = {}
+  for i in range(64) {
+    m[i] = i
+  }
+  s = 0
+  for i in range(20000) {
+    s += length(m)
+  }
+  return s
+}
+run()

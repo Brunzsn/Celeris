@@ -1,0 +1,16 @@
+function run() {
+  s = 0
+  for r in range(100) {
+    for i in range(200) {
+      try {
+        if i % 2 == 0 { continue }
+        if i > 100 { break }
+        s += 1
+      } finally {
+        s += 2
+      }
+    }
+  }
+  return s
+}
+run()

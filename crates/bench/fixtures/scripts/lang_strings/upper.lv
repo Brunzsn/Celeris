@@ -1,0 +1,9 @@
+function run() {
+  s = "the quick brown fox jumps over the lazy dog"
+  t = ""
+  for i in range(3000) {
+    t = s.upper()
+  }
+  return t
+}
+run()

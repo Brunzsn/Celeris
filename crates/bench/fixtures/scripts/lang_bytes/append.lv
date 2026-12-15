@@ -1,0 +1,8 @@
+function run() {
+  b = b""
+  for i in range(2000) {
+    b.append(i % 256)
+  }
+  return length(b)
+}
+run()

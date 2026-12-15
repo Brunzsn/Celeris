@@ -1,0 +1,10 @@
+record Point { x, y }
+record Line { a, b }
+function run() {
+  l = Line { a: Point { x: 0, y: 0 }, b: Point { x: 0, y: 0 } }
+  for i in range(5000) {
+    l.a.x = i
+  }
+  return l.a.x
+}
+run()

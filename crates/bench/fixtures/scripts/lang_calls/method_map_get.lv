@@ -1,0 +1,9 @@
+function run() {
+  m = {"a": 1, "b": 2, "c": 3}
+  s = 0
+  for i in range(10000) {
+    s += m.get("b")
+  }
+  return s
+}
+run()

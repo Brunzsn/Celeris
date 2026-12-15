@@ -1,0 +1,10 @@
+function run() {
+  k = 5
+  s = 0
+  for i in range(5000) {
+    f = x => x + k
+    s += 1
+  }
+  return s
+}
+run()

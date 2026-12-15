@@ -1,0 +1,9 @@
+function run() {
+  s = "abcdefghijklmnopqrstuvwxyz"
+  t = ""
+  for i in range(10000) {
+    t = s.copy()
+  }
+  return t
+}
+run()

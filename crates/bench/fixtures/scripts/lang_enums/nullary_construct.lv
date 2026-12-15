@@ -1,0 +1,10 @@
+enum Color { Red, Green, Blue }
+function run() {
+  s = 0
+  for i in range(10000) {
+    c = Color.Red
+    s += 1
+  }
+  return s
+}
+run()

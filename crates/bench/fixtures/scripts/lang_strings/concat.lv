@@ -1,0 +1,8 @@
+function run() {
+  s = ""
+  for i in range(10000) {
+    s = "ab" + "cd"
+  }
+  return s
+}
+run()

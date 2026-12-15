@@ -1,0 +1,9 @@
+function run() {
+  s = 0
+  for i in range(20000) {
+    x = 0
+    if x { s += 1 }
+  }
+  return s
+}
+run()

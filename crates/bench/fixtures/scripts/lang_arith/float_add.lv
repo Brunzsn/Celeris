@@ -1,0 +1,8 @@
+function run() {
+  s = 0.5
+  for i in range(20000) {
+    s = s + 1.25
+  }
+  return s
+}
+run()

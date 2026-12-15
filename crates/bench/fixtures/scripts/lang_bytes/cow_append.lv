@@ -1,0 +1,11 @@
+function run() {
+  base = b"abcdefgh"
+  s = 0
+  for i in range(1000) {
+    b = base
+    b.append(i % 256)
+    s += length(b)
+  }
+  return s
+}
+run()

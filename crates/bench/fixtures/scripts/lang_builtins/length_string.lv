@@ -1,0 +1,9 @@
+function run() {
+  s = "abcdefghijklmnopqrstuvwxyz"
+  n = 0
+  for i in range(20000) {
+    n += length(s)
+  }
+  return n
+}
+run()

@@ -1,0 +1,12 @@
+function run() {
+  m = {}
+  for i in range(64) {
+    m[i] = i
+  }
+  s = 0
+  for i in range(10000) {
+    if m.has(i % 64) { s += 1 }
+  }
+  return s
+}
+run()

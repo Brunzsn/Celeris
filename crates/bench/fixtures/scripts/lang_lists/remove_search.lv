@@ -1,0 +1,8 @@
+function run() {
+  xs = range(500)
+  for i in range(500) {
+    xs.remove(i)
+  }
+  return length(xs)
+}
+run()

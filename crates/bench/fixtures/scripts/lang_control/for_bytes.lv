@@ -1,0 +1,11 @@
+function run() {
+  data = b"abcdefghijklmnopqrstuvwxyz"
+  s = 0
+  for r in range(200) {
+    for byte in data {
+      s += byte
+    }
+  }
+  return s
+}
+run()

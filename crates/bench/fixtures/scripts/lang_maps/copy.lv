@@ -1,0 +1,13 @@
+function run() {
+  m = {}
+  for i in range(16) {
+    m[i] = i
+  }
+  s = 0
+  for i in range(5000) {
+    c = m.copy()
+    s += length(c)
+  }
+  return s
+}
+run()

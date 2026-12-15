@@ -1,0 +1,11 @@
+function run() {
+  xs = range(2000)
+  s = 0
+  for r in range(5) {
+    for x in xs {
+      s += x
+    }
+  }
+  return s
+}
+run()

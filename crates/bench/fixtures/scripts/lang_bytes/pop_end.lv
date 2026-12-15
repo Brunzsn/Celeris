@@ -1,0 +1,9 @@
+function run() {
+  b = b"abcd" * 200
+  s = 0
+  for i in range(800) {
+    s += b.pop()
+  }
+  return s
+}
+run()

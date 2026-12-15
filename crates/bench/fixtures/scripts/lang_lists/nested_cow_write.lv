@@ -1,0 +1,9 @@
+function run() {
+  row = range(16)
+  grid = [row, row, row, row]
+  for i in range(500) {
+    grid[i % 4][i % 16] = i
+  }
+  return grid[0][0]
+}
+run()

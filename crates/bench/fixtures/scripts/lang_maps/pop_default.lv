@@ -1,0 +1,11 @@
+function run() {
+  s = 0
+  for r in range(200) {
+    m = {0: 1, 1: 2, 2: 3, 3: 4}
+    for i in range(8) {
+      s += m.pop(i, 0)
+    }
+  }
+  return s
+}
+run()

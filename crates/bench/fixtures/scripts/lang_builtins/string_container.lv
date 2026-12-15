@@ -1,0 +1,11 @@
+function run() {
+  v = [1, 2, 3, 4]
+  m = {"a": 1, "b": 2}
+  s = 0
+  for i in range(1000) {
+    s += length(string(v))
+    s += length(string(m))
+  }
+  return s
+}
+run()

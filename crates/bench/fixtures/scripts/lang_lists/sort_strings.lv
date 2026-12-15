@@ -1,0 +1,9 @@
+function run() {
+  base = ["delta", "alpha", "charlie", "bravo", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa"]
+  for r in range(100) {
+    xs = base.copy()
+    xs.sort()
+  }
+  return length(base)
+}
+run()

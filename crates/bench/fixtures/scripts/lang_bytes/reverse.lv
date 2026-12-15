@@ -1,0 +1,11 @@
+function run() {
+  base = b"abcdefghijklmnopqrstuvwxyz012345"
+  s = 0
+  for i in range(1000) {
+    b = base.copy()
+    b.reverse()
+    s += b[0]
+  }
+  return s
+}
+run()

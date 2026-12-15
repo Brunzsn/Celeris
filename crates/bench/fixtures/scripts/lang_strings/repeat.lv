@@ -1,0 +1,8 @@
+function run() {
+  s = ""
+  for i in range(5000) {
+    s = "abc" * 20
+  }
+  return length(s)
+}
+run()

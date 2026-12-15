@@ -1,0 +1,14 @@
+from std.json import stringify
+function run() {
+  v = []
+  for i in range(32) {
+    v.append({"id": i, "name": "item" + string(i), "values": [i, i + 1, i + 2]})
+  }
+  s = 0
+  for i in range(100) {
+    text = stringify(v)
+    s += length(text)
+  }
+  return s
+}
+run()

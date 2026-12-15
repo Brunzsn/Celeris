@@ -1,0 +1,8 @@
+function run() {
+  s = 0
+  for i in range(20000) {
+    if i % 3 == 0 { s += 1 } elif i % 3 == 1 { s += 2 } else { s += 3 }
+  }
+  return s
+}
+run()

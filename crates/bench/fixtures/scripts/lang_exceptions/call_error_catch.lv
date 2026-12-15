@@ -1,0 +1,15 @@
+function bad(x) {
+  return x + "a"
+}
+function run() {
+  s = 0
+  for i in range(500) {
+    try {
+      s += bad(i)
+    } catch e {
+      s += 1
+    }
+  }
+  return s
+}
+run()

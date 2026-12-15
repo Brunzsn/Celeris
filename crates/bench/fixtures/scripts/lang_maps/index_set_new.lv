@@ -1,0 +1,8 @@
+function run() {
+  m = {}
+  for i in range(500) {
+    m[i] = i
+  }
+  return m[499]
+}
+run()

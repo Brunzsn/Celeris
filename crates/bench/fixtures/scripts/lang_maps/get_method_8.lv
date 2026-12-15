@@ -1,0 +1,9 @@
+function run() {
+  m = {0: 10, 1: 11, 2: 12, 3: 13, 4: 14, 5: 15, 6: 16, 7: 17}
+  s = 0
+  for i in range(10000) {
+    s += m.get(i % 8)
+  }
+  return s
+}
+run()

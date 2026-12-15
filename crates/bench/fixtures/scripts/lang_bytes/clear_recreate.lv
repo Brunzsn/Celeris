@@ -1,0 +1,10 @@
+function run() {
+  s = 0
+  for i in range(1000) {
+    b = b"abcdefgh"
+    b.clear()
+    s += length(b)
+  }
+  return s
+}
+run()

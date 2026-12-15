@@ -1,0 +1,12 @@
+function run() {
+  x = 7
+  f = function(n) {
+    s = 0
+    for i in range(n) {
+      s += x
+    }
+    return s
+  }
+  return f(20000)
+}
+run()

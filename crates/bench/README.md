@@ -25,7 +25,11 @@ Suite layout:
   closures, lists, maps, strings, bytes, records, enums, pattern matching,
   exceptions, builtins, `std.math`, `std.json`, `std.cell`, modules, and
   host interop. Each script loops internally so parsing/compilation and
-  interpreter setup stay small relative to the measured op.
+  interpreter setup stay small relative to the measured op. Script bodies live
+  in `fixtures/scripts/<group>/<name>.lv` and are embedded with `include_str!`
+  by the case list in `src/cases/`; module cases use the fixture project under
+  `fixtures/project/`. The smoke tests fail if a fixture is unreferenced or a
+  case is missing its fixture.
 - `startup`: interpreter construction, bundled-module descriptor creation,
   and empty-source run paths.
 - `allocations`: counting-allocator report over direct core operations and

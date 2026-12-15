@@ -1,0 +1,12 @@
+record Point { x, y }
+function run() {
+  base = Point { x: 1, y: 2 }
+  s = 0
+  for i in range(1000) {
+    p = base
+    p.x = i
+    s += p.x
+  }
+  return s
+}
+run()

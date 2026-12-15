@@ -1,0 +1,8 @@
+function run() {
+  m = {"x": 0, "y": 0}
+  for i in range(5000) {
+    m.x = i
+  }
+  return m.x
+}
+run()

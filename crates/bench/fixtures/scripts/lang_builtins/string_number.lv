@@ -1,0 +1,10 @@
+function run() {
+  s = 0
+  for i in range(5000) {
+    t = string(1234567)
+    u = string(3.14159)
+    s += length(t) + length(u)
+  }
+  return s
+}
+run()

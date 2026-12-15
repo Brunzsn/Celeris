@@ -1,0 +1,9 @@
+import util
+function run() {
+  s = 0
+  for i in range(10000) {
+    s += util.factor
+  }
+  return s
+}
+run()

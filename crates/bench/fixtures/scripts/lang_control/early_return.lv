@@ -1,0 +1,13 @@
+function classify(x) {
+  if x < 0 { return -1 }
+  if x == 0 { return 0 }
+  return 1
+}
+function run() {
+  s = 0
+  for i in range(10000) {
+    s += classify(i % 3 - 1)
+  }
+  return s
+}
+run()

@@ -1,0 +1,9 @@
+function run() {
+  s = "The quick brown fox jumps over the lazy dog. The quick brown fox."
+  t = ""
+  for i in range(2000) {
+    t = s.replace("quick", "slow")
+  }
+  return t
+}
+run()

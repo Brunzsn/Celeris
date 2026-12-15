@@ -1,0 +1,9 @@
+function run() {
+  s = "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG"
+  t = ""
+  for i in range(3000) {
+    t = s.lower()
+  }
+  return t
+}
+run()

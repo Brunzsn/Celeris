@@ -1,0 +1,14 @@
+function run() {
+  base = {}
+  for i in range(64) {
+    base[i] = i
+  }
+  s = 0
+  for i in range(500) {
+    m = base
+    m[999] = i
+    s += length(m)
+  }
+  return s
+}
+run()

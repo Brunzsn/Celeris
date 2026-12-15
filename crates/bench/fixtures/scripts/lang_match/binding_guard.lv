@@ -1,0 +1,12 @@
+function run() {
+  s = 0
+  for i in range(10000) {
+    r = match i % 10 {
+      n if n < 5 => n
+      _ => 0
+    }
+    s += r
+  }
+  return s
+}
+run()

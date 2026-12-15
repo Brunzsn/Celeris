@@ -1,0 +1,11 @@
+function run() {
+  a = range(16)
+  b = range(16)
+  s = 0
+  for i in range(3000) {
+    c = a + b
+    s += length(c)
+  }
+  return s
+}
+run()

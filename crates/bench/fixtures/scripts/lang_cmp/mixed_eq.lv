@@ -1,0 +1,10 @@
+function run() {
+  a = 5
+  f = 5.0
+  s = 0
+  for i in range(20000) {
+    if a == f { s += 1 }
+  }
+  return s
+}
+run()

@@ -1,0 +1,9 @@
+function run() {
+  xs = range(1000)
+  s = 0
+  for i in range(1000) {
+    s += xs.pop(0)
+  }
+  return s
+}
+run()

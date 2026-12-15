@@ -1,0 +1,12 @@
+function make(k) {
+  return x => x + k
+}
+function run() {
+  f = make(3)
+  s = 0
+  for i in range(10000) {
+    s += f(i)
+  }
+  return s
+}
+run()

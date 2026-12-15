@@ -1,0 +1,11 @@
+function run() {
+  values = [none, true, 1, 1.5, "x", b"x", [], {}]
+  s = 0
+  for r in range(1000) {
+    for v in values {
+      s += length(type(v))
+    }
+  }
+  return s
+}
+run()

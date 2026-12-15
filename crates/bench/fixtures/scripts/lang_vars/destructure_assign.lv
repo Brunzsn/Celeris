@@ -1,0 +1,9 @@
+function run() {
+  s = 0
+  for i in range(10000) {
+    [a, [b, c]] = [i, [i + 1, i + 2]]
+    s += a + b + c
+  }
+  return s
+}
+run()

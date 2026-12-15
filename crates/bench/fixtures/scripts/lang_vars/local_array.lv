@@ -1,0 +1,9 @@
+function run() {
+  xs = [1, 2, 3, 4, 5, 6, 7, 8]
+  s = 0
+  for i in range(20000) {
+    s += xs[i % 8]
+  }
+  return s
+}
+run()

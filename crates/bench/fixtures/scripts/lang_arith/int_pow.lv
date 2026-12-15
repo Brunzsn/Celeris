@@ -1,0 +1,9 @@
+function run() {
+  x = 3
+  s = 0
+  for i in range(10000) {
+    s = x ** 3
+  }
+  return s
+}
+run()

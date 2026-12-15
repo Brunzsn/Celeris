@@ -1,0 +1,10 @@
+function run() {
+  s = 0
+  for i in range(3000) {
+    a = bytes("hello world")
+    b = bytes([1, 2, 3, 4])
+    s += length(a) + length(b)
+  }
+  return s
+}
+run()

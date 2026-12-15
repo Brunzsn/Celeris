@@ -1,0 +1,8 @@
+function run() {
+  s = 0
+  for i in range(20000) {
+    if i >= 0 or (1 / 0) > 0 { s += 1 }
+  }
+  return s
+}
+run()

@@ -1,0 +1,14 @@
+function run() {
+  pairs = []
+  for i in range(32) {
+    pairs.append([i, i * 2])
+  }
+  s = 0
+  for r in range(100) {
+    for [a, b] in pairs {
+      s += a + b
+    }
+  }
+  return s
+}
+run()

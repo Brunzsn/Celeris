@@ -1,0 +1,14 @@
+function run() {
+  m = {}
+  for i in range(64) {
+    m[i] = i
+  }
+  s = 0
+  for r in range(100) {
+    for k in m {
+      s += k
+    }
+  }
+  return s
+}
+run()

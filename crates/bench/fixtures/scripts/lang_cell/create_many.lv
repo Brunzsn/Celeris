@@ -1,0 +1,10 @@
+from std.cell import cell
+function run() {
+  s = 0
+  for i in range(2000) {
+    c = cell(i)
+    s += c.get()
+  }
+  return s
+}
+run()

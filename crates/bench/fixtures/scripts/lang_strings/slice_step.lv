@@ -1,0 +1,9 @@
+function run() {
+  s = "abcdefghijklmnopqrstuvwxyz"
+  t = ""
+  for i in range(3000) {
+    t = s[::2]
+  }
+  return t
+}
+run()

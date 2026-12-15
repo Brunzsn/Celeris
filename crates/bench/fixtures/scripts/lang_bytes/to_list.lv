@@ -1,0 +1,9 @@
+function run() {
+  b = b"abcdefghijklmnopqrstuvwxyz012345"
+  xs = []
+  for i in range(2000) {
+    xs = b.to_list()
+  }
+  return length(xs)
+}
+run()

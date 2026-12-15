@@ -1,0 +1,9 @@
+from util import triple
+function run() {
+  s = 0
+  for i in range(2000) {
+    s += triple(i)
+  }
+  return s
+}
+run()

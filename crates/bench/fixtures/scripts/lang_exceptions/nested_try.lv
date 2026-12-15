@@ -1,0 +1,19 @@
+function run() {
+  s = 0
+  for i in range(500) {
+    try {
+      try {
+        throw "inner"
+      } catch e {
+        s += 1
+        throw e
+      }
+    } catch e2 {
+      s += 2
+    } finally {
+      s += 4
+    }
+  }
+  return s
+}
+run()

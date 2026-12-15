@@ -1,0 +1,9 @@
+function run() {
+  b = b"abcdefghijklmnopqrstuvwxyz012345"
+  s = ""
+  for i in range(3000) {
+    s = b.decode()
+  }
+  return length(s)
+}
+run()

@@ -1,0 +1,10 @@
+function run() {
+  i = 0
+  s = 0
+  while i < 20000 {
+    s += i
+    i += 1
+  }
+  return s
+}
+run()

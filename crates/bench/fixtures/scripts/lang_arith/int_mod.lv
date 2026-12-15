@@ -1,0 +1,8 @@
+function run() {
+  s = 1000000
+  for i in range(20000) {
+    s = s % 997
+  }
+  return s
+}
+run()

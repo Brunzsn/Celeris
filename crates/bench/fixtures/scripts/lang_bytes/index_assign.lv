@@ -1,0 +1,8 @@
+function run() {
+  b = b"abcdefgh"
+  for i in range(5000) {
+    b[i % 8] = i % 256
+  }
+  return b[0]
+}
+run()

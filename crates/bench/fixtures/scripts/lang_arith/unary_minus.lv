@@ -1,0 +1,8 @@
+function run() {
+  s = 0
+  for i in range(20000) {
+    s = -i
+  }
+  return s
+}
+run()

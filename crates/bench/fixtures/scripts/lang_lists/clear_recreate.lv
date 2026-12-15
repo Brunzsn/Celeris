@@ -1,0 +1,10 @@
+function run() {
+  s = 0
+  for i in range(1000) {
+    xs = [1, 2, 3, 4, 5, 6, 7, 8]
+    xs.clear()
+    s += length(xs)
+  }
+  return s
+}
+run()

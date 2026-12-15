@@ -1,0 +1,10 @@
+enum Color { Red, Green, Blue }
+function run() {
+  m = {Color.Red: 1, Color.Green: 2}
+  s = 0
+  for i in range(5000) {
+    s += m[Color.Green]
+  }
+  return s
+}
+run()

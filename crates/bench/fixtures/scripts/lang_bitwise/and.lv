@@ -1,0 +1,9 @@
+function run() {
+  x = 1234567
+  s = 0
+  for i in range(20000) {
+    s = x & 255
+  }
+  return s
+}
+run()

@@ -1,0 +1,9 @@
+function run() {
+  f = abs
+  s = 0
+  for i in range(10000) {
+    s += f(-i)
+  }
+  return s
+}
+run()

@@ -1,0 +1,9 @@
+from std.math import pi, e
+function run() {
+  s = 0.0
+  for i in range(20000) {
+    s = pi + e
+  }
+  return s
+}
+run()

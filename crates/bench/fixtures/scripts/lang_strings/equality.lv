@@ -1,0 +1,9 @@
+function run() {
+  a = "the quick brown fox"
+  n = 0
+  for i in range(10000) {
+    if a == "the quick brown fox" { n += 1 }
+  }
+  return n
+}
+run()

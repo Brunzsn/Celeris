@@ -1,0 +1,12 @@
+function apply(f, x) {
+  return f(x)
+}
+function run() {
+  double = x => x * 2
+  s = 0
+  for i in range(10000) {
+    s += apply(double, i)
+  }
+  return s
+}
+run()

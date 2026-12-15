@@ -1,0 +1,17 @@
+from std.cell import cell
+function make_counter() {
+  c = cell(0)
+  return function() {
+    c.set(c.get() + 1)
+    return c.get()
+  }
+}
+function run() {
+  inc = make_counter()
+  s = 0
+  for i in range(3000) {
+    s += inc()
+  }
+  return s
+}
+run()

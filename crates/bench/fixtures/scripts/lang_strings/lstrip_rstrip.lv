@@ -1,0 +1,10 @@
+function run() {
+  s = "   hello world   "
+  t = ""
+  for i in range(3000) {
+    t = s.lstrip()
+    t = s.rstrip()
+  }
+  return t
+}
+run()

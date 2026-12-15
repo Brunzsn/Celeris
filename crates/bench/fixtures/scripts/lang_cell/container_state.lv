@@ -1,0 +1,11 @@
+from std.cell import cell
+function run() {
+  c = cell([1, 2, 3])
+  for i in range(1000) {
+    xs = c.get()
+    xs.append(i)
+    c.set(xs)
+  }
+  return length(c.get())
+}
+run()

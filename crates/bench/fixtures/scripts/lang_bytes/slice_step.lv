@@ -1,0 +1,10 @@
+function run() {
+  b = b"abcdefghijklmnopqrstuvwxyz"
+  s = 0
+  for i in range(3000) {
+    c = b[::2]
+    s += length(c)
+  }
+  return s
+}
+run()

@@ -1,0 +1,13 @@
+function run() {
+  m = {}
+  for i in range(64) {
+    m[i] = i
+  }
+  s = 0
+  for i in range(1000) {
+    ks = m.keys()
+    s += length(ks)
+  }
+  return s
+}
+run()

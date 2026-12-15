@@ -1,0 +1,16 @@
+function run() {
+  keys = []
+  m = {}
+  for i in range(64) {
+    key = "k" + string(i)
+    keys.append(key)
+    m[key] = i
+  }
+  s = 0
+  for i in range(2000) {
+    key = keys[i % 64]
+    s += m[key]
+  }
+  return s
+}
+run()

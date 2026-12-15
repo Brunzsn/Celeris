@@ -1,0 +1,11 @@
+function run() {
+  s = 0
+  for i in range(5000) {
+    match i % 2 {
+      0 => { s += 1 }
+      _ => { s += 2 }
+    }
+  }
+  return s
+}
+run()

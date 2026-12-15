@@ -1,0 +1,14 @@
+function run() {
+  base = []
+  seed = 12345
+  for i in range(64) {
+    seed = (seed * 48271) % 1000003
+    base.append(seed)
+  }
+  for r in range(100) {
+    xs = base.copy()
+    xs.sort()
+  }
+  return length(base)
+}
+run()

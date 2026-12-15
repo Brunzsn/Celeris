@@ -1,0 +1,11 @@
+record Point { x, y }
+function run() {
+  p = Point { x: 3, y: 4 }
+  q = Point { x: 3, y: 4 }
+  s = 0
+  for i in range(20000) {
+    if p == q { s += 1 }
+  }
+  return s
+}
+run()

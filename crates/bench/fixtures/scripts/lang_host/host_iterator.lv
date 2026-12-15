@@ -1,0 +1,9 @@
+import bench.host as h
+function run() {
+  s = 0
+  for x in h.seq(5000) {
+    s += x
+  }
+  return s
+}
+run()

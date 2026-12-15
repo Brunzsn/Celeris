@@ -1,0 +1,8 @@
+function run() {
+  s = 0
+  for i in range(5000) {
+    s += integer("12345")
+  }
+  return s
+}
+run()

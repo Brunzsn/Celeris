@@ -1,0 +1,9 @@
+function run() {
+  m = {"x": 1, "y": 2, "z": 3}
+  s = 0
+  for i in range(20000) {
+    s += m.x
+  }
+  return s
+}
+run()

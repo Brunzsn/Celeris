@@ -1,0 +1,9 @@
+function run() {
+  x = 12345.5
+  s = 0.0
+  for i in range(20000) {
+    s = x % 7.5
+  }
+  return s
+}
+run()

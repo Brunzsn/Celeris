@@ -1,0 +1,10 @@
+function run() {
+  a = range(64)
+  s = 0
+  for i in range(10000) {
+    b = a.copy()
+    s += length(b)
+  }
+  return s
+}
+run()

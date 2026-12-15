@@ -1,0 +1,11 @@
+function run() {
+  m = {}
+  for i in range(64) {
+    m[i] = i
+  }
+  for i in range(2000) {
+    m.set(i % 64, i)
+  }
+  return m[0]
+}
+run()

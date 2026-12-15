@@ -1,0 +1,8 @@
+function run() {
+  s = ""
+  for i in range(200) {
+    s = s + "x"
+  }
+  return length(s)
+}
+run()

@@ -1,0 +1,11 @@
+function run() {
+  x = 1
+  f = () => x
+  x = 2
+  s = 0
+  for i in range(10000) {
+    s += f()
+  }
+  return s
+}
+run()

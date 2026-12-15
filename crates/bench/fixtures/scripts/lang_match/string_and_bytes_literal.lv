@@ -1,0 +1,22 @@
+function pick(x) {
+  return match x {
+    "a" => 1
+    b"b" => 2
+    none => 3
+    true => 4
+    false => 5
+    _ => 6
+  }
+}
+function run() {
+  s = 0
+  for i in range(5000) {
+    s += pick("a")
+    s += pick(b"b")
+    s += pick(none)
+    s += pick(true)
+    s += pick(false)
+  }
+  return s
+}
+run()

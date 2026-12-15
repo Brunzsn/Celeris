@@ -1,0 +1,10 @@
+record Point { x, y }
+function run() {
+  s = 0
+  for i in range(5000) {
+    p = Point { x: i, y: i + 1 }
+    s += 1
+  }
+  return s
+}
+run()

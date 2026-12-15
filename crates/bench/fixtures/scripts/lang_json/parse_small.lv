@@ -1,0 +1,11 @@
+from std.json import parse
+function run() {
+  text = '{"a": 1, "b": [true, false, null], "c": "text"}'
+  s = 0
+  for i in range(1000) {
+    v = parse(text)
+    s += v["a"]
+  }
+  return s
+}
+run()

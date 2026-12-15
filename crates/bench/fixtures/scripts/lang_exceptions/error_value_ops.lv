@@ -1,0 +1,15 @@
+function run() {
+  s = 0
+  for i in range(1000) {
+    try {
+      throw "hello"
+    } catch e {
+      if type(e) == "error" { s += 1 }
+      s += length(string(e))
+      s += length(e.kind)
+      s += length(e.message)
+    }
+  }
+  return s
+}
+run()

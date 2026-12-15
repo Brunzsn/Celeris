@@ -1,0 +1,10 @@
+function run() {
+  xs = range(64)
+  s = 0
+  for i in range(3000) {
+    ys = xs[::2]
+    s += length(ys)
+  }
+  return s
+}
+run()

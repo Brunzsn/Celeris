@@ -1,0 +1,9 @@
+function run() {
+  s = "aé中😀z"
+  c = ""
+  for i in range(5000) {
+    c = s[i % 5]
+  }
+  return c
+}
+run()

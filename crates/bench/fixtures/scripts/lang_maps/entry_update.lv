@@ -1,0 +1,13 @@
+function run() {
+  keys = ["a", "b", "c", "d", "e", "f", "g", "h"]
+  counts = {}
+  for key in keys {
+    counts[key] = 0
+  }
+  for i in range(5000) {
+    key = keys[i % 8]
+    counts[key] = counts.get(key, 0) + 1
+  }
+  return counts["a"]
+}
+run()

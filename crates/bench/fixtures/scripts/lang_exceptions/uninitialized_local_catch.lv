@@ -1,0 +1,16 @@
+function f() {
+  x = y
+  y = 1
+}
+function run() {
+  s = 0
+  for i in range(1000) {
+    try {
+      f()
+    } catch e {
+      s += 1
+    }
+  }
+  return s
+}
+run()

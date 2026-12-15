@@ -1,0 +1,10 @@
+enum Expr { Num { value }, Add { left, right }, Neg { operand } }
+function run() {
+  s = 0
+  for i in range(5000) {
+    e = Expr.Num { value: i }
+    s += 1
+  }
+  return s
+}
+run()

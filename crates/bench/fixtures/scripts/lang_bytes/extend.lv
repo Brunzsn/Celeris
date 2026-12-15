@@ -1,0 +1,9 @@
+function run() {
+  chunk = b"abcdefgh"
+  b = b""
+  for i in range(500) {
+    b.extend(chunk)
+  }
+  return length(b)
+}
+run()

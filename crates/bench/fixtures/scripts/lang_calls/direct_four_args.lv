@@ -1,0 +1,11 @@
+function add4(a, b, c, d) {
+  return a + b + c + d
+}
+function run() {
+  s = 0
+  for i in range(10000) {
+    s = add4(s, 1, 2, 3)
+  }
+  return s
+}
+run()

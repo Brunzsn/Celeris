@@ -1,0 +1,13 @@
+function run() {
+  s = 0
+  for i in range(1000) {
+    try {
+      throw "boom"
+    } catch e {
+      s += length(e.message)
+      s += length(e.kind)
+    }
+  }
+  return s
+}
+run()

@@ -1,0 +1,13 @@
+function run() {
+  s = 0
+  for i in range(1000) {
+    try {
+      x = 1 / 0
+      s += x
+    } catch e {
+      s += 1
+    }
+  }
+  return s
+}
+run()

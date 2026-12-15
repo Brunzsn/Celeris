@@ -1,0 +1,7 @@
+function run() {
+  for i in range(1000) {
+    print("x", i)
+  }
+  return 0
+}
+run()

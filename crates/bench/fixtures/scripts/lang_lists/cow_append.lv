@@ -1,0 +1,11 @@
+function run() {
+  base = range(64)
+  s = 0
+  for i in range(500) {
+    xs = base
+    xs.append(i)
+    s += length(xs)
+  }
+  return s
+}
+run()

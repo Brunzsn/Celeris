@@ -1,0 +1,9 @@
+function run() {
+  b = b"abcd" * 50
+  s = 0
+  for i in range(200) {
+    s += b.pop(0)
+  }
+  return s
+}
+run()

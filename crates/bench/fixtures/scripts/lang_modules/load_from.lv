@@ -1,0 +1,2 @@
+from util import triple
+x = triple(2)

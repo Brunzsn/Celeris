@@ -1,0 +1,9 @@
+function run() {
+  base = range(64)
+  xs = []
+  for i in range(100) {
+    xs.extend(base)
+  }
+  return length(xs)
+}
+run()

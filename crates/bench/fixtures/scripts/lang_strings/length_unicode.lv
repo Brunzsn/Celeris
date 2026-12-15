@@ -1,0 +1,9 @@
+function run() {
+  s = "aé中😀z"
+  n = 0
+  for i in range(20000) {
+    n += length(s)
+  }
+  return n
+}
+run()

@@ -1,0 +1,10 @@
+function run() {
+  a = [1, 2, 3]
+  s = 0
+  for i in range(3000) {
+    c = a * 8
+    s += length(c)
+  }
+  return s
+}
+run()

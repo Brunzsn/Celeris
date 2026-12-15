@@ -1,0 +1,14 @@
+function run() {
+  s = 0
+  for i in range(10000) {
+    r = match i % 4 {
+      0 => 10
+      1 => 20
+      2 => 30
+      _ => 40
+    }
+    s += r
+  }
+  return s
+}
+run()

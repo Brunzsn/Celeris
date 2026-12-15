@@ -1,0 +1,12 @@
+function run() {
+  total = 0
+  for r in range(100) {
+    for i in range(500) {
+      if i % 2 == 0 { continue }
+      if i > 300 { break }
+      total += i
+    }
+  }
+  return total
+}
+run()

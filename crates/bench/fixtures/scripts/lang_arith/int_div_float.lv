@@ -1,0 +1,10 @@
+function run() {
+  x = 12345
+  y = 7
+  s = 0.0
+  for i in range(20000) {
+    s = x / y
+  }
+  return s
+}
+run()

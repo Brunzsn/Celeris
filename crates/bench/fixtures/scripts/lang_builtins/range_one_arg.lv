@@ -1,0 +1,9 @@
+function run() {
+  s = 0
+  for r in range(500) {
+    xs = range(512)
+    s += length(xs)
+  }
+  return s
+}
+run()

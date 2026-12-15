@@ -1,0 +1,9 @@
+record Point { x, y }
+function run() {
+  s = 0
+  for i in range(10000) {
+    if Point == Point.copy() { s += 1 }
+  }
+  return s
+}
+run()

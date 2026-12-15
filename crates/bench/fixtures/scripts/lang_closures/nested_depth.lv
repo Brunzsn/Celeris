@@ -1,0 +1,16 @@
+function make1(a) {
+  return function(b) {
+    return function(c) {
+      return a + b + c
+    }
+  }
+}
+function run() {
+  f = make1(1)(2)
+  s = 0
+  for i in range(10000) {
+    s += f(3)
+  }
+  return s
+}
+run()

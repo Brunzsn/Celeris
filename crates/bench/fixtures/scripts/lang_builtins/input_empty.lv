@@ -1,0 +1,9 @@
+function run() {
+  s = 0
+  for i in range(1000) {
+    t = input()
+    s += length(t)
+  }
+  return s
+}
+run()

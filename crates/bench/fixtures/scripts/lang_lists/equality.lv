@@ -1,0 +1,10 @@
+function run() {
+  a = range(16)
+  b = range(16)
+  s = 0
+  for i in range(5000) {
+    if a == b { s += 1 }
+  }
+  return s
+}
+run()

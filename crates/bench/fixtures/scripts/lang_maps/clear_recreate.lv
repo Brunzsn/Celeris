@@ -1,0 +1,10 @@
+function run() {
+  s = 0
+  for i in range(1000) {
+    m = {"a": 1, "b": 2, "c": 3, "d": 4}
+    m.clear()
+    s += length(m)
+  }
+  return s
+}
+run()

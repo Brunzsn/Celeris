@@ -1,0 +1,11 @@
+function run() {
+  text = "abcdefghijklmnopqrstuvwxyz"
+  s = 0
+  for r in range(200) {
+    for ch in text {
+      s += 1
+    }
+  }
+  return s
+}
+run()

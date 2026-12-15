@@ -1,0 +1,13 @@
+function run() {
+  m = {}
+  for i in range(16) {
+    m[i] = i
+  }
+  s = 0
+  for r in range(500) {
+    pairs = enumerate(m)
+    s += length(pairs)
+  }
+  return s
+}
+run()

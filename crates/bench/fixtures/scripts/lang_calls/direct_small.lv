@@ -1,0 +1,11 @@
+function inc(x) {
+  return x + 1
+}
+function run() {
+  s = 0
+  for i in range(10000) {
+    s = inc(s)
+  }
+  return s
+}
+run()

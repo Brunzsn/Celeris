@@ -1,0 +1,8 @@
+function run() {
+  xs = []
+  for i in range(5000) {
+    xs.push(i)
+  }
+  return length(xs)
+}
+run()

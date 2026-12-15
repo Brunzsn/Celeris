@@ -1,0 +1,9 @@
+function run() {
+  s = 0
+  for i in range(10000) {
+    s += min(5, 2, 9, 1)
+    s += max(5, 2, 9, 1)
+  }
+  return s
+}
+run()

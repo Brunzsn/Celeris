@@ -1,0 +1,8 @@
+function run() {
+  s = 0
+  for i in range(10000) {
+    s += integer(1234.9)
+  }
+  return s
+}
+run()

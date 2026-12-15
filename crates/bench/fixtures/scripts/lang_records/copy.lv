@@ -1,0 +1,10 @@
+record Point { x, y }
+function run() {
+  p = Point { x: 3, y: 4 }
+  q = p
+  for i in range(10000) {
+    q = p.copy()
+  }
+  return q.x
+}
+run()

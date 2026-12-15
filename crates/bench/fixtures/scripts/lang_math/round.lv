@@ -1,0 +1,9 @@
+from std.math import round
+function run() {
+  s = 0.0
+  for i in range(10000) {
+    s += round(i + 0.5)
+  }
+  return s
+}
+run()

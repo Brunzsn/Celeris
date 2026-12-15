@@ -1,0 +1,9 @@
+function run() {
+  s = "   hello world   "
+  t = ""
+  for i in range(5000) {
+    t = s.strip()
+  }
+  return t
+}
+run()

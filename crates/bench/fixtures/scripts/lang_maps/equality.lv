@@ -1,0 +1,14 @@
+function run() {
+  a = {}
+  b = {}
+  for i in range(32) {
+    a[i] = i * 2
+    b[i] = i * 2
+  }
+  s = 0
+  for i in range(200) {
+    if a == b { s += 1 }
+  }
+  return s
+}
+run()

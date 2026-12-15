@@ -1,0 +1,9 @@
+import pkg.ops
+function run() {
+  s = 0
+  for i in range(2000) {
+    s += ops.combined(i)
+  }
+  return s
+}
+run()

@@ -1,0 +1,9 @@
+import util as u
+function run() {
+  s = 0
+  for i in range(2000) {
+    s += u.triple(i)
+  }
+  return s
+}
+run()

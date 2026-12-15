@@ -1,0 +1,9 @@
+function run() {
+  a = "hello world"
+  s = 0
+  for i in range(20000) {
+    if a == "hello world" { s += 1 }
+  }
+  return s
+}
+run()

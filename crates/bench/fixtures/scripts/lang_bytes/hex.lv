@@ -1,0 +1,9 @@
+function run() {
+  b = b"abcdefghijklmnopqrstuvwxyz012345"
+  s = ""
+  for i in range(2000) {
+    s = b.hex()
+  }
+  return length(s)
+}
+run()
