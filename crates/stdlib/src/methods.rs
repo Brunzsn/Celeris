@@ -1,6 +1,6 @@
 use celeris_core::error::{err_kind, IResult};
 use celeris_core::ops::{arity, bytes_find_arg, resolve_index, to_byte, to_i64};
-use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, Value};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, Value};
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     if method == "copy" {
@@ -12,7 +12,26 @@ pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], 
         Value::Map(_) => map_method(receiver, method, args, line),
         Value::Str(_) => string_method(receiver, method, args, line),
         Value::Bytes(_) => bytes_method(receiver, method, args, line),
+        Value::Cell(cell) => cell_method(cell, method, args, line),
         other => Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
+    }
+}
+
+fn cell_method(cell: &CellVal, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match method {
+        // Read-only: returns the current interior value (SPEC 10.5).
+        "get" => {
+            arity("get()", args, &[0], line)?;
+            Ok(cell.get())
+        }
+        // Shared-handle mutating exception (SPEC 7.1): mutates the cell
+        // interior through the handle, never a binding/place.
+        "set" => {
+            arity("set()", args, &[1], line)?;
+            cell.set(args[0].clone());
+            Ok(Value::None)
+        }
+        _ => Err(err_kind(line, "type", format!("cell has no method '{}'", method))),
     }
 }
 

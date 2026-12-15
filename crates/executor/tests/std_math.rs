@@ -345,12 +345,12 @@ fn bundled_registration_rules() {
         .register_bundled_module(NativeModule::new("myapp.x"))
         .unwrap_err();
     assert!(err3.contains("bundled modules live under 'std.'"), "{err3}");
-    // The central bundled list is exactly the bundled modules (std.math, std.json).
+    // The central bundled list is exactly the bundled modules (std.math, std.json, std.cell).
     let names: Vec<String> = bundled_modules()
         .iter()
         .map(|m| m.name().to_string())
         .collect();
-    assert_eq!(names, ["std.math", "std.json"]);
+    assert_eq!(names, ["std.math", "std.json", "std.cell"]);
 }
 
 #[test]

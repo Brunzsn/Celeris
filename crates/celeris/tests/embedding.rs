@@ -1009,3 +1009,32 @@ fn number_values_round_trip_through_call_function() {
     let err_report: ErrorReport = interp.run_source("x = \n").expect_err("parse");
     assert_eq!(err_report.kind(), "parse");
 }
+#[test]
+fn builder_bundled_selection_includes_std_cell() {
+    // All bundled modules: std.cell works alongside std.math/std.json.
+    let mut all = Interpreter::builder()
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build all");
+    all.run_source(
+        "from std.cell import cell\nfrom std.math import idiv\nfrom std.json import parse\nc = cell(idiv(-7, 2))\nd = parse(\"[1]\")\nfunction getc() { return c.get() }\n",
+    )
+    .expect("run all");
+    let getc = all.get_global("getc").expect("getc");
+    assert_eq!(all.call_function(&getc, &[]).expect("call getc"), Value::int(-4));
+
+    // Subset: only std.cell enabled; std.math stays not-found.
+    let mut sub = Interpreter::builder()
+        .enable_bundled_module("std.cell")
+        .build()
+        .expect("build subset");
+    sub.run_source("from std.cell import cell\nfunction make() { return cell(41).get() }\n")
+        .expect("run subset");
+    let make = sub.get_global("make").expect("make");
+    assert_eq!(sub.call_function(&make, &[]).expect("call make"), Value::int(41));
+    assert!(sub.run_source("import std.math\n").is_err());
+
+    // None (default): std.cell is not-found like any other std module.
+    let mut none = Interpreter::builder().build().expect("build none");
+    assert!(none.run_source("import std.cell\n").is_err());
+}

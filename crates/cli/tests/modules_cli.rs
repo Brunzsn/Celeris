@@ -152,3 +152,26 @@ fn repl_imports_with_stdin_and_root() {
     assert!(text.contains("33"), "{}", text);
     assert!(text.contains("module"), "{}", text);
 }
+
+#[test]
+fn cli_enables_std_cell_bundled_module() {
+    let project = TempProject::new("stdcell");
+    project.write(
+        "main.cel",
+        "from std.cell import cell\nimport std.cell as sc\nc = cell(1)\nc.set([c, 42])\nprint(type(c))\nprint(c)\nprint(c.get()[1])\nprint(sc.cell(7).get())\nprint(c == c.copy())\n",
+    );
+    let entry = project.dir.join("main.cel");
+    let out = run_cli(&[entry.to_str().expect("path")], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out).lines().collect::<Vec<_>>(), ["cell", "<cell>", "42", "7", "true"]);
+}
+
+#[test]
+fn repl_enables_std_cell_bundled_module() {
+    let project = TempProject::new("stdcellrepl");
+    let root = project.dir.to_str().expect("root").to_string();
+    let input = "from std.cell import cell\nc = cell(3)\nc.set(4)\nprint(c.get())\nexit\n";
+    let out = run_cli(&["repl", "--root", &root], Some(input));
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert!(stdout(&out).contains("4"), "{}", stdout(&out));
+}
