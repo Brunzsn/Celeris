@@ -1,7 +1,7 @@
 use celeris_core::ast::*;
 use celeris_core::error::{err_kind, IResult, RuntimeError};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
-use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -113,20 +113,28 @@ fn collect_pattern_bindings(pattern: &Expr, bound: &mut HashSet<String>) {
 fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
     for stmt in stmts {
         match &stmt.kind {
-            StmtKind::Assign { target, op, .. } => match &target.kind {
-                ExprKind::Var(name) => {
-                    bound.insert(name.clone());
+            StmtKind::Assign { target, op, value } => {
+                match &target.kind {
+                    ExprKind::Var(name) => {
+                        bound.insert(name.clone());
+                    }
+                    ExprKind::List(_) if *op == AssignOp::Set => collect_pattern_bindings(target, bound),
+                    _ => {}
                 }
-                ExprKind::List(_) if *op == AssignOp::Set => collect_pattern_bindings(target, bound),
-                _ => {}
-            },
-            StmtKind::If { then_body, else_body, .. } => {
+                collect_match_bindings_in_expr(value, bound);
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                collect_match_bindings_in_expr(cond, bound);
                 collect_block_bindings(then_body, bound);
                 collect_block_bindings(else_body, bound);
             }
-            StmtKind::While { body, .. } => collect_block_bindings(body, bound),
-            StmtKind::For { pattern, body, .. } => {
+            StmtKind::While { cond, body } => {
+                collect_match_bindings_in_expr(cond, bound);
+                collect_block_bindings(body, bound);
+            }
+            StmtKind::For { pattern, iter, body } => {
                 collect_pattern_bindings(pattern, bound);
+                collect_match_bindings_in_expr(iter, bound);
                 collect_block_bindings(body, bound);
             }
             StmtKind::FnDef { name, .. } => {
@@ -144,19 +152,102 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
                     collect_block_bindings(body, bound);
                 }
             }
+            StmtKind::EnumDecl { name, .. } => {
+                bound.insert(name.clone());
+            }
             StmtKind::RecordDecl { name, .. } => {
                 bound.insert(name.clone());
             }
             StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
-            StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue | StmtKind::Throw(_) => {}
+            StmtKind::Expr(expr) => collect_match_bindings_in_expr(expr, bound),
+            StmtKind::Return(Some(expr)) => collect_match_bindings_in_expr(expr, bound),
+            StmtKind::Throw(expr) => collect_match_bindings_in_expr(expr, bound),
+            StmtKind::Break | StmtKind::Continue | StmtKind::Return(None) => {}
         }
+    }
+}
+
+/// Collect names bound by match patterns anywhere in an expression
+/// (SPEC 6.6: pattern bindings are function-wide locals). Nested
+/// function bodies are not descended into; they collect their own locals.
+fn collect_match_bindings_in_expr(expr: &Expr, bound: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Match { scrutinee, arms } => {
+            collect_match_bindings_in_expr(scrutinee, bound);
+            for arm in arms {
+                collect_match_pattern_bindings(&arm.pattern, bound);
+                if let Some(guard) = &arm.guard {
+                    collect_match_bindings_in_expr(guard, bound);
+                }
+                match &arm.body {
+                    MatchBody::Expr(e) => collect_match_bindings_in_expr(e, bound),
+                    MatchBody::Block(stmts) => collect_block_bindings(stmts, bound),
+                }
+            }
+        }
+        ExprKind::List(items) => {
+            for item in items { collect_match_bindings_in_expr(item, bound); }
+        }
+        ExprKind::Map(pairs) => {
+            for (k, v) in pairs {
+                collect_match_bindings_in_expr(k, bound);
+                collect_match_bindings_in_expr(v, bound);
+            }
+        }
+        ExprKind::Unary(_, operand) => collect_match_bindings_in_expr(operand, bound),
+        ExprKind::Binary(_, left, right) => {
+            collect_match_bindings_in_expr(left, bound);
+            collect_match_bindings_in_expr(right, bound);
+        }
+        ExprKind::Call(callee, args) => {
+            collect_match_bindings_in_expr(callee, bound);
+            for arg in args { collect_match_bindings_in_expr(&arg.expr, bound); }
+        }
+        ExprKind::Index(object, index) => {
+            collect_match_bindings_in_expr(object, bound);
+            collect_match_bindings_in_expr(index, bound);
+        }
+        ExprKind::Slice { object, start, stop, step } => {
+            collect_match_bindings_in_expr(object, bound);
+            for part in [start, stop, step].into_iter().flatten() {
+                collect_match_bindings_in_expr(part, bound);
+            }
+        }
+        ExprKind::Get(object, _) => collect_match_bindings_in_expr(object, bound),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            collect_match_bindings_in_expr(cond, bound);
+            collect_match_bindings_in_expr(then_expr, bound);
+            collect_match_bindings_in_expr(else_expr, bound);
+        }
+        ExprKind::Construct { fields, .. } => {
+            for (_, value) in fields { collect_match_bindings_in_expr(value, bound); }
+        }
+        ExprKind::FormattedString(parts) => {
+            for part in parts {
+                if let FormattedPart::Expr(e) = part {
+                    collect_match_bindings_in_expr(e, bound);
+                }
+            }
+        }
+        ExprKind::Paren(inner) => collect_match_bindings_in_expr(inner, bound),
+        ExprKind::Var(_) | ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_) | ExprKind::StrLit(_) | ExprKind::BytesLit(_) | ExprKind::Function { .. } => {}
+    }
+}
+
+fn collect_match_pattern_bindings(pattern: &Pattern, bound: &mut HashSet<String>) {
+    match pattern {
+        Pattern::Binding(name) => { bound.insert(name.clone()); }
+        Pattern::Variant { fields, .. } => {
+            for (_, sub) in fields { collect_match_pattern_bindings(sub, bound); }
+        }
+        _ => {}
     }
 }
 
 /// Statically determine every local name of a function (SPEC §6.4): parameters,
 /// the function's own name, and every name bound anywhere in the body by a
 /// bare or compound assignment, destructuring assignment, for pattern,
-/// catch binding (SPEC §6.2/§6.4), or nested function definition,
+/// catch binding (SPEC §6.2/§6.4), match pattern binding (SPEC §6.6), or nested function definition,
 /// recursively through nested blocks, loops, and try/catch/finally bodies.
 /// Names bound inside a nested function body belong to that nested function.
 fn collect_function_locals(name: Option<&str>, params: &[Param], body: &[Stmt]) -> HashSet<String> {
@@ -165,6 +256,11 @@ fn collect_function_locals(name: Option<&str>, params: &[Param], body: &[Stmt]) 
         locals.insert(name.to_string());
     }
     locals.extend(params.iter().map(|p| p.name.clone()));
+    for p in params {
+        if let Some(default) = &p.default {
+            collect_match_bindings_in_expr(default, &mut locals);
+        }
+    }
     collect_block_bindings(body, &mut locals);
     locals
 }
@@ -181,6 +277,11 @@ pub struct Interpreter {
     project_root_override: Option<PathBuf>,
     module_cache: HashMap<String, usize>,
     native_modules: HashMap<String, HashMap<String, Value>>,
+    // Control flow (`return`/`break`/`continue`) raised inside a match
+    // block arm body, which sits in expression position: evaluation of
+    // enclosing expressions short-circuits (see eval) and the pending
+    // flow is picked up by the enclosing statement.
+    pending_flow: Option<Flow>,
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
@@ -205,6 +306,7 @@ impl Interpreter {
             project_root_override: None,
             module_cache: HashMap::new(),
             native_modules: HashMap::new(),
+            pending_flow: None,
         }
     }
 
@@ -275,7 +377,16 @@ impl Interpreter {
         let mut last = None;
         for stmt in stmts {
             if let StmtKind::Expr(expr) = &stmt.kind {
-                last = Some(self.eval(expr)?);
+                let value = self.eval(expr)?;
+                if let Some(flow) = self.pending_flow.take() {
+                    return Err(match flow {
+                        Flow::Break => err_kind(stmt.line, "value", "'break' outside a loop"),
+                        Flow::Continue => err_kind(stmt.line, "value", "'continue' outside a loop"),
+                        Flow::Return(_) => err_kind(stmt.line, "value", "'return' outside a function"),
+                        Flow::Normal => err_kind(stmt.line, "value", "internal error"),
+                    });
+                }
+                last = Some(value);
             } else {
                 last = None;
                 match self.exec_stmt(stmt)? {
@@ -433,14 +544,34 @@ impl Interpreter {
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> IResult<Flow> {
         match &stmt.kind {
-            StmtKind::Expr(expr) => { self.eval(expr)?; Ok(Flow::Normal) }
-            StmtKind::Assign { target, op, value } => { self.exec_assign(target, *op, value, stmt.line)?; Ok(Flow::Normal) }
+            StmtKind::Expr(expr) => {
+                self.eval(expr)?;
+                Ok(self.pending_flow.take().unwrap_or(Flow::Normal))
+            }
+            StmtKind::Assign { target, op, value } => {
+                self.exec_assign(target, *op, value, stmt.line)?;
+                Ok(self.pending_flow.take().unwrap_or(Flow::Normal))
+            }
+            StmtKind::EnumDecl { name, variants } => {
+                // The declaration binds Name to a first-class enum type
+                // value in the current scope (parser keeps this top-level).
+                let decl = EnumTypeVal {
+                    name: name.clone(),
+                    variants: variants.iter().map(|v| EnumVariantVal { name: v.name.clone(), fields: v.fields.clone() }).collect(),
+                };
+                self.assign_var(name, Value::EnumType(Rc::new(decl)), stmt.line)?;
+                Ok(Flow::Normal)
+            }
             StmtKind::If { cond, then_body, else_body } => {
-                if self.eval(cond)?.truthy() { self.exec_block(then_body) } else { self.exec_block(else_body) }
+                let cond_value = self.eval(cond)?;
+                if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
+                if cond_value.truthy() { self.exec_block(then_body) } else { self.exec_block(else_body) }
             }
             StmtKind::While { cond, body } => {
                 loop {
-                    if !self.eval(cond)?.truthy() { break; }
+                    let cond_value = self.eval(cond)?;
+                    if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
+                    if !cond_value.truthy() { break; }
                     match self.exec_block(body)? {
                         Flow::Normal | Flow::Continue => {}
                         Flow::Break => break,
@@ -451,6 +582,7 @@ impl Interpreter {
             }
             StmtKind::For { pattern, iter, body } => {
                 let iter_value = self.eval(iter)?;
+                if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
                 let items = self.iter_items(&iter_value, stmt.line)?;
                 for item in items {
                     self.bind_pattern(pattern, &item, stmt.line)?;
@@ -483,6 +615,7 @@ impl Interpreter {
             StmtKind::Import { .. } | StmtKind::FromImport { .. } => Ok(Flow::Normal),
             StmtKind::Return(expr) => {
                 let value = match expr { Some(e) => self.eval(e)?, None => Value::None };
+                if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
                 Ok(Flow::Return(value))
             }
             StmtKind::Break => Ok(Flow::Break),
@@ -641,6 +774,7 @@ impl Interpreter {
     }
     fn exec_assign(&mut self, target: &Expr, op: AssignOp, value_expr: &Expr, line: usize) -> IResult<()> {
         let new_value = self.eval(value_expr)?;
+        if self.pending_flow.is_some() { return Ok(()); }
         if let ExprKind::List(_) = &target.kind {
             return self.bind_pattern(target, &new_value, line);
         }
@@ -658,6 +792,7 @@ impl Interpreter {
         let Some((root, segments)) = self.place_parts(target)? else {
             return Err(err_kind(line, "value", "invalid assignment target"));
         };
+        if self.pending_flow.is_some() { return Ok(()); }
         if segments.is_empty() { return Err(err_kind(line, "value", "invalid assignment target")); }
         // A builtin-only root is not a mutable place (SPEC 6.5), even for
         // the read half of a compound assignment.
@@ -668,6 +803,7 @@ impl Interpreter {
             None => new_value,
             Some(bop) => {
                 let old = self.read_place(&root, &segments, line)?;
+                if self.pending_flow.is_some() { return Ok(()); }
                 apply_binary(bop, &old, &new_value, line)?
             }
         };
@@ -679,6 +815,14 @@ impl Interpreter {
     // ---- evaluation -----------------------------------------------------
 
     fn eval(&mut self, expr: &Expr) -> IResult<Value> {
+        // Once control flow is pending (from a match block arm), further
+        // evaluation is a no-op returning none; enclosing expressions
+        // bail out explicitly and statements take the pending flow.
+        if self.pending_flow.is_some() { return Ok(Value::None); }
+        self.eval_inner(expr)
+    }
+
+    fn eval_inner(&mut self, expr: &Expr) -> IResult<Value> {
         match &expr.kind {
             ExprKind::NoneLit => Ok(Value::None),
             ExprKind::BoolLit(b) => Ok(Value::Bool(*b)),
@@ -702,15 +846,20 @@ impl Interpreter {
             ExprKind::Paren(inner) => self.eval(inner),
             ExprKind::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
-                for item in items { values.push(self.eval(item)?); }
+                for item in items {
+                    values.push(self.eval(item)?);
+                    if self.pending_flow.is_some() { return Ok(Value::None); }
+                }
                 Ok(Value::list(values))
             }
             ExprKind::Map(pairs) => {
                 let mut built: Vec<(Value, Value)> = Vec::new();
                 for (k, v) in pairs {
                     let key = self.eval(k)?;
+                    if self.pending_flow.is_some() { return Ok(Value::None); }
                     validate_map_key(&key, k.line)?;
                     let value = self.eval(v)?;
+                    if self.pending_flow.is_some() { return Ok(Value::None); }
                     map_insert(&mut built, key, value);
                 }
                 Ok(Value::map(built))
@@ -728,11 +877,15 @@ impl Interpreter {
                 Ok(Value::Function(Rc::new(func)))
             }
             ExprKind::IfExpr { cond, then_expr, else_expr } => {
-                if self.eval(cond)?.truthy() { self.eval(then_expr) } else { self.eval(else_expr) }
+                let cond_value = self.eval(cond)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
+                if cond_value.truthy() { self.eval(then_expr) } else { self.eval(else_expr) }
             }
             ExprKind::Construct { head, fields } => self.eval_construct(head, fields, expr.line),
+            ExprKind::Match { scrutinee, arms } => self.eval_match(scrutinee, arms, expr.line),
             ExprKind::Get(obj, name) => {
                 let base = self.eval(obj)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 match &base {
                     Value::Module(mv) => self.module_export_value(mv, name, expr.line),
                     _ => get_attribute(&base, name, expr.line),
@@ -740,28 +893,37 @@ impl Interpreter {
             }
             ExprKind::Unary(op, operand) => {
                 let v = self.eval(operand)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 Ok(apply_unary(*op, &v, expr.line)?)
             }
             ExprKind::Binary(op, left, right) => {
                 match op {
                     BinaryOp::And => {
-                        if !self.eval(left)?.truthy() { return Ok(Value::Bool(false)); }
+                        let l = self.eval(left)?;
+                        if self.pending_flow.is_some() { return Ok(Value::None); }
+                        if !l.truthy() { return Ok(Value::Bool(false)); }
                         return Ok(Value::Bool(self.eval(right)?.truthy()));
                     }
                     BinaryOp::Or => {
-                        if self.eval(left)?.truthy() { return Ok(Value::Bool(true)); }
+                        let l = self.eval(left)?;
+                        if self.pending_flow.is_some() { return Ok(Value::None); }
+                        if l.truthy() { return Ok(Value::Bool(true)); }
                         return Ok(Value::Bool(self.eval(right)?.truthy()));
                     }
                     _ => {
                         let l = self.eval(left)?;
+                        if self.pending_flow.is_some() { return Ok(Value::None); }
                         let r = self.eval(right)?;
+                        if self.pending_flow.is_some() { return Ok(Value::None); }
                         apply_binary(*op, &l, &r, expr.line)
                     }
                 }
             }
             ExprKind::Index(obj, idx) => {
                 let base = self.eval(obj)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 let key = self.eval(idx)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 index_value(&base, &key, expr.line)
             }
             ExprKind::Slice { object, start, stop, step } => {
@@ -769,6 +931,7 @@ impl Interpreter {
                 let start = match start { Some(e) => Some(self.eval(e)?), None => None };
                 let stop = match stop { Some(e) => Some(self.eval(e)?), None => None };
                 let step = match step { Some(e) => Some(self.eval(e)?), None => None };
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 index_slice(&base, start.as_ref(), stop.as_ref(), step.as_ref(), expr.line)
             }
             ExprKind::Call(callee, arg_exprs) => {
@@ -778,30 +941,62 @@ impl Interpreter {
                 // Non-method calls: callee first, then every argument
                 // expression left-to-right in source order (SPEC §6.3).
                 let func = self.eval(callee)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 let args = self.eval_call_args(arg_exprs)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 self.call_value_with_args(&func, args, expr.line)
             }
         }
     }
 
 
+    /// Construction literals (SPEC 3.3): the head is evaluated first. A
+    /// dotted head whose prefix (the path before the last segment)
+    /// evaluates to an enum type value constructs that variant; a
+    /// record-type prefix has no variants. Otherwise the whole head is
+    /// evaluated as an ordinary expression: a record type value
+    /// constructs a record, an enum type value names the missing
+    /// variant, and anything else cannot construct a record.
     fn eval_construct(&mut self, head: &Expr, fields: &[(String, Expr)], line: usize) -> IResult<Value> {
-        // Prefix check: a dotted head whose prefix is a record type has no
-        // variants (the prefix is evaluated first, like the whole head).
-        if let ExprKind::Get(prefix_obj, _) = &head.kind {
+        if let Some(segs) = dotted_path_segments(head) {
+            if segs.len() >= 2 {
+                let variant = &segs[segs.len() - 1];
+                let prefix = self.eval_head_path(&segs[..segs.len() - 1], line)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
+                match &prefix {
+                    Value::EnumType(decl) => {
+                        let decl = decl.clone();
+                        return self.construct_enum_variant(&decl, variant, fields, line);
+                    }
+                    Value::RecordType(rt) => {
+                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
+                    }
+                    _ => {}
+                }
+            }
+        } else if let ExprKind::Get(prefix_obj, _) = &head.kind {
             let prefix_val = self.eval(prefix_obj)?;
+            if self.pending_flow.is_some() { return Ok(Value::None); }
             if let Value::RecordType(rt) = prefix_val {
                 return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
             }
         }
-        let record_type: Rc<RecordTypeVal> = match self.eval(head)? {
-            Value::RecordType(rt) => rt,
-            other => return Err(err_kind(line, "type", format!("cannot construct record from {} (type {})", other.repr(), other.type_name()))),
-        };
+        match self.eval(head)? {
+            Value::EnumType(decl) => {
+                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                Err(err_kind(line, "type", format!("enum type {} requires a variant name (write {}.{} {{ ... }})", decl.name, decl.name, first)))
+            }
+            Value::RecordType(rt) => self.construct_record_value(rt, fields, line),
+            other => Err(err_kind(line, "type", format!("cannot construct record from {} (type {})", other.repr(), other.type_name()))),
+        }
+    }
+
+    fn construct_record_value(&mut self, record_type: Rc<RecordTypeVal>, fields: &[(String, Expr)], line: usize) -> IResult<Value> {
         // Initializers evaluate left-to-right in source order.
         let mut evaluated: Vec<(String, Value)> = Vec::with_capacity(fields.len());
         for (field_name, field_expr) in fields {
             let value = self.eval(field_expr)?;
+            if self.pending_flow.is_some() { return Ok(Value::None); }
             evaluated.push((field_name.clone(), value));
         }
         // Then field-name validation: duplicate/unknown in source order,
@@ -867,6 +1062,7 @@ impl Interpreter {
         // Method calls: arguments are evaluated first (left-to-right,
         // including keyword values), then the receiver (SPEC §6.3, §7.1).
         let args = self.eval_call_args(arg_exprs)?;
+        if self.pending_flow.is_some() { return Ok(Value::None); }
         if method == "sort" {
             return self.eval_sort_call(receiver, args, line);
         }
@@ -880,13 +1076,28 @@ impl Interpreter {
                 Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)))
             }
         };
+        // copy() is accepted on any value by value, and enum type/value
+        // receivers are read by value too (variant reads are not places):
+        // evaluate the receiver once and dispatch on the owned value.
+        let by_value = method == "copy" || match receiver_root_name(receiver) {
+            Some(root) => matches!(self.lookup(&root, line), Ok(Value::EnumType(_) | Value::EnumValue(_))),
+            None => false,
+        };
+        if by_value {
+            let mut owned = self.eval(receiver)?;
+            if self.pending_flow.is_some() { return Ok(Value::None); }
+            reject_keywords(&args)?;
+            return call_method_on_value(&mut owned, method, &args.positional, line);
+        }
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 let kind = self.root_kind(&root);
                 if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(method) {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
                 }
                 let mut receiver_value = self.read_place_by_value(&root, &segments, line)?;
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 if matches!(receiver_value, Value::Module(_)) && method != "copy" {
                     return self.call_module_export_value(&receiver_value, method, args, line);
                 }
@@ -914,6 +1125,7 @@ impl Interpreter {
             }
         }
         let mut owned = self.eval(receiver)?;
+        if self.pending_flow.is_some() { return Ok(Value::None); }
         if matches!(owned, Value::Module(_)) && method != "copy" {
             return self.call_module_export_value(&owned, method, args, line);
         }
@@ -982,6 +1194,7 @@ impl Interpreter {
         arity("sort()", &args, &[0, 1], line)?;
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
+                if self.pending_flow.is_some() { return Ok(Value::None); }
                 let kind = self.root_kind(&root);
                 if kind == RootKind::BuiltinOnly {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
@@ -1015,6 +1228,7 @@ impl Interpreter {
 
         }
         let base = self.eval(receiver)?;
+        if self.pending_flow.is_some() { return Ok(Value::None); }
         if matches!(base, Value::Module(_)) {
             return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args, keywords: Vec::new() }, line);
         }
@@ -1028,6 +1242,132 @@ impl Interpreter {
         Ok(Value::None)
     }
 
+    /// Evaluate a dotted head path (`a.b.c`) with ordinary lookup rules:
+    /// a variable lookup followed by attribute reads.
+    fn eval_head_path(&mut self, head: &[String], line: usize) -> IResult<Value> {
+        let mut cur = self.lookup(&head[0], line)?;
+        for seg in &head[1..] {
+            // Module namespace segments read frozen exports (like the
+            // evaluator's Get arm); other values use attribute reads.
+            cur = match &cur {
+                Value::Module(mv) => self.module_export_value(mv, seg, line)?,
+                _ => get_attribute(&cur, seg, line)?,
+            };
+        }
+        Ok(cur)
+    }
+
+    fn construct_enum_variant(&mut self, decl: &Rc<EnumTypeVal>, variant_name: &str, fields: &[(String, Expr)], line: usize) -> IResult<Value> {
+        let vdecl = match decl.variant(variant_name) {
+            Some(v) => v.clone(),
+            None => return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant_name))),
+        };
+        // Field initializers evaluate left-to-right in source order,
+        // then field-name validation (shared with record construction):
+        // duplicate/unknown in source order, then missing in decl order.
+        let mut provided: Vec<(String, Value)> = Vec::new();
+        for (fname, fexpr) in fields {
+            let value = self.eval(fexpr)?;
+            if self.pending_flow.is_some() { return Ok(Value::None); }
+            provided.push((fname.clone(), value));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (fname, _) in &provided {
+            if seen.contains(fname) {
+                return Err(err_kind(line, "value", format!("duplicate field '{}' in variant {}.{}", fname, decl.name, variant_name)));
+            }
+            if !vdecl.fields.contains(fname) {
+                return Err(err_kind(line, "type", format!("variant {}.{} has no field '{}'", decl.name, variant_name, fname)));
+            }
+            seen.push(fname.clone());
+        }
+        for f in &vdecl.fields {
+            if !provided.iter().any(|(n, _)| n == f) {
+                return Err(err_kind(line, "value", format!("missing field '{}' for variant {}.{}", f, decl.name, variant_name)));
+            }
+        }
+        // Stored in declaration order regardless of source order.
+        let ordered: Vec<(String, Value)> = vdecl.fields.iter().map(|f| {
+            let v = provided.iter().find(|(n, _)| n == f).expect("missing checked above");
+            (f.clone(), v.1.clone())
+        }).collect();
+        Ok(Value::EnumValue(Rc::new(EnumVal { enum_type: decl.clone(), variant: variant_name.to_string(), fields: ordered })))
+    }
+
+
+    fn resolve_pattern(&mut self, pattern: &Pattern, line: usize) -> IResult<ResolvedPattern> {
+        match pattern {
+            Pattern::Wildcard => Ok(ResolvedPattern::Wildcard),
+            Pattern::Binding(name) => Ok(ResolvedPattern::Binding(name.clone())),
+            Pattern::NoneLit => Ok(ResolvedPattern::Literal(Value::None)),
+            Pattern::BoolLit(b) => Ok(ResolvedPattern::Literal(Value::Bool(*b))),
+            Pattern::NumberLit(n) => Ok(ResolvedPattern::Literal(Value::Number(*n))),
+            Pattern::StrLit(s) => Ok(ResolvedPattern::Literal(Value::str(s.clone()))),
+            Pattern::BytesLit(data) => Ok(ResolvedPattern::Literal(Value::bytes(data.clone()))),
+            Pattern::Variant { head, variant, fields } => {
+                let prefix = self.eval_head_path(head, line)?;
+                let decl = match prefix {
+                    Value::EnumType(d) => d,
+                    other => return Err(err_kind(line, "type", format!("variant pattern requires an enum type value, got {} (type {})", other.repr(), other.type_name()))),
+                };
+                let vdecl = match decl.variant(variant) {
+                    Some(v) => v.clone(),
+                    None => return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant))),
+                };
+                for (fname, _) in fields {
+                    if !vdecl.fields.contains(fname) {
+                        return Err(err_kind(line, "type", format!("variant {}.{} has no field '{}'", decl.name, variant, fname)));
+                    }
+                }
+                let mut resolved_fields = Vec::with_capacity(fields.len());
+                for (fname, sub) in fields {
+                    resolved_fields.push((fname.clone(), self.resolve_pattern(sub, line)?));
+                }
+                Ok(ResolvedPattern::Variant { enum_type: decl, variant: variant.clone(), fields: resolved_fields })
+            }
+        }
+    }
+
+    fn eval_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], line: usize) -> IResult<Value> {
+        // The scrutinee is evaluated once, first.
+        let scrut = self.eval(scrutinee)?;
+        if self.pending_flow.is_some() { return Ok(Value::None); }
+        // Every variant pattern head is resolved, left to right, before
+        // any arm is tested; head errors win over a matching earlier arm.
+        let mut resolved: Vec<ResolvedPattern> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            resolved.push(self.resolve_pattern(&arm.pattern, line)?);
+        }
+        for (arm, pat) in arms.iter().zip(resolved.iter()) {
+            let mut bindings: Vec<(String, Value)> = Vec::new();
+            if !match_resolved(pat, &scrut, &mut bindings) { continue; }
+            // Bindings are assigned when the pattern matches, before the
+            // guard and body; they stay assigned if the guard fails.
+            for (name, value) in bindings {
+                self.assign_var(&name, value, line)?;
+            }
+            let guard_ok = match &arm.guard {
+                None => true,
+                Some(guard) => {
+                    let gv = self.eval(guard)?;
+                    if self.pending_flow.is_some() { return Ok(Value::None); }
+                    gv.truthy()
+                }
+            };
+            if !guard_ok { continue; }
+            return match &arm.body {
+                MatchBody::Expr(e) => self.eval(e),
+                MatchBody::Block(stmts) => match self.exec_block(stmts)? {
+                    Flow::Normal => Ok(Value::None),
+                    flow => {
+                        self.pending_flow = Some(flow);
+                        Ok(Value::None)
+                    }
+                },
+            };
+        }
+        Err(err_kind(line, "value", format!("no match for value {}", scrut.repr())))
+    }
     fn exec_top_block(&mut self, stmts: &[Stmt]) -> IResult<()> {
         for stmt in stmts {
             match self.exec_stmt(stmt)? {
@@ -1383,6 +1723,13 @@ impl Interpreter {
     }
 }
 
+enum ResolvedPattern {
+    Wildcard,
+    Binding(String),
+    Literal(Value),
+    Variant { enum_type: Rc<EnumTypeVal>, variant: String, fields: Vec<(String, ResolvedPattern)> },
+}
+
 fn canonical_identity(p: &Path) -> String {
     let text = p.to_string_lossy().into_owned();
     if cfg!(windows) {
@@ -1471,12 +1818,35 @@ fn validate_import_decls(stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<()
     Ok(())
 }
 
-fn short(v: &Value) -> String {
-    let s = v.repr();
-    if s.chars().count() > 40 { format!("{}...", s.chars().take(40).collect::<String>()) } else { s }
+/// Test a resolved pattern against a value, collecting bindings in
+/// pattern order. Bindings are only assigned by the caller when the
+/// whole pattern matches.
+fn match_resolved(pattern: &ResolvedPattern, value: &Value, out: &mut Vec<(String, Value)>) -> bool {
+    match pattern {
+        ResolvedPattern::Wildcard => true,
+        ResolvedPattern::Binding(name) => {
+            out.push((name.clone(), value.clone()));
+            true
+        }
+        ResolvedPattern::Literal(lit) => lit == value,
+        ResolvedPattern::Variant { enum_type, variant, fields } => {
+            let Value::EnumValue(ev) = value else { return false };
+            if !Rc::ptr_eq(&ev.enum_type, enum_type) || ev.variant != *variant { return false; }
+            for (fname, sub) in fields {
+                let Some(fv) = ev.field_value(fname) else { return false };
+                if !match_resolved(sub, fv, out) { return false; }
+            }
+            true
+        }
+    }
 }
 
-/// Attribute read (`obj.name`): map key, error `.message`/`.kind`, else an error.
+fn enum_cannot_access(field: &str, enum_name: &str, line: usize) -> celeris_core::RuntimeError {
+    err_kind(line, "immutable", format!("cannot access '.{}' on enum {} (match the value to extract its fields)", field, enum_name))
+}
+
+/// Attribute read (`obj.name`, spec 5.5): map key, error `.message`/`.kind`,
+/// a nullary variant on an enum type value, or an error.
 fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
     match base {
         Value::Map(pairs) => match map_get(pairs, &Value::str(name.to_string())) {
@@ -1489,9 +1859,50 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
         },
         Value::Error(payload) if name == "message" => Ok(Value::str(payload.message.clone())),
         Value::Error(payload) if name == "kind" => Ok(Value::str(payload.kind.clone())),
+        Value::EnumType(decl) => match decl.variant(name) {
+            Some(v) if v.fields.is_empty() => Ok(Value::EnumValue(Rc::new(EnumVal {
+                enum_type: decl.clone(),
+                variant: name.to_string(),
+                fields: Vec::new(),
+            }))),
+            Some(_) => Err(err_kind(line, "type", format!("variant {}.{} has fields; construct it with {}.{} {{ ... }}", decl.name, name, decl.name, name))),
+            None => Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, name))),
+        },
+        Value::EnumValue(ev) => Err(enum_cannot_access(name, &ev.enum_type.name, line)),
         other => Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
     }
 }
+
+/// If `expr` is a pure dotted name path (`a.b.c`, parens transparent),
+/// return its segments in order; otherwise None.
+fn dotted_path_segments(expr: &Expr) -> Option<Vec<String>> {
+    fn collect(expr: &Expr, out: &mut Vec<String>) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => collect(inner, out),
+            ExprKind::Var(name) => { out.push(name.clone()); true }
+            ExprKind::Get(object, name) => collect(object, out) && { out.push(name.clone()); true },
+            _ => false,
+        }
+    }
+    let mut segs = Vec::new();
+    if collect(expr, &mut segs) && !segs.is_empty() { Some(segs) } else { None }
+}
+
+fn receiver_root_name(expr: &Expr) -> Option<String> {
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Var(name) => return Some(name.clone()),
+            ExprKind::Index(object, _) | ExprKind::Get(object, _) => cur = object,
+            _ => return None,
+        }
+    }
+}
+fn short(v: &Value) -> String {
+    let s = v.repr();
+    if s.chars().count() > 40 { format!("{}...", s.chars().take(40).collect::<String>()) } else { s }
+}
+
 
 /// Descend one segment into a uniquely-owned container, path-copying with `Rc::make_mut`.
 fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'a mut Value> {
@@ -1521,6 +1932,7 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
                 let pos = map_position(pairs, &key).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
                 Ok(&mut pairs[pos].1)
             }
+            Value::EnumValue(ev) => Err(enum_cannot_access(name, &ev.enum_type.name, line)),
             Value::Record(_) => {
                 let typ_name = match &*cur { Value::Record(rec) => rec.typ.name.clone(), _ => unreachable!() };
                 let pos = match cur.record_field_position(name) {
@@ -1570,6 +1982,7 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
                 map_insert(pairs, Value::str(name.clone()), value);
                 Ok(())
             }
+            Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type.name))),
             Value::Record(_) => {
                 let typ_name = match &*parent { Value::Record(rec) => rec.typ.name.clone(), _ => unreachable!() };
                 let pos = match parent.record_field_position(name) {

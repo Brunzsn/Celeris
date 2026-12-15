@@ -48,7 +48,38 @@ pub enum ExprKind {
     Paren(Box<Expr>),
     IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
     Function { name: Option<String>, params: Vec<Param>, body: Vec<Stmt> },
+    // Construction literal Head { field: value, ... }: head is the dotted
+    // path as an expression; field initializers keep source order
+    // (validation and storage order are the runtime's job, spec 3.3/4.10/4.11).
     Construct { head: Box<Expr>, fields: Vec<(String, Expr)> },
+    Match { scrutinee: Box<Expr>, arms: Vec<MatchArm> },
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: MatchBody,
+}
+
+#[derive(Debug, Clone)]
+pub enum MatchBody {
+    Expr(Expr),
+    Block(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard,
+    Binding(String),
+    NoneLit,
+    BoolLit(bool),
+    NumberLit(Number),
+    StrLit(String),
+    BytesLit(Vec<u8>),
+    // Head.Variant with optional field subpatterns; a bare field name is
+    // shorthand binding for the same-named field.
+    Variant { head: Vec<String>, variant: String, fields: Vec<(String, Pattern)> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +107,7 @@ pub enum StmtKind {
     While { cond: Expr, body: Vec<Stmt> },
     For { pattern: Box<Expr>, iter: Expr, body: Vec<Stmt> },
     FnDef { name: String, params: Vec<Param>, body: Vec<Stmt> },
+    EnumDecl { name: String, variants: Vec<EnumVariantDecl> },
     RecordDecl { name: String, fields: Vec<String> },
     Return(Option<Expr>),
     Break,
@@ -84,6 +116,14 @@ pub enum StmtKind {
     Throw(Expr),
     Import { module: Vec<String>, alias: Option<String> },
     FromImport { module: Vec<String>, items: Vec<(String, Option<String>)> },
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariantDecl {
+    pub name: String,
+    // Declared field names in declaration order; empty for a nullary
+    // variant and for a zero-field variant (both are the same value).
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

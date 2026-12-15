@@ -126,6 +126,7 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
                 check_expr_control_flow(expr, function_depth, loop_depth, out);
             }
         }
+        StmtKind::EnumDecl { .. } => {}
         StmtKind::Break => {
             if loop_depth == 0 {
                 out.push(Diagnostic::error(
@@ -203,6 +204,19 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
                 }
             }
             check_control_flow(body, function_depth + 1, 0, out);
+        }
+
+        ExprKind::Match { scrutinee, arms } => {
+            check_expr_control_flow(scrutinee, function_depth, loop_depth, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    check_expr_control_flow(guard, function_depth, loop_depth, out);
+                }
+                match &arm.body {
+                    celeris_core::ast::MatchBody::Expr(e) => check_expr_control_flow(e, function_depth, loop_depth, out),
+                    celeris_core::ast::MatchBody::Block(stmts) => check_control_flow(stmts, function_depth, loop_depth, out),
+                }
+            }
         }
         ExprKind::FormattedString(parts) => {
             for part in parts {
