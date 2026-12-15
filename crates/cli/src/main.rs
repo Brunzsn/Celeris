@@ -121,6 +121,12 @@ fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf
         }
     };
     let mut interp = Interpreter::new();
+    // The CLI enables all bundled native modules (SPEC 10.6); they are
+    // still lazily materialized on first import.
+    if let Err(e) = interp.enable_bundled_modules() {
+        eprintln!("Error: {}", e);
+        return 1;
+    }
     interp.set_script_args(script_args);
     if let Some(root) = root_override {
         interp.set_project_root(root);

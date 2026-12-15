@@ -5,13 +5,13 @@ use celeris_core::host::{
     validate_exports, Callback, CallbackScope, HostContext, HostError, NativeExport, NativeResult,
     NativeFnVal, NativeModule,
 };
-use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
+use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
@@ -301,6 +301,13 @@ pub struct Interpreter {
     // enclosing expressions short-circuits (see eval) and the pending
     // flow is picked up by the enclosing statement.
     pending_flow: Option<Flow>,
+    // Live-cell registry for the scoped Cell-rooted cycle collector
+    // (SPEC 10.5): Weak handles only, keyed by cell allocation address.
+    // Empty (and never allocated beyond the map itself) for cell-free
+    // scripts, which therefore pay zero collector cost.
+    live_cells: HashMap<usize, Weak<CellVal>>,
+    cells_since_sweep: usize,
+    cell_sweep_count: u64,
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
@@ -329,6 +336,9 @@ impl Interpreter {
             callback_scope: Rc::new(RefCell::new(HashMap::new())),
             next_callback_id: 1,
             pending_flow: None,
+            live_cells: HashMap::new(),
+            cells_since_sweep: 0,
+            cell_sweep_count: 0,
         }
     }
 
@@ -366,6 +376,229 @@ impl Interpreter {
         self.native_modules.insert(name, module);
         Ok(())
     }
+    /// Enable every bundled native module shipped in the binary
+    /// (SPEC 10.1/10.6; the CLI enables all). Registration is lazy:
+    /// descriptors are recorded only, namespaces are materialized on
+    /// first import, and unimported modules cost nothing. Idempotent.
+    pub fn enable_bundled_modules(&mut self) -> Result<(), String> {
+        for module in celeris_stdlib::bundled_modules() {
+            let name = module.name().to_string();
+            module.validate()?;
+            self.native_modules.entry(name).or_insert(module);
+        }
+        Ok(())
+    }
+
+    /// Lazily record a bundled module descriptor on first std.* import
+    /// attempt, so even a bare Interpreter resolves std.cell while
+    /// cell-free scripts pay nothing for the registry.
+    fn ensure_bundled_module(&mut self, dotted: &str) -> bool {
+        if self.native_modules.contains_key(dotted) {
+            return true;
+        }
+        for module in celeris_stdlib::bundled_modules() {
+            if module.name() == dotted {
+                self.native_modules.insert(dotted.to_string(), module);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Track a cell handle in the live-cell registry (Weak only).
+    /// Called when std.cell creates a cell, when a native/host call
+    /// returns one, and when the interpreter dispatches a method on one
+    /// (covering handles constructed by embedder Rust code).
+    fn register_cell_value(&mut self, value: &Value) {
+        if let Value::Cell(cell) = value {
+            self.live_cells.insert(Rc::as_ptr(cell) as usize, Rc::downgrade(cell));
+            self.cells_since_sweep += 1;
+        }
+    }
+
+    /// Deep variant used for values crossing the native boundary: track
+    /// every cell in the returned graph (cycle-safe via a visited set).
+    /// Only native/host results take this path; ordinary script values
+    /// and builtins never pay for the scan.
+    fn register_cells_deep(&mut self, value: &Value) {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<Value> = vec![value.clone()];
+        while let Some(current) = stack.pop() {
+            match &current {
+                Value::Cell(cell) => {
+                    self.register_cell_value(&current);
+                    if seen.insert(Rc::as_ptr(cell) as usize) {
+                        stack.push(cell.get());
+                    }
+                }
+                Value::List(items) => {
+                    if seen.insert(Rc::as_ptr(items) as usize) {
+                        stack.extend(items.iter().cloned());
+                    }
+                }
+                Value::Map(pairs) => {
+                    if seen.insert(Rc::as_ptr(pairs) as usize) {
+                        for (k, v) in pairs.iter() {
+                            stack.push(k.clone());
+                            stack.push(v.clone());
+                        }
+                    }
+                }
+                Value::Record(rec) => {
+                    if seen.insert(Rc::as_ptr(rec) as usize) {
+                        stack.extend(rec.fields.iter().cloned());
+                    }
+                }
+                Value::EnumValue(ev) => {
+                    if seen.insert(Rc::as_ptr(ev) as usize) {
+                        stack.extend(ev.fields.iter().map(|(_, v)| v.clone()));
+                    }
+                }
+                Value::Function(func) => {
+                    if seen.insert(Rc::as_ptr(func) as usize) {
+                        stack.extend(func.captured.values().cloned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Number of still-live registered cells (prunes dead Weak entries).
+    pub fn live_cell_count(&mut self) -> usize {
+        self.live_cells.retain(|_, weak| weak.upgrade().is_some());
+        self.live_cells.len()
+    }
+
+    /// How many Cell-rooted collection sweeps have actually run.
+    /// Cell-free scripts never run a sweep, so this stays 0 for them.
+    pub fn cell_sweep_count(&self) -> u64 {
+        self.cell_sweep_count
+    }
+
+    fn maybe_collect_cells(&mut self) {
+        if self.live_cells.is_empty() || self.cells_since_sweep < 16 {
+            return;
+        }
+        self.collect_cell_cycles();
+    }
+
+    /// Run the scoped Cell-rooted cycle collector now (SPEC 10.5) and
+    /// return how many unreachable cells were reclaimed.
+    ///
+    /// Trigger timing: automatically after statements once at least 16
+    /// cell creations/uses accumulated since the last sweep, forcibly at
+    /// the end of run/module initialization, and on demand via this
+    /// method. Sweeps never run when no cells exist.
+    ///
+    /// Algorithm (trial deletion over a temporary external-count map,
+    /// no GC headers on ordinary values): discover every node reachable
+    /// from live registered cells (Cell/List/Map/Record/Enum/Function;
+    /// host values are opaque leaves). For each node compute external
+    /// references as Rc::strong_count minus internal incoming edges
+    /// minus the one holder reference this sweep keeps in its map.
+    /// Nodes with external references are live roots; everything
+    /// forward-reachable from them is live. The rest is unreachable
+    /// garbage: clearing each garbage cell's interior breaks every
+    /// cycle (every cycle passes through a cell), and dropping the
+    /// sweep's holders then frees the whole unreachable graph.
+    pub fn collect_cell_cycles(&mut self) -> usize {
+        self.cells_since_sweep = 0;
+        if self.live_cells.is_empty() {
+            return 0;
+        }
+        self.live_cells.retain(|_, weak| weak.upgrade().is_some());
+        if self.live_cells.is_empty() {
+            return 0;
+        }
+        self.cell_sweep_count += 1;
+        let mut nodes: HashMap<usize, CycleNode> = HashMap::new();
+        let mut work: Vec<usize> = Vec::new();
+        {
+            let seeds: Vec<(usize, CycleNode)> = self.live_cells.iter()
+                .filter_map(|(ptr, weak)| weak.upgrade().map(|cell| (*ptr, CycleNode::Cell(cell))))
+                .collect();
+            for (ptr, node) in seeds {
+                nodes.insert(ptr, node);
+                work.push(ptr);
+            }
+        }
+        while let Some(ptr) = work.pop() {
+            let children: Vec<CycleNode> = {
+                let Some(node) = nodes.get(&ptr) else { continue };
+                let mut found = Vec::new();
+                node.for_each_child(&mut |value| {
+                    if let Some(child) = CycleNode::of(value) {
+                        found.push(child);
+                    }
+                });
+                found
+            };
+            for child in children {
+                let child_ptr = child.ptr();
+                if !nodes.contains_key(&child_ptr) {
+                    nodes.insert(child_ptr, child);
+                    work.push(child_ptr);
+                }
+            }
+        }
+        let mut incoming: HashMap<usize, usize> = HashMap::new();
+        for node in nodes.values() {
+            node.for_each_child(&mut |value| {
+                if let Some(child_ptr) = CycleNode::ptr_of(value) {
+                    if nodes.contains_key(&child_ptr) {
+                        *incoming.entry(child_ptr).or_insert(0) += 1;
+                    }
+                }
+            });
+        }
+        // External reference counts: strong count minus internal incoming
+        // edges minus this sweep's single holder reference per node.
+        let mut external_counts: HashMap<usize, usize> = HashMap::new();
+        for (ptr, node) in &nodes {
+            let internal = incoming.get(ptr).copied().unwrap_or(0);
+            let external = node.strong_count().saturating_sub(internal + 1);
+            external_counts.insert(*ptr, external);
+        }
+        let mut live: HashSet<usize> = HashSet::new();
+        for (ptr, external) in &external_counts {
+            if *external > 0 {
+                live.insert(*ptr);
+            }
+        }
+        let mut stack: Vec<usize> = live.iter().copied().collect();
+        while let Some(ptr) = stack.pop() {
+            let child_ptrs: Vec<usize> = {
+                let Some(node) = nodes.get(&ptr) else { continue };
+                let mut found = Vec::new();
+                node.for_each_child(&mut |value| {
+                    if let Some(child_ptr) = CycleNode::ptr_of(value) {
+                        if nodes.contains_key(&child_ptr) {
+                            found.push(child_ptr);
+                        }
+                    }
+                });
+                found
+            };
+            for child_ptr in child_ptrs {
+                if live.insert(child_ptr) {
+                    stack.push(child_ptr);
+                }
+            }
+        }
+        let mut reclaimed = 0;
+        for (ptr, node) in &nodes {
+            if !live.contains(ptr) {
+                if let CycleNode::Cell(cell) = node {
+                    cell.clear();
+                    reclaimed += 1;
+                }
+            }
+        }
+        self.live_cells.retain(|ptr, _| nodes.contains_key(ptr) && live.contains(ptr));
+        reclaimed
+    }
+
 
     fn make_callback(&mut self, callee: &Value) -> Callback {
         let id = self.next_callback_id;
@@ -392,7 +625,11 @@ impl Interpreter {
             other => return Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
         };
         let mut ctx = self.host_context(line);
-        host.call_method(&mut ctx, method, args).map_err(|e| host_err(line, &e))
+        let result = host.call_method(&mut ctx, method, args).map_err(|e| host_err(line, &e));
+        if let Ok(value) = &result {
+            self.register_cells_deep(value);
+        }
+        result
     }
 
     fn host_property(&mut self, receiver: &Value, name: &str, line: usize) -> IResult<Value> {
@@ -441,12 +678,15 @@ impl Interpreter {
 
 
     pub fn run(&mut self, stmts: &[Stmt]) -> IResult<()> {
-        match self.exec_block(stmts)? {
-            Flow::Normal => Ok(()),
-            Flow::Break => Err(err_kind(0, "value", "'break' outside a loop")),
-            Flow::Continue => Err(err_kind(0, "value", "'continue' outside a loop")),
-            Flow::Return(_) => Err(err_kind(0, "value", "'return' outside a function")),
-        }
+        let result = match self.exec_block(stmts) {
+            Ok(Flow::Normal) => Ok(()),
+            Ok(Flow::Break) => Err(err_kind(0, "value", "'break' outside a loop")),
+            Ok(Flow::Continue) => Err(err_kind(0, "value", "'continue' outside a loop")),
+            Ok(Flow::Return(_)) => Err(err_kind(0, "value", "'return' outside a function")),
+            Err(e) => Err(e),
+        };
+        self.collect_cell_cycles();
+        result
     }
 
     /// REPL execution: returns the value of a trailing expression statement, if any.
@@ -478,6 +718,7 @@ impl Interpreter {
                 }
             }
         }
+        self.maybe_collect_cells();
         Ok(last)
     }
 
@@ -566,6 +807,7 @@ impl Interpreter {
         for stmt in stmts {
             let flow = self.exec_stmt(stmt)?;
             if !matches!(flow, Flow::Normal) { return Ok(flow); }
+            self.maybe_collect_cells();
         }
         Ok(Flow::Normal)
     }
@@ -1186,6 +1428,7 @@ impl Interpreter {
         if by_value {
             let mut owned = self.eval(receiver)?;
             if self.pending_flow.is_some() { return Ok(Value::None); }
+            self.register_cell_value(&owned);
             reject_keywords(&args)?;
             return call_method_on_value(&mut owned, method, &args.positional, line);
         }
@@ -1198,6 +1441,9 @@ impl Interpreter {
                 }
                 let mut receiver_value = self.read_place_by_value(&root, &segments, line)?;
                 if self.pending_flow.is_some() { return Ok(Value::None); }
+                // Cells act through their shared handle (SPEC 7.1): track the
+                // handle so the collector sees it even if embedder code made it.
+                self.register_cell_value(&receiver_value);
                 if matches!(receiver_value, Value::Module(_)) && method != "copy" {
                     return self.call_module_export_value(&receiver_value, method, args, line);
                 }
@@ -1232,6 +1478,7 @@ impl Interpreter {
         if matches!(owned, Value::Module(_)) && method != "copy" {
             return self.call_module_export_value(&owned, method, args, line);
         }
+        self.register_cell_value(&owned);
         reject_keywords(&args)?;
         if method != "copy" && matches!(owned, Value::Host(_)) {
             return self.dispatch_host_method(&owned, method, &args.positional, line);
@@ -1491,12 +1738,13 @@ impl Interpreter {
     fn exec_top_block(&mut self, stmts: &[Stmt]) -> IResult<()> {
         for stmt in stmts {
             match self.exec_stmt(stmt)? {
-                Flow::Normal => {}
+                Flow::Normal => self.maybe_collect_cells(),
                 Flow::Break => return Err(err_kind(stmt.line, "value", "'break' outside a loop")),
                 Flow::Continue => return Err(err_kind(stmt.line, "value", "'continue' outside a loop")),
                 Flow::Return(_) => return Err(err_kind(stmt.line, "value", "'return' outside a function")),
             }
         }
+        self.collect_cell_cycles();
         Ok(())
     }
 
@@ -1567,6 +1815,7 @@ impl Interpreter {
                 return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
             }
             if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
+            self.ensure_bundled_module(dotted);
             let mapped = mapped_module_path(root, &segments);
             let Some(module) = self.native_modules.get(dotted).cloned() else {
                 return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
@@ -1601,6 +1850,10 @@ impl Interpreter {
                         exports.insert(name, value);
                     }
                 }
+            }
+            let export_values: Vec<Value> = exports.values().cloned().collect();
+            for value in &export_values {
+                self.register_cells_deep(value);
             }
             let id = self.modules.len();
             self.modules.push(ModuleEnv {
@@ -1776,7 +2029,9 @@ impl Interpreter {
         for lm in loaded.iter() {
             validate_import_decls(&lm.stmts, &lm.decls)?;
         }
-        self.init_module(&loaded, 0)
+        let result = self.init_module(&loaded, 0);
+        self.collect_cell_cycles();
+        result
     }
 
     /// Positional-only internal call (e.g. a `sort` key function): omitted
@@ -1871,7 +2126,11 @@ impl Interpreter {
                 }
                 nf.arity.check(&nf.name, args.positional.len()).map_err(|e| host_err(line, &e))?;
                 let mut ctx = self.host_context(line);
-                (nf.func)(&mut ctx, &args.positional).map_err(|e| host_err(line, &e))
+                let result = (nf.func)(&mut ctx, &args.positional).map_err(|e| host_err(line, &e));
+                if let Ok(value) = &result {
+                    self.register_cells_deep(value);
+                }
+                result
             }
             Value::Builtin(name) => {
                 // Builtins are positional-only; keywords are rejected before
@@ -1901,6 +2160,9 @@ impl HostContext for EngineHostContext<'_> {
     fn invoke(&mut self, callback: &Callback, args: &[Value]) -> NativeResult {
         self.interp.invoke_callback(callback, args, self.line).map_err(|e| HostError::from(e))
     }
+    fn register_cell(&mut self, cell: &Value) {
+        self.interp.register_cell_value(cell);
+    }
     fn interpreter_id(&self) -> u64 {
         self.interp.id
     }
@@ -1911,6 +2173,87 @@ enum ResolvedPattern {
     Binding(String),
     Literal(Value),
     Variant { enum_type: Rc<EnumTypeVal>, variant: String, fields: Vec<(String, ResolvedPattern)> },
+}
+
+/// One node of the Cell-reachable candidate graph traversed by the
+/// scoped collector (SPEC 10.5). Host values are deliberately absent:
+/// they are opaque leaves the collector never traces through.
+enum CycleNode {
+    Cell(Rc<CellVal>),
+    List(Rc<Vec<Value>>),
+    Map(Rc<Vec<(Value, Value)>>),
+    Record(Rc<RecordVal>),
+    Enum(Rc<EnumVal>),
+    Function(Rc<FunctionVal>),
+}
+
+impl CycleNode {
+    fn of(value: &Value) -> Option<CycleNode> {
+        match value {
+            Value::Cell(rc) => Some(CycleNode::Cell(rc.clone())),
+            Value::List(rc) => Some(CycleNode::List(rc.clone())),
+            Value::Map(rc) => Some(CycleNode::Map(rc.clone())),
+            Value::Record(rc) => Some(CycleNode::Record(rc.clone())),
+            Value::EnumValue(rc) => Some(CycleNode::Enum(rc.clone())),
+            Value::Function(rc) => Some(CycleNode::Function(rc.clone())),
+            _ => None,
+        }
+    }
+    fn ptr_of(value: &Value) -> Option<usize> {
+        match value {
+            Value::Cell(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::List(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::Map(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::Function(rc) => Some(Rc::as_ptr(rc) as usize),
+            _ => None,
+        }
+    }
+    fn ptr(&self) -> usize {
+        match self {
+            CycleNode::Cell(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::List(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::Map(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::Record(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::Enum(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::Function(rc) => Rc::as_ptr(rc) as usize,
+        }
+    }
+    fn strong_count(&self) -> usize {
+        match self {
+            CycleNode::Cell(rc) => Rc::strong_count(rc),
+            CycleNode::List(rc) => Rc::strong_count(rc),
+            CycleNode::Map(rc) => Rc::strong_count(rc),
+            CycleNode::Record(rc) => Rc::strong_count(rc),
+            CycleNode::Enum(rc) => Rc::strong_count(rc),
+            CycleNode::Function(rc) => Rc::strong_count(rc),
+        }
+    }
+    fn for_each_child(&self, f: &mut dyn FnMut(&Value)) {
+        match self {
+            CycleNode::Cell(cell) => cell.with_interior(|interior| {
+                if let Some(value) = interior {
+                    f(value);
+                }
+            }),
+            CycleNode::List(items) => {
+                for item in items.iter() { f(item); }
+            }
+            CycleNode::Map(pairs) => {
+                for (key, value) in pairs.iter() { f(key); f(value); }
+            }
+            CycleNode::Record(rec) => {
+                for field in rec.fields.iter() { f(field); }
+            }
+            CycleNode::Enum(ev) => {
+                for (_, field) in ev.fields.iter() { f(field); }
+            }
+            CycleNode::Function(func) => {
+                for value in func.captured.values() { f(value); }
+            }
+        }
+    }
 }
 
 fn canonical_identity(p: &Path) -> String {

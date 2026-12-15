@@ -1,5 +1,6 @@
 use crate::ast::{Param, Stmt};
 use crate::host::{HostValue, NativeFnVal};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -182,6 +183,41 @@ impl EnumVal {
 }
 
 
+/// A std.cell shared box (SPEC 10.5): a shared-handle cell whose interior can be mutated through any alias. Identity is the Rc allocation. The interior is an Option so the scoped cycle collector can clear unreachable cells to break Cell-rooted cycles (SPEC 10.5); cleared cells are unreachable garbage and read as none.
+pub struct CellVal {
+    interior: RefCell<Option<Value>>,
+}
+
+impl CellVal {
+    pub fn new(initial: Value) -> Self {
+        CellVal { interior: RefCell::new(Some(initial)) }
+    }
+    pub fn get(&self) -> Value {
+        self.interior.borrow().clone().unwrap_or(Value::None)
+    }
+    pub fn set(&self, value: Value) {
+        *self.interior.borrow_mut() = Some(value);
+    }
+    /// Break cycles through this cell by dropping its interior (collector use).
+    pub fn clear(&self) {
+        *self.interior.borrow_mut() = None;
+    }
+    pub fn is_cleared(&self) -> bool {
+        self.interior.borrow().is_none()
+    }
+    pub fn with_interior<R>(&self, f: impl FnOnce(Option<&Value>) -> R) -> R {
+        let borrowed = self.interior.borrow();
+        f(borrowed.as_ref())
+    }
+}
+
+impl fmt::Debug for CellVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Atomic: never descend into the interior, so cyclic cells are safe to debug.
+        write!(f, "<cell>")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
@@ -204,6 +240,8 @@ pub enum Value {
     RecordType(Rc<RecordTypeVal>),
     Record(Rc<RecordVal>),
     Error(Rc<ErrorVal>),
+    /// std.cell shared box (SPEC 10.5): copies share the same cell.
+    Cell(Rc<CellVal>),
 }
 
 impl Value {
@@ -215,6 +253,7 @@ impl Value {
     pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
         Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
     }
+    pub fn cell(initial: Value) -> Value { Value::Cell(Rc::new(CellVal::new(initial))) }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
 
@@ -229,6 +268,7 @@ impl Value {
             Value::Map(_) => "map".to_string(),
             Value::Function(_) | Value::NativeFunction(_) | Value::Builtin(_) => "function".to_string(),
             Value::Host(_) => "host".to_string(),
+            Value::Cell(_) => "cell".to_string(),
             Value::Module(_) => "module".to_string(),
             Value::Error(_) => "error".to_string(),
             Value::EnumType(_) | Value::RecordType(_) => "type".to_string(),
@@ -315,6 +355,8 @@ impl Value {
                 }
             }
             Value::Error(payload) => format!("error({:?}, {:?})", payload.kind, payload.message),
+            // Cells are atomic: never descend into the interior (SPEC 4.7/10.5).
+            Value::Cell(_) => "<cell>".to_string(),
             other => format!("{}", other),
         }
     }
@@ -340,6 +382,7 @@ impl fmt::Display for Value {
             Value::EnumType(d) => write!(f, "<enum {}>", d.name),
             Value::EnumValue(v) => write!(f, "{}", v.render()),
             Value::Module(m) => write!(f, "<module {}>", m.display),
+            Value::Cell(_) => write!(f, "<cell>"),
             Value::Error(payload) => write!(f, "{}", payload.message),
         }
     }
@@ -409,6 +452,7 @@ impl PartialEq for Value {
                     && a.fields.iter().zip(b.fields.iter()).all(|((an, av), (bn, bv))| an == bn && av == bv)
             }
             (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
+            (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -443,6 +487,8 @@ pub fn contains_nan(value: &Value) -> bool {
                 if !seen.insert(Rc::as_ptr(rec) as usize) { return false; }
                 rec.fields.iter().any(|v| scan(v, seen))
             }
+            // Cells are safe map keys by identity: their interior (even NaN) is never scanned (SPEC 4.8/10.5).
+            Value::Cell(_) => false,
             _ => false,
         }
     }
@@ -606,5 +652,32 @@ mod tests {
         assert_eq!(err.line, 7);
         assert!(validate_map_key(&Value::str("a"), 7).is_ok());
         assert!(validate_map_key(&Value::map(vec![(Value::str("a"), nan())]), 1).is_err());
+    }
+
+    #[test]
+    fn cell_identity_display_and_nan_safety() {
+        let c = Value::cell(Value::int(1));
+        let same = c.clone();
+        let other = Value::cell(Value::int(1));
+        assert_eq!(c.type_name(), "cell");
+        assert!(c.truthy());
+        assert_eq!(format!("{}", c), "<cell>");
+        assert_eq!(c.repr(), "<cell>");
+        assert_eq!(c, same);
+        assert_ne!(c, other);
+        // Self-referential cells: display, Debug, equality, and NaN scans
+        // must terminate without descending into the interior.
+        if let Value::Cell(cell) = &c {
+            cell.set(Value::list(vec![c.clone()]));
+        }
+        assert_eq!(format!("{}", c), "<cell>");
+        assert!(format!("{:?}", c).contains("<cell>"));
+        assert_eq!(c, same);
+        assert!(validate_map_key(&c, 1).is_ok());
+        // A cell holding NaN is still a safe key by identity.
+        let nan_cell = Value::cell(nan());
+        assert!(!contains_nan(&nan_cell));
+        assert!(validate_map_key(&nan_cell, 1).is_ok());
+        assert!(!contains_nan(&Value::list(vec![nan_cell])));
     }
 }

@@ -120,6 +120,11 @@ pub trait HostContext {
     fn call(&mut self, callee: &Value, args: &[Value]) -> NativeResult;
     fn callback(&mut self, callee: &Value) -> Callback;
     fn invoke(&mut self, callback: &Callback, args: &[Value]) -> NativeResult;
+    /// Let the engine track a newly created std.cell handle in its live-cell
+    /// registry so the scoped Cell-rooted cycle collector (SPEC 10.5) can
+    /// reclaim unreachable cycles through it. The engine overrides this;
+    /// the default is a no-op for contexts without a collector.
+    fn register_cell(&mut self, _cell: &Value) {}
     fn interpreter_id(&self) -> u64;
 }
 
