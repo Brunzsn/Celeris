@@ -154,6 +154,57 @@ fn seq_value(items: Vec<Value>, fail_at: Option<usize>) -> NativeResult {
     seq_descriptor()?.wrap(Seq { items, pos: Cell::new(0), steps: Cell::new(0), fail_at })
 }
 
+// ---- sort-named host methods ---------------------------------------------
+
+struct PairSorter {
+    calls: Cell<i64>,
+    last: RefCell<Vec<Value>>,
+}
+fn pair_sort_fn(_ctx: &mut dyn HostContext, s: &PairSorter, args: &[Value]) -> NativeResult {
+    let a = args[0].as_i64()?;
+    let b = args[1].as_i64()?;
+    s.calls.set(s.calls.get() + 1);
+    let pair = vec![Value::int(a), Value::int(b)];
+    *s.last.borrow_mut() = pair.clone();
+    Ok(Value::list(pair))
+}
+fn pair_calls_fn(_ctx: &mut dyn HostContext, s: &PairSorter, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(s.calls.get()))
+}
+fn pair_last_fn(_ctx: &mut dyn HostContext, s: &PairSorter, _args: &[Value]) -> NativeResult {
+    Ok(Value::list(s.last.borrow().clone()))
+}
+fn pair_sorter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<PairSorter>::new("pairsorter")
+        .mutating_method("sort", Arity::Exact(2), pair_sort_fn)
+        .read_only_method("calls", Arity::Exact(0), pair_calls_fn)
+        .read_only_method("last", Arity::Exact(0), pair_last_fn)
+        .build()
+}
+
+struct ZeroSorter {
+    calls: Cell<i64>,
+}
+fn zero_sort_fn(_ctx: &mut dyn HostContext, s: &ZeroSorter, _args: &[Value]) -> NativeResult {
+    s.calls.set(s.calls.get() + 1);
+    Ok(Value::str("zero"))
+}
+fn zero_calls_fn(_ctx: &mut dyn HostContext, s: &ZeroSorter, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(s.calls.get()))
+}
+fn zero_sorter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<ZeroSorter>::new("zerosorter")
+        .mutating_method("sort", Arity::Exact(0), zero_sort_fn)
+        .read_only_method("calls", Arity::Exact(0), zero_calls_fn)
+        .build()
+}
+fn make_pair_sorter_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    pair_sorter_descriptor()?.wrap(PairSorter { calls: Cell::new(0), last: RefCell::new(Vec::new()) })
+}
+fn make_zero_sorter_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    zero_sorter_descriptor()?.wrap(ZeroSorter { calls: Cell::new(0) })
+}
+
 // ---- drop-tracked types -----------------------------------------------------
 
 struct DropBox {
@@ -332,6 +383,8 @@ fn test_module() -> NativeModule {
         .function("make_dropbox", Arity::Exact(0), make_dropbox_fn)
         .function("make_drop_seq", Arity::Exact(1), make_drop_seq_fn)
         .function("make_drop_fail_seq", Arity::Exact(1), make_drop_fail_seq_fn)
+        .function("make_pair_sorter", Arity::Exact(0), make_pair_sorter_fn)
+        .function("make_zero_sorter", Arity::Exact(0), make_zero_sorter_fn)
         .function("count_args", Arity::Range(1, None), count_args_fn)
         .constant("answer", Value::int(42))
         .constant("_secret", Value::int(99))
@@ -340,6 +393,8 @@ fn test_module() -> NativeModule {
         .host_type(counter_descriptor().expect("valid counter descriptor"))
         .host_type(box_descriptor().expect("valid box descriptor"))
         .host_type(seq_descriptor().expect("valid seq descriptor"))
+        .host_type(pair_sorter_descriptor().expect("valid pair sorter descriptor"))
+        .host_type(zero_sorter_descriptor().expect("valid zero sorter descriptor"))
 }
 
 fn lazy_module() -> NativeModule {
@@ -1031,6 +1086,109 @@ try { h.fail() } catch e { seen = seen + [e.kind, e.message] }
 seen
 "#);
     assert_eq!(v.repr(), "[\"io\", \"disk boom\", \"io\", \"counter boom\"]");
+}
+#[test]
+fn host_sort_method_declared_arity_exact_two_dispatches_and_checks() {
+    let (_p, mut interp) = repl_interp("hostsort2");
+    let v = run_value(&mut interp, r#"
+from myapp.test import make_pair_sorter
+h = make_pair_sorter()
+r = h.sort(3, 4)
+temp = make_pair_sorter().sort(5, 6)
+function make() { s = make_pair_sorter()
+return () => s.sort(8, 9) }
+f = make()
+captured = f()
+seen = []
+try { h.sort(1) } catch e { seen = seen + [e.kind, e.message] }
+try { h.sort(1, 2, 3) } catch e { seen = seen + [e.kind, e.message] }
+try { h.sort(3, bogus = 4) } catch e { seen = seen + [e.kind, e.message] }
+[r, temp, h.calls(), h.last(), captured, seen]
+"#);
+    assert_eq!(
+        v.repr(),
+        "[[3, 4], [5, 6], 1, [3, 4], [8, 9], [\"arity\", \"sort() expects 2 argument(s), got 1\", \"arity\", \"sort() expects 2 argument(s), got 3\", \"arity\", \"sort() does not accept keyword arguments\"]]"
+    );
+}
+
+#[test]
+fn host_sort_method_declared_arity_exact_zero_dispatches_and_checks() {
+    let (_p, mut interp) = repl_interp("hostsort0");
+    let v = run_value(&mut interp, r#"
+from myapp.test import make_zero_sorter
+h = make_zero_sorter()
+r = h.sort()
+seen = []
+try { h.sort(1, 2) } catch e { seen = seen + [e.kind, e.message] }
+try { h.sort(bogus = 1) } catch e { seen = seen + [e.kind, e.message] }
+[r, h.calls(), seen]
+"#);
+    assert_eq!(
+        v.repr(),
+        "[\"zero\", 1, [\"arity\", \"sort() expects 0 argument(s), got 2\", \"arity\", \"sort() does not accept keyword arguments\"]]"
+    );
+}
+
+#[test]
+fn host_without_sort_method_reports_no_method_for_any_arity() {
+    let (_p, mut interp) = repl_interp("hostsortnone");
+    let v = run_value(&mut interp, r#"
+from myapp.test import make_counter
+h = make_counter(1)
+seen = []
+try { h.sort() } catch e { seen = seen + [e.kind, e.message] }
+try { h.sort(1) } catch e { seen = seen + [e.kind, e.message] }
+try { h.sort(1, 2) } catch e { seen = seen + [e.kind, e.message] }
+seen
+"#);
+    assert_eq!(
+        v.repr(),
+        "[\"type\", \"host has no method 'sort'\", \"type\", \"host has no method 'sort'\", \"type\", \"host has no method 'sort'\"]"
+    );
+}
+
+#[test]
+fn host_sort_evaluation_order_args_first_then_receiver_once() {
+    let (_p, mut interp) = repl_interp("hostsortorder");
+    let v = run_value(&mut interp, r#"
+from myapp.test import make_pair_sorter
+log = []
+function track(x) { log.append(x)
+return x }
+function make_sorter() { log.append("receiver")
+return make_pair_sorter() }
+r = make_sorter().sort(track(3), track(4))
+sorters = [make_pair_sorter()]
+function idx() { log.append("idx")
+return 0 }
+function arg() { log.append("arg")
+return 1 }
+r2 = sorters[idx()].sort(arg(), 4)
+[log, r, r2, sorters[0].calls()]
+"#);
+    assert_eq!(v.repr(), "[[3, 4, \"receiver\", \"arg\", \"idx\"], [3, 4], [1, 4], 1]");
+}
+
+#[test]
+fn list_sort_behavior_unchanged_after_host_sort_fix() {
+    let (_p, mut interp) = repl_interp("listsortunchanged");
+    let v = run_value(&mut interp, r#"
+xs = [3, 1, 2]
+xs.sort()
+desc = [1, 2, 3]
+desc.sort((x) => 0 - x)
+temp_result = [2, 1].sort()
+seen = []
+try { xs.sort(1, 2) } catch e { seen = seen + [e.kind, e.message] }
+try { (xs).sort(1, 2) } catch e { seen = seen + [e.kind, e.message] }
+try { xs.sort(key = 1) } catch e { seen = seen + [e.kind, e.message] }
+try { s = "abc".sort() } catch e { seen = seen + [e.kind, e.message] }
+[xs, desc, temp_result, seen]
+"#);
+    assert_eq!(
+        v.repr(),
+        "[[1, 2, 3], [3, 2, 1], none, [\"arity\", \"sort() expects 0 or 1 argument(s), got 2\", \"arity\", \"sort() expects 0 or 1 argument(s), got 2\", \"arity\", \"sort() does not accept keyword arguments\", \"type\", \"sort() must be called on a list, got string\"]]"
+    );
 }
 
 #[test]

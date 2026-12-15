@@ -1290,14 +1290,14 @@ impl Interpreter {
     // list.sort(): stable, in place through a mutable place, returns none.
     // Handled here because a user-supplied key function needs the interpreter.
     fn eval_sort_call(&mut self, receiver: &Expr, args: EvaluatedArgs, line: usize) -> IResult<Value> {
-        // Keywords are rejected before the arity check, as for every method
-        // (SPEC §6.3, §7.1/§7.2; kind "arity"). Caller-side argument
-        // expressions were already evaluated by eval_method_call.
-        if !args.keywords.is_empty() {
-            return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
-        }
-        let args = args.positional;
-        arity("sort()", &args, &[0, 1], line)?;
+        // The receiver is resolved first (the caller already evaluated
+        // the argument expressions left-to-right, SPEC §6.3, and each
+        // receiver path below evaluates it exactly once): a host
+        // receiver dispatches through its type descriptor, whose static
+        // lookup and declared arity govern (SPEC §10.6); the list-sort
+        // keyword and [0, 1] arity gates apply only to non-host,
+        // non-module receivers (keywords are still rejected before the
+        // arity check on those paths, kind "arity").
         if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
             if let Some((root, segments)) = self.place_parts(receiver)? {
                 if self.pending_flow.is_some() { return Ok(Value::None); }
@@ -1306,12 +1306,16 @@ impl Interpreter {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
                 }
                 let base = self.read_place_by_value(&root, &segments, line)?;
+                if !args.keywords.is_empty() {
+                    return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
+                }
                 if matches!(base, Value::Module(_)) {
-                    return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args, keywords: Vec::new() }, line);
+                    return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args.positional, keywords: Vec::new() }, line);
                 }
                 if matches!(base, Value::Host(_)) {
-                    return self.dispatch_host_method(&base, "sort", &args, line);
+                    return self.dispatch_host_method(&base, "sort", &args.positional, line);
                 }
+                arity("sort()", &args.positional, &[0, 1], line)?;
                 let items: Vec<Value> = match &base {
                     Value::List(items) => (**items).clone(),
                     other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
@@ -1329,7 +1333,7 @@ impl Interpreter {
                 if kind == RootKind::Captured {
                     return Err(captured_mutation_error(line, &root));
                 }
-                let sorted = self.sorted_items(&items, &args, line)?;
+                let sorted = self.sorted_items(&items, &args.positional, line)?;
                 let target = self.place_mut(&root, &segments, line)?;
                 *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
                 return Ok(Value::None);
@@ -1338,17 +1342,21 @@ impl Interpreter {
         }
         let base = self.eval(receiver)?;
         if self.pending_flow.is_some() { return Ok(Value::None); }
+        if !args.keywords.is_empty() {
+            return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
+        }
         if matches!(base, Value::Module(_)) {
-            return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args, keywords: Vec::new() }, line);
+            return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args.positional, keywords: Vec::new() }, line);
         }
         if matches!(base, Value::Host(_)) {
-            return self.dispatch_host_method(&base, "sort", &args, line);
+            return self.dispatch_host_method(&base, "sort", &args.positional, line);
         }
+        arity("sort()", &args.positional, &[0, 1], line)?;
         let items: Vec<Value> = match &base {
             Value::List(items) => (**items).clone(),
             other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
         };
-        let sorted = self.sorted_items(&items, &args, line)?;
+        let sorted = self.sorted_items(&items, &args.positional, line)?;
         let mut owned = base;
         *owned.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
         Ok(Value::None)
