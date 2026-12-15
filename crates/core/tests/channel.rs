@@ -13,7 +13,7 @@ use levitas_core::{
 };
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 
 fn chan(id: u64, capacity: usize) -> Arc<ChannelShared> {
     Arc::new(ChannelShared::new_with_capacity(id, capacity))
@@ -990,4 +990,211 @@ fn waker_is_woken_on_completion() {
         "completion wakes the registered waker"
     );
     assert!(token.is_completed());
+}
+
+#[test]
+fn direct_rendezvous_delivery_preserves_other_snapshots_internal_edge() {
+    let target = chan(9, 0);
+    let a = chan(1, 1);
+    let held = Value::list(vec![Value::channel_with_shared(target.clone())]);
+    // Another queued snapshot already accounts for target.internal == 1.
+    a.try_send(snap(&held), false).expect("buffered on a");
+    assert_eq!(target.internal_ref_count(), 1);
+    let external_before = target.external_ref_count();
+
+    // Direct rendezvous handoff of a snapshot containing the same
+    // target: register-then-convert nets internal unchanged and
+    // external +1 (it must not steal a's queued edge).
+    let b = chan(2, 0);
+    let receiver = waiting_receive(&b);
+    match b.try_send(snap(&held), false).expect("direct send") {
+        TrySend::Committed => {}
+        _ => panic!("rendezvous handoff commits"),
+    }
+    match receiver.take_completion() {
+        Some(WaitOutcome::Received { snapshot, .. }) => {
+            assert_eq!(materialize(&snapshot), held);
+        }
+        other => panic!("expected Received, got {other:?}"),
+    }
+    assert_eq!(
+        target.internal_ref_count(),
+        1,
+        "a's queued edge still accounted"
+    );
+    assert_eq!(target.external_ref_count(), external_before + 1);
+
+    // Draining a's queued snapshot converts its edge normally.
+    assert_eq!(received_value(&a), held);
+    assert_eq!(target.internal_ref_count(), 0);
+    assert_eq!(target.external_ref_count(), external_before + 2);
+}
+
+#[test]
+fn committable_beats_terminal_closed_empty_regardless_of_order() {
+    // Pinned precedence: phase-1 committable outcomes beat phase-2
+    // terminal closed-empty even when the terminal endpoint is first.
+    let closed = chan(1, 0);
+    assert!(closed.close());
+    let open = chan(2, 1);
+    open.try_send(snap_int(20), false).expect("buffered");
+    match register_wait(
+        vec![WaitEndpoint::receive(&closed), WaitEndpoint::receive(&open)],
+        false,
+    )
+    .expect("register")
+    {
+        WaitRegistration::Completed(WaitOutcome::Received {
+            endpoint_index: 1,
+            snapshot,
+        }) => {
+            assert_eq!(materialize(&snapshot), Value::int(20));
+        }
+        other => panic!("expected Received(1) to beat terminal, got {other:?}"),
+    }
+
+    let closed = chan(3, 0);
+    assert!(closed.close());
+    let open = chan(4, 1);
+    open.try_send(snap_int(21), false).expect("buffered");
+    match register_wait(
+        vec![WaitEndpoint::receive(&open), WaitEndpoint::receive(&closed)],
+        false,
+    )
+    .expect("register")
+    {
+        WaitRegistration::Completed(WaitOutcome::Received {
+            endpoint_index: 0,
+            snapshot,
+        }) => {
+            assert_eq!(materialize(&snapshot), Value::int(21));
+        }
+        other => panic!("expected Received(0), got {other:?}"),
+    }
+}
+
+#[test]
+fn dropping_pending_token_cancels_wait() {
+    let ch = chan(1, 0);
+    let receiver = waiting_receive(&ch);
+    assert_eq!(ch.waiting_receiver_count(), 1);
+    drop(receiver);
+    assert_eq!(
+        ch.waiting_receiver_count(),
+        0,
+        "dropped receiver token removes its entry"
+    );
+    assert_eq!(ch.external_ref_count(), 1);
+
+    let sender = waiting_send(&ch, snap_int(3));
+    assert_eq!(ch.waiting_sender_count(), 1);
+    drop(sender);
+    assert_eq!(
+        ch.waiting_sender_count(),
+        0,
+        "dropped sender token drops its snapshot"
+    );
+    assert_eq!(ch.external_ref_count(), 1);
+
+    // Neither zombie entry consumes or delivers anything.
+    let live_receiver = waiting_receive(&ch);
+    match ch.try_send(snap_int(4), false).expect("send") {
+        TrySend::Committed => {}
+        _ => panic!("handoff to live receiver"),
+    }
+    match live_receiver.take_completion() {
+        Some(WaitOutcome::Received { snapshot, .. }) => {
+            assert_eq!(
+                materialize(&snapshot),
+                Value::int(4),
+                "dropped sender's 3 never delivered"
+            );
+        }
+        other => panic!("expected Received(4), got {other:?}"),
+    }
+}
+
+#[test]
+fn graph_sweep_never_sweeps_a_registering_waiter() {
+    for round in 0..40u64 {
+        let graph = ChannelGraph::new();
+        let ch = chan(round, 0);
+        graph.register(&ch);
+        assert!(ch.release_external_ref().reached_zero);
+        let barrier = Arc::new(Barrier::new(2));
+        let thread_ch = ch.clone();
+        let thread_barrier = barrier.clone();
+        let handle = std::thread::spawn(move || {
+            thread_barrier.wait();
+            thread_ch.try_receive(false)
+        });
+        barrier.wait();
+        let _report = graph.sweep_unreachable();
+        match handle.join().expect("waiter thread") {
+            Ok(TryReceive::Waiting(token)) => {
+                assert!(
+                    !ch.is_swept(),
+                    "round {round}: live waiter channel was swept"
+                );
+                assert!(matches!(token.cancel(), UnregisterOutcome::Removed));
+                assert!(!ch.is_swept());
+            }
+            Ok(TryReceive::ClosedEmpty) => {
+                assert!(ch.is_swept(), "round {round}: closed-empty without sweep");
+            }
+            Ok(TryReceive::Received(_)) => panic!("round {round}: no sends in this race"),
+            Err(e) => panic!("round {round}: unexpected error {e:?}"),
+        }
+    }
+}
+
+#[test]
+fn graph_sweep_never_sweeps_a_delivering_snapshots_target() {
+    for round in 0..40u64 {
+        let graph = ChannelGraph::new();
+        let a = chan(round * 2 + 1, 1);
+        let target = chan(round * 2 + 2, 0);
+        graph.register(&a);
+        graph.register(&target);
+        let held = Value::list(vec![Value::channel_with_shared(target.clone())]);
+        a.try_send(snap(&held), false).expect("buffered");
+        assert!(a.release_external_ref().reached_zero);
+        assert!(target.release_external_ref().reached_zero);
+        let barrier = Arc::new(Barrier::new(2));
+        let thread_a = a.clone();
+        let thread_barrier = barrier.clone();
+        let handle = std::thread::spawn(move || {
+            thread_barrier.wait();
+            match thread_a.try_receive(false).expect("receive registers") {
+                // Snapshots cross threads; Values (Rc) do not, so the
+                // receiver thread returns the snapshot itself.
+                TryReceive::Received(snapshot) => Some(snapshot),
+                TryReceive::ClosedEmpty => None,
+                TryReceive::Waiting(_) => panic!("queued or swept channel must not wait"),
+            }
+        });
+        barrier.wait();
+        let _report = graph.sweep_unreachable();
+        match handle.join().expect("receiver thread") {
+            Some(snapshot) => {
+                let value = materialize(&snapshot);
+                assert_eq!(value, held, "round {round}");
+                assert!(
+                    !target.is_swept(),
+                    "round {round}: swept target whose snapshot was delivered"
+                );
+                assert!(
+                    target.external_ref_count() >= 1,
+                    "round {round}: delivery conversion lost"
+                );
+            }
+            None => {
+                assert!(a.is_swept(), "round {round}: closed-empty without sweep");
+                assert!(
+                    target.is_swept(),
+                    "round {round}: lock-all sweep consistency"
+                );
+            }
+        }
+    }
 }

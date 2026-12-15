@@ -60,9 +60,17 @@
 //! `channel_handles()` include this channel). Snapshot enqueue adds
 //! internal edges; delivery to a receiver converts them to external
 //! references; dropping a snapshot without delivery (cancel, close,
-//! sweep, losing-endpoint removal) releases them. `ChannelGraph`
-//! marks from externally referenced channels following
-//! `internal_channel_handles()` edges and sweeps the rest.
+//! sweep, losing-endpoint removal) releases them. Edge adjustments
+//! made by channel operations are *deferred* to the post-lock phase
+//! and applied under each target channel's own lock (one at a time),
+//! marked in-flight from pop time, so they are atomic with respect
+//! to the guarded sweep's revalidation under that lock.
+//! `ChannelGraph` marks from externally referenced channels
+//! following `internal_channel_handles()` edges, then sweeps
+//! each candidate only after revalidating (under the candidate's
+//! lock: no external refs, no waiters, nothing in flight, internal
+//! count exactly the edges enumerated from the candidate set),
+//! repeating passes until a pass sweeps nothing.
 //!
 //! Fixed lock ordering (never inverted anywhere in this module):
 //! 1. `ChannelGraph` registry lock — never held while locking a
@@ -73,10 +81,13 @@
 //!    channel lock is ever acquired while holding one, and waker
 //!    wakeups, snapshot drops, and cross-channel stale-entry cleanup
 //!    are deferred until after all channel locks are released.
-//! External/internal reference counts are lock-free atomics, so edge
-//! adjustments on *other* channels never lock those channels.
-//! Collection therefore never races a mutating operation on a channel
-//! being swept: sweeping takes that channel's own lock.
+//! Deferred edges then take their *target* lock one at a time
+//! (never nested), which is what synchronizes them with the guarded
+//! sweep. Waker wakeups, snapshot drops, and cross-channel cleanup
+//! are likewise deferred until after all channel locks are released.
+//! Collection therefore never races a mutating operation on a
+//! channel being swept: sweeping revalidates and clears under that
+//! channel's own lock.
 
 use crate::host::HostError;
 use crate::transfer::TransferSnapshot;
@@ -329,6 +340,14 @@ pub(crate) struct ChannelInner {
     pub(crate) changed: Condvar,
     pub(crate) external_refs: AtomicU64,
     pub(crate) internal_refs: AtomicU64,
+    /// Edges of snapshots already popped for delivery whose
+    /// internal-to-external conversion is deferred to the post-lock
+    /// phase. Incremented (lock-free) at pop time under the source
+    /// channel lock; decremented inside the target lock when the
+    /// deferred conversion applies. The guarded sweep refuses to
+    /// sweep a channel with a nonzero in-flight count, so a delivery
+    /// racing collection is never swept out from under its receiver.
+    pub(crate) in_flight_edges: AtomicU64,
 }
 
 impl ChannelInner {
@@ -341,6 +360,7 @@ impl ChannelInner {
             // runtime releases it when that handle leaves every heap.
             external_refs: AtomicU64::new(1),
             internal_refs: AtomicU64::new(0),
+            in_flight_edges: AtomicU64::new(0),
         }
     }
 }
@@ -373,9 +393,72 @@ struct Effects {
     wakes: Vec<Waker>,
     completed_tokens: Vec<Arc<WaitInner>>,
     dropped_snapshots: Vec<TransferSnapshot>,
+    /// Internal-edge adjustments deferred until after the current
+    /// channel locks are released. Applying each under its *target*
+    /// channel lock (one lock at a time, fixed order) synchronizes
+    /// counter changes with the guarded sweep's revalidation under
+    /// that same lock; no channel lock is ever taken nested here.
+    deferred_edges: Vec<DeferredEdge>,
+}
+
+enum DeferredEdge {
+    Register(Arc<ChannelShared>),
+    Release(Arc<ChannelShared>),
+    Materialize(Arc<ChannelShared>),
+}
+
+fn defer_register_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
+    for target in snapshot.channel_handles() {
+        effects.deferred_edges.push(DeferredEdge::Register(target));
+    }
+}
+
+fn defer_release_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
+    for target in snapshot.channel_handles() {
+        effects.deferred_edges.push(DeferredEdge::Release(target));
+    }
+}
+
+/// Record a delivery conversion for a snapshot just popped from a
+/// queue/waiting entry. The in-flight count is raised now (under the
+/// source lock, lock-free on the target) so a concurrent guarded
+/// sweep of the target observes it and stands down; the conversion
+/// itself applies later under the target lock.
+fn defer_materialize_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
+    for target in snapshot.channel_handles() {
+        atomic_inc(&target.inner.in_flight_edges);
+        effects
+            .deferred_edges
+            .push(DeferredEdge::Materialize(target));
+    }
+}
+
+fn apply_deferred_edges(edges: Vec<DeferredEdge>) {
+    for edge in edges {
+        let target = match edge {
+            DeferredEdge::Register(target) => {
+                let _guard = lock(&target.inner.state);
+                atomic_inc(&target.inner.internal_refs);
+                continue;
+            }
+            DeferredEdge::Release(target) => {
+                let _guard = lock(&target.inner.state);
+                atomic_dec(&target.inner.internal_refs);
+                continue;
+            }
+            DeferredEdge::Materialize(target) => target,
+        };
+        let _guard = lock(&target.inner.state);
+        atomic_dec(&target.inner.internal_refs);
+        atomic_inc(&target.inner.external_refs);
+        atomic_dec(&target.inner.in_flight_edges);
+    }
 }
 
 fn finish_effects(mut effects: Effects) {
+    // Deferred edge adjustments first (each under its target lock):
+    // counters are coherent before any cleanup pump observes them.
+    apply_deferred_edges(std::mem::take(&mut effects.deferred_edges));
     // Drop snapshots outside any channel lock: dropping frees nodes and
     // strong shared handles deterministically.
     let dropped = std::mem::take(&mut effects.dropped_snapshots);
@@ -392,6 +475,7 @@ fn finish_effects(mut effects: Effects) {
             continue;
         }
         let mut cleanup_effects = cleanup_token_channels(&token);
+        apply_deferred_edges(std::mem::take(&mut cleanup_effects.deferred_edges));
         let dropped = std::mem::take(&mut cleanup_effects.dropped_snapshots);
         drop(dropped);
         wakes.append(&mut cleanup_effects.wakes);
@@ -488,7 +572,8 @@ impl WaitInner {
 /// A handle to one registered multi-endpoint wait. Exactly one
 /// endpoint commits; the token's completion is consumed exactly once
 /// (by `take_completion`, `wait_blocking`, or a consuming cancel that
-/// finds it already completed).
+/// finds it already completed). Dropping a still-pending token
+/// cancels its wait (see the `Drop` impl).
 #[derive(Clone)]
 pub struct WaitToken {
     inner: Arc<WaitInner>,
@@ -559,6 +644,21 @@ impl WaitToken {
     }
 }
 
+impl Drop for WaitToken {
+    /// Dropping a token whose wait is still pending cancels the wait
+    /// (entries removed, waiting send snapshots dropped, nothing
+    /// consumed), exactly like `cancel`. Dropping after completion
+    /// (or while a pump has the token Reserved and is about to store
+    /// its outcome) is a no-op here: the completer's cleanup removes
+    /// any remaining entries. Runtimes that hand tokens to tasks
+    /// therefore never leak zombie waiters when a task is dropped.
+    fn drop(&mut self) {
+        if self.inner.is_pending() {
+            let _ = unregister_token(&self.inner);
+        }
+    }
+}
+
 /// Outcome of cancelling/unregistering a wait token.
 pub enum UnregisterOutcome {
     /// Entries were removed and no endpoint had committed.
@@ -603,12 +703,13 @@ fn remove_token_entries_locked(
     state: &mut ChannelState,
     token: &Arc<WaitInner>,
     dropped: &mut Vec<TransferSnapshot>,
+    effects: &mut Effects,
 ) {
     let mut kept_senders: VecDeque<SenderEntry> = VecDeque::with_capacity(state.senders.len());
     for entry in state.senders.drain(..) {
         if Arc::ptr_eq(&entry.token, token) {
             atomic_dec(&inner.external_refs);
-            release_snapshot_internal_edges(&entry.snapshot);
+            defer_release_edges(effects, &entry.snapshot);
             dropped.push(entry.snapshot);
         } else {
             kept_senders.push_back(entry);
@@ -637,7 +738,7 @@ fn cleanup_token_channels(token: &Arc<WaitInner>) -> Effects {
         let mut dropped: Vec<TransferSnapshot> = Vec::new();
         {
             let mut state = lock(&inner.state);
-            remove_token_entries_locked(inner, &mut state, token, &mut dropped);
+            remove_token_entries_locked(inner, &mut state, token, &mut dropped, &mut effects);
             pump_locked(inner, inner.capacity, &mut state, &mut effects);
             inner.changed.notify_all();
         }
@@ -675,9 +776,12 @@ fn unregister_token(token: &Arc<WaitInner>) -> UnregisterOutcome {
 
 /// Add one internal edge per distinct channel handle in `snapshot`
 /// (its `channel_handles()`), as when a snapshot is enqueued in a
-/// channel queue or a waiting sender entry.
+/// channel queue or a waiting sender entry. Each adjustment is made
+/// under the target channel's lock; callers must not hold any channel
+/// lock (internal engine paths defer instead — see `Effects`).
 pub fn register_snapshot_internal_edges(snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
+        let _guard = lock(&target.inner.state);
         atomic_inc(&target.inner.internal_refs);
     }
 }
@@ -688,6 +792,7 @@ pub fn register_snapshot_internal_edges(snapshot: &TransferSnapshot) {
 /// more often than registering never underflows.
 pub fn release_snapshot_internal_edges(snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
+        let _guard = lock(&target.inner.state);
         atomic_dec(&target.inner.internal_refs);
     }
 }
@@ -697,6 +802,9 @@ pub fn release_snapshot_internal_edges(snapshot: &TransferSnapshot) {
 /// materialization into the destination heap (SPEC 10.7).
 pub fn materialize_snapshot_internal_edges(snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
+        // Both counters move inside the target lock, atomically with
+        // respect to the guarded sweep's revalidation under it.
+        let _guard = lock(&target.inner.state);
         atomic_dec(&target.inner.internal_refs);
         atomic_inc(&target.inner.external_refs);
     }
@@ -722,7 +830,7 @@ fn prune_stale_fronts(inner: &ChannelInner, state: &mut ChannelState, effects: &
     {
         let entry = state.senders.pop_front().expect("stale sender checked");
         atomic_dec(&inner.external_refs);
-        release_snapshot_internal_edges(&entry.snapshot);
+        defer_release_edges(effects, &entry.snapshot);
         effects.dropped_snapshots.push(entry.snapshot);
     }
 }
@@ -754,7 +862,7 @@ fn pump_locked(
             let receiver = state.receivers.pop_front().expect("receiver checked");
             let snapshot = state.queue.pop_front().expect("message checked");
             atomic_dec(&inner.external_refs);
-            materialize_snapshot_internal_edges(&snapshot);
+            defer_materialize_edges(effects, &snapshot);
             store_reserved_outcome(
                 &receiver.token,
                 WaitOutcome::Received {
@@ -796,7 +904,7 @@ fn pump_locked(
             let sender = state.senders.pop_front().expect("sender checked");
             atomic_dec(&inner.external_refs);
             atomic_dec(&inner.external_refs);
-            materialize_snapshot_internal_edges(&sender.snapshot);
+            defer_materialize_edges(effects, &sender.snapshot);
             store_reserved_outcome(
                 &receiver.token,
                 WaitOutcome::Received {
@@ -872,7 +980,7 @@ fn close_locked(
     // …and waiting senders fail: closed before commit.
     while let Some(sender) = state.senders.pop_front() {
         atomic_dec(&inner.external_refs);
-        release_snapshot_internal_edges(&sender.snapshot);
+        defer_release_edges(effects, &sender.snapshot);
         effects.dropped_snapshots.push(sender.snapshot);
         complete_token(
             &sender.token,
@@ -885,7 +993,7 @@ fn close_locked(
     true
 }
 
-fn sweep_locked(
+fn clear_locked(
     inner: &ChannelInner,
     state: &mut ChannelState,
     effects: &mut Effects,
@@ -895,14 +1003,14 @@ fn sweep_locked(
     state.swept = true;
     while let Some(snapshot) = state.queue.pop_front() {
         report.internal_edges_released += snapshot.channel_handles().len();
-        release_snapshot_internal_edges(&snapshot);
+        defer_release_edges(effects, &snapshot);
         effects.dropped_snapshots.push(snapshot);
         report.buffered_dropped += 1;
     }
     while let Some(sender) = state.senders.pop_front() {
         atomic_dec(&inner.external_refs);
         report.internal_edges_released += sender.snapshot.channel_handles().len();
-        release_snapshot_internal_edges(&sender.snapshot);
+        defer_release_edges(effects, &sender.snapshot);
         effects.dropped_snapshots.push(sender.snapshot);
         report.waiting_senders_dropped += 1;
         complete_token(
@@ -1015,7 +1123,14 @@ fn verdict(endpoint: &RawEndpoint, state: &ChannelState) -> Verdict {
                 } else {
                     Verdict::Live
                 }
-            } else if state.queue.len() < endpoint.capacity || !state.receivers.is_empty() {
+            } else if state.queue.len() < endpoint.capacity {
+                // Bounded commit requires actual buffer space. A
+                // waiting receiver is *not* sufficient: if the front
+                // receiver's token is Reserved (completing via another
+                // channel), the pump cannot deliver into it, and
+                // pushing anyway would exceed capacity. With space
+                // available the enqueue is safe regardless of receiver
+                // state (pump delivers head-first when it can).
                 Verdict::Committable
             } else {
                 Verdict::Live
@@ -1027,9 +1142,17 @@ fn verdict(endpoint: &RawEndpoint, state: &ChannelState) -> Verdict {
                 .front()
                 .map(|entry| entry.token.is_pending())
                 .unwrap_or(false);
-            if !state.queue.is_empty() || pending_sender {
+            // A receive may commit only when no receiver is ahead of
+            // it. A Reserved front receiver is ahead even though it
+            // cannot be pumped yet (its token is completing via
+            // another endpoint): popping the queue or taking the head
+            // sender now would bypass it and could steal a message
+            // its reservation rolls back to claim. Registering behind
+            // it is safe — the completer's cleanup pumps this channel.
+            let nobody_ahead = state.receivers.is_empty();
+            if nobody_ahead && (!state.queue.is_empty() || pending_sender) {
                 Verdict::Committable
-            } else if state.closed || state.swept {
+            } else if (state.closed || state.swept) && state.queue.is_empty() && !pending_sender {
                 Verdict::TerminalClosedEmpty
             } else {
                 Verdict::Live
@@ -1102,7 +1225,7 @@ fn insert_waiting(
                 if is_closed {
                     effects.dropped_snapshots.push(snapshot);
                 } else {
-                    register_snapshot_internal_edges(&snapshot);
+                    defer_register_edges(effects, &snapshot);
                     atomic_inc(&inner.external_refs);
                     let state = &mut *guards[slots
                         .iter()
@@ -1213,7 +1336,13 @@ fn register_wait_inner(
                                     .pop_front()
                                     .expect("reserved receiver still queued");
                                 atomic_dec(&inner.external_refs);
-                                materialize_snapshot_internal_edges(&snapshot);
+                                // The snapshot arrives unregistered on
+                                // this direct path: register its edges
+                                // first, then convert, so internal
+                                // counts are unchanged net and external
+                                // gains exactly one (delivery).
+                                defer_register_edges(&mut effects, &snapshot);
+                                defer_materialize_edges(&mut effects, &snapshot);
                                 store_reserved_outcome(
                                     &receiver.token,
                                     WaitOutcome::Received {
@@ -1238,7 +1367,7 @@ fn register_wait_inner(
                             }
                         }
                     } else {
-                        register_snapshot_internal_edges(&snapshot);
+                        defer_register_edges(&mut effects, &snapshot);
                         let state = &mut *guards[slots
                             .iter()
                             .position(|slot| slot.key == key)
@@ -1258,8 +1387,12 @@ fn register_wait_inner(
                             .position(|slot| slot.key == key)
                             .expect("slot exists for endpoint channel")];
                         prune_stale_fronts(&inner, state, &mut effects);
-                        if let Some(snapshot) = state.queue.pop_front() {
-                            materialize_snapshot_internal_edges(&snapshot);
+                        // Never bypass a receiver ahead (pending or
+                        // Reserved): fall back to registering behind it.
+                        if !state.receivers.is_empty() {
+                            None
+                        } else if let Some(snapshot) = state.queue.pop_front() {
+                            defer_materialize_edges(&mut effects, &snapshot);
                             Some(snapshot)
                         } else if let Some(sender_token) =
                             state.senders.front().map(|entry| entry.token.clone())
@@ -1270,7 +1403,7 @@ fn register_wait_inner(
                                     .pop_front()
                                     .expect("reserved sender still queued");
                                 atomic_dec(&inner.external_refs);
-                                materialize_snapshot_internal_edges(&sender.snapshot);
+                                defer_materialize_edges(&mut effects, &sender.snapshot);
                                 let snapshot = sender.snapshot;
                                 store_reserved_outcome(
                                     &sender.token,
@@ -1353,12 +1486,16 @@ fn register_wait_inner(
 /// committing, consuming, enqueueing, or registering anything (any
 /// send snapshots are dropped without edge registration). Endpoints
 /// are evaluated in supplied order under all involved channel locks
-/// (taken in fixed address order): the first immediately committable
-/// endpoint commits exactly once, a first terminal closed/drained
-/// receive completes closed-empty, closed send endpoints are ignored
-/// while any live endpoint remains, and otherwise every live endpoint
-/// is registered under one returned token. Losing endpoints never
-/// consume or reorder messages.
+/// (taken in fixed address order) with pinned precedence: phase 1 —
+/// the first immediately committable endpoint (in supplied order)
+/// commits exactly once, and committable outcomes always beat
+/// terminal ones regardless of endpoint order; phase 2 — otherwise
+/// the first terminal closed/drained receive (in supplied order)
+/// completes closed-empty; closed send endpoints are ignored while
+/// any live endpoint remains (a wait of only closed sends completes
+/// with the first one's `send on closed channel` error); otherwise
+/// every live endpoint is registered under one returned token.
+/// Losing endpoints never consume or reorder messages.
 pub fn register_wait(
     endpoints: Vec<WaitEndpoint>,
     cancelled: bool,
@@ -1423,12 +1560,18 @@ impl ChannelShared {
     /// channel into a heap, or a waiting task taking its handle).
     /// Returns the new count.
     pub fn add_external_ref(&self) -> u64 {
+        // Under the state lock so the guarded sweep's revalidation
+        // (external == 0 under the same lock) is atomic against this.
+        let _guard = lock(&self.inner.state);
         atomic_inc(&self.inner.external_refs)
     }
     /// Release one external handle. Reaching zero is the runtime's
     /// signal to run channel-graph collection.
     pub fn release_external_ref(&self) -> ExternalRefRelease {
-        let remaining = atomic_dec(&self.inner.external_refs);
+        let remaining = {
+            let _guard = lock(&self.inner.state);
+            atomic_dec(&self.inner.external_refs)
+        };
         ExternalRefRelease {
             remaining,
             reached_zero: remaining == 0,
@@ -1501,21 +1644,63 @@ impl ChannelShared {
         newly_closed
     }
 
-    /// Deterministic sweep of this channel's queued/waiting snapshots
-    /// (collector use on an unreachable channel): releases their
-    /// internal edges, drops the snapshots, wakes any waiters with
-    /// the closed outcomes, and marks the channel swept so later
-    /// sends fail closed and receives observe closed-empty.
+    /// Deterministic *unconditional* clear of this channel's
+    /// queued/waiting snapshots: releases their internal edges, drops
+    /// the snapshots, wakes any waiters with the closed outcomes, and
+    /// marks the channel swept so later sends fail closed and
+    /// receives observe closed-empty. Collector sweeps of channels
+    /// that must be proven unreachable should use the guarded
+    /// `sweep_if_unreachable` path (via `ChannelGraph`) instead;
+    /// this entry point is for explicit teardown where the caller
+    /// has already established unreachability.
     pub fn sweep(&self) -> ChannelSweepReport {
         let mut effects = Effects::default();
         let report = {
             let mut state = lock(&self.inner.state);
-            let report = sweep_locked(&self.inner, &mut state, &mut effects);
+            let report = clear_locked(&self.inner, &mut state, &mut effects);
             self.inner.changed.notify_all();
             report
         };
         finish_effects(effects);
         report
+    }
+
+    /// Single-channel guarded sweep: revalidates
+    /// unreachability *under this channel's lock* and only then
+    /// clears, atomically with respect to every operation that takes
+    /// the same lock (waiter registration/removal, external-ref
+    /// add/release, deferred edge application, public edge helpers).
+    /// Refuses (returns `None`, channel untouched) when any live
+    /// claim appeared since the mark phase: external refs nonzero,
+    /// waiters present, a delivery conversion still in flight, or an
+    /// internal-ref count differing from
+    /// `expected_internal_from_candidates` (the edges into this
+    /// channel enumerated from the unreachable candidate set — a
+    /// mismatch means a new edge arrived from outside the set, e.g.
+    /// a concurrent enqueue or an in-flight delivery from a live
+    /// channel, so this channel may be reachable after all).
+    pub fn sweep_if_unreachable(
+        &self,
+        expected_internal_from_candidates: u64,
+    ) -> Option<ChannelSweepReport> {
+        let mut effects = Effects::default();
+        let report = {
+            let mut state = lock(&self.inner.state);
+            let still_unreachable = !state.swept
+                && self.inner.external_refs.load(SeqCst) == 0
+                && self.inner.in_flight_edges.load(SeqCst) == 0
+                && state.senders.is_empty()
+                && state.receivers.is_empty()
+                && self.inner.internal_refs.load(SeqCst) == expected_internal_from_candidates;
+            if !still_unreachable {
+                return None;
+            }
+            let report = clear_locked(&self.inner, &mut state, &mut effects);
+            self.inner.changed.notify_all();
+            report
+        };
+        finish_effects(effects);
+        Some(report)
     }
 
     /// Single-endpoint `try_send` through the multi-wait engine:
@@ -1663,18 +1848,92 @@ impl ChannelGraph {
     /// not reach, cascading internal-edge releases, and unregister
     /// them. Channels with live waiters are never swept: a waiting
     /// entry holds an external reference, so such channels mark.
+    ///
+    /// Each pass locks *all* candidates simultaneously (fixed
+    /// inner-address order — the same order multi-endpoint
+    /// registration uses), revalidates every candidate under all of
+    /// those locks (external refs zero, no waiters, no delivery in
+    /// flight, internal-ref count exactly the edges enumerated from
+    /// the candidate set's queued/waiting snapshots), and clears the
+    /// still-unreachable ones before releasing any lock. No waiter
+    /// registration, delivery pop, or edge conversion on any
+    /// candidate can interleave with the check-and-clear, so a
+    /// channel that became live after the mark is never swept.
+    /// Passes repeat until a pass sweeps nothing, so releases from
+    /// one pass unblock candidates in the next.
     pub fn sweep_unreachable(&self) -> ChannelGraphSweepReport {
-        let live = self.live_channels();
-        let reachable = self.mark_reachable();
         let mut report = ChannelGraphSweepReport::default();
-        for channel in &live {
-            if !reachable.contains(&Self::key(channel)) {
-                let swept = channel.sweep();
-                report.channels_swept += 1;
-                report.buffered_dropped += swept.buffered_dropped;
-                report.waiting_senders_dropped += swept.waiting_senders_dropped;
-                report.waiting_receivers_dropped += swept.waiting_receivers_dropped;
-                report.internal_edges_released += swept.internal_edges_released;
+        loop {
+            let live = self.live_channels();
+            let reachable = self.mark_reachable();
+            let mut candidates: Vec<Arc<ChannelShared>> = live
+                .into_iter()
+                .filter(|channel| !reachable.contains(&Self::key(channel)))
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            candidates.sort_by_key(|channel| Arc::as_ptr(&channel.inner) as usize);
+            let swept: Vec<Arc<ChannelShared>> = {
+                let mut guards: Vec<MutexGuard<'_, ChannelState>> = candidates
+                    .iter()
+                    .map(|channel| lock(&channel.inner.state))
+                    .collect();
+                let mut effects = Effects::default();
+                let mut to_sweep: Vec<usize> = Vec::new();
+                for (index, channel) in candidates.iter().enumerate() {
+                    // Edges into this candidate from the candidate
+                    // set, enumerated under all candidate locks.
+                    let expected: u64 = guards
+                        .iter()
+                        .flat_map(|state| {
+                            state
+                                .queue
+                                .iter()
+                                .chain(state.senders.iter().map(|sender| &sender.snapshot))
+                        })
+                        .filter(|snapshot| snapshot.contains_channel(channel))
+                        .count() as u64;
+                    let state = &*guards[index];
+                    let still_unreachable = !state.swept
+                        && channel.inner.external_refs.load(SeqCst) == 0
+                        && channel.inner.in_flight_edges.load(SeqCst) == 0
+                        && state.senders.is_empty()
+                        && state.receivers.is_empty()
+                        && channel.inner.internal_refs.load(SeqCst) == expected;
+                    if still_unreachable {
+                        to_sweep.push(index);
+                    }
+                }
+                if to_sweep.is_empty() {
+                    Vec::new()
+                } else {
+                    for &index in &to_sweep {
+                        let swept_one = clear_locked(
+                            &candidates[index].inner,
+                            &mut *guards[index],
+                            &mut effects,
+                        );
+                        report.channels_swept += 1;
+                        report.buffered_dropped += swept_one.buffered_dropped;
+                        report.waiting_senders_dropped += swept_one.waiting_senders_dropped;
+                        report.waiting_receivers_dropped += swept_one.waiting_receivers_dropped;
+                        report.internal_edges_released += swept_one.internal_edges_released;
+                        candidates[index].inner.changed.notify_all();
+                    }
+                    let swept_arcs: Vec<Arc<ChannelShared>> = to_sweep
+                        .iter()
+                        .map(|&index| candidates[index].clone())
+                        .collect();
+                    drop(guards);
+                    finish_effects(effects);
+                    swept_arcs
+                }
+            };
+            if swept.is_empty() {
+                break;
+            }
+            for channel in &swept {
                 self.unregister(channel);
             }
         }
@@ -1684,5 +1943,157 @@ impl ChannelGraph {
     /// Alias for `sweep_unreachable`.
     pub fn collect(&self) -> ChannelGraphSweepReport {
         self.sweep_unreachable()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::Value;
+
+    fn snap_int(n: i64) -> TransferSnapshot {
+        TransferSnapshot::from_value(&Value::int(n)).expect("snapshot")
+    }
+
+    fn snap_value(value: &Value) -> TransferSnapshot {
+        TransferSnapshot::from_value(value).expect("snapshot")
+    }
+
+    /// A Reserved front receiver (its multi-wait token is being
+    /// completed via another channel) must block bounded sends from
+    /// overflowing the buffer and immediate receives from bypassing
+    /// it. Reservation is forced directly here to deterministically
+    /// reproduce the transient state a cross-channel pump creates.
+    #[test]
+    fn reserved_front_receiver_blocks_bounded_overflow_and_receive_bypass() {
+        let a = Arc::new(ChannelShared::new_with_capacity(1, 1));
+        let b = Arc::new(ChannelShared::new_with_capacity(2, 0));
+        let token = match register_wait(
+            vec![WaitEndpoint::receive(&a), WaitEndpoint::receive(&b)],
+            false,
+        )
+        .expect("register")
+        {
+            WaitRegistration::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        assert!(
+            token.inner.try_reserve(),
+            "simulate other-channel pump claiming the token"
+        );
+
+        // First bounded send fits (queue 0 -> 1) and commits; the pump
+        // cannot deliver into the Reserved receiver, so it stays queued.
+        assert!(matches!(
+            a.try_send(snap_int(1), false),
+            Ok(TrySend::Committed)
+        ));
+        assert_eq!(a.queued_count(), 1);
+
+        // Second bounded send must wait behind the full buffer — never
+        // push past capacity just because a receiver entry exists.
+        let overflowed_sender = match a.try_send(snap_int(2), false).expect("send 2") {
+            TrySend::Waiting(token) => token,
+            TrySend::Committed => {
+                panic!("bounded send overflowed capacity behind Reserved receiver")
+            }
+        };
+        assert_eq!(
+            a.queued_count(),
+            1,
+            "queued_count must never exceed capacity"
+        );
+
+        // An immediate receive must not bypass the Reserved receiver.
+        let behind_receiver = match a.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("receive bypassed Reserved front receiver: {other:?}"),
+        };
+        assert_eq!(a.queued_count(), 1);
+
+        // Roll the reservation back and cancel the multi-wait token:
+        // cleanup pumps a, delivering 1 to the receiver behind it and
+        // promoting the waiting sender's 2 into the freed slot (FIFO).
+        token.inner.release_reservation();
+        assert!(matches!(token.cancel(), UnregisterOutcome::Removed));
+        match behind_receiver.take_completion() {
+            Some(WaitOutcome::Received { snapshot, .. }) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(1)
+                );
+            }
+            other => panic!("expected Received(1), got {other:?}"),
+        }
+        match overflowed_sender.take_completion() {
+            Some(WaitOutcome::Sent { endpoint_index: 0 }) => {}
+            other => panic!("expected Sent, got {other:?}"),
+        }
+        assert_eq!(a.queued_count(), 1);
+        match a.try_receive(false).expect("receive 2") {
+            TryReceive::Received(snapshot) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(2)
+                );
+            }
+            other => panic!("expected immediate 2, got {other:?}"),
+        }
+        assert_eq!(a.external_ref_count(), 1);
+        assert_eq!(b.external_ref_count(), 1);
+    }
+
+    #[test]
+    fn guarded_sweep_revalidates_external_waiter_and_internal_count() {
+        let ch = Arc::new(ChannelShared::new_with_capacity(1, 1));
+        // External reference present: refuse.
+        assert!(ch.sweep_if_unreachable(0).is_none());
+        assert!(!ch.is_swept());
+        assert!(ch.release_external_ref().reached_zero);
+
+        // A registered waiter (holds an external reference): refuse.
+        let waiter = match ch.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        assert!(ch.sweep_if_unreachable(0).is_none());
+        assert!(!ch.is_swept());
+        assert!(matches!(waiter.cancel(), UnregisterOutcome::Removed));
+
+        // Internal-count mismatch (a self-edge arrived from outside
+        // the prediction): refuse; matching prediction sweeps.
+        let self_value = Value::channel_with_shared(ch.clone());
+        assert!(matches!(
+            ch.try_send(snap_value(&self_value), false),
+            Ok(TrySend::Committed)
+        ));
+        assert_eq!(ch.internal_ref_count(), 1);
+        assert!(ch.sweep_if_unreachable(0).is_none());
+        assert!(!ch.is_swept());
+        assert_eq!(ch.queued_count(), 1);
+        let report = ch.sweep_if_unreachable(1).expect("matching count sweeps");
+        assert_eq!(report.buffered_dropped, 1);
+        assert!(ch.is_swept());
+        assert_eq!(ch.internal_ref_count(), 0);
+        assert_eq!(ch.queued_count(), 0);
+    }
+
+    #[test]
+    fn guarded_sweep_refuses_while_delivery_in_flight() {
+        let target = Arc::new(ChannelShared::new_with_capacity(2, 0));
+        assert!(target.release_external_ref().reached_zero);
+        let held = Value::channel_with_shared(target.clone());
+        let snapshot = snap_value(&held);
+        register_snapshot_internal_edges(&snapshot);
+        assert_eq!(target.internal_ref_count(), 1);
+        drop(snapshot);
+        // Simulate a delivery pop whose conversion is deferred: the
+        // target is still counted internal, plus one in flight.
+        atomic_inc(&target.inner.in_flight_edges);
+        assert!(target.sweep_if_unreachable(1).is_none());
+        assert!(!target.is_swept());
+        atomic_dec(&target.inner.in_flight_edges);
+        assert!(target.sweep_if_unreachable(1).is_some());
+        assert!(target.is_swept());
     }
 }
