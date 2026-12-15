@@ -828,6 +828,9 @@ impl Interpreter {
         if callback.interpreter_id() != self.id {
             return Err(err_kind(line, "host", "callback belongs to a different interpreter"));
         }
+        if let Err(e) = callback.check_origin_thread() {
+            return Err(host_err(line, &e));
+        }
         for arg in args {
             self.register_cells_deep(arg);
         }

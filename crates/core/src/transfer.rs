@@ -36,12 +36,12 @@
 //! destination cell before resolving its interior, so cycles through
 //! cells/closures/records/enums/containers round-trip.
 
-use crate::host::{HostError, HostValue, NativeFn, NativeFnVal};
+use crate::host::{HostDescriptor, HostError, HostValue, NativeFn, NativeFnVal, SharedHostHandle, TransferPolicy};
 use crate::value::{
     CellVal, ChannelShared, EnumTypeVal, EnumVal, EnumVariantVal, Number, RecordTypeVal,
     RecordVal, Value, VmFunctionVal,
 };
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
@@ -52,9 +52,10 @@ pub const CANNOT_TRANSFER_TASK_MESSAGE: &str = "cannot transfer task across isol
 /// Exact rejection for a module namespace used as data (SPEC 10.7).
 pub const CANNOT_TRANSFER_MODULE_MESSAGE: &str =
     "cannot transfer module namespace across isolate boundary";
-/// Exact rejection for a Local host value (SPEC 10.6/10.7). Current host
-/// values are all Local; a later slice adds descriptor Transfer/Shared
-/// policies through the resolver hooks below.
+/// Exact rejection for a Local host value (SPEC 10.6/10.7): kind
+/// "value", this message, atomic build failure. Transfer host
+/// values instead store their transfer payload, Shared host values
+/// store a strong shared handle (see HostTransferSnapshot).
 pub const CANNOT_TRANSFER_HOST_MESSAGE: &str = "cannot transfer host value across isolate boundary";
 
 /// Index of a node in a snapshot arena. Roots and edges are NodeIds, so
@@ -177,16 +178,48 @@ impl NativeFunctionIdentity {
     }
 }
 
-/// Opaque host payload stored in a snapshot: the extension point for the
-/// later host-descriptor slice (SPEC 10.6): `Shared` will carry the
-/// thread-safe shared host handle; `Transferred` carries the owned
-/// payload a host Transfer function produced at build time, to be
-/// turned into an independent destination handle at materialize time.
-/// No current host value produces either: the default hook returns
-/// None and the builder rejects Local host values.
+/// Payload a host value contributes to a snapshot, by descriptor policy
+/// (SPEC 10.6/10.7). Shared is a strong thread-safe handle clone:
+/// materialization yields another handle to the same resource and the
+/// handle is an opaque leaf (its interior is never traversed).
+/// Transferred is the independent Send+Sync payload the descriptor
+/// transfer function produced at build time, plus the descriptor
+/// identity needed to restore it; restoring clones payload data into
+/// a fresh destination value, so one snapshot materializes repeatedly
+/// into independent copies.
+#[derive(Clone)]
 pub enum HostTransferSnapshot {
-    Shared(Arc<dyn Any + Send + Sync>),
-    Transferred(Box<dyn Any + Send>),
+    Shared(SharedHostHandle),
+    Transferred(TransferredHostPayload),
+}
+
+/// Independent payload produced by a Transfer descriptor at build time.
+/// Carries the destination descriptor (as an Arc snapshot of its
+/// Send+Sync erased tables) so the default resolver can restore it;
+/// a destination resolver with a registry should prefer its own
+/// destination descriptor via resolve_transferred_host.
+#[derive(Clone)]
+pub struct TransferredHostPayload {
+    type_name: String,
+    type_id: TypeId,
+    descriptor: Arc<HostDescriptor>,
+    payload: Arc<dyn Any + Send + Sync>,
+}
+
+impl TransferredHostPayload {
+    pub fn new(type_name: String, type_id: TypeId, descriptor: Arc<HostDescriptor>, payload: Arc<dyn Any + Send + Sync>) -> Self {
+        TransferredHostPayload { type_name, type_id, descriptor, payload }
+    }
+    pub fn type_name(&self) -> &str { &self.type_name }
+    pub fn type_id(&self) -> TypeId { self.type_id }
+    pub fn payload(&self) -> &(dyn Any + Send + Sync) { &*self.payload }
+    pub fn descriptor(&self) -> &Arc<HostDescriptor> { &self.descriptor }
+}
+
+impl fmt::Debug for TransferredHostPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TransferredHostPayload {{ type: {:?}, .. }}", self.type_name)
+    }
 }
 
 impl fmt::Debug for HostTransferSnapshot {
@@ -291,14 +324,29 @@ pub trait TransferResolver {
     }
 
     /// Host extension point (SPEC 10.6): classify a host value for
-    /// transfer. Returning None (the default, and the only behavior for
-    /// today's all-Local host values) rejects it with
-    /// `cannot transfer host value across isolate boundary`. A later
-    /// slice overrides this per descriptor policy: Shared payloads are
-    /// stored as strong references, Transferred payloads are produced
-    /// by the host's transfer function and owned by the snapshot.
-    fn host_snapshot(&self, _host: &HostValue) -> Result<Option<HostTransferSnapshot>, HostError> {
-        Ok(None)
+    /// transfer, by descriptor policy. The default implements the
+    /// policy directly: Local returns None (the builder rejects it
+    /// with `cannot transfer host value across isolate boundary`,
+    /// kind "value"), Shared stores a strong shared-handle clone,
+    /// and Transfer runs the descriptor transfer function and stores
+    /// its payload. Executors may override per descriptor policy.
+    fn host_snapshot(&self, host: &HostValue) -> Result<Option<HostTransferSnapshot>, HostError> {
+        match host.transfer_policy() {
+            TransferPolicy::Local => Ok(None),
+            TransferPolicy::Shared => match host.shared_handle() {
+                Some(handle) => Ok(Some(HostTransferSnapshot::Shared(handle))),
+                None => Err(HostError::host(format!("shared host value of type '{}' has no shared handle", host.type_name()))),
+            },
+            TransferPolicy::Transfer => {
+                let payload = host.transfer_payload()?;
+                Ok(Some(HostTransferSnapshot::Transferred(TransferredHostPayload::new(
+                    host.type_name().to_string(),
+                    host.descriptor_type_id(),
+                    Arc::new((**host.descriptor()).clone()),
+                    payload,
+                ))))
+            }
+        }
     }
 
     /// Rebind a user function to the destination isolate after its
@@ -372,12 +420,41 @@ pub trait TransferResolver {
         Ok(key.to_type())
     }
 
-    /// Materialize a host payload captured by `host_snapshot`. The
-    /// default rejects: no current (Local) host value can be stored, so
-    /// this is unreachable unless a custom build hook and the default
-    /// materialize hook are mismatched.
-    fn resolve_host(&self, _host: &HostTransferSnapshot) -> Result<Value, HostError> {
-        Err(HostError::value(CANNOT_TRANSFER_HOST_MESSAGE))
+    /// Materialize a host payload captured by host_snapshot. The
+    /// default handles both policies: Shared yields another handle
+    /// to the same resource; Transferred restores an independent
+    /// destination value from the snapshot payload. Destination
+    /// resolvers with a host-type registry override the
+    /// resolve_shared_host / resolve_transferred_host hooks below
+    /// (keyed by type name / descriptor identity) instead.
+    fn resolve_host(&self, host: &HostTransferSnapshot) -> Result<Value, HostError> {
+        match host {
+            HostTransferSnapshot::Shared(handle) => Ok(match self.resolve_shared_host(handle)? {
+                Some(value) => value,
+                None => handle.to_value(),
+            }),
+            HostTransferSnapshot::Transferred(payload) => Ok(match self.resolve_transferred_host(payload.type_name(), payload.payload())? {
+                Some(value) => value,
+                None => {
+                    let descriptor = Rc::new((**payload.descriptor()).clone());
+                    descriptor.restore_wrapped(payload.payload())?
+                }
+            }),
+        }
+    }
+
+    /// Destination-registry hook for Shared handles: return Some to
+    /// bind the handle through the destination isolate's descriptor
+    /// for its type, or None for the default same-resource handle.
+    fn resolve_shared_host(&self, _handle: &SharedHostHandle) -> Result<Option<Value>, HostError> {
+        Ok(None)
+    }
+
+    /// Destination-registry hook for Transferred payloads, keyed by
+    /// host type name: return Some to restore through the destination
+    /// descriptor, or None to restore through the snapshot descriptor.
+    fn resolve_transferred_host(&self, _type_name: &str, _payload: &(dyn Any + Send + Sync)) -> Result<Option<Value>, HostError> {
+        Ok(None)
     }
 }
 
@@ -482,6 +559,28 @@ impl TransferSnapshot {
         self.nodes.iter().any(|node| matches!(node, TransferNode::Channel(s) if Arc::ptr_eq(s, shared)))
     }
 
+    /// Strong shared host handles stored in this snapshot, deduplicated
+    /// by shared identity in first-encountered arena order. Like
+    /// channel_handles, each is a strong reference: creating the
+    /// snapshot added it, materializing converts it to a destination
+    /// alias of the same resource, dropping releases it. Shared host
+    /// handles are opaque leaves, never traversed beyond this list.
+    pub fn shared_host_handles(&self) -> Vec<SharedHostHandle> {
+        let mut out: Vec<SharedHostHandle> = Vec::new();
+        for node in &self.nodes {
+            if let TransferNode::Host(HostTransferSnapshot::Shared(handle)) = node {
+                if !out.iter().any(|seen| seen.same_resource(handle)) {
+                    out.push(handle.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn contains_shared_host(&self, handle: &SharedHostHandle) -> bool {
+        self.nodes.iter().any(|node| matches!(node, TransferNode::Host(HostTransferSnapshot::Shared(h)) if h.same_resource(handle)))
+    }
+
     /// Materialize all roots in order with one shared memoization
     /// universe: aliasing and cycles (including cross-root sharing of
     /// cells, functions, types, and channels) are preserved within the
@@ -526,6 +625,7 @@ struct Builder<'a> {
     native_functions: HashMap<usize, NodeId>,
     builtins: HashMap<String, NodeId>,
     channels: HashMap<usize, NodeId>,
+    hosts: HashMap<usize, NodeId>,
     record_types: HashMap<usize, NodeId>,
     enum_types: HashMap<usize, NodeId>,
 }
@@ -544,6 +644,7 @@ impl<'a> Builder<'a> {
             native_functions: HashMap::new(),
             builtins: HashMap::new(),
             channels: HashMap::new(),
+            hosts: HashMap::new(),
             record_types: HashMap::new(),
             enum_types: HashMap::new(),
         }
@@ -719,10 +820,21 @@ impl<'a> Builder<'a> {
             }
             Value::Task(_) => Err(HostError::value(CANNOT_TRANSFER_TASK_MESSAGE)),
             Value::Module(_) => Err(HostError::value(CANNOT_TRANSFER_MODULE_MESSAGE)),
-            Value::Host(host) => match self.resolver.host_snapshot(host)? {
-                Some(payload) => Ok(self.alloc(TransferNode::Host(payload))),
-                None => Err(HostError::value(CANNOT_TRANSFER_HOST_MESSAGE)),
-            },
+            Value::Host(host) => {
+                let key = match host.shared_handle() {
+                    Some(handle) => handle.identity_ptr(),
+                    None => Rc::as_ptr(host) as usize,
+                };
+                if let Some(id) = self.hosts.get(&key) { return Ok(*id); }
+                match self.resolver.host_snapshot(host)? {
+                    Some(payload) => {
+                        let id = self.alloc(TransferNode::Host(payload));
+                        self.hosts.insert(key, id);
+                        Ok(id)
+                    }
+                    None => Err(HostError::value(CANNOT_TRANSFER_HOST_MESSAGE)),
+                }
+            }
         }
     }
 }
