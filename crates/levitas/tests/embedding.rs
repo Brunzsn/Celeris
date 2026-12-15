@@ -3,9 +3,10 @@
 //! Integration tests for the public embedding API (SPEC 10.6).
 
 use levitas::{
-    Arity, AsyncNativeStart, BoxedStdio, Callback, ErrorReport, HostAsyncDriver, HostContext,
-    HostDescriptor, HostError, HostOp, HostOpContext, HostType, HostWaker, Interpreter,
-    InterpreterBuilder, LazyTimerDriver, MethodKind, NativeModule, NativeResult, Number, Poll, Value,
+    Arity, AsyncNativeStart, BoxedStdio, Callback, DedicatedThreadIsolateSpawner, ErrorReport,
+    HostAsyncDriver, HostContext, HostDescriptor, HostError, HostOp, HostOpContext, HostType,
+    HostWaker, Interpreter, InterpreterBuilder, IsolateJoinHandle, IsolateSpawner, LazyTimerDriver,
+    MethodKind, NativeModule, NativeResult, Number, Poll, ScriptStdio, Value,
 };
 use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Write};
@@ -1324,3 +1325,100 @@ fn builder_lazy_timer_driver_powers_std_time_sleep() {
     assert!(driver.thread_started(), "first sleep starts the timer thread");
     assert_eq!(driver.pending_wakes(), 0);
 }
+
+#[test]
+fn builder_spawner_driver_and_thread_safe_stdio_compose_in_child_isolate() {
+    struct SharedStdio {
+        out: Arc<Mutex<Vec<u8>>>,
+    }
+    impl ScriptStdio for SharedStdio {
+        fn read_line(&mut self, _buf: &mut String) -> Result<usize, io::Error> {
+            Ok(0)
+        }
+        fn write(&mut self, text: &str) -> Result<(), io::Error> {
+            self.out.lock().unwrap().extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), io::Error> {
+            Ok(())
+        }
+    }
+    struct RecordingSpawner {
+        calls: Arc<AtomicUsize>,
+    }
+    impl IsolateSpawner for RecordingSpawner {
+        fn spawn_isolate_thread(
+            &self,
+            job: Box<dyn FnOnce() + Send + 'static>,
+        ) -> Result<IsolateJoinHandle, HostError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            DedicatedThreadIsolateSpawner::new().spawn_isolate_thread(job)
+        }
+        fn name(&self) -> &str {
+            "recording-spawner"
+        }
+    }
+
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let driver = Arc::new(LazyTimerDriver::new());
+    let mut interp = Interpreter::builder()
+        .enable_bundled_module("std.time")
+        .enable_bundled_module("std.isolate")
+        .thread_safe_stdio(Box::new(SharedStdio { out: out.clone() }))
+        .host_async_driver(driver.clone() as Arc<dyn HostAsyncDriver>)
+        .isolate_spawner(Arc::new(RecordingSpawner { calls: calls.clone() }))
+        .build()
+        .expect("build with spawner, driver, thread-safe stdio");
+    assert_eq!(interp.isolate_spawner().expect("spawner surfaced").name(), "recording-spawner");
+    assert!(interp.has_host_async_driver());
+
+    // Synchronous work starts neither an isolate thread nor the timer.
+    interp.run_source("print(1)\n").expect("sync script");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no isolate thread for a sync script");
+    assert!(!driver.thread_started(), "no timer thread for a sync script");
+
+    // The child isolate runs through the recording spawner, inherits
+    // the lazy timer driver (its sleep wakes it) and the thread-safe
+    // stdio (its print lands in the same buffer), and returns by value.
+    interp
+        .run_source(
+            "from std.isolate import spawn\nfrom std.time import sleep\nasync function work(x) { print(\"child\"); await sleep(10); return x + 1 }\nt = spawn(work, 41)\nprint(await t)\n",
+        )
+        .expect("isolate sleep script");
+    assert_eq!(String::from_utf8(out.lock().unwrap().clone()).expect("utf8"), "1\nchild\n42\n");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "exactly one isolate thread created");
+    assert!(driver.thread_started(), "child sleep used the inherited lazy timer driver");
+    assert_eq!(driver.pending_wakes(), 0);
+}
+
+#[test]
+fn foreign_async_native_call_function_is_host_error_and_producer_never_runs() {
+    static FOREIGN_PROD: AtomicUsize = AtomicUsize::new(0);
+    fn foreign_later(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
+        FOREIGN_PROD.fetch_add(1, Ordering::SeqCst);
+        Ok(AsyncNativeStart::ready(Value::int(args[0].as_i64()?)))
+    }
+    FOREIGN_PROD.store(0, Ordering::SeqCst);
+    let module = NativeModule::new("myapp.foreignasync")
+        .async_function("later", Arity::exact(1), foreign_later);
+    let (builder, out) = captured();
+    let mut a = builder.native_module(module).build().expect("build a");
+    let ns = a.load_module("myapp.foreignasync").expect("load in a");
+    let later = a.get_module_export(&ns, "later").expect("later export");
+
+    let mut b = Interpreter::builder().build().expect("build b");
+    let err = b.call_function(&later, &[Value::int(1)]).unwrap_err();
+    assert_eq!(err.kind(), "host");
+    assert!(err.message().contains("different interpreter"), "{}", err.message());
+    assert_eq!(FOREIGN_PROD.load(Ordering::SeqCst), 0, "foreign call never starts the producer");
+
+    // The defining interpreter still calls it lazily and correctly.
+    let task = a.call_function(&later, &[Value::int(3)]).expect("async call in a");
+    assert_eq!(task.type_name(), "task");
+    assert_eq!(FOREIGN_PROD.load(Ordering::SeqCst), 0, "still lazy until driven");
+    a.run_source("import myapp.foreignasync\nprint(await foreignasync.later(3))\n").expect("run in a");
+    assert_eq!(out.text(), "3\n");
+    assert_eq!(FOREIGN_PROD.load(Ordering::SeqCst), 1);
+}
+

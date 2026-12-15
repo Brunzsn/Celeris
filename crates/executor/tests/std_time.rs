@@ -252,3 +252,169 @@ try { time.sleep = 1 } catch e { msgs.append(e.kind) }
     );
     assert!(!v.ends_with("[]]"), "namespace assignment must be rejected: {v}");
 }
+
+#[test]
+fn unix_ms_is_exact_integer_milliseconds_agreeing_with_unix() {
+    let (mut interp, _driver) = with_driver();
+    let ms_before = SystemTime::now().duration_since(UNIX_EPOCH).expect("system time").as_millis() as i64;
+    let value = eval(
+        &mut interp,
+        r#"
+import std.time
+[time.unix(), time.unix_ms(), type(time.unix()), type(time.unix_ms())]
+"#,
+    );
+    let ms_after = SystemTime::now().duration_since(UNIX_EPOCH).expect("system time").as_millis() as i64;
+    let items = value.as_list().expect("list result");
+    assert_eq!(items.len(), 4);
+    let secs = items[0].as_i64().expect("unix is an exact integer");
+    let ms = items[1].as_i64().expect("unix_ms is an exact integer");
+    assert_eq!(items[2].repr(), "\"number\"");
+    assert_eq!(items[3].repr(), "\"number\"");
+    assert!(ms >= ms_before && ms <= ms_after, "unix_ms {ms} outside [{ms_before}, {ms_after}]");
+    assert!((ms / 1000 - secs).abs() <= 1, "unix_ms {ms} disagrees with unix {secs}");
+    assert!(secs >= ms_before / 1000 - 1 && secs <= ms_after / 1000 + 1);
+}
+
+#[test]
+fn sleep_is_lazy_and_cancellation_before_start_bypasses_validation() {
+    let (mut interp, driver) = with_driver();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.time import sleep
+from std.task import cancel
+msgs = []
+pending = sleep("not a number")
+msgs.append(type(pending))
+msgs.append("no error yet")
+cancel(pending)
+try { await pending } catch e { msgs.append(e.kind + "|" + e.message) }
+negative = sleep(0 - 1)
+cancel(negative)
+try { await negative } catch e { msgs.append(e.kind + "|" + e.message) }
+msgs
+"#,
+    );
+    assert_eq!(v, "[\"task\", \"no error yet\", \"cancelled|task cancelled\", \"cancelled|task cancelled\"]");
+    assert!(!driver.thread_started(), "a cancelled-before-start sleep never schedules a timer");
+    assert_eq!(driver.pending_wakes(), 0);
+}
+
+#[test]
+fn sleep_keyword_and_non_number_type_messages_are_exact() {
+    let (mut interp, _driver) = with_driver();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.time import sleep
+msgs = []
+try { sleep(ms = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { await sleep(none) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { await sleep([]) } catch e { msgs.append(e.kind + "|" + e.message) }
+msgs
+"#,
+    );
+    assert_eq!(
+        v,
+        "[\"arity|native function std.time.sleep() does not accept keyword arguments\", \"type|sleep() argument must be a number, got none\", \"type|sleep() argument must be a number, got list\"]"
+    );
+}
+
+#[test]
+fn shielded_sleep_completes_despite_pending_cancel_request() {
+    let (mut interp, driver) = with_driver();
+    let start = Instant::now();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.time import sleep
+from std.task import shield, cancel, spawn, yield_now
+async function nap() { await sleep(20); return "ok" }
+sh = shield(nap)
+spawn(sh)
+await yield_now()
+cancel(sh)
+await sh
+"#,
+    );
+    assert_eq!(v, "\"ok\"");
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert_eq!(driver.pending_wakes(), 0);
+}
+
+#[test]
+fn abnormal_scope_completion_cancels_pending_sleep_promptly() {
+    let (mut interp, driver) = with_driver();
+    let start = Instant::now();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.time import sleep
+from std.task import spawn, yield_now
+async function child() { await sleep(60000); return "child" }
+async function main() {
+    c = child()
+    spawn(c)
+    await yield_now()
+    x = 1 / 0
+    return "unreached"
+}
+msgs = []
+try { await main() } catch e { msgs.append(e.kind + "|" + e.message) }
+msgs
+"#,
+    );
+    assert_eq!(v, "[\"zero_division|division by zero\"]");
+    assert!(start.elapsed() < Duration::from_secs(2), "scope teardown did not cancel the sleep: {:?}", start.elapsed());
+    assert_eq!(driver.pending_wakes(), 0, "cancelled timer entry unregistered");
+}
+
+#[test]
+fn repeated_sleeps_and_many_cancelled_sleeps_leave_no_pending_wakes() {
+    let (mut interp, driver) = with_driver();
+    let start = Instant::now();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.time import sleep
+from std.task import spawn, cancel, yield_now
+i = 0
+while i < 25 { await sleep(1); i = i + 1 }
+batch = []
+j = 0
+while j < 8 {
+    t = sleep(60000)
+    spawn(t)
+    batch.append(t)
+    j = j + 1
+}
+await yield_now()
+await yield_now()
+cancelled = 0
+for t in batch {
+    cancel(t)
+    try { await t } catch e { cancelled = cancelled + 1 }
+}
+cancelled
+"#,
+    );
+    assert_eq!(v, "8");
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    assert_eq!(driver.pending_wakes(), 0, "no timer entries leak across sleep cycles");
+}
+
+#[test]
+fn run_entry_binds_from_imports_and_drives_sleep() {
+    // Interpreter::run (the lv test runner entry point) must resolve
+    // top-level imports and bind every imported name before running,
+    // exactly like the file/REPL entry points.
+    let (mut interp, driver) = with_driver();
+    let stmts = parse(
+        "from std.time import sleep, unix_ms\nawait sleep(5)\nran_with = unix_ms() > 0\n",
+    );
+    interp.run(&stmts).expect("run entry should bind imports and complete");
+    assert_eq!(eval_repr(&mut interp, "ran_with"), "true");
+    assert_eq!(driver.pending_wakes(), 0);
+}
+

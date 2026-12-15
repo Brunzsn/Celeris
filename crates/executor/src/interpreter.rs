@@ -1041,9 +1041,10 @@ impl Interpreter {
         if evict.is_empty() {
             return;
         }
+        let driver = self.host_async_driver.clone();
         for key in &evict {
             if let Some(runtime) = self.tasks.remove(key) {
-                clear_task_runtime(&runtime);
+                clear_task_runtime(&runtime, &driver);
             }
         }
         self.prune_task_bookkeeping(&evict);
@@ -1361,7 +1362,7 @@ impl Interpreter {
                 }
                 CycleNode::Task { runtime, .. } => {
                     let internal = runtime.try_borrow().map(|t| t.internal).unwrap_or(false);
-                    clear_task_runtime(runtime);
+                    clear_task_runtime(runtime, &self.host_async_driver);
                     evicted_tasks.push(*ptr);
                     if !internal {
                         tasks_reclaimed += 1;
@@ -2305,7 +2306,10 @@ impl TransferResolver for ChannelTransferResolver {
 /// caller, releasing the runtime (and its handle reference) entirely.
 /// A runtime borrowed elsewhere (a running slice) is left alone; such
 /// a task is a forced root and never reaches this path in practice.
-fn clear_task_runtime(runtime: &Rc<RefCell<vm::TaskRuntime>>) {
+fn clear_task_runtime(
+    runtime: &Rc<RefCell<vm::TaskRuntime>>,
+    driver: &Option<Arc<dyn HostAsyncDriver>>,
+) {
     if let Ok(mut t) = runtime.try_borrow_mut() {
         t.frames.clear();
         t.kind = vm::TaskKind::Orphan;
@@ -2313,7 +2317,16 @@ fn clear_task_runtime(runtime: &Rc<RefCell<vm::TaskRuntime>>) {
         t.body_outcome = None;
         t.pending_await = None;
         if let Some(mut pending) = t.host_op.take() {
+            // Deterministic release (SPEC 10.6), matching the normal
+            // completion/cancellation paths: cancel the operation
+            // exactly once, detach its waker from the configured
+            // driver so no scheduled wakeup leaks against a dead
+            // task, then drop it.
             pending.op.cancel();
+            if let Some(driver) = driver {
+                driver.unregister_waker(&pending.waker);
+            }
+            drop(pending);
         }
         // Dropping a suspended channel wait token cancels its core
         // waiter entry (removing it without consuming a message).
@@ -6394,5 +6407,74 @@ try { getlist().append(x=mark(1)) } catch e { r = e.message }
             val("function f(a, b=2) { return [a, b] }\n[f(1, b=5), f(a=9), f(3)]"),
             list(vec![list(vec![num(1.0), num(5.0)]), list(vec![num(9.0), num(2.0)]), list(vec![num(3.0), num(2.0)])])
         );
+    }
+
+    #[test]
+    fn clear_task_runtime_cancels_drops_and_unregisters_pending_host_op_once() {
+        use levitas_core::host::{HostOp, HostOpContext, HostWaker, Poll as HostPoll};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        struct CountingOp {
+            cancels: StdArc<AtomicUsize>,
+            drops: StdArc<AtomicUsize>,
+        }
+        impl HostOp for CountingOp {
+            fn poll(&mut self, _context: &HostOpContext) -> HostPoll<NativeResult> {
+                HostPoll::Pending
+            }
+            fn cancel(&mut self) {
+                self.cancels.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Drop for CountingOp {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct CountingDriver {
+            unregisters: StdArc<AtomicUsize>,
+            wakers: StdMutex<Vec<usize>>,
+        }
+        impl HostAsyncDriver for CountingDriver {
+            fn name(&self) -> &str {
+                "counting-clear-driver"
+            }
+            fn unregister_waker(&self, waker: &HostWaker) {
+                self.unregisters.fetch_add(1, Ordering::SeqCst);
+                self.wakers.lock().unwrap().push(waker.identity());
+            }
+        }
+
+        let cancels = StdArc::new(AtomicUsize::new(0));
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let unregisters = StdArc::new(AtomicUsize::new(0));
+        let driver: Option<Arc<dyn HostAsyncDriver>> = Some(Arc::new(CountingDriver {
+            unregisters: unregisters.clone(),
+            wakers: StdMutex::new(Vec::new()),
+        }));
+
+        let mut interp = Interpreter::new();
+        let _handle = interp.vm_make_task(vm::TaskKind::Orphan, false);
+        let runtime = interp.tasks.values().next().expect("registered task").clone();
+        let waker = HostWaker::noop();
+        runtime.borrow_mut().host_op = Some(vm::PendingHostOp {
+            op: Box::new(CountingOp { cancels: cancels.clone(), drops: drops.clone() }),
+            waker: waker.clone(),
+            generation: 7,
+            line: 0,
+        });
+
+        clear_task_runtime(&runtime, &driver);
+        assert_eq!(cancels.load(Ordering::SeqCst), 1, "cancel exactly once");
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "op dropped exactly once");
+        assert_eq!(unregisters.load(Ordering::SeqCst), 1, "waker detached from driver exactly once");
+
+        // Clearing again finds no pending operation: counters stay put.
+        clear_task_runtime(&runtime, &driver);
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(unregisters.load(Ordering::SeqCst), 1);
     }
 }

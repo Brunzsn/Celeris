@@ -98,3 +98,36 @@ fn cli_run_sync_script_without_sleep() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "2\n");
 }
+
+#[test]
+fn cli_repl_std_time_sleep_and_multi_name_imports() {
+    // Both REPL entry points wire the lazy timer driver; several
+    // names imported in one REPL input all bind (regression pin for
+    // the multi-name from-import REPL quirk) across later inputs.
+    let input = "from std.math import pi, e\nprint(pi)\nprint(e)\nfrom std.time import sleep, unix_ms\nprint(type(sleep))\nawait sleep(5)\nprint(unix_ms() > 0)\nexit\n";
+    let out = run_cli(&[], Some(input));
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("lv 0.1.0"), "{text}");
+    assert!(text.contains("3.141592653589793"), "{text}");
+    assert!(text.contains("2.718281828459045"), "{text}");
+    assert!(text.contains("function"), "{text}");
+    assert!(text.contains("true"), "{text}");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn cli_test_runs_std_time_sleep() {
+    let project = TempProject::new("test");
+    project.write(
+        "time_test.lv",
+        "from std.time import sleep, unix\nawait sleep(5)\nif unix() <= 0 { x = 1 / 0 }\nprint(\"ran\")\n",
+    );
+    let entry = project.dir.join("time_test.lv");
+    let out = run_cli(&["test", entry.to_str().expect("path")], None);
+    assert!(out.status.success(), "stdout={} stderr={}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("ok"), "{text}");
+    assert!(text.contains("time_test"), "{text}");
+    assert!(text.contains("1 passed, 0 failed"), "{text}");
+}

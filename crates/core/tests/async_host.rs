@@ -447,3 +447,97 @@ fn lazy_timer_driver_oversized_delay_errors_without_panic_or_thread() {
     let err = driver.register_waker(&HostWaker::noop()).unwrap_err();
     assert_eq!(err.kind(), "host");
 }
+
+struct CountingWake {
+    wakes: Arc<AtomicUsize>,
+}
+
+impl levitas_core::host::WakeHandler for CountingWake {
+    fn wake(&self) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn waker_from_arc_sharing_one_handler_has_one_identity() {
+    // Two wakers built from the same shared handler are one wakeup
+    // identity (SPEC 10.6 same_handler): a driver registry keyed
+    // by identity must treat them as a single registration, and a
+    // wake through either reaches the shared handler.
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let handler: Arc<dyn levitas_core::host::WakeHandler> =
+        Arc::new(CountingWake { wakes: wakes.clone() });
+    let a = HostWaker::from_arc(handler.clone());
+    let b = HostWaker::from_arc(handler);
+    assert!(a.same_handler(&b));
+    assert_eq!(a.identity(), b.identity());
+    a.wake();
+    b.wake();
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+    // Distinct live handlers keep distinct identities.
+    let other = HostWaker::from_fn(|| {});
+    assert!(!a.same_handler(&other));
+    assert_ne!(a.identity(), other.identity());
+
+    // Unregistering through a from_arc sibling (the LazyTimerDriver
+    // detach path) removes the registration made through the other.
+    let driver = LazyTimerDriver::new();
+    driver.schedule_wake(Duration::from_secs(60), a).expect("schedule");
+    assert_eq!(driver.pending_wakes(), 1);
+    driver.unregister_waker(&b);
+    assert_eq!(driver.pending_wakes(), 0, "sibling waker detach removes the entry");
+}
+
+fn recording_waker(label: &'static str, order: Arc<Mutex<Vec<&'static str>>>) -> HostWaker {
+    HostWaker::from_fn(move || order.lock().unwrap().push(label))
+}
+
+#[test]
+fn lazy_timer_due_order_unregister_and_reuse() {
+    let driver = LazyTimerDriver::new();
+    assert!(!driver.thread_started(), "constructing the driver starts no thread");
+    let order = Arc::new(Mutex::new(Vec::new()));
+
+    // Scheduled out of deadline order; equal deadlines keep FIFO
+    // (schedule) order. A cancelled far entry never wakes.
+    let cancelled = recording_waker("cancelled", order.clone());
+    driver.schedule_wake(Duration::from_millis(500), cancelled.clone()).expect("schedule far");
+    driver.schedule_wake(Duration::from_millis(30), recording_waker("late", order.clone())).expect("schedule late");
+    driver.schedule_wake(Duration::from_millis(5), recording_waker("early-a", order.clone())).expect("schedule early-a");
+    driver.schedule_wake(Duration::from_millis(5), recording_waker("early-b", order.clone())).expect("schedule early-b");
+    assert!(driver.thread_started(), "first schedule starts the lazy thread");
+    driver.unregister_waker(&cancelled);
+    driver.unregister_waker(&cancelled); // repeated detach is a harmless no-op
+    assert_eq!(driver.pending_wakes(), 3);
+
+    // Bounded wait for the three due wakes (generous margin over the
+    // 30ms deadline; ordering is by deadline/sequence, not arrival).
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while order.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(order.lock().unwrap().clone(), vec!["early-a", "early-b", "late"]);
+    assert_eq!(driver.pending_wakes(), 0, "fired entries are consumed");
+
+    // The idle thread is reused for a later round instead of leaking
+    // one thread per sleep.
+    driver.schedule_wake(Duration::from_millis(1), recording_waker("again", order.clone())).expect("reuse");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while order.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(order.lock().unwrap().clone(), vec!["early-a", "early-b", "late", "again"]);
+    assert_eq!(driver.pending_wakes(), 0);
+}
+
+#[test]
+fn lazy_timer_driver_drop_joins_promptly_with_pending_entry() {
+    let driver = LazyTimerDriver::new();
+    driver.schedule_wake(Duration::from_secs(30), HostWaker::noop()).expect("schedule");
+    assert!(driver.thread_started());
+    let start = std::time::Instant::now();
+    drop(driver);
+    assert!(start.elapsed() < Duration::from_secs(2), "drop must shut down and join, took {:?}", start.elapsed());
+}
+

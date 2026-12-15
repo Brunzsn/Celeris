@@ -35,6 +35,7 @@ static NEVER_DROP: AtomicUsize = AtomicUsize::new(0);
 static NEVER_READY: AtomicBool = AtomicBool::new(false);
 static NEVER_WAKER: Mutex<Option<HostWaker>> = Mutex::new(None);
 static DRIVEN_PROD: AtomicUsize = AtomicUsize::new(0);
+static MAYBE_PROD: AtomicUsize = AtomicUsize::new(0);
 
 fn reset_statics() {
     for counter in [
@@ -49,6 +50,7 @@ fn reset_statics() {
         &NEVER_CANCEL,
         &NEVER_DROP,
         &DRIVEN_PROD,
+        &MAYBE_PROD,
     ] {
         counter.store(0, Ordering::SeqCst);
     }
@@ -215,12 +217,24 @@ fn thing_fetch(_ctx: &mut dyn HostContext, t: &Thing, args: &[Value]) -> Result<
     }))
 }
 
+fn thing_close(t: &Thing) -> Result<(), HostError> {
+    *t.value.borrow_mut() = -1;
+    Ok(())
+}
+
 fn make_thing(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     HostType::<Thing>::new("hthing")
         .async_method("fetch", Arity::Exact(1), thing_fetch)
         .read_only_method("get", Arity::Exact(0), thing_get)
+        .close(thing_close)
         .build()?
         .wrap(Thing { value: RefCell::new(10) })
+}
+
+fn maybe_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
+    MAYBE_PROD.fetch_add(1, Ordering::SeqCst);
+    let owned = if args.is_empty() { 0 } else { args[0].as_i64()? };
+    Ok(AsyncNativeStart::ready(Value::int(owned)))
 }
 
 fn hops_module() -> NativeModule {
@@ -234,6 +248,7 @@ fn hops_module() -> NativeModule {
         .async_function("never", Arity::Exact(1), never_fn)
         .async_function("driven", Arity::Exact(1), driven_fn)
         .async_function("reenter", Arity::Exact(2), reenter_fn)
+        .async_function("maybe", Arity::Range(0, Some(1)), maybe_fn)
         .function("call1", Arity::Exact(2), call1_fn)
         .function("make_thing", Arity::Exact(0), make_thing)
 }
@@ -349,6 +364,8 @@ await never(5)
     assert_eq!(v, "5");
     assert_eq!(NEVER_PROD.load(Ordering::SeqCst), 1);
     assert_eq!(NEVER_POLL.load(Ordering::SeqCst), 2, "first poll, then one re-poll after the wake");
+    assert_eq!(NEVER_CANCEL.load(Ordering::SeqCst), 0, "ready completion never cancels the op");
+    assert_eq!(NEVER_DROP.load(Ordering::SeqCst), 1, "op dropped exactly once on completion");
 }
 
 #[test]
@@ -679,4 +696,131 @@ await main()
     );
     assert_eq!(v, "[\"cancelled|task cancelled\"]");
     assert!(start.elapsed() < Duration::from_secs(4), "external cancel did not reach the pending host op promptly: {:?}", start.elapsed());
+}
+
+#[test]
+fn many_pending_ops_cancel_and_drop_exactly_once_across_cycles() {
+    let _guard = SERIAL.lock().unwrap();
+    reset_statics();
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from myapp.hops import never
+from std.task import spawn, cancel, yield_now
+msgs = []
+batch = []
+i = 0
+while i < 8 {
+    t = never(i)
+    spawn(t)
+    batch.append(t)
+    i = i + 1
+}
+await yield_now()
+await yield_now()
+for t in batch {
+    cancel(t)
+    try { await t } catch e { msgs.append(e.kind) }
+}
+repeated = 0
+j = 0
+while j < 8 {
+    t = never(j)
+    spawn(t)
+    await yield_now()
+    await yield_now()
+    cancel(t)
+    try { await t } catch e { repeated = repeated + 1 }
+    j = j + 1
+}
+[msgs.length(), repeated]
+"#,
+    );
+    assert_eq!(v, "[8, 8]");
+    assert_eq!(NEVER_PROD.load(Ordering::SeqCst), 16, "one producer per started op");
+    assert_eq!(NEVER_CANCEL.load(Ordering::SeqCst), 16, "cancel exactly once per pending op");
+    assert_eq!(NEVER_DROP.load(Ordering::SeqCst), 16, "drop exactly once per op");
+}
+
+#[test]
+fn closed_async_host_method_is_rejected_at_call_and_before_start() {
+    let _guard = SERIAL.lock().unwrap();
+    reset_statics();
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from myapp.hops import make_thing
+thing = make_thing()
+pending = thing.fetch(1)
+thing.close()
+msgs = []
+try { await pending } catch e { msgs.append(e.kind + "|" + e.message) }
+try { thing.fetch(1) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { thing.get() } catch e { msgs.append(e.kind + "|" + e.message) }
+closing_again = thing.close()
+[msgs, closing_again, type(thing)]
+"#,
+    );
+    assert_eq!(
+        v,
+        "[[\"host|host value of type 'hthing' is closed\", \"host|host value of type 'hthing' is closed\", \"host|host value of type 'hthing' is closed\"], none, \"host\"]"
+    );
+    assert_eq!(LATER_POLL.load(Ordering::SeqCst), 0, "closed task never started its producer op");
+}
+
+#[test]
+fn async_native_range_arity_checked_at_call_site() {
+    let _guard = SERIAL.lock().unwrap();
+    reset_statics();
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from myapp.hops import maybe
+msgs = []
+try { maybe(1, 2) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { maybe(x = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
+[await maybe(), await maybe(7), msgs]
+"#,
+    );
+    assert_eq!(
+        v,
+        "[0, 7, [\"arity|maybe() expects 0 or 1 argument(s), got 2\", \"arity|native function myapp.hops.maybe() does not accept keyword arguments\"]]"
+    );
+    assert_eq!(MAYBE_PROD.load(Ordering::SeqCst), 2, "producer ran only for admitted calls, at start");
+}
+
+#[test]
+fn transferred_async_native_keeps_identity_display_and_works() {
+    let _guard = SERIAL.lock().unwrap();
+    reset_statics();
+    let mut interp = interp();
+    interp.set_host_async_driver(Some(Arc::new(LazyTimerDriver::new())));
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from myapp.hops import later
+from std.time import sleep
+from std.channel import channel
+from std.isolate import spawn
+async function use_later(f, x) {
+    r = await f(x)
+    return [type(f), string(f), r, f == later]
+}
+ch = channel(1)
+await ch.send([later, later, sleep])
+pair = await ch.receive()
+vals = pair[1]
+via_channel = await vals[0](9)
+await vals[2](1)
+via_isolate = await spawn(use_later, later, 13)
+[vals[0] == vals[1], vals[0] == later, string(vals[0]), via_channel, via_isolate]
+"#,
+    );
+    assert_eq!(
+        v,
+        "[true, true, \"<native myapp.hops.later>\", 9, [\"function\", \"<native myapp.hops.later>\", 13, true]]"
+    );
 }

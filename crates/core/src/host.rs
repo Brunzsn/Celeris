@@ -203,7 +203,6 @@ impl WakeHandler for NoopWake {
 #[derive(Clone)]
 pub struct HostWaker {
     inner: Arc<dyn WakeHandler>,
-    token: Arc<()>,
 }
 
 impl std::fmt::Debug for HostWaker {
@@ -214,10 +213,10 @@ impl std::fmt::Debug for HostWaker {
 
 impl HostWaker {
     pub fn new<H: WakeHandler + 'static>(handler: H) -> Self {
-        HostWaker { inner: Arc::new(handler), token: Arc::new(()) }
+        HostWaker { inner: Arc::new(handler) }
     }
     pub fn from_arc(inner: Arc<dyn WakeHandler>) -> Self {
-        HostWaker { inner, token: Arc::new(()) }
+        HostWaker { inner }
     }
     pub fn from_fn<F: Fn() + Send + Sync + 'static>(f: F) -> Self {
         Self::new(FnWake(f))
@@ -233,7 +232,11 @@ impl HostWaker {
     /// Stable identity of the shared handler, for driver registries
     /// keyed by waker. Clones share an identity; distinct wakers differ.
     pub fn identity(&self) -> usize {
-        Arc::as_ptr(&self.token) as usize
+        // Data pointer of the shared handler allocation: clones and
+        // wakers built from the same `Arc<dyn WakeHandler>` share one
+        // handler and therefore one identity; distinct handlers that
+        // are both alive have distinct allocations.
+        Arc::as_ptr(&self.inner) as *const () as usize
     }
     /// True when both wakers share one underlying handler.
     pub fn same_handler(&self, other: &HostWaker) -> bool {
