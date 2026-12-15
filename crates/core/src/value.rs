@@ -1,4 +1,5 @@
 use crate::ast::{Param, Stmt};
+use crate::host::{HostValue, NativeFnVal};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -194,6 +195,8 @@ pub enum Value {
     /// (Replacing an existing key keeps its original position.)
     Map(Rc<Vec<(Value, Value)>>),
     Function(Rc<FunctionVal>),
+    NativeFunction(Rc<NativeFnVal>),
+    Host(Rc<HostValue>),
     Builtin(String),
     EnumType(Rc<EnumTypeVal>),
     EnumValue(Rc<EnumVal>),
@@ -224,7 +227,8 @@ impl Value {
             Value::Bytes(_) => "bytes".to_string(),
             Value::List(_) => "list".to_string(),
             Value::Map(_) => "map".to_string(),
-            Value::Function(_) | Value::Builtin(_) => "function".to_string(),
+            Value::Function(_) | Value::NativeFunction(_) | Value::Builtin(_) => "function".to_string(),
+            Value::Host(_) => "host".to_string(),
             Value::Module(_) => "module".to_string(),
             Value::Error(_) => "error".to_string(),
             Value::EnumType(_) | Value::RecordType(_) => "type".to_string(),
@@ -330,6 +334,8 @@ impl fmt::Display for Value {
                 Some(name) => write!(f, "<fn {}>", name),
                 None => write!(f, "<function>"),
             },
+            Value::NativeFunction(nf) => write!(f, "{}", nf.display()),
+            Value::Host(h) => write!(f, "{}", h.display_string()),
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
             Value::EnumType(d) => write!(f, "<enum {}>", d.name),
             Value::EnumValue(v) => write!(f, "{}", v.render()),
@@ -385,6 +391,8 @@ impl PartialEq for Value {
                 a.len() == b.len() && a.iter().all(|(k, v)| matches!(map_get(b, k), Some(w) if w == v))
             }
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
+            (Value::NativeFunction(a), Value::NativeFunction(b)) => Rc::ptr_eq(a, b),
+            (Value::Host(a), Value::Host(b)) => Rc::ptr_eq(a, b) || a.values_equal_to(b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
             (Value::EnumType(a), Value::EnumType(b)) => Rc::ptr_eq(a, b),
             (Value::Module(a), Value::Module(b)) => a.identity == b.identity,

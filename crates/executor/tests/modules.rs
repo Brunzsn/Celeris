@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
-use celeris_core::{lexer, parser, Number, Value};
+use celeris_core::{lexer, parser, NativeModule, Number, Value};
 use celeris_executor::Interpreter;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -581,10 +580,9 @@ fn std_segment_resolves_against_native_registry_not_files() {
     let project = TempProject::new("native-hook");
     project.write("main.cel", "import custom.values\nresult = values.answer\n");
     let mut interp = Interpreter::new();
-    assert!(interp.register_native_module("std.foo", HashMap::new()).is_err());
-    let mut exports = HashMap::new();
-    exports.insert("answer".to_string(), Value::Number(Number::Int(42)));
-    interp.register_native_module("custom.values", exports).expect("register native module");
+    assert!(interp.register_native_module(NativeModule::new("std.foo")).is_err());
+    let module = NativeModule::new("custom.values").constant("answer", Value::Number(Number::Int(42)));
+    interp.register_native_module(module).expect("register native module");
     interp.run_entry_file(&project.entry()).expect("run with native module");
     assert_eq!(eval(&mut interp, "result").repr(), "42");
 }
