@@ -6,7 +6,7 @@
 //! into the engine (call/invoke); copy out what is needed, release
 //! the borrow, call, then re-borrow.
 
-use crate::value::{contains_nan, map_insert, Number, Value, NAN_MAP_KEY_MESSAGE};
+use crate::value::{Number, Value};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -287,14 +287,7 @@ impl Value {
     }
     pub fn as_map(&self) -> Result<Vec<(Value, Value)>, HostError> { Ok(self.as_map_slice()?.to_vec()) }
     pub fn checked_map(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
-        let mut built: Vec<(Value, Value)> = Vec::new();
-        for (key, value) in pairs {
-            if contains_nan(&key) {
-                return Err(HostError::value(NAN_MAP_KEY_MESSAGE));
-            }
-            map_insert(&mut built, key, value);
-        }
-        Ok(Value::map(built))
+        Value::map(pairs)
     }
 }
 

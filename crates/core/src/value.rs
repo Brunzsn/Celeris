@@ -1,5 +1,5 @@
 use crate::ast::{Param, Stmt};
-use crate::host::{HostValue, NativeFnVal};
+use crate::host::{HostError, HostValue, NativeFnVal};
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -278,7 +278,19 @@ impl Value {
     }
     pub fn cell(initial: Value) -> Value { Value::Cell(Rc::new(CellVal::new(initial))) }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
-    pub fn map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
+    /// Checked map construction (SPEC 4.8/10.6): rejects keys that are or
+    /// contain NaN and folds duplicate equal keys (first position, last value).
+    /// The only public map constructor; never panics.
+    pub fn map(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
+        let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            if contains_nan(&key) {
+                return Err(HostError::value(NAN_MAP_KEY_MESSAGE));
+            }
+            map_insert(&mut built, key, value);
+        }
+        Ok(Value::Map(Rc::new(built)))
+    }
 
     pub fn type_name(&self) -> String {
         match self {
@@ -550,6 +562,8 @@ mod tests {
     use super::*;
     use std::cmp::Ordering;
 
+    fn raw_map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
+
     #[test]
     fn format_number_exact_and_float_cases() {
         assert_eq!(format_number(Number::Int(i64::MAX)), "9223372036854775807");
@@ -616,7 +630,7 @@ mod tests {
     fn contains_nan_deep() {
         assert!(contains_nan(&Value::float(f64::NAN)));
         assert!(contains_nan(&Value::list(vec![Value::int(1), Value::float(f64::NAN)])));
-        assert!(contains_nan(&Value::map(vec![(Value::str("k"), Value::list(vec![Value::float(f64::NAN)]))])));
+        assert!(contains_nan(&raw_map(vec![(Value::str("k"), Value::list(vec![Value::float(f64::NAN)]))])));
         assert!(!contains_nan(&Value::list(vec![Value::int(1), Value::float(1.5)])));
     }
 
@@ -639,15 +653,15 @@ mod tests {
         assert!(contains_nan(&nan()));
         assert!(contains_nan(&Value::list(vec![Value::float(1.0), Value::list(vec![nan()])])));
         // NaN as a map value inside the key, and as a map key inside the key.
-        assert!(contains_nan(&Value::map(vec![(Value::str("a"), nan())])));
-        assert!(contains_nan(&Value::map(vec![(nan(), Value::float(1.0))])));
-        assert!(contains_nan(&Value::list(vec![Value::map(vec![(Value::str("a"), Value::list(vec![nan()]))])])));
+        assert!(contains_nan(&raw_map(vec![(Value::str("a"), nan())])));
+        assert!(contains_nan(&raw_map(vec![(nan(), Value::float(1.0))])));
+        assert!(contains_nan(&Value::list(vec![raw_map(vec![(Value::str("a"), Value::list(vec![nan()]))])])));
         // Safe values.
         assert!(!contains_nan(&Value::None));
         assert!(!contains_nan(&Value::Bool(true)));
         assert!(!contains_nan(&Value::str("NaN")));
         assert!(!contains_nan(&Value::float(1.5)));
-        assert!(!contains_nan(&Value::list(vec![Value::float(1.0), Value::map(vec![(Value::str("a"), Value::float(2.0))])])));
+        assert!(!contains_nan(&Value::list(vec![Value::float(1.0), raw_map(vec![(Value::str("a"), Value::float(2.0))])])));
         assert!(!contains_nan(&Value::Builtin("print".to_string())));
         assert!(!contains_nan(&Value::error("value", "x")));
         // Functions are safe keys even if a captured value is NaN.
@@ -671,13 +685,31 @@ mod tests {
     }
 
     #[test]
+    fn map_constructor_is_checked_and_folds_keys() {
+        let e = Value::map(vec![(Value::float(f64::NAN), Value::int(1))]).unwrap_err();
+        assert_eq!(e.kind(), "value");
+        assert_eq!(e.message(), NAN_MAP_KEY_MESSAGE);
+        let e = Value::map(vec![(Value::list(vec![Value::float(f64::NAN)]), Value::int(1))])
+            .unwrap_err();
+        assert_eq!(e.kind(), "value");
+        assert_eq!(e.message(), NAN_MAP_KEY_MESSAGE);
+        let m = Value::map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::float(1.0), Value::str("b")),
+        ])
+        .expect("valid map");
+        assert_eq!(m.repr(), "{1: \"b\"}");
+        assert_eq!(m.map_pairs().expect("map").len(), 1);
+    }
+
+    #[test]
     fn validate_map_key_error_message_and_line() {
         let err = validate_map_key(&Value::list(vec![nan()]), 7).unwrap_err();
         assert_eq!(err.msg, "cannot use NaN as a map key");
         assert_eq!(err.kind, "value");
         assert_eq!(err.line, 7);
         assert!(validate_map_key(&Value::str("a"), 7).is_ok());
-        assert!(validate_map_key(&Value::map(vec![(Value::str("a"), nan())]), 1).is_err());
+        assert!(validate_map_key(&raw_map(vec![(Value::str("a"), nan())]), 1).is_err());
     }
 
     #[test]

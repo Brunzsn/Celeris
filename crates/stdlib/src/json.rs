@@ -173,7 +173,7 @@ impl Parser {
         self.skip_ws();
         if self.peek() == Some('}') {
             self.pos += 1;
-            return Ok(Value::map(pairs));
+            return Value::map(pairs);
         }
         loop {
             self.skip_ws();
@@ -194,7 +194,7 @@ impl Parser {
                 Some(',') => self.pos += 1,
                 Some('}') => {
                     self.pos += 1;
-                    return Ok(Value::map(pairs));
+                    return Value::map(pairs);
                 }
                 _ => return Err(self.err("expected ',' or '}' in object")),
             }
@@ -486,6 +486,8 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
 
+    fn map_of(pairs: Vec<(Value, Value)>) -> Value { Value::map(pairs).expect("valid map") }
+
     fn parse_ok(text: &str) -> Value {
         parse_json(text).expect("parse should succeed")
     }
@@ -532,7 +534,7 @@ mod tests {
         assert_eq!(stringify_ok(&parse_ok("1e2")), "100.0");
         assert_eq!(parse_ok("2.5"), Value::float(2.5));
         assert_eq!(parse_ok("[]"), Value::list(vec![]));
-        assert_eq!(parse_ok("{}"), Value::map(vec![]));
+        assert_eq!(parse_ok("{}"), map_of(vec![]));
         assert_eq!(
             parse_ok("[1, 2.5, null, true, \"x\"]").repr(),
             "[1, 2.5, none, true, \"x\"]"
@@ -834,7 +836,7 @@ mod tests {
 
     #[test]
     fn stringify_containers_order_and_round_trip() {
-        let v = Value::map(vec![
+        let v = map_of(vec![
             (
                 Value::str("b"),
                 Value::list(vec![Value::int(1), Value::float(2.5), Value::None]),
@@ -844,11 +846,11 @@ mod tests {
         assert_eq!(stringify_ok(&v), r#"{"b":[1,2.5,null],"a":true}"#);
         // Map keys are escaped exactly like string values.
         assert_eq!(
-            stringify_ok(&Value::map(vec![(Value::str("a\"b\\c"), Value::int(1))])),
+            stringify_ok(&map_of(vec![(Value::str("a\"b\\c"), Value::int(1))])),
             r#"{"a\"b\\c":1}"#
         );
         assert_eq!(stringify_ok(&Value::list(vec![])), "[]");
-        assert_eq!(stringify_ok(&Value::map(vec![])), "{}");
+        assert_eq!(stringify_ok(&map_of(vec![])), "{}");
         for value in [
             Value::None,
             Value::Bool(false),
@@ -856,7 +858,7 @@ mod tests {
             Value::float(-0.0),
             Value::str("héllo \"x\""),
             Value::list(vec![Value::int(1), Value::str("two"), Value::list(vec![])]),
-            Value::map(vec![(Value::str("k"), Value::map(vec![]))]),
+            map_of(vec![(Value::str("k"), map_of(vec![]))]),
         ] {
             let text = stringify_ok(&value);
             assert_eq!(parse_ok(&text), value, "round trip {}", text);
@@ -868,7 +870,7 @@ mod tests {
         let mut v = leaf;
         for _ in 0..depth {
             v = if objects {
-                Value::map(vec![(Value::str("a"), v)])
+                map_of(vec![(Value::str("a"), v)])
             } else {
                 Value::list(vec![v])
             };
@@ -915,17 +917,14 @@ mod tests {
     #[test]
     fn stringify_map_keys_must_be_strings() {
         let msg = "cannot serialize map with non-string key as JSON";
-        assert_stringify_err(&Value::map(vec![(Value::int(1), Value::str("x"))]), msg);
-        assert_stringify_err(&Value::map(vec![(Value::Bool(true), Value::int(1))]), msg);
-        assert_stringify_err(&Value::map(vec![(Value::None, Value::int(1))]), msg);
-        assert_stringify_err(&Value::map(vec![(Value::float(1.0), Value::int(1))]), msg);
-        assert_stringify_err(&Value::map(vec![(Value::list(vec![]), Value::int(1))]), msg);
+        assert_stringify_err(&map_of(vec![(Value::int(1), Value::str("x"))]), msg);
+        assert_stringify_err(&map_of(vec![(Value::Bool(true), Value::int(1))]), msg);
+        assert_stringify_err(&map_of(vec![(Value::None, Value::int(1))]), msg);
+        assert_stringify_err(&map_of(vec![(Value::float(1.0), Value::int(1))]), msg);
+        assert_stringify_err(&map_of(vec![(Value::list(vec![]), Value::int(1))]), msg);
+        assert!(Value::map(vec![(Value::float(f64::NAN), Value::int(1))]).is_err());
         assert_stringify_err(
-            &Value::map(vec![(Value::float(f64::NAN), Value::int(1))]),
-            msg,
-        );
-        assert_stringify_err(
-            &Value::list(vec![Value::map(vec![(Value::int(1), Value::int(2))])]),
+            &Value::list(vec![map_of(vec![(Value::int(1), Value::int(2))])]),
             msg,
         );
     }
@@ -1000,7 +999,7 @@ mod tests {
             "cannot serialize bytes as JSON",
         );
         assert_stringify_err(
-            &Value::map(vec![(Value::str("k"), Value::Builtin("print".to_string()))]),
+            &map_of(vec![(Value::str("k"), Value::Builtin("print".to_string()))]),
             "cannot serialize function as JSON",
         );
     }

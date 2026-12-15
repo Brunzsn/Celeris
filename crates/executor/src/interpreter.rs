@@ -1308,7 +1308,7 @@ impl Interpreter {
                     if self.pending_flow.is_some() { return Ok(Value::None); }
                     map_insert(&mut built, key, value);
                 }
-                Ok(Value::map(built))
+                Value::map(built).map_err(|e| err_kind(expr.line, e.kind(), e.message()))
             }
             ExprKind::Function { name, params, body } => {
                 let (captured, captured_uninitialized) = self.snapshot_captured();
@@ -5761,6 +5761,7 @@ result
     }
     fn num(n: f64) -> Value { Value::float(n) }
     fn list(items: Vec<Value>) -> Value { Value::list(items) }
+    fn map_of(items: Vec<(Value, Value)>) -> Value { Value::map(items).expect("valid map") }
     fn s(text: &str) -> Value { Value::str(text.to_string()) }
 
     #[test]
@@ -5813,7 +5814,7 @@ f([9])"),
             list(vec![
                 list(vec![num(9.0), num(3.0)]),
                 list(vec![num(1.0), num(2.0)]),
-                Value::map(vec![(s("a"), num(1.0))]),
+                map_of(vec![(s("a"), num(1.0))]),
             ])
         );
     }
@@ -5833,7 +5834,7 @@ f([9])"),
             "#),
             list(vec![
                 list(vec![num(1.0), num(2.0)]),
-                Value::map(vec![(s("a"), num(1.0)), (s("b"), num(2.0))]),
+                map_of(vec![(s("a"), num(1.0)), (s("b"), num(2.0))]),
             ])
         );
     }
@@ -5856,10 +5857,10 @@ f([9])"),
             list(vec![
                 list(vec![list(vec![num(1.0), num(99.0)]), list(vec![num(2.0)])]),
                 list(vec![list(vec![num(1.0)]), list(vec![num(2.0)])]),
-                Value::map(vec![(s("inner"), list(vec![num(1.0), num(2.0)]))]),
-                Value::map(vec![(s("inner"), list(vec![num(1.0)]))]),
-                list(vec![Value::map(vec![(s("v"), list(vec![num(1.0), num(5.0)]))])]),
-                list(vec![Value::map(vec![(s("v"), list(vec![num(1.0)]))])]),
+                map_of(vec![(s("inner"), list(vec![num(1.0), num(2.0)]))]),
+                map_of(vec![(s("inner"), list(vec![num(1.0)]))]),
+                list(vec![map_of(vec![(s("v"), list(vec![num(1.0), num(5.0)]))])]),
+                list(vec![map_of(vec![(s("v"), list(vec![num(1.0)]))])]),
             ])
         );
     }
@@ -5957,7 +5958,7 @@ f.foo()"), "function has no method 'foo'");
             list(vec![
                 num(5.0), Value::None, Value::Bool(true), s("x"),
                 list(vec![num(1.0)]),
-                Value::map(vec![(s("a"), num(1.0))]),
+                map_of(vec![(s("a"), num(1.0))]),
             ])
         );
         assert_eq!(val("function f(x) { return x }
@@ -6089,7 +6090,7 @@ g"),
         assert_eq!(val("m = [[2, 1]]\nm[0].sort()\nm"), list(vec![list(vec![num(1.0), num(2.0)])]));
         assert_eq!(
             val("o = {\"xs\": [2, 1]}\no.xs.sort()\no"),
-            Value::map(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
+            map_of(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
         );
         assert_eq!(
             val("base = [2, 1]
@@ -6297,7 +6298,7 @@ base"),
         assert_eq!(err_msg("n = 5\nn[0].append(1)"), "cannot index 5 (type number)");
         assert_eq!(
             val("m = {\"xs\": [1]}\nm.xs.append(2)\nm"),
-            Value::map(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
+            map_of(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
         );
     }
 
@@ -6340,7 +6341,7 @@ b.append(33)
             val(r#"m = {"b": b"a"}
 m.b.extend(b"bc")
 m"#),
-            Value::map(vec![(s("b"), Value::bytes(vec![97, 98, 99]))])
+            map_of(vec![(s("b"), Value::bytes(vec![97, 98, 99]))])
         );
         assert_eq!(
             val("g = b\"ab\"\nfunction f() { g.reverse() }\nf()\ng"),
