@@ -4,14 +4,15 @@ use levitas_core::host::{
     HostContext, HostDescriptor, HostError, HostType, MethodKind, NativeExport, NativeModule,
     NativeResult,
 };
-use levitas_core::{Arity, RuntimeError, Value};
+use levitas_core::{Arity, RuntimeError, TransferSnapshot, Value};
 use levitas_syntax::{lexer, parser};
 use levitas_executor::Interpreter;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::any::Any;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 static TOUCHES: AtomicUsize = AtomicUsize::new(0);
 static INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -99,6 +100,63 @@ fn counter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
         .property("value", counter_value_prop)
         .close(counter_close)
         .build()
+}
+
+// ---- shared / transfer host types (SPEC 10.6 transfer policies) ----------
+
+struct SharedCounterEv {
+    value: Mutex<i64>,
+}
+fn shared_ev_display(c: &SharedCounterEv) -> String { format!("<evsharedcounter {}>", c.value.lock().unwrap()) }
+fn shared_ev_get(_ctx: &mut dyn HostContext, c: &SharedCounterEv, _args: &[Value]) -> NativeResult { Ok(Value::int(*c.value.lock().unwrap())) }
+fn shared_ev_inc(_ctx: &mut dyn HostContext, c: &SharedCounterEv, _args: &[Value]) -> NativeResult {
+    let mut v = c.value.lock().unwrap();
+    *v += 1;
+    Ok(Value::int(*v))
+}
+fn shared_ev_value_prop(_ctx: &mut dyn HostContext, c: &SharedCounterEv) -> NativeResult { Ok(Value::int(*c.value.lock().unwrap())) }
+fn shared_ev_close(_c: &SharedCounterEv) -> Result<(), HostError> { Ok(()) }
+fn shared_counter_ev_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<SharedCounterEv>::new("evsharedcounter")
+        .shared()
+        .display(shared_ev_display)
+        .read_only_method("get", Arity::Exact(0), shared_ev_get)
+        .mutating_method("inc", Arity::Exact(0), shared_ev_inc)
+        .property("value", shared_ev_value_prop)
+        .close(shared_ev_close)
+        .build()
+}
+fn make_shared_counter_ev_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let n = if args.is_empty() { 0 } else { args[0].as_i64()? };
+    shared_counter_ev_descriptor()?.wrap_shared(SharedCounterEv { value: Mutex::new(n) })
+}
+
+struct TransferCounterEv {
+    value: RefCell<i64>,
+}
+fn transfer_ev_get(_ctx: &mut dyn HostContext, c: &TransferCounterEv, _args: &[Value]) -> NativeResult { Ok(Value::int(*c.value.borrow())) }
+fn transfer_ev_set(_ctx: &mut dyn HostContext, c: &TransferCounterEv, args: &[Value]) -> NativeResult {
+    *c.value.borrow_mut() = args[0].as_i64()?;
+    Ok(Value::None)
+}
+fn transfer_ev_transfer(c: &TransferCounterEv) -> Result<Arc<dyn Any + Send + Sync>, HostError> {
+    Ok(Arc::new(*c.value.borrow()))
+}
+fn transfer_ev_restore(payload: &dyn Any) -> Result<TransferCounterEv, HostError> {
+    let v = payload.downcast_ref::<i64>().ok_or_else(|| HostError::host("transfer payload has unexpected type"))?;
+    Ok(TransferCounterEv { value: RefCell::new(*v) })
+}
+fn transfer_counter_ev_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<TransferCounterEv>::new("evtransfercounter")
+        .display(|c: &TransferCounterEv| format!("<evtransfercounter {}>", c.value.borrow()))
+        .read_only_method("get", Arity::Exact(0), transfer_ev_get)
+        .mutating_method("set", Arity::Exact(1), transfer_ev_set)
+        .transfer(transfer_ev_transfer, transfer_ev_restore)
+        .build()
+}
+fn make_transfer_counter_ev_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let n = if args.is_empty() { 0 } else { args[0].as_i64()? };
+    transfer_counter_ev_descriptor()?.wrap(TransferCounterEv { value: RefCell::new(n) })
 }
 
 fn counter_value(n: i64, fail_close: bool) -> NativeResult {
@@ -363,6 +421,8 @@ fn test_module() -> NativeModule {
         .function("add", Arity::Exact(2), add_fn)
         .function("make_counter", Arity::Range(0, Some(1)), make_counter_fn)
         .function("make_failing_close", Arity::Exact(0), make_failing_close_fn)
+        .function("make_shared_counter_ev", Arity::Range(0, Some(1)), make_shared_counter_ev_fn)
+        .function("make_transfer_counter_ev", Arity::Range(0, Some(1)), make_transfer_counter_ev_fn)
         .function("make_box", Arity::Exact(1), make_box_fn)
         .function("make_seq", Arity::Exact(1), make_seq_fn)
         .function("make_fail_seq", Arity::Exact(1), make_fail_seq_fn)
@@ -396,6 +456,8 @@ fn test_module() -> NativeModule {
         .host_type(seq_descriptor().expect("valid seq descriptor"))
         .host_type(pair_sorter_descriptor().expect("valid pair sorter descriptor"))
         .host_type(zero_sorter_descriptor().expect("valid zero sorter descriptor"))
+        .host_type(shared_counter_ev_descriptor().expect("valid shared counter descriptor"))
+        .host_type(transfer_counter_ev_descriptor().expect("valid transfer counter descriptor"))
 }
 
 fn lazy_module() -> NativeModule {
@@ -729,6 +791,63 @@ try { invoke_captured() } catch e { seen = seen + [e.kind, e.message] }
 seen
 "#);
     assert_eq!(v2.repr(), "[\"host\", \"callback belongs to a different interpreter\"]");
+}
+
+#[test]
+fn shared_host_value_aliasing_and_close_across_aliases() {
+    let (_p, mut interp) = repl_interp("evshared");
+    let v = run_value(&mut interp, r#"
+from myapp.test import make_shared_counter_ev
+h = make_shared_counter_ev(5)
+alias = h.copy()
+h.inc()
+alias.inc()
+seen = []
+alias.close()
+try { h.get() } catch e { seen = seen + [e.kind, e.message] }
+again = alias.close()
+[alias == h, string(h), seen, again]
+"#);
+    assert_eq!(v.repr(), "[true, \"<evsharedcounter 7>\", [\"host\", \"host value of type 'evsharedcounter' is closed\"], none]");
+}
+
+#[test]
+fn transfer_host_value_snapshot_independence_from_executor_value() {
+    let (_p, mut interp) = repl_interp("evtransfer");
+    let source = run_value(&mut interp, "from myapp.test import make_transfer_counter_ev\nmake_transfer_counter_ev(3)");
+    let counter_of = |v: &Value| match v {
+        Value::Host(h) => h.downcast_ref::<TransferCounterEv>().expect("transfer counter").value.borrow().clone(),
+        other => panic!("expected host, got {}", other.type_name()),
+    };
+    let snap = TransferSnapshot::from_value(&source).expect("snapshot");
+    let dest1 = snap.materialize_default().expect("materialize 1");
+    assert_eq!(counter_of(&dest1), 3);
+    match &dest1 {
+        Value::Host(h) => *h.downcast_ref::<TransferCounterEv>().expect("dest").value.borrow_mut() = 9,
+        _ => panic!("expected host"),
+    }
+    assert_eq!(counter_of(&source), 3, "source unaffected by destination mutation");
+    let dest2 = snap.materialize_default().expect("materialize 2");
+    assert_eq!(counter_of(&dest2), 3, "repeated materialize produces a fresh independent copy");
+}
+
+#[test]
+fn shared_host_value_snapshot_aliases_same_resource_from_executor_value() {
+    let (_p, mut interp) = repl_interp("evsharedsnap");
+    let source = run_value(&mut interp, "from myapp.test import make_shared_counter_ev\nmake_shared_counter_ev(4)");
+    let snap = TransferSnapshot::from_value(&source).expect("snapshot");
+    assert_eq!(snap.shared_host_handles().len(), 1);
+    let dest = snap.materialize_default().expect("materialize");
+    assert_eq!(dest, source);
+    match &dest {
+        Value::Host(h) => *h.downcast_ref::<SharedCounterEv>().expect("dest").value.lock().unwrap() = 44,
+        _ => panic!("expected host"),
+    }
+    let source_value = match &source {
+        Value::Host(h) => *h.downcast_ref::<SharedCounterEv>().expect("source").value.lock().unwrap(),
+        _ => panic!("expected host"),
+    };
+    assert_eq!(source_value, 44, "shared destination and source are the same resource");
 }
 
 #[test]

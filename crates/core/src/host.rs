@@ -8,9 +8,11 @@
 
 use crate::value::{Number, Value};
 use std::any::{Any, TypeId};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Stable Levitas error kinds used by the host API (SPEC 6.2).
 pub const KIND_HOST: &str = "host";
@@ -243,14 +245,36 @@ pub struct Callback {
     scope: Weak<CallbackScope>,
     interpreter_id: u64,
     id: u64,
+    origin_thread: std::thread::ThreadId,
 }
 
 impl Callback {
     #[doc(hidden)]
     pub fn scope_owned(scope: Weak<CallbackScope>, interpreter_id: u64, id: u64) -> Callback {
-        Callback { scope, interpreter_id, id }
+        Callback { scope, interpreter_id, id, origin_thread: std::thread::current().id() }
+    }
+    #[doc(hidden)]
+    pub fn scope_owned_with_thread(scope: Weak<CallbackScope>, interpreter_id: u64, id: u64, origin_thread: std::thread::ThreadId) -> Callback {
+        Callback { scope, interpreter_id, id, origin_thread }
     }
     pub fn interpreter_id(&self) -> u64 { self.interpreter_id }
+    pub fn origin_thread_id(&self) -> std::thread::ThreadId { self.origin_thread }
+    pub fn check_origin_interpreter(&self, interpreter_id: u64) -> Result<(), HostError> {
+        if self.interpreter_id != interpreter_id {
+            return Err(HostError::host("callback belongs to a different interpreter"));
+        }
+        Ok(())
+    }
+    pub fn check_origin_thread(&self) -> Result<(), HostError> {
+        if self.origin_thread != std::thread::current().id() {
+            return Err(HostError::host("callback belongs to a different thread"));
+        }
+        Ok(())
+    }
+    pub fn check_origin(&self, interpreter_id: u64) -> Result<(), HostError> {
+        self.check_origin_interpreter(interpreter_id)?;
+        self.check_origin_thread()
+    }
     pub fn resolve(&self) -> Result<Value, HostError> {
         let scope = self.scope.upgrade().ok_or_else(|| HostError::host("callback scope is no longer alive"))?;
         let map = scope.borrow();
@@ -352,6 +376,30 @@ pub enum MethodKind {
     Mutating,
 }
 
+/// How a host value crosses an isolate boundary (SPEC 10.6/10.7).
+/// Local (default): belongs to one isolate, rejected by transfers.
+/// Transfer: descriptor transfer/restore produce an independent local
+/// handle in the destination; source/destination share no state.
+/// Shared: Send+Sync state with internal synchronization; every
+/// isolate gets another handle to the same thread-safe resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TransferPolicy {
+    #[default]
+    Local,
+    Transfer,
+    Shared,
+}
+
+impl TransferPolicy {
+    pub fn name(&self) -> &'static str {
+        match self {
+            TransferPolicy::Local => "local",
+            TransferPolicy::Transfer => "transfer",
+            TransferPolicy::Shared => "shared",
+        }
+    }
+}
+
 pub type HostMethodFn<T> = fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult;
 pub type HostPropertyFn<T> = fn(&mut dyn HostContext, &T) -> NativeResult;
 pub type HostDisplayFn<T> = fn(&T) -> String;
@@ -359,14 +407,24 @@ pub type HostEqFn<T> = fn(&T, &T) -> bool;
 pub type HostHashFn<T> = fn(&T) -> u64;
 pub type HostStepFn<T> = fn(&T) -> Result<Option<Value>, HostError>;
 pub type HostCloseFn<T> = fn(&T) -> Result<(), HostError>;
+/// Transfer half of a Transfer descriptor: copy an independent
+/// Send+Sync payload out of the source value. The snapshot stores it
+/// behind an Arc so one snapshot can materialize repeatedly.
+pub type HostTransferFn<T> = fn(&T) -> Result<Arc<dyn Any + Send + Sync>, HostError>;
+/// Restore half: build an independent destination T from the borrowed
+/// snapshot payload (downcast to the payload type transfer produced).
+/// Errors are catchable HostErrors and abort materialization atomically.
+pub type HostRestoreFn<T> = fn(&dyn Any) -> Result<T, HostError>;
 
-type ErasedMethodFn = Rc<dyn Fn(&mut dyn HostContext, &dyn Any, &[Value]) -> NativeResult>;
-type ErasedPropertyFn = Rc<dyn Fn(&mut dyn HostContext, &dyn Any) -> NativeResult>;
-type ErasedDisplayFn = Rc<dyn Fn(&dyn Any) -> String>;
-type ErasedEqFn = Rc<dyn Fn(&dyn Any, &dyn Any) -> bool>;
-type ErasedHashFn = Rc<dyn Fn(&dyn Any) -> u64>;
-type ErasedStepFn = Rc<dyn Fn(&dyn Any) -> Result<Option<Value>, HostError>>;
-type ErasedCloseFn = Rc<dyn Fn(&dyn Any) -> Result<(), HostError>>;
+type ErasedMethodFn = Arc<dyn Fn(&mut dyn HostContext, &dyn Any, &[Value]) -> NativeResult + Send + Sync>;
+type ErasedPropertyFn = Arc<dyn Fn(&mut dyn HostContext, &dyn Any) -> NativeResult + Send + Sync>;
+type ErasedDisplayFn = Arc<dyn Fn(&dyn Any) -> String + Send + Sync>;
+type ErasedEqFn = Arc<dyn Fn(&dyn Any, &dyn Any) -> bool + Send + Sync>;
+type ErasedHashFn = Arc<dyn Fn(&dyn Any) -> u64 + Send + Sync>;
+type ErasedStepFn = Arc<dyn Fn(&dyn Any) -> Result<Option<Value>, HostError> + Send + Sync>;
+type ErasedCloseFn = Arc<dyn Fn(&dyn Any) -> Result<(), HostError> + Send + Sync>;
+type ErasedTransferFn = Arc<dyn Fn(&dyn Any) -> Result<Arc<dyn Any + Send + Sync>, HostError> + Send + Sync>;
+type ErasedRestoreFn = Arc<dyn Fn(&dyn Any) -> Result<Box<dyn Any>, HostError> + Send + Sync>;
 
 #[derive(Clone)]
 struct ErasedMethod {
@@ -389,6 +447,7 @@ pub struct HostMethodInfo {
     pub kind: MethodKind,
 }
 
+#[derive(Clone)]
 pub struct HostDescriptor {
     name: String,
     type_id: TypeId,
@@ -399,6 +458,9 @@ pub struct HostDescriptor {
     hash: Option<ErasedHashFn>,
     step: Option<ErasedStepFn>,
     close: Option<ErasedCloseFn>,
+    transfer_policy: TransferPolicy,
+    transfer: Option<ErasedTransferFn>,
+    restore: Option<ErasedRestoreFn>,
 }
 
 impl std::fmt::Debug for HostDescriptor {
@@ -408,6 +470,7 @@ impl std::fmt::Debug for HostDescriptor {
             .field("methods", &self.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>())
             .field("is_iterator", &self.step.is_some())
             .field("has_close", &self.close.is_some())
+            .field("transfer_policy", &self.transfer_policy)
             .finish()
     }
 }
@@ -427,29 +490,71 @@ impl HostDescriptor {
     pub fn method_names(&self) -> Vec<String> {
         self.methods.iter().map(|m| m.name.clone()).collect()
     }
-    pub fn wrap<T: 'static>(self: &Rc<Self>, value: T) -> Result<Value, HostError> {
+    pub fn transfer_policy(&self) -> TransferPolicy { self.transfer_policy }
+    pub fn is_local(&self) -> bool { self.transfer_policy == TransferPolicy::Local }
+    pub fn is_transfer(&self) -> bool { self.transfer_policy == TransferPolicy::Transfer }
+    pub fn is_shared(&self) -> bool { self.transfer_policy == TransferPolicy::Shared }
+    pub(crate) fn arc_clone(&self) -> Arc<HostDescriptor> { Arc::new(self.clone()) }
+    fn check_value_type<T: 'static>(&self) -> Result<(), HostError> {
         if TypeId::of::<T>() != self.type_id {
-            return Err(HostError::host(format!(
-                "host type descriptor '{}' does not match the value type",
-                self.name
-            )));
-        }
-        Ok(Value::Host(Rc::new(HostValue {
-            descriptor: self.clone(),
-            state: Box::new(value),
-            closed: Cell::new(false),
-            exhausted: Cell::new(false),
-        })))
-    }
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.eq.is_some() != self.hash.is_some() {
-            return Err(format!(
-                "host type '{}' declares value equality without a hash function",
-                self.name
-            ));
+            return Err(HostError::host(format!("host type descriptor '{}' does not match the value type", self.name)));
         }
         Ok(())
     }
+    pub fn wrap<T: 'static>(self: &Rc<Self>, value: T) -> Result<Value, HostError> {
+        self.check_value_type::<T>()?;
+        if self.transfer_policy == TransferPolicy::Shared {
+            return Err(HostError::host(format!("host type '{}' is Shared; use wrap_shared() to create a shared handle", self.name)));
+        }
+        Ok(Value::Host(Rc::new(HostValue::local(self.clone(), Box::new(value)))))
+    }
+    pub fn wrap_shared<T: 'static + Send + Sync>(self: &Rc<Self>, value: T) -> Result<Value, HostError> {
+        self.wrap_shared_arc(Arc::new(value))
+    }
+    pub fn wrap_shared_arc<T: 'static + Send + Sync>(self: &Rc<Self>, value: Arc<T>) -> Result<Value, HostError> {
+        let handle = self.make_shared_handle_arc(value)?;
+        Ok(Value::Host(Rc::new(HostValue::from_shared(self.clone(), handle))))
+    }
+    pub fn make_shared_handle<T: 'static + Send + Sync>(self: &Rc<Self>, value: T) -> Result<SharedHostHandle, HostError> {
+        self.make_shared_handle_arc(Arc::new(value))
+    }
+    pub fn make_shared_handle_arc<T: 'static + Send + Sync>(self: &Rc<Self>, value: Arc<T>) -> Result<SharedHostHandle, HostError> {
+        self.check_value_type::<T>()?;
+        if self.transfer_policy != TransferPolicy::Shared {
+            return Err(HostError::host(format!("host type '{}' is not Shared (policy: {})", self.name, self.transfer_policy.name())));
+        }
+        let state: Arc<dyn SharedStateErased> = Arc::new(SharedStateBox { value });
+        Ok(SharedHostHandle::new(self.arc_clone(), state))
+    }
+    pub(crate) fn transfer_state(&self, state: &dyn Any) -> Result<Arc<dyn Any + Send + Sync>, HostError> {
+        match &self.transfer {
+            Some(f) => f(state),
+            None => Err(HostError::host(format!("host type '{}' declares Transfer policy without a transfer function", self.name))),
+        }
+    }
+    pub fn restore_wrapped(self: &Rc<Self>, payload: &dyn Any) -> Result<Value, HostError> {
+        let boxed = match &self.restore {
+            Some(f) => f(payload)?,
+            None => return Err(HostError::host(format!("host type '{}' declares Transfer policy without a restore function", self.name))),
+        };
+        Ok(Value::Host(Rc::new(HostValue::local(self.clone(), boxed))))
+    }
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.eq.is_some() != self.hash.is_some() {
+            return Err(format!("host type '{}' declares value equality without a hash function", self.name));
+        }
+        match self.transfer_policy {
+            TransferPolicy::Transfer if self.transfer.is_none() || self.restore.is_none() => {
+                return Err(format!("host type '{}' declares Transfer policy without transfer and restore functions", self.name));
+            }
+            TransferPolicy::Local | TransferPolicy::Shared if self.transfer.is_some() || self.restore.is_some() => {
+                return Err(format!("host type '{}' declares transfer functions without Transfer policy", self.name));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn display_of(&self, state: &dyn Any) -> String {
         match &self.display {
             Some(f) => f(state),
@@ -458,57 +563,186 @@ impl HostDescriptor {
     }
 }
 
+pub(crate) trait SharedStateErased: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    fn as_t_any(&self) -> &dyn Any;
+}
+
+struct SharedStateBox<T: 'static> {
+    value: Arc<T>,
+}
+
+impl<T: 'static + Send + Sync> SharedStateErased for SharedStateBox<T> {
+    fn as_any(&self) -> &dyn Any { self }
+    fn as_t_any(&self) -> &dyn Any { &*self.value }
+}
+
+struct SharedInner {
+    descriptor: Arc<HostDescriptor>,
+    state: Arc<dyn SharedStateErased>,
+    closed: AtomicBool,
+    exhausted: AtomicBool,
+}
+
+/// Strong, thread-safe handle to a Shared host resource (SPEC 10.6/10.7).
+/// Clones reference the same resource; transfer snapshots store clones,
+/// so dropping a snapshot deterministically releases its reference.
+/// The handle itself is Send+Sync and can be used from any thread via
+/// call_method/property/step with a thread-local HostContext.
+#[derive(Clone)]
+pub struct SharedHostHandle {
+    inner: Arc<SharedInner>,
+}
+
+impl std::fmt::Debug for SharedHostHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedHostHandle")
+            .field("type", &self.inner.descriptor.name)
+            .field("closed", &self.inner.closed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedHostHandle {
+    pub(crate) fn new(descriptor: Arc<HostDescriptor>, state: Arc<dyn SharedStateErased>) -> Self {
+        SharedHostHandle { inner: Arc::new(SharedInner { descriptor, state, closed: AtomicBool::new(false), exhausted: AtomicBool::new(false) }) }
+    }
+    pub fn descriptor(&self) -> &Arc<HostDescriptor> { &self.inner.descriptor }
+    pub fn type_name(&self) -> &str { &self.inner.descriptor.name }
+    pub fn transfer_policy(&self) -> TransferPolicy { TransferPolicy::Shared }
+    pub fn is_closed(&self) -> bool { self.inner.closed.load(Ordering::SeqCst) }
+    pub fn is_exhausted(&self) -> bool { self.inner.exhausted.load(Ordering::SeqCst) }
+    pub fn strong_count(&self) -> usize { Arc::strong_count(&self.inner) }
+    pub fn same_resource(&self, other: &SharedHostHandle) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
+    pub(crate) fn identity_ptr(&self) -> usize { Arc::as_ptr(&self.inner) as usize }
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.inner.state.as_any().downcast_ref::<SharedStateBox<T>>().map(|b| &*b.value)
+    }
+    pub fn downcast_arc<T: 'static + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.inner.state.as_any().downcast_ref::<SharedStateBox<T>>().map(|b| b.value.clone())
+    }
+    pub fn to_value(&self) -> Value {
+        Value::Host(Rc::new(HostValue::from_shared(Rc::new((*self.inner.descriptor).clone()), self.clone())))
+    }
+    pub fn to_value_with_descriptor(&self, descriptor: Rc<HostDescriptor>) -> Value {
+        Value::Host(Rc::new(HostValue::from_shared(descriptor, self.clone())))
+    }
+    fn host_value(&self) -> Rc<HostValue> {
+        Rc::new(HostValue::from_shared(Rc::new((*self.inner.descriptor).clone()), self.clone()))
+    }
+    pub fn call_method(&self, ctx: &mut dyn HostContext, method: &str, args: &[Value]) -> NativeResult {
+        self.host_value().call_method(ctx, method, args)
+    }
+    pub fn property(&self, ctx: &mut dyn HostContext, name: &str) -> NativeResult {
+        self.host_value().property(ctx, name)
+    }
+    pub fn step(&self) -> Result<Option<Value>, HostError> {
+        self.host_value().step()
+    }
+}
+
+struct HostFlags {
+    closed: AtomicBool,
+    exhausted: AtomicBool,
+}
+
+enum HostValueKind {
+    Local { state: Box<dyn Any>, flags: Arc<HostFlags> },
+    Shared(SharedHostHandle),
+}
+
 pub struct HostValue {
     descriptor: Rc<HostDescriptor>,
-    state: Box<dyn Any>,
-    closed: Cell<bool>,
-    exhausted: Cell<bool>,
+    kind: HostValueKind,
 }
 
 impl std::fmt::Debug for HostValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostValue")
             .field("type", &self.descriptor.name)
-            .field("closed", &self.closed.get())
+            .field("closed", &self.is_closed())
+            .field("transfer_policy", &self.descriptor.transfer_policy)
             .finish_non_exhaustive()
     }
 }
 
 impl HostValue {
+    pub(crate) fn local(descriptor: Rc<HostDescriptor>, state: Box<dyn Any>) -> Self {
+        HostValue { descriptor, kind: HostValueKind::Local { state, flags: Arc::new(HostFlags { closed: AtomicBool::new(false), exhausted: AtomicBool::new(false) }) } }
+    }
+    pub(crate) fn from_shared(descriptor: Rc<HostDescriptor>, handle: SharedHostHandle) -> Self {
+        HostValue { descriptor, kind: HostValueKind::Shared(handle) }
+    }
     pub fn descriptor(&self) -> &Rc<HostDescriptor> { &self.descriptor }
+    pub fn descriptor_type_id(&self) -> TypeId { self.descriptor.type_id }
     pub fn type_name(&self) -> &str { &self.descriptor.name }
-    pub fn is_closed(&self) -> bool { self.closed.get() }
-    pub fn is_exhausted(&self) -> bool { self.exhausted.get() }
-    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> { self.state.downcast_ref::<T>() }
-    pub fn state(&self) -> &dyn Any { &*self.state }
-    pub fn display_string(&self) -> String { self.descriptor.display_of(&*self.state) }
+    pub fn transfer_policy(&self) -> TransferPolicy { self.descriptor.transfer_policy }
+    pub fn is_shared(&self) -> bool { matches!(self.kind, HostValueKind::Shared(_)) }
+    pub fn shared_handle(&self) -> Option<SharedHostHandle> {
+        match &self.kind { HostValueKind::Shared(h) => Some(h.clone()), HostValueKind::Local { .. } => None }
+    }
+    fn closed_flag(&self) -> &AtomicBool {
+        match &self.kind {
+            HostValueKind::Local { flags, .. } => &flags.closed,
+            HostValueKind::Shared(h) => &h.inner.closed,
+        }
+    }
+    fn exhausted_flag(&self) -> &AtomicBool {
+        match &self.kind {
+            HostValueKind::Local { flags, .. } => &flags.exhausted,
+            HostValueKind::Shared(h) => &h.inner.exhausted,
+        }
+    }
+    pub fn is_closed(&self) -> bool { self.closed_flag().load(Ordering::SeqCst) }
+    pub fn is_exhausted(&self) -> bool { self.exhausted_flag().load(Ordering::SeqCst) }
+    fn state_any(&self) -> &dyn Any {
+        match &self.kind {
+            HostValueKind::Local { state, .. } => &**state,
+            HostValueKind::Shared(h) => h.inner.state.as_t_any(),
+        }
+    }
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        match &self.kind {
+            HostValueKind::Local { state, .. } => state.downcast_ref::<T>(),
+            HostValueKind::Shared(h) => h.downcast_ref::<T>(),
+        }
+    }
+    pub fn state(&self) -> &dyn Any { self.state_any() }
+    pub fn display_string(&self) -> String { self.descriptor.display_of(self.state_any()) }
     pub fn hash_value(&self) -> Option<u64> {
-        self.descriptor.hash.as_ref().map(|h| h(&*self.state))
+        self.descriptor.hash.as_ref().map(|h| h(self.state_any()))
     }
     pub(crate) fn values_equal_to(&self, other: &HostValue) -> bool {
         if self.descriptor.type_id != other.descriptor.type_id || self.descriptor.name != other.descriptor.name {
             return false;
         }
+        if let (Some(a), Some(b)) = (self.shared_handle(), other.shared_handle()) {
+            if a.same_resource(&b) { return true; }
+        }
         match (&self.descriptor.eq, &other.descriptor.eq) {
-            (Some(eq), Some(_)) => eq(&*self.state, &*other.state),
+            (Some(eq), Some(_)) => eq(self.state_any(), other.state_any()),
             _ => false,
         }
     }
     fn closed_error(&self) -> HostError {
         HostError::host(format!("host value of type '{}' is closed", self.descriptor.name))
     }
+    pub fn transfer_payload(&self) -> Result<Arc<dyn Any + Send + Sync>, HostError> {
+        if self.descriptor.transfer_policy != TransferPolicy::Transfer {
+            return Err(HostError::host(format!("host type '{}' does not declare Transfer policy", self.descriptor.name)));
+        }
+        self.descriptor.transfer_state(self.state_any())
+    }
     pub fn call_method(&self, ctx: &mut dyn HostContext, method: &str, args: &[Value]) -> NativeResult {
         let desc = &self.descriptor;
         if method == "close" && desc.has_close() {
             Arity::Exact(0).check("close", args.len())?;
-            if self.closed.get() {
-                return Ok(Value::None);
-            }
+            if self.is_closed() { return Ok(Value::None); }
             let result = match &desc.close {
-                Some(f) => f(&*self.state),
+                Some(f) => f(self.state_any()),
                 None => unreachable!("has_close checked above"),
             };
-            self.closed.set(true);
+            self.closed_flag().store(true, Ordering::SeqCst);
             return result.map(|_| Value::None);
         }
         if method == "next" && desc.is_iterator() {
@@ -522,44 +756,32 @@ impl HostValue {
             return Err(HostError::type_error(format!("host has no method '{}'", method)));
         };
         m.arity.check(method, args.len())?;
-        if self.closed.get() {
-            return Err(self.closed_error());
-        }
-        (m.func)(ctx, &*self.state, args)
+        if self.is_closed() { return Err(self.closed_error()); }
+        (m.func)(ctx, self.state_any(), args)
     }
     pub fn property(&self, ctx: &mut dyn HostContext, name: &str) -> NativeResult {
-        if self.closed.get() {
-            return Err(self.closed_error());
-        }
+        if self.is_closed() { return Err(self.closed_error()); }
         match self.descriptor.properties.iter().find(|p| p.name == name) {
-            Some(p) => (p.func)(ctx, &*self.state),
-            None => Err(HostError::type_error(format!(
-                "host has no attribute '{}' (methods must be called)",
-                name
-            ))),
+            Some(p) => (p.func)(ctx, self.state_any()),
+            None => Err(HostError::type_error(format!("host has no attribute '{}' (methods must be called)", name))),
         }
     }
     pub fn has_property(&self, name: &str) -> bool {
         self.descriptor.properties.iter().any(|p| p.name == name)
     }
     pub fn step(&self) -> Result<Option<Value>, HostError> {
-        if self.closed.get() {
-            return Err(self.closed_error());
-        }
-        if self.exhausted.get() {
-            return Ok(None);
-        }
+        if self.is_closed() { return Err(self.closed_error()); }
+        if self.is_exhausted() { return Ok(None); }
         let step = match &self.descriptor.step {
             Some(s) => s,
             None => return Err(HostError::type_error("host value is not an iterator")),
         };
-        let result = step(&*self.state)?;
-        if result.is_none() {
-            self.exhausted.set(true);
-        }
+        let result = step(self.state_any())?;
+        if result.is_none() { self.exhausted_flag().store(true, Ordering::SeqCst); }
         Ok(result)
     }
 }
+
 
 pub struct HostType<T> {
     name: String,
@@ -570,6 +792,10 @@ pub struct HostType<T> {
     hash: Option<HostHashFn<T>>,
     step: Option<HostStepFn<T>>,
     close: Option<HostCloseFn<T>>,
+    transfer_policy_field: TransferPolicy,
+    transfer: Option<HostTransferFn<T>>,
+    restore: Option<HostRestoreFn<T>>,
+    shared_declared: bool,
 }
 
 impl<T: 'static> HostType<T> {
@@ -583,6 +809,10 @@ impl<T: 'static> HostType<T> {
             hash: None,
             step: None,
             close: None,
+            transfer_policy_field: TransferPolicy::Local,
+            transfer: None,
+            restore: None,
+            shared_declared: false,
         }
     }
     pub fn display(mut self, f: HostDisplayFn<T>) -> Self { self.display = Some(f); self }
@@ -610,6 +840,21 @@ impl<T: 'static> HostType<T> {
     pub fn identity_equality(mut self) -> Self { self.eq = None; self.hash = None; self }
     pub fn iterator(mut self, step: HostStepFn<T>) -> Self { self.step = Some(step); self }
     pub fn close(mut self, f: HostCloseFn<T>) -> Self { self.close = Some(f); self }
+    pub fn local(mut self) -> Self {
+        self.transfer_policy_field = TransferPolicy::Local;
+        self.transfer = None; self.restore = None; self.shared_declared = false;
+        self
+    }
+    pub fn transfer_policy(mut self, policy: TransferPolicy) -> Self {
+        self.transfer_policy_field = policy;
+        if policy == TransferPolicy::Local { self.transfer = None; self.restore = None; self.shared_declared = false; }
+        self
+    }
+    pub fn transfer(mut self, transfer: HostTransferFn<T>, restore: HostRestoreFn<T>) -> Self {
+        self.transfer_policy_field = TransferPolicy::Transfer;
+        self.transfer = Some(transfer); self.restore = Some(restore); self.shared_declared = false;
+        self
+    }
     pub fn build(self) -> Result<Rc<HostDescriptor>, HostError> {
         if self.name.is_empty() {
             return Err(HostError::host("host type name must not be empty"));
@@ -645,8 +890,17 @@ impl<T: 'static> HostType<T> {
                 self.name
             )));
         }
+        if self.transfer_policy_field == TransferPolicy::Transfer && (self.transfer.is_none() || self.restore.is_none()) {
+            return Err(HostError::host(format!("host type '{}' declares Transfer policy without transfer and restore functions", self.name)));
+        }
+        if self.transfer_policy_field == TransferPolicy::Shared && !self.shared_declared {
+            return Err(HostError::host(format!("host type '{}' cannot declare Shared policy without Send + Sync state; use shared() on a HostType<T> where T: Send + Sync", self.name)));
+        }
+        if self.transfer_policy_field != TransferPolicy::Transfer && (self.transfer.is_some() || self.restore.is_some()) {
+            return Err(HostError::host(format!("host type '{}' declares transfer functions without Transfer policy", self.name)));
+        }
         let display = self.display.map(|f| {
-            Rc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
+            Arc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
                 Some(t) => f(t),
                 None => "<host>".to_string(),
             }) as ErasedDisplayFn
@@ -655,7 +909,7 @@ impl<T: 'static> HostType<T> {
             name,
             arity,
             kind,
-            func: Rc::new(move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
+            func: Arc::new(move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
                 match state.downcast_ref::<T>() {
                     Some(t) => f(ctx, t, args),
                     None => Err(HostError::host("host value has unexpected type")),
@@ -664,7 +918,7 @@ impl<T: 'static> HostType<T> {
         }).collect();
         let properties = self.properties.into_iter().map(|(name, f)| ErasedProperty {
             name,
-            func: Rc::new(move |ctx: &mut dyn HostContext, state: &dyn Any| {
+            func: Arc::new(move |ctx: &mut dyn HostContext, state: &dyn Any| {
                 match state.downcast_ref::<T>() {
                     Some(t) => f(ctx, t),
                     None => Err(HostError::host("host value has unexpected type")),
@@ -672,28 +926,37 @@ impl<T: 'static> HostType<T> {
             }),
         }).collect();
         let eq = self.eq.map(|f| {
-            Rc::new(move |a: &dyn Any, b: &dyn Any| match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+            Arc::new(move |a: &dyn Any, b: &dyn Any| match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
                 (Some(x), Some(y)) => f(x, y),
                 _ => false,
             }) as ErasedEqFn
         });
         let hash = self.hash.map(|f| {
-            Rc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
+            Arc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
                 Some(t) => f(t),
                 None => 0,
             }) as ErasedHashFn
         });
         let step = self.step.map(|f| {
-            Rc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
+            Arc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
                 Some(t) => f(t),
                 None => Err(HostError::host("host value has unexpected type")),
             }) as ErasedStepFn
         });
         let close = self.close.map(|f| {
-            Rc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
+            Arc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
                 Some(t) => f(t),
                 None => Err(HostError::host("host value has unexpected type")),
             }) as ErasedCloseFn
+        });
+        let transfer = self.transfer.map(|f| {
+            Arc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
+                Some(t) => f(t),
+                None => Err(HostError::host("host value has unexpected type")),
+            }) as ErasedTransferFn
+        });
+        let restore = self.restore.map(|f| {
+            Arc::new(move |payload: &dyn Any| f(payload).map(|t| Box::new(t) as Box<dyn Any>)) as ErasedRestoreFn
         });
         Ok(Rc::new(HostDescriptor {
             name: self.name,
@@ -705,10 +968,30 @@ impl<T: 'static> HostType<T> {
             hash,
             step,
             close,
+            transfer_policy: self.transfer_policy_field,
+            transfer,
+            restore,
         }))
     }
     pub fn wrap(self, value: T) -> Result<Value, HostError> {
         self.build()?.wrap(value)
+    }
+}
+
+impl<T: 'static + Send + Sync> HostType<T> {
+    pub fn shared(mut self) -> Self {
+        self.transfer_policy_field = TransferPolicy::Shared;
+        self.transfer = None; self.restore = None; self.shared_declared = true;
+        self
+    }
+    pub fn wrap_shared(self, value: Arc<T>) -> Result<Value, HostError> {
+        self.build()?.wrap_shared_arc(value)
+    }
+    pub fn wrap_shared_value(self, value: T) -> Result<Value, HostError> {
+        self.build()?.wrap_shared(value)
+    }
+    pub fn shared_handle(self, value: T) -> Result<SharedHostHandle, HostError> {
+        self.build()?.make_shared_handle(value)
     }
 }
 
