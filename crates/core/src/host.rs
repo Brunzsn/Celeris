@@ -650,6 +650,14 @@ pub trait HostContext {
     fn task_scope(&mut self, _callable: &Value, _args: &[Value], _shielded: bool) -> NativeResult {
         Err(HostError::host("std.task.scope is not available in this host context"))
     }
+    /// Create a fresh `std.channel` channel with the exact capacity
+    /// (SPEC 10.7): the engine allocates the shared handle (its first
+    /// external reference) and registers it with its channel graph.
+    /// The default errors so minimal HostContext implementations keep
+    /// working; the engine overrides this.
+    fn channel_new(&mut self, _capacity: usize) -> NativeResult {
+        Err(HostError::host("std.channel.channel is not available in this host context"))
+    }
     /// Create a parallel isolate running `callable(args...)` on its own
     /// thread and return the already-running parent task handle
     /// (SPEC 10.7 `std.isolate.spawn`): the engine transfers the whole

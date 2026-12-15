@@ -171,6 +171,11 @@ pub(crate) struct ExternalEvent {
     /// Child module id -> parent module id (for rebounding returned
     /// functions through the parent's module environments).
     pub(crate) reverse_modules: HashMap<usize, usize>,
+    /// The child interpreter that produced this event (0 when
+    /// unknown): keys cross-isolate module aliases so functions
+    /// arriving later over shared channels -- outside any isolate
+    /// result handoff -- rebind by (source interpreter, module).
+    pub(crate) child_interpreter_id: u64,
 }
 
 #[derive(Default)]
@@ -489,6 +494,14 @@ impl Interpreter {
                 event.shared.join_thread();
                 continue;
             }
+            // Record cross-isolate module aliases for this child so
+            // functions arriving later over shared channels rebind
+            // through the parent's copied module environments.
+            if event.child_interpreter_id != 0 {
+                for (child_mod, parent_mod) in &event.reverse_modules {
+                    self.module_aliases.insert((event.child_interpreter_id, *child_mod), *parent_mod);
+                }
+            }
             let outcome: Result<Value, RuntimeError> = match event.outcome {
                 ExternalOutcome::Error { kind, message } => Err(err_kind(0, &kind, message)),
                 ExternalOutcome::Value(snapshot) => {
@@ -532,7 +545,7 @@ impl Interpreter {
     /// environments, keyed nominally, so values created in a child
     /// from a copied declaration rebind to the parent's own type
     /// identity (records/enums compare by allocation identity).
-    fn parent_type_registry(
+    pub(crate) fn parent_type_registry(
         &self,
     ) -> (Vec<(RecordTypeKey, Rc<RecordTypeVal>)>, Vec<(EnumTypeKey, Rc<EnumTypeVal>)>) {
         let mut records: Vec<(RecordTypeKey, Rc<RecordTypeVal>)> = Vec::new();
@@ -634,6 +647,27 @@ impl Interpreter {
         let job_signal = signal.clone();
         let initial_shielded = owner_shielded;
         let initial_masked_pending = owner_pending && owner_shielded;
+        let parent_interpreter_id = self.id;
+        // Allocate the child interpreter id up front and predict
+        // its module ids: materialize_into allocates destination
+        // environments in PreparedModuleTransfer order (ascending
+        // source id) into a fresh child holding only its root
+        // module, so dest ids are 1..=n in source_module_ids()
+        // order. Recording them now lets functions the child sends
+        // over shared channels BEFORE its completion event is
+        // processed rebind correctly; the authoritative
+        // reverse_modules at completion overwrite these entries.
+        // A spawner failure leaves only stale entries keyed by a
+        // never-reused id.
+        let child_interpreter_id = super::next_interpreter_id();
+        for (index, source_id) in prepared.source_module_ids().iter().enumerate() {
+            self.module_aliases.insert((child_interpreter_id, *source_id), index + 1);
+            // Reverse direction (child -> parent), keyed by the
+            // predicted child module id, for functions the child
+            // sends back over shared channels before its completion
+            // event is processed.
+            self.module_aliases.insert((child_interpreter_id, index + 1), *source_id);
+        }
         let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
             run_child_isolate(
                 prepared,
@@ -646,6 +680,8 @@ impl Interpreter {
                 job_signal,
                 initial_shielded,
                 initial_masked_pending,
+                parent_interpreter_id,
+                child_interpreter_id,
             );
         });
         let spawner: Arc<dyn IsolateSpawner> = self
@@ -685,8 +721,11 @@ fn run_child_isolate(
     signal: Arc<CancelSignal>,
     initial_shielded: bool,
     initial_masked_pending: bool,
+    parent_interpreter_id: u64,
+    child_interpreter_id: u64,
 ) {
     let mut child = Interpreter::new();
+    child.id = child_interpreter_id;
     Interpreter::configure_child(config, &mut child);
     child.vm_protos = shared_program
         .into_iter()
@@ -706,6 +745,7 @@ fn run_child_isolate(
                     message: e.message().to_string(),
                 },
                 reverse_modules: HashMap::new(),
+                child_interpreter_id: child.id,
             });
             return;
         }
@@ -713,6 +753,12 @@ fn run_child_isolate(
     let mut reverse_modules: HashMap<usize, usize> = HashMap::new();
     for (source_id, dest_id) in transfer.module_map() {
         reverse_modules.insert(*dest_id, *source_id);
+    }
+    // Record parent->child module aliases so functions the parent
+    // later sends over shared channels rebind through this child's
+    // copied module environments (channel transfer resolver).
+    for (source_id, dest_id) in transfer.module_map() {
+        child.module_aliases.insert((parent_interpreter_id, *source_id), *dest_id);
     }
     let (callable, args) = transfer.into_parts();
     let handle = child.vm_make_task(
@@ -760,6 +806,7 @@ fn run_child_isolate(
         shared,
         outcome,
         reverse_modules,
+        child_interpreter_id: child.id,
     });
 }
 

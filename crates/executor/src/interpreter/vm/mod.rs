@@ -11,8 +11,9 @@ mod runtime;
 pub use bytecode::{Proto, SharedProto};
 use crate::interpreter::isolates::IsolateShared;
 use levitas_core::error::RuntimeError;
+use levitas_core::channel::{WaitOutcome, WaitToken};
 use levitas_core::host::{BoxedHostOp, HostWaker, NativeFnVal};
-use levitas_core::value::Value;
+use levitas_core::value::{ChannelShared, Value};
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -82,6 +83,14 @@ pub(crate) enum TaskKind {
     HostOp(HostOpStart),
     /// The lazy task behind `std.task.yield_now()` (SPEC 6.7).
     YieldNow,
+    /// A lazy std.channel send operation (SPEC 10.7): `ch.send(value)`
+    /// evaluated receiver+argument at the call site and bound both
+    /// here; the transfer snapshot is built and the send executes
+    /// only when this task starts.
+    ChannelSend { channel: Arc<ChannelShared>, value: Value, line: usize },
+    /// A lazy std.channel receive operation (SPEC 10.7):
+    /// `ch.receive()` bound the receiver handle at the call site.
+    ChannelReceive { channel: Arc<ChannelShared>, line: usize },
     /// A bare `Value::task` shell with no bound callable (host-made
     /// handles): starting it completes with `none`.
     Orphan,
@@ -154,6 +163,82 @@ impl HostWakeQueue {
 
 }
 
+/// A task suspended on a std.channel operation (SPEC 10.7): the core
+/// `WaitToken` for the registered single-endpoint wait. Holding the
+/// token keeps the core waiter entry live (and its external channel
+/// reference); dropping the last token cancels the wait without
+/// consuming a message. `line` is the method-call line, used for
+/// cancellation and send-on-closed errors at resumption.
+pub(crate) struct ChannelWait {
+    pub token: WaitToken,
+    pub line: usize,
+    /// True for a send wait (completes with none), false for receive.
+    pub send: bool,
+    /// The waited-on channel core: held so a wake resumption that
+    /// fails to materialize a received snapshot can front-requeue
+    /// it with exact edge rollback (SPEC 10.7 atomic transfer)
+    /// instead of losing the message.
+    pub channel: Arc<ChannelShared>,
+}
+
+/// Thread-safe sink for channel-operation wakeups (SPEC 10.7): a
+/// completed core wait wakes the registered std::task::Waker, which
+/// pushes only the task key here -- never interp state -- so it is
+/// safe to call from any thread (another isolate committing a
+/// rendezvous send, a cross-thread close). The owning isolate
+/// drains this queue into its FIFO ready queue on its own thread:
+/// at channel-operation points in a slice and at the scheduler loop.
+///
+/// Unified with the isolate ExternalWakeQueue discipline (SPEC
+/// 10.7): every push also notifies that queue (generation bump +
+/// condvar), exactly like host-operation wakers, so the scheduler
+/// has one blocked-wait discipline for isolate completions,
+/// cancellation signals, host wakes, and channel wakes. The
+/// scheduler snapshots the external generation before checking
+/// state and waits on that condvar when a channel wait is pending;
+/// a wake landing anywhere in that window flips the generation
+/// (push precedes notify) and the wait returns immediately -- no
+/// missed wake, no busy spin.
+pub(crate) struct ChannelWakeQueue {
+    keys: Mutex<VecDeque<usize>>,
+    external: Arc<crate::interpreter::isolates::ExternalWakeQueue>,
+}
+
+impl ChannelWakeQueue {
+    pub fn new(external: Arc<crate::interpreter::isolates::ExternalWakeQueue>) -> Self {
+        ChannelWakeQueue { keys: Mutex::new(VecDeque::new()), external }
+    }
+    pub fn push(&self, key: usize) {
+        self.keys.lock().unwrap_or_else(|p| p.into_inner()).push_back(key);
+        self.external.notify_all();
+    }
+    pub fn drain_into(&self, out: &mut VecDeque<usize>) {
+        let mut keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+        out.append(&mut keys);
+    }
+    pub fn is_empty(&self) -> bool {
+        self.keys.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+    }
+}
+
+/// The std::task::Wake handler registered on a channel WaitToken:
+/// wakes carry only the task key into the thread-safe queue above.
+struct ChannelTaskWake {
+    queue: Arc<ChannelWakeQueue>,
+    key: usize,
+}
+
+impl std::task::Wake for ChannelTaskWake {
+    fn wake(self: Arc<Self>) {
+        self.queue.push(self.key);
+    }
+}
+
+/// Build the waker for a channel-waiting task key.
+pub(crate) fn channel_task_waker(queue: &Arc<ChannelWakeQueue>, key: usize) -> std::task::Waker {
+    std::task::Waker::from(Arc::new(ChannelTaskWake { queue: queue.clone(), key }))
+}
+
 /// One owned-child record in an owner's attachment order (SPEC 6.7
 /// structured scope closing): live children stay listed until they
 /// complete; `unobserved_error` retains only the kind/message/line
@@ -222,6 +307,14 @@ pub(crate) struct TaskRuntime {
     pub waiters: Vec<usize>,
     pub outcome: Option<Result<Value, RuntimeError>>,
     pub pending_await: Option<PendingAwait>,
+    /// Suspended std.channel operation (SPEC 10.7): present while the
+    /// task is registered as a channel waiter, in place of frames.
+    pub channel_wait: Option<ChannelWait>,
+    /// A channel outcome already detached by the cancellation path
+    /// (an already-committed result token.cancel() handed back):
+    /// consumed instead of the token at resumption so a committed
+    /// operation is never retroactively cancelled.
+    pub channel_delivery: Option<WaitOutcome>,
     /// Pending async host operation this task is suspended on (SPEC 10.6).
     pub host_op: Option<PendingHostOp>,
     pub body_outcome: Option<Result<Value, RuntimeError>>,
@@ -279,4 +372,33 @@ pub struct Frame {
     pub call_line: usize,
     pub is_external_root: bool,
     pub exit_line: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_waker_pushes_keys_from_any_thread_in_order() {
+        let external = Arc::new(crate::interpreter::isolates::ExternalWakeQueue::new());
+        let generation_before = external.generation();
+        let queue = Arc::new(ChannelWakeQueue::new(external.clone()));
+        let waker = channel_task_waker(&queue, 7);
+        let sender = {
+            let queue = queue.clone();
+            std::thread::spawn(move || {
+                let other = channel_task_waker(&queue, 9);
+                other.wake_by_ref();
+                waker.wake();
+            })
+        };
+        sender.join().expect("wake thread");
+        let mut drained: VecDeque<usize> = VecDeque::new();
+        queue.drain_into(&mut drained);
+        assert_eq!(drained.iter().copied().collect::<Vec<_>>(), vec![9, 7]);
+        assert!(queue.is_empty());
+        // Each channel wake also bumps the external generation, so a
+        // scheduler blocked on the external condvar cannot miss it.
+        assert!(external.generation() > generation_before);
+    }
 }

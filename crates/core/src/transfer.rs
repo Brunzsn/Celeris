@@ -233,6 +233,7 @@ impl fmt::Debug for HostTransferSnapshot {
 
 /// One node of a transfer snapshot arena. All payloads are owned plain
 /// data or node indices; channel nodes hold the strong Arc shared core.
+#[derive(Clone)]
 pub enum TransferNode {
     None,
     Bool(bool),
@@ -470,13 +471,20 @@ impl TransferResolver for DefaultTransferResolver {}
 
 /// An owned, isolate-neutral transfer snapshot: an arena of nodes plus
 /// an ordered root set. Send and deterministically droppable; see the
-/// module documentation. Snapshots are not Clone (host payloads are
-/// opaque); materialize from `&self` as many times as needed.
-#[derive(Debug)]
+/// module documentation. Cloning a snapshot preserves its logical
+/// identity (`id`): clones share the arena contents (host payloads
+/// are Arc-shared opaque data) and materialize independently, which
+/// lets a receiver peek-materialize a head message before committing
+/// to consume it (SPEC 10.7 atomic transfer) and still recognize
+/// the popped original by id.
+#[derive(Debug, Clone)]
 pub struct TransferSnapshot {
+    id: u64,
     nodes: Vec<TransferNode>,
     roots: Vec<NodeId>,
 }
+
+static NEXT_SNAPSHOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl TransferSnapshot {
     /// Snapshot one source value with the default resolver.
@@ -502,7 +510,19 @@ impl TransferSnapshot {
         for value in values {
             roots.push(builder.build(value)?);
         }
-        Ok(TransferSnapshot { nodes: builder.nodes, roots })
+        Ok(TransferSnapshot {
+            id: NEXT_SNAPSHOT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            nodes: builder.nodes,
+            roots,
+        })
+    }
+
+    /// Logical identity of this snapshot build: clones share the
+    /// id, distinct builds never do. A receiver that materialized
+    /// a peeked clone recognizes the subsequently popped original
+    /// snapshot by this id.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Snapshot arena nodes (index = NodeId).
