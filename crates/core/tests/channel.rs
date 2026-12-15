@@ -1236,13 +1236,13 @@ fn live_source_concurrent_enqueue_never_sweeps_queued_target() {
             std::hint::spin_loop();
         }
         go.store(true, Ordering::Relaxed);
-        // Brief scheduling bias: the hot sender reaches its entry
-        // claim within microseconds of release; without it, this
-        // thread can complete the whole sweep before the sender
-        // thread is scheduled at all (wake latency, not the engine
-        // race under test — the in-flight window itself is pinned
-        // deterministically in the channel unit tests).
-        std::thread::sleep(std::time::Duration::from_micros(100));
+        // Deterministic barrier on the observable enqueue point:
+        // wait until the snapshot is queued in the live source (its
+        // deferred register apply may still be in flight), then sweep
+        // concurrently with that apply.
+        while live.queued_count() == 0 {
+            std::hint::spin_loop();
+        }
         let _report = graph.sweep_unreachable();
         handle.join().expect("enqueue thread");
         assert_eq!(

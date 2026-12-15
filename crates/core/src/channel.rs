@@ -585,6 +585,9 @@ impl WaitInner {
     fn is_pending(&self) -> bool {
         lock(&self.state).phase == TokenPhase::Pending
     }
+    fn is_abandoned(&self) -> bool {
+        lock(&self.state).abandoned
+    }
     /// Atomically claim the right to complete this token. Pumps claim
     /// a token *before* popping the receiver/sender entry or message
     /// it will complete with, so losing a cross-channel race can never
@@ -1083,14 +1086,25 @@ fn pump_locked(
                         .token
                         .clone();
                     receiver_token.release_reservation();
-                    sender_token.release_reservation();
                     complete_token(&receiver_token, WaitOutcome::Cancelled, effects);
+                    if sender_token.is_abandoned() {
+                        // Sender was abandoned too: releasing its
+                        // reservation would return it to Pending with
+                        // no completer (zombie). It is still Reserved
+                        // here, so store Cancelled directly.
+                        let _ =
+                            store_reserved_outcome(&sender_token, WaitOutcome::Cancelled, effects);
+                    } else {
+                        sender_token.release_reservation();
+                    }
                     continue;
                 }
             }
             // Sender abandoned at store time: its snapshot was already
             // delivered to the receiver above, which stands; the
             // sender token completes as Cancelled instead of Sent.
+            // The token is still Reserved here, so store Cancelled
+            // directly — complete_token's try_reserve would fail.
             match store_reserved_outcome(
                 &sender.token,
                 WaitOutcome::Sent {
@@ -1100,7 +1114,7 @@ fn pump_locked(
             ) {
                 StoreResult::Stored => {}
                 StoreResult::Abandoned(_) => {
-                    complete_token(&sender.token, WaitOutcome::Cancelled, effects);
+                    let _ = store_reserved_outcome(&sender.token, WaitOutcome::Cancelled, effects);
                 }
             }
             continue;
@@ -1143,7 +1157,9 @@ fn pump_locked(
                         .expect("just-promoted snapshot is at the tail");
                     defer_release_edges(effects, &snapshot);
                     effects.dropped_snapshots.push(snapshot);
-                    complete_token(&sender.token, WaitOutcome::Cancelled, effects);
+                    // Token is still Reserved: store Cancelled
+                    // directly (complete_token would fail to reserve).
+                    let _ = store_reserved_outcome(&sender.token, WaitOutcome::Cancelled, effects);
                 }
             }
             continue;
@@ -1574,6 +1590,15 @@ fn register_wait_inner(
                                         let snapshot = outcome
                                             .into_snapshot()
                                             .expect("receiver outcome carries its snapshot");
+                                        // Re-raise the registration claim
+                                        // *before* rolling back deferred
+                                        // edges, so the target's in-flight
+                                        // count never touches zero while
+                                        // this snapshot is about to be
+                                        // re-registered as a waiting sender
+                                        // (a guarded sweep stands down
+                                        // throughout the overlap).
+                                        raise_registration_claims(&snapshot);
                                         rollback_deferred(&mut effects, deferred_mark);
                                         state.receivers.push_front(receiver);
                                         atomic_inc(&inner.external_refs);
@@ -1589,10 +1614,6 @@ fn register_wait_inner(
                                             WaitOutcome::Cancelled,
                                             &mut effects,
                                         );
-                                        // Rollback settled the original
-                                        // claim; re-raise it for the
-                                        // waiting-sender registration.
-                                        raise_registration_claims(&snapshot);
                                         options[index] = Some(RawEndpoint {
                                             key,
                                             inner: inner.clone(),
@@ -2470,5 +2491,219 @@ mod tests {
         assert_eq!(target.inner.in_flight_edges.load(SeqCst), 0);
         assert!(target.sweep_if_unreachable(0).is_some());
         assert!(target.is_swept());
+    }
+
+    fn set_abandoned(token: &Arc<WaitInner>) {
+        lock(&token.state).abandoned = true;
+    }
+
+    /// Sender abandoned at store time in the rendezvous pump: the
+    /// receiver still gets the message, and the sender completes as
+    /// Cancelled (stored while Reserved — a reserve-first completion
+    /// would wedge it forever).
+    #[test]
+    fn abandoned_sender_in_rendezvous_pump_completes_cancelled() {
+        let a = Arc::new(ChannelShared::new_with_capacity(5, 0));
+        let receiver_token = match a.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        let receiver_inner = receiver_token.inner.clone();
+        assert!(receiver_token.inner.try_reserve());
+        let sender_token = match a.try_send(snap_int(7), false).expect("send") {
+            TrySend::Waiting(token) => token,
+            other => panic!("expected sender Waiting, got {other:?}"),
+        };
+        let sender_inner = sender_token.inner.clone();
+        set_abandoned(&sender_inner);
+        receiver_inner.release_reservation();
+        {
+            let mut effects = Effects::default();
+            {
+                let mut state = lock(&a.inner.state);
+                pump_locked(&a.inner, 0, &mut state, &mut effects);
+            }
+            finish_effects(effects);
+        }
+        match receiver_token.take_completion() {
+            Some(WaitOutcome::Received { snapshot, .. }) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(7)
+                );
+            }
+            other => panic!("expected Received(7), got {other:?}"),
+        }
+        match sender_token.take_completion() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected sender Cancelled (not wedged Reserved), got {other:?}"),
+        }
+        assert_eq!(a.waiting_receiver_count(), 0);
+        assert_eq!(a.waiting_sender_count(), 0);
+        assert_eq!(a.external_ref_count(), 1);
+    }
+
+    /// Sender abandoned at store time in bounded promotion: the
+    /// just-promoted snapshot is withdrawn, the sender completes as
+    /// Cancelled, and its other-channel (multi-wait) entry is cleaned.
+    #[test]
+    fn abandoned_sender_in_promotion_completes_cancelled_and_cleans_multiwait() {
+        let a = Arc::new(ChannelShared::new_with_capacity(6, 1));
+        let b = Arc::new(ChannelShared::new_with_capacity(7, 0));
+        assert!(matches!(
+            a.try_send(snap_int(1), false),
+            Ok(TrySend::Committed)
+        ));
+        let sender_token = match register_wait(
+            vec![
+                WaitEndpoint::send(&a, snap_int(2)),
+                WaitEndpoint::receive(&b),
+            ],
+            false,
+        )
+        .expect("register")
+        {
+            WaitRegistration::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        assert_eq!(b.waiting_receiver_count(), 1);
+        set_abandoned(&sender_token.inner);
+        // Receiving frees the slot and pumps promotion into the
+        // abandoned-store rollback path.
+        match a.try_receive(false).expect("receive") {
+            TryReceive::Received(snapshot) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(1)
+                );
+            }
+            other => panic!("expected Received(1), got {other:?}"),
+        }
+        match sender_token.take_completion() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected sender Cancelled (not wedged Reserved), got {other:?}"),
+        }
+        assert_eq!(
+            a.queued_count(),
+            0,
+            "abandoned promotion snapshot withdrawn"
+        );
+        assert_eq!(a.waiting_sender_count(), 0);
+        assert_eq!(
+            b.waiting_receiver_count(),
+            0,
+            "multiwait loser entry cleaned"
+        );
+        assert_eq!(a.external_ref_count(), 1);
+        assert_eq!(b.external_ref_count(), 1);
+    }
+
+    /// Both endpoints abandoned inside one rendezvous match: receiver
+    /// rollback must also complete the restored sender as Cancelled
+    /// instead of releasing it back to Pending as a zombie.
+    #[test]
+    fn simultaneous_abandonment_rolls_back_without_zombie() {
+        let a = Arc::new(ChannelShared::new_with_capacity(8, 0));
+        let receiver_token = match a.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        let receiver_inner = receiver_token.inner.clone();
+        assert!(receiver_token.inner.try_reserve());
+        let sender_token = match a.try_send(snap_int(7), false).expect("send") {
+            TrySend::Waiting(token) => token,
+            other => panic!("expected sender Waiting, got {other:?}"),
+        };
+        let sender_inner = sender_token.inner.clone();
+        set_abandoned(&receiver_inner);
+        set_abandoned(&sender_inner);
+        receiver_inner.release_reservation();
+        {
+            let mut effects = Effects::default();
+            {
+                let mut state = lock(&a.inner.state);
+                pump_locked(&a.inner, 0, &mut state, &mut effects);
+            }
+            finish_effects(effects);
+        }
+        match receiver_inner.take_outcome() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected receiver Cancelled, got {other:?}"),
+        }
+        match sender_token.take_completion() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected sender Cancelled (not zombie Pending), got {other:?}"),
+        }
+        assert_eq!(a.waiting_receiver_count(), 0);
+        assert_eq!(a.waiting_sender_count(), 0);
+        assert_eq!(a.queued_count(), 0, "abandoned snapshot never delivered");
+        // FIFO not wedged: a fresh pair completes normally.
+        let sender2 = match a.try_send(snap_int(9), false).expect("send 9") {
+            TrySend::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        match a.try_receive(false).expect("receive 9") {
+            TryReceive::Received(snapshot) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(9)
+                );
+            }
+            other => panic!("expected Received(9), got {other:?}"),
+        }
+        match sender2.take_completion() {
+            Some(WaitOutcome::Sent { endpoint_index: 0 }) => {}
+            other => panic!("expected Sent, got {other:?}"),
+        }
+        assert_eq!(a.external_ref_count(), 1);
+    }
+
+    /// Direct-handoff abandonment: the registration claim is
+    /// re-raised before deferred rollback (no zero window), then
+    /// transfers to the waiting-sender registration.
+    #[test]
+    fn direct_handoff_abandonment_reraises_claim_and_waits() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let target = Arc::new(ChannelShared::new_with_capacity(9, 0));
+        let a = Arc::new(ChannelShared::new_with_capacity(10, 0));
+        let receiver_token = match a.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        let receiver_inner = receiver_token.inner.clone();
+        set_abandoned(&receiver_inner);
+        let held = Value::list(vec![Value::channel_with_shared(target.clone())]);
+        let sender_token = match a.try_send(snap_value(&held), false).expect("send") {
+            TrySend::Waiting(token) => token,
+            other => panic!("expected fallback Waiting sender, got {other:?}"),
+        };
+        assert_eq!(a.waiting_sender_count(), 1);
+        assert_eq!(a.waiting_receiver_count(), 0, "abandoned receiver cleaned");
+        assert_eq!(
+            target.internal_ref_count(),
+            1,
+            "waiting sender edge registered"
+        );
+        assert_eq!(
+            target.inner.in_flight_edges.load(SeqCst),
+            0,
+            "claims settled after apply"
+        );
+        match receiver_inner.take_outcome() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected receiver Cancelled, got {other:?}"),
+        }
+        match a.try_receive(false).expect("drain") {
+            TryReceive::Received(snapshot) => {
+                assert_eq!(snapshot.materialize_default().expect("materialize"), held);
+            }
+            other => panic!("expected Received(held), got {other:?}"),
+        }
+        match sender_token.take_completion() {
+            Some(WaitOutcome::Sent { endpoint_index: 0 }) => {}
+            other => panic!("expected Sent, got {other:?}"),
+        }
+        assert_eq!(target.internal_ref_count(), 0);
+        assert_eq!(target.external_ref_count(), 2);
     }
 }
