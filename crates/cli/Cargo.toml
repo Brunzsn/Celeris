@@ -8,6 +8,7 @@ name = "celeris"
 path = "src/main.rs"
 
 [dependencies]
+celeris.workspace = true
 celeris-core.workspace = true
 celeris-diagnostics.workspace = true
 celeris-executor.workspace = true

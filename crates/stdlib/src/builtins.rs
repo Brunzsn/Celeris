@@ -1,6 +1,7 @@
 use celeris_core::error::{err_kind, IResult};
 use celeris_core::ops::{arity, compare_values, expect_number, to_byte, to_i64};
 use celeris_core::value::{Number, Value};
+use celeris_core::host::{ProcessStdio, ScriptStdio};
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -10,10 +11,20 @@ pub fn is_builtin(name: &str) -> bool {
 }
 
 pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[String]) -> IResult<Value> {
+    let mut stdio = ProcessStdio::new();
+    call_builtin_with_stdio(name, args, line, script_args, &mut stdio)
+}
+
+/// Like 'call_builtin', but 'print'/'input' use the supplied standard I/O
+/// handles instead of the process stdin/stdout (SPEC 10.6 embedding).
+pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_args: &[String], stdio: &mut dyn ScriptStdio) -> IResult<Value> {
     match name {
         "print" => {
             let parts: Vec<String> = args.iter().map(|a| format!("{}", a)).collect();
-            println!("{}", parts.join(" "));
+            let mut text = parts.join(" ");
+            text.push('\n');
+            stdio.write(&text).map_err(|e| err_kind(line, "io", format!("print() failed: {}", e)))?;
+            stdio.flush().map_err(|e| err_kind(line, "io", format!("print() failed: {}", e)))?;
             Ok(Value::None)
         }
         "length" => {
@@ -94,12 +105,12 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
         "input" => {
             arity("input()", args, &[0, 1], line)?;
             if let Some(prompt) = args.first() {
-                print!("{}", prompt);
-                use std::io::Write;
-                let _ = std::io::stdout().flush();
+                let text = format!("{}", prompt);
+                stdio.write(&text).map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
+                stdio.flush().map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
             }
             let mut buf = String::new();
-            match std::io::stdin().read_line(&mut buf) {
+            match stdio.read_line(&mut buf) {
                 Ok(_) => Ok(Value::str(buf.trim_end_matches(['\n', '\r']).to_string())),
                 Err(e) => Err(err_kind(line, "io", format!("input() failed: {}", e))),
             }

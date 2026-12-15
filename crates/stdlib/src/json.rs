@@ -951,6 +951,7 @@ mod tests {
             captured: HashMap::new(),
             captured_uninitialized: HashSet::new(),
             module_id: 0,
+            interpreter_id: 0,
         }));
         assert_stringify_err(&func, "cannot serialize function as JSON");
         let native = Value::NativeFunction(Rc::new(NativeFnVal {
