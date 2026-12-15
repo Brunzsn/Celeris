@@ -712,7 +712,7 @@ fn shared_and_transfer_policies_coexist_with_async_methods() {
     }
     let err = host.call_method(&mut ctx, "fetch_now", &[]).expect_err("sync call of async method");
     assert_eq!(err.kind(), "host");
-    assert!(err.message().contains("not wired yet"), "message: {}", err.message());
+    assert!(err.message().contains("cannot be called synchronously"), "message: {}", err.message());
     // Snapshot transfer of the shared async-method value still aliases.
     let dest = TransferSnapshot::from_value(&source)
         .expect("snapshot")

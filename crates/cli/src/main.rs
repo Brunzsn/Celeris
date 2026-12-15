@@ -104,6 +104,9 @@ fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf
     // embedding error report.
     let mut builder = levitas::Interpreter::builder()
         .enable_all_bundled_modules()
+        // Lazy std timer driver (SPEC 10.5/13.3): creates its thread only
+        // when a std.time.sleep (or other timer wakeup) is scheduled.
+        .host_async_driver(std::sync::Arc::new(levitas::LazyTimerDriver::new()))
         .args(script_args);
     if let Some(root) = root_override {
         builder = builder.project_root(root);

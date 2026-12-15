@@ -11,8 +11,11 @@ mod runtime;
 pub use bytecode::{Proto, SharedProto};
 use crate::interpreter::isolates::IsolateShared;
 use levitas_core::error::RuntimeError;
+use levitas_core::host::{BoxedHostOp, HostWaker, NativeFnVal};
 use levitas_core::value::Value;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
@@ -70,6 +73,13 @@ pub(crate) enum TaskKind {
     /// fresh structured scope. If the invocation returns a task value,
     /// the invoking task awaits and adopts that task as its result.
     Invoke { callable: Value, args: Vec<Value> },
+    /// An async host operation (SPEC 10.6): calling an async native
+    /// module function or an async host method returns a new unstarted
+    /// lazy task of this kind. Nothing (no producer) runs until the task
+    /// starts; at that point the bridge invokes the producer once and
+    /// either completes with its ready result or suspends on the
+    /// returned pending HostOp (stored in TaskRuntime::host_op).
+    HostOp(HostOpStart),
     /// The lazy task behind `std.task.yield_now()` (SPEC 6.7).
     YieldNow,
     /// A bare `Value::task` shell with no bound callable (host-made
@@ -83,6 +93,65 @@ pub(crate) enum TaskKind {
     /// cancellation/join state until the thread-safe insertion queue
     /// delivers the transferred outcome and the scheduler completes it.
     External,
+}
+
+/// What an async host-operation task invokes when it starts (SPEC 10.6).
+/// Arguments/receiver are ordinary evaluated values captured at the call
+/// site (ordinary evaluation order already ran); the producer converts
+/// them to owned host data before returning a pending operation, so no
+/// strong Value is retained by the operation after the producer returns.
+pub(crate) enum HostOpStart {
+    Native { func: Rc<NativeFnVal>, args: Vec<Value>, line: usize },
+    HostMethod { receiver: Value, method: String, args: Vec<Value>, line: usize },
+}
+
+/// A pending host operation attached to a suspended task (SPEC 10.6):
+/// the owned operation plus the waker/generation used to wake its task
+/// exactly once per generation. Stale wakes (generation mismatch, op
+/// already gone) are ignored by the scheduler.
+pub(crate) struct PendingHostOp {
+    pub op: BoxedHostOp,
+    pub waker: HostWaker,
+    pub generation: u64,
+    pub line: usize,
+}
+
+/// Thread-safe insertion queue for host-operation wakes (SPEC 10.6):
+/// HostWaker handlers fired from any thread push (task key, generation)
+/// here (deduplicated per generation) and also notify the isolate's
+/// `ExternalWakeQueue` (see `vm_run_host_op_start`), so the scheduler
+/// has exactly one blocked-wait discipline for host wakes, isolate
+/// completions, and cancellation signals: it drains this queue into
+/// its FIFO ready queue and blocks on the external queue's condvar.
+pub(crate) struct HostWakeQueue {
+    inner: Mutex<HostWakeInner>,
+}
+
+struct HostWakeInner {
+    queue: VecDeque<(usize, u64)>,
+    queued: HashSet<(usize, u64)>,
+}
+
+impl HostWakeQueue {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(HostWakeQueue {
+            inner: Mutex::new(HostWakeInner { queue: VecDeque::new(), queued: HashSet::new() }),
+        })
+    }
+
+    pub(crate) fn push(&self, key: usize, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.queued.insert((key, generation)) {
+            inner.queue.push_back((key, generation));
+        }
+    }
+
+    pub(crate) fn take_all(&self) -> Vec<(usize, u64)> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.queued.clear();
+        inner.queue.drain(..).collect()
+    }
+
 }
 
 /// One owned-child record in an owner's attachment order (SPEC 6.7
@@ -153,6 +222,8 @@ pub(crate) struct TaskRuntime {
     pub waiters: Vec<usize>,
     pub outcome: Option<Result<Value, RuntimeError>>,
     pub pending_await: Option<PendingAwait>,
+    /// Pending async host operation this task is suspended on (SPEC 10.6).
+    pub host_op: Option<PendingHostOp>,
     pub body_outcome: Option<Result<Value, RuntimeError>>,
     /// Sticky persistent cancellation request (SPEC 6.7): set by
     /// `std.task.cancel` (propagated recursively to owned descendants

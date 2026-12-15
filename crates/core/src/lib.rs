@@ -20,7 +20,7 @@ pub use host::{
     ready_host_op, Arity, AsyncHostMethodFn, AsyncNativeFn, AsyncNativeStart, BoxedHostOp,
     BoxedStdio, Callback, HostAsyncDriver, HostContext, HostDescriptor, HostError, HostMethodFn,
     HostMethodInfo, HostOp, HostOpContext, HostPropertyFn, HostRestoreFn, HostTransferFn, HostType,
-    HostValue, HostWaker, MethodKind, NativeExport, NativeFnVal, NativeModule, NativeResult, Poll,
+    HostValue, HostWaker, LazyTimerDriver, MethodKind, NativeExport, NativeFnVal, NativeModule, NativeResult, Poll,
     ProcessStdio, ReadyHostOp, ScriptStdio, SharedHostHandle, TransferPolicy, WakeHandler,
 };
 pub use transfer::{

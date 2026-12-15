@@ -20,13 +20,9 @@
 //! and must not retain strong `Value` handles after the producer
 //! returns `Pending`. Cancellation is delivered (when unmasked and
 //! unshielded) by the runtime calling `cancel`, dropping the
-//! operation, and resuming the task with the `"cancelled"` error;
-//! the parallel cancellation slice owns
-//! `HostContext::check_cancelled` for synchronous native calls —
-//! this module deliberately does not declare that method. The
-//! executor suspension bridge and `std.time` are the next slice;
-//! until then, calling an async native value through the synchronous
-//! executor path yields a clear "not wired yet" host error.
+//! operation, and resuming the task with the `"cancelled"` error.
+//! The executor suspension bridge polls operations on the isolate thread
+//! and `std.time.sleep` is backed by `LazyTimerDriver` below.
 
 use crate::value::{Number, Value};
 use std::any::{Any, TypeId};
@@ -252,9 +248,8 @@ impl WakeHandler for HostWaker {
 }
 
 /// Optional embedder-supplied reactor for pending host operations
-/// (SPEC 10.6 "Embedding API"). The executor stores the configured
-/// driver (this slice) and the next slice's suspension bridge will
-/// construct `HostOpContext`s carrying it, so an operation can
+/// (SPEC 10.6 "Embedding API"). The executor's suspension bridge
+/// constructs `HostOpContext`s carrying the configured driver, so an operation can
 /// register its waker, or ask to be woken after a delay, without ever
 /// calling into the engine. Implementations must be `Send + Sync`,
 /// non-blocking, and must not call the engine (they may be invoked
@@ -338,6 +333,143 @@ impl HostOpContext {
     }
 }
 
+/// Std-only lazy timer driver (SPEC 10.5 std.time.sleep, 13.3): a
+/// HostAsyncDriver whose single background thread is created only on
+/// the first schedule_wake call -- constructing the driver, or running
+/// synchronous scripts, never starts a thread. The thread sleeps on a
+/// condvar until the nearest deadline (or a new earlier entry /
+/// shutdown), then wakes every due waker. Dropping the driver signals
+/// shutdown, wakes the thread, and joins it.
+pub struct LazyTimerDriver {
+    state: Arc<LazyTimerState>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>
+}
+
+struct LazyTimerState {
+    inner: std::sync::Mutex<LazyTimerInner>,
+    cvar: std::sync::Condvar,
+}
+
+struct LazyTimerInner {
+    entries: Vec<(std::time::Instant, u64, HostWaker)>,
+    next_seq: u64,
+    shutdown: bool,
+    thread_started: bool,
+}
+
+impl LazyTimerDriver {
+    pub fn new() -> Self {
+        LazyTimerDriver {
+            state: Arc::new(LazyTimerState {
+                inner: std::sync::Mutex::new(LazyTimerInner {
+                    entries: Vec::new(),
+                    next_seq: 0,
+                    shutdown: false,
+                    thread_started: false,
+                }),
+                cvar: std::sync::Condvar::new(),
+            }),
+            thread: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn thread_started(&self) -> bool {
+        self.state.inner.lock().unwrap().thread_started
+    }
+
+    pub fn pending_wakes(&self) -> usize {
+        self.state.inner.lock().unwrap().entries.len()
+    }
+
+    fn ensure_thread(&self) {
+        let needs_spawn = {
+            let mut inner = self.state.inner.lock().unwrap();
+            if inner.thread_started || inner.shutdown { false } else { inner.thread_started = true; true }
+        };
+        if needs_spawn {
+            let state = self.state.clone();
+            let handle = std::thread::spawn(move || lazy_timer_loop(state));
+            *self.thread.lock().unwrap() = Some(handle);
+        }
+    }
+}
+
+impl Default for LazyTimerDriver {
+    fn default() -> Self { Self::new() }
+}
+
+impl HostAsyncDriver for LazyTimerDriver {
+    fn name(&self) -> &str { "lazy std timer driver" }
+
+    fn register_waker(&self, _waker: &HostWaker) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn schedule_wake(&self, delay: Duration, waker: HostWaker) -> Result<(), HostError> {
+        {
+            let mut inner = self.state.inner.lock().unwrap();
+            if inner.shutdown {
+                return Err(HostError::host("timer driver has been shut down"));
+            }
+            let deadline = std::time::Instant::now() + delay;
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+            inner.entries.push((deadline, seq, waker));
+        }
+        self.ensure_thread();
+        self.state.cvar.notify_all();
+        Ok(())
+    }
+
+    fn unregister_waker(&self, waker: &HostWaker) {
+        let mut inner = self.state.inner.lock().unwrap();
+        inner.entries.retain(|(_, _, w)| !w.same_handler(waker));
+    }
+}
+
+impl Drop for LazyTimerDriver {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.state.inner.lock().unwrap();
+            inner.shutdown = true;
+            inner.entries.clear();
+        }
+        self.state.cvar.notify_all();
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn lazy_timer_loop(state: Arc<LazyTimerState>) {
+    loop {
+        let due: Vec<HostWaker> = {
+            let mut inner = state.inner.lock().unwrap();
+            loop {
+                if inner.shutdown { return; }
+                let now = std::time::Instant::now();
+                let mut due_entries = Vec::new();
+                let mut keep = Vec::with_capacity(inner.entries.len());
+                for entry in inner.entries.drain(..) {
+                    if entry.0 <= now { due_entries.push(entry); } else { keep.push(entry); }
+                }
+                inner.entries = keep;
+                if !due_entries.is_empty() {
+                    break due_entries.into_iter().map(|(_, _, w)| w).collect();
+                }
+                match inner.entries.iter().map(|(d, _, _)| *d).min() {
+                    Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(now);
+                        let (guard, _) = state.cvar.wait_timeout(inner, wait).unwrap();
+                        inner = guard;
+                    }
+                    None => { inner = state.cvar.wait(inner).unwrap(); }
+                }
+            }
+        };
+        for waker in due { waker.wake(); }
+    }
+}
 /// An owned asynchronous host operation (SPEC 10.6). Created by an
 /// async native producer at task start, polled by the runtime on the
 /// owning isolate's thread, and dropped deterministically on
@@ -1180,7 +1312,7 @@ impl HostValue {
         }
         if m.kind.is_async() {
             return Err(HostError::host(format!(
-                "async host method '{}' on '{}' is not wired yet: executor async host-operation bridge lands in next slice",
+                "async host method '{}' on '{}' cannot be called synchronously: the executor bridge starts it as a lazy task (use start_async_method)",
                 method, desc.name
             )));
         }
@@ -1196,8 +1328,30 @@ impl HostValue {
     pub fn is_async_method(&self, method: &str) -> bool {
         self.descriptor.is_async_method(method)
     }
-    /// Start an async host method (SPEC 10.6): the bridge entry point
-    /// for the next slice's executor. Arity is checked here (the
+    /// Call-site validation for an async host method (SPEC 10.6): the
+    /// method must exist, be declared async, match the declared arity,
+    /// and the handle must not be closed. The executor bridge runs this
+    /// immediately when the method is called, before returning the
+    /// unstarted lazy task; the producer is NOT invoked here.
+    pub fn check_async_method_call(&self, method: &str, arg_count: usize) -> Result<(), HostError> {
+        let desc = &self.descriptor;
+        let Some(m) = desc.methods.iter().find(|m| m.name == method) else {
+            return Err(HostError::type_error(format!("host has no method '{}'", method)));
+        };
+        m.arity.check(method, arg_count)?;
+        if self.is_closed() {
+            return Err(self.closed_error());
+        }
+        if !m.kind.is_async() {
+            return Err(HostError::host(format!(
+                "host method '{}' on '{}' is not async; use call_method",
+                method, desc.name
+            )));
+        }
+        Ok(())
+    }
+    /// Start an async host method (SPEC 10.6): the executor bridge
+    /// entry point, invoked at task start. Arity is checked here (the
     /// bridge contract), closed handles are rejected, and the
     /// producer runs now — at task start — so it can extract owned
     /// arguments before returning `Pending`. Calling this on a
@@ -1481,7 +1635,7 @@ impl<T: 'static> HostType<T> {
 
 fn async_native_not_wired(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     Err(HostError::host(
-        "async native function called synchronously: use the async host-operation bridge (executor bridge lands in next slice)",
+        "async native function called synchronously: use the async host-operation bridge (NativeFnVal::start_async)",
     ))
 }
 
@@ -1543,8 +1697,8 @@ impl NativeFnVal {
             interpreter_id,
         }
     }
-    /// Start this async native value (SPEC 10.6 bridge entry for
-    /// the next slice's executor): arity is checked here, then the
+    /// Start this async native value (SPEC 10.6 bridge entry, invoked
+    /// at task start): arity is checked here, then the
     /// producer runs — at task start, never at call-site evaluation.
     /// Synchronous values are rejected; use `func` for those.
     pub fn start_async(
@@ -1659,7 +1813,7 @@ impl NativeModule {
     }
     /// Declare an async native function export (SPEC 10.6): the
     /// materialized value is an ordinary native function value;
-    /// calling it (in the next slice's executor bridge) returns an
+    /// calling it (through the executor bridge) returns an
     /// unstarted lazy task whose start runs `func` as the producer.
     pub fn async_function(mut self, name: impl Into<String>, arity: Arity, func: AsyncNativeFn) -> Self {
         self.exports.push(NativeExport::async_function(name, arity, func));

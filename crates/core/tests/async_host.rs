@@ -2,10 +2,10 @@
 
 //! Integration tests for the async host-operation ABI (SPEC 10.6):
 //! Poll/HostOp/HostWaker, async native producers, async descriptor
-//! methods, and the engine-neutral driver hook. The executor bridge
-//! that drives these from scripts is the next slice, so here a stub
-//! context drives the state machine by hand exactly as that bridge
-//! will: arity-checked producer at start, then poll/cancel.
+//! methods, and the engine-neutral driver hook. A stub context drives
+//! the state machine by hand exactly as the executor bridge does:
+//! arity-checked producer at start, then poll/cancel. Script-level
+//! execution is covered by the executor async-host-operation tests.
 
 use levitas_core::host::{
     AsyncHostMethodFn, AsyncNativeFn, AsyncNativeStart, BoxedHostOp, Callback, HostAsyncDriver,
@@ -319,11 +319,11 @@ fn async_host_method_descriptor_classification_and_start() {
     };
     let mut ctx = StubCtx;
 
-    // Synchronous call path refuses async methods clearly (executor
-    // bridge is next slice) instead of running the producer.
+    // Synchronous call path refuses async methods clearly (the executor
+    // bridge creates the lazy task instead) without running the producer.
     let err = host.call_method(&mut ctx, "fetch", &[Value::int(1)]).unwrap_err();
     assert_eq!(err.kind(), "host");
-    assert!(err.message().contains("not wired yet"), "{}", err.message());
+    assert!(err.message().contains("cannot be called synchronously"), "{}", err.message());
 
     // Sync methods are unaffected.
     assert_eq!(host.call_method(&mut ctx, "get", &[]).expect("get"), Value::int(10));
