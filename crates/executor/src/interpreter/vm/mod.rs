@@ -131,6 +131,12 @@ pub(crate) struct TaskRuntime {
     pub pending_cancelled: bool,
     pub shielded: bool,
     pub init: Option<ModuleInitProgress>,
+    /// Internal scope roots created by the runtime itself (module-init
+    /// root tasks and synchronous external-call wrappers): their
+    /// handles never escape to scripts, so the scoped collector does
+    /// not count them as user tasks for triggers or reclaimed counts
+    /// and evicts completed ones silently instead of leaking them.
+    pub internal: bool,
 }
 
 pub struct Frame {
