@@ -53,7 +53,6 @@ fn run() -> i32 {
         }
         "run" => cmd_run(&args[1..]),
         "repl" => cmd_repl(&args[1..]),
-        "check" => cmd_check(&args[1..]),
         "lint" => cmd_lint(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
@@ -72,7 +71,6 @@ fn print_help() {
     println!("  celeris <file.cel> [args...]         run a Celeris program");
     println!("  celeris run [--root DIR] [--] <file.cel> [args...]");
     println!("  celeris repl [--root DIR]");
-    println!("  celeris check [--root DIR] [paths...]");
     println!("  celeris lint [--root DIR] [paths...]");
     println!("  celeris test [--root DIR] [paths...] [--filter PATTERN]");
     println!("  celeris fmt [--root DIR] [--check] [paths...]");
@@ -82,7 +80,7 @@ fn print_help() {
 
 fn usage_error() {
     eprintln!(
-        "usage: celeris [run|repl|check|lint|test|fmt] ... | celeris <file.cel> [args...] | --help | --version"
+        "usage: celeris [run|repl|lint|test|fmt] ... | celeris <file.cel> [args...] | --help | --version"
     );
 }
 
@@ -277,58 +275,6 @@ fn gather_files(paths: &[String], root: &Path, test_only: bool) -> Result<Vec<Pa
     out.sort();
     out.dedup();
     Ok(out)
-}
-
-fn cmd_check(rest: &[String]) -> i32 {
-    let mut root: Option<PathBuf> = None;
-    let mut paths: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--root" => {
-                i += 1;
-                if i >= rest.len() {
-                    return missing_value("--root");
-                }
-                root = Some(PathBuf::from(&rest[i]));
-            }
-            "--" => {
-                paths.extend(rest[i + 1..].iter().cloned());
-                break;
-            }
-            arg if arg.starts_with('-') && arg != "-" => return unknown_option(arg),
-            arg => paths.push(arg.to_string()),
-        }
-        i += 1;
-    }
-    let root = resolve_root(root);
-    let files = match gather_files(&paths, &root, false) {
-        Ok(files) => files,
-        Err(e) => {
-            eprintln!("error: {}", e);
-            return 2;
-        }
-    };
-    let mut failed = false;
-    for file in files {
-        let display = file.display().to_string();
-        let source = match std::fs::read_to_string(&file) {
-            Ok(source) => source,
-            Err(e) => {
-                eprintln!("Error: cannot read '{}': {}", display, e);
-                failed = true;
-                continue;
-            }
-        };
-        let diagnostics = celeris_check::check_source(&source);
-        for diagnostic in &diagnostics {
-            eprintln!("{}", diagnostic.render(&display));
-        }
-        if celeris_check::has_errors(&diagnostics) {
-            failed = true;
-        }
-    }
-    if failed { 1 } else { 0 }
 }
 
 fn cmd_lint(rest: &[String]) -> i32 {

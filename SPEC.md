@@ -25,7 +25,7 @@ implementation status is tracked separately in §14.4.
 |---|---|---|
 | I — Orientation | §1 | Identity, goals, stable principles, and the newcomer's guide to deliberate differences. |
 | II — Language | §§2–11 | Lexical structure, grammar, values and types, operators, statements and evaluation, methods, builtins, modules, standard library/native modules, and errors/diagnostics. |
-| III — Runtime and tooling | §§12–13 | CLI, REPL, checker, linter, test runner, formatter; performance, footprint, and the bytecode VM. |
+| III — Runtime and tooling | §§12–13 | CLI, REPL, linter, test runner, formatter; performance, footprint, and the bytecode VM. |
 | IV — Status and policy | §§14–15 | Core commitments, under-consideration candidates, non-goals, 0.1.0 implementation status, and compatibility policy. |
 
 Terms used throughout:
@@ -77,8 +77,8 @@ combines:
   lowest peak memory among mainstream dynamic scripting languages (§13).
 - **Rust-backed reach.** The standard library and native modules are written in
   Rust and exposed through a uniform host interface (§10).
-- **One toolchain.** The `celeris` binary includes the runner, REPL, static
-  checker, linter, test runner, and formatter (§12).
+- **One toolchain.** The `celeris` binary includes the runner, REPL,
+  linter, test runner, and formatter (§12).
 
 Celeris 0.1.0 is intentionally a minimal core. That minimalism is the
 foundation, not the finished identity: the language is expected to grow a
@@ -92,7 +92,7 @@ state, and first-class CLI tooling while preserving the properties in §1.3.
    motivated, and documented (§1.4). Diagnostics should teach rather than
    scold.
 2. **Robust.** Real programs need modules, a standard library, recoverable
-   errors, static tooling (`check`, `lint`, `test`, `fmt`), and clear failure
+   errors, static tooling (`lint`, `test`, `fmt`), and clear failure
    modes. Convenience must never come from silent coercion or surprising
    aliasing.
 3. **Memory-safe and leak-free without a general GC.** Memory safety is
@@ -242,7 +242,7 @@ to meet first. Each is a consequence of the principles above, not an accident:
   nested variant patterns plus optional guards. Because values are dynamically
   typed, matching is a runtime check: an unmatched value raises a catchable
   error instead of silently falling through (unlike Python), and a
-  non-exhaustive match is only a `celeris check` warning when the possible
+  non-exhaustive match is only a `celeris lint` warning when the possible
   variants are statically known. A block arm body evaluates to `none`; use a
   single-expression arm to produce a value (§4.11, §6.6).
 - **Bytes are not strings.** `bytes` (`b"..."`) is a COW sequence of octets
@@ -279,8 +279,8 @@ interpreter is a single-file, tree-walking implementation that lags the
 specification in known ways. Modules and imports (§9), the Rust-backed
 standard library, cells, host values and the embedding API (§10), and the
 bytecode VM (§13) are specified here and not yet implemented in 0.1.0; the
-static checker, linter, test runner, and formatter (§12) exist as initial
-`check`, `lint`, `test`, and `fmt` subcommands with a small rule/format
+linter, test runner, and formatter (§12) exist as initial
+`lint`, `test`, and `fmt` subcommands with a small rule/format
 subset. §14.4 lists the current implementation gaps and temporary 0.1.0
 behaviors. Where this specification and the current interpreter disagree, the
 specification is authoritative and the interpreter is to be updated.
@@ -1915,7 +1915,7 @@ captures; top-level code uses the defining module's top-level bindings.
   uninitialized until first assigned; parameters and the function's own name are
   initialized at entry. Reading an uninitialized local raises
   `local variable 'NAME' is used before assignment`. It never falls back to a
-  captured variable, module global, or builtin. `celeris check` reports
+  captured variable, module global, or builtin. `celeris lint` reports
   definite cases (§12.4).
 - **Lookup order (`lookup`):** current call frame's local slot (error if
   uninitialized), then the current frame's `captured` snapshot; then the
@@ -2193,7 +2193,7 @@ function eval(e) {
 - At runtime, `match` accepts a scrutinee of any type and never requires
   patterns to be exhaustive; dynamic values are governed by the catchable
   no-match error above.
-- `celeris check` performs best-effort static analysis (§12.4): when the
+- `celeris lint` performs best-effort static analysis (§12.4): when the
   scrutinee's possible shapes are statically known (for example a freshly
   constructed enum variant, a comparison result, or a literal), it reports
   **warnings** for arms that leave some variant or value unhandled (listing
@@ -2534,7 +2534,7 @@ Rules:
     calls (§13.3).
   - If no manifest is found, `celeris <file.cel>` / `celeris run` uses the
     directory containing the entry file as the project root.
-  - Tool commands (`test`, `check`, `lint`, `fmt`) use the nearest ancestor
+  - Tool commands (`test`, `lint`, `fmt`) use the nearest ancestor
     manifest from the current working directory; without a manifest the
     project root is the current working directory (§12.1).
   - `--root <dir>` (or the embedder's project-root setting) overrides the
@@ -3038,7 +3038,7 @@ and cost nothing when unused.
   - A language-level capture sugar over cells is not committed; `std.cell` is
     the only shared-state surface for now.
 - **`std.test`** — test registration and assertions used by `celeris test`
-  (§12.6): `from std.test import test, assert, assert_eq`; tests are
+  (§12.5): `from std.test import test, assert, assert_eq`; tests are
   `test("name", function() { ... })` (or an expression-bodied lambda such as
   `test("name", () => assert_eq(1 + 1, 2))`). Available only in test runs;
   never loaded or paid for during normal script startup.
@@ -3681,12 +3681,11 @@ and is not rolled back):
 ## 12. CLI and Tooling
 
 The `celeris` binary is the single entry point for running scripts, the REPL,
-static checking, linting, testing, and formatting. All subcommands share the
-same lexer, parser, resolver, and diagnostics engine, and tooling adds zero
-startup cost to normal script execution (§12.8). The 0.1.0 reference
-implementation provides the runner and REPL plus initial `check`, `lint`,
-`test`, and `fmt` subcommands with a small rule/format subset (§14.4); the full
-interface below is the specified design.
+linting, testing, and formatting. All subcommands share the same lexer, parser,
+resolver, and diagnostics engine, and tooling adds zero startup cost to normal
+script execution (§12.7). The 0.1.0 reference implementation provides the runner
+and REPL plus initial `lint`, `test`, and `fmt` subcommands with a small
+rule/format subset (§14.4); the full interface below is the specified design.
 
 ### 12.1 Command model
 
@@ -3697,7 +3696,6 @@ celeris                              start the REPL
 celeris <file.cel> [args...]         run a program (0.1.0-compatible shorthand)
 celeris run [--root DIR] [--] <file.cel> [args...]
 celeris repl [--root DIR]
-celeris check [--root DIR] [paths...]
 celeris lint [--root DIR] [paths...]
 celeris test [--root DIR] [paths...] [--filter PATTERN]
 celeris fmt [--root DIR] [--check] [paths...]
@@ -3708,9 +3706,9 @@ celeris version                      same as --version
 ```
 
 - A first argument matching one of the reserved subcommands (`run`, `repl`,
-  `check`, `lint`, `test`, `fmt`, `help`, `version`) selects that command. A
+  `lint`, `test`, `fmt`, `help`, `version`) selects that command. A
   source file whose name collides with a subcommand is run explicitly with
-  `celeris run ./check` (or any path containing a separator).
+  `celeris run ./lint` (or any path containing a separator).
 - `celeris` with no arguments starts the REPL. `celeris <file.cel> [args...]`
   is shorthand for `run` and remains compatible with 0.1.0.
 - `--help` / `-h` and `help` print help and exit 0; `--version` / `-V` and
@@ -3719,7 +3717,7 @@ celeris version                      same as --version
   stderr and exits 2. Help lists the invocation forms; its exact wording is
   non-contractual.
 - `--root <dir>` overrides the project root for that invocation (§9.2).
-  Without it, tool commands (`check`, `lint`, `test`, `fmt`) use the nearest
+  Without it, tool commands (`lint`, `test`, `fmt`) use the nearest
   ancestor `celeris.toml` from the current working directory, falling back to
   the current working directory. `run` and `repl` resolve the project root as
   specified in §9.2 (manifest search is lazy and only runs for files that
@@ -3728,16 +3726,17 @@ celeris version                      same as --version
   names start with `-`.
 - `paths...` accepts files and directories resolved from the current working
   directory; directories are scanned recursively for `*.cel`, skipping hidden
-  directories and `target/`. When no path is given, `check`, `lint`, and `fmt`
+  directories and `target/`. When no path is given, `lint` and `fmt`
   scan the project root, and `test` scans `<project-root>/tests/` if that
   directory exists, otherwise the project root.
 - Diagnostics are printed to stderr as `PATH:LINE:COL: MESSAGE` (with an
-  optional severity prefix). Exit codes are: `0` clean; `1` errors, lint
-  findings under `--deny-warnings`, or failing tests; `2` usage/internal error.
+  optional severity prefix). Exit codes are: `0` clean; `1` errors (including
+  definite lint errors), lint warnings under `--deny-warnings`, or failing
+  tests; `2` usage/internal error.
   Machine-readable output and stable diagnostic identifiers are extensions of
   this interface.
 - *0.1.0 reference detail:* the current binary implements the invocation forms
-  above, including `run`, `repl`, `check`, `lint`, `test`, `fmt`, `help`,
+  above, including `run`, `repl`, `lint`, `test`, `fmt`, `help`,
   `version`, and `--root`; the tool subcommands currently provide a small
   rule/format subset (§14.4), and wrapper arguments after the file become
   `args()`.
@@ -3789,23 +3788,24 @@ Started by `celeris` with no arguments or by `celeris repl`.
 - Imports entered at the REPL follow the static rules of §9.7 (loaded modules
   are cached for the session and not hot-reloaded).
 
-### 12.4 `check` — static checker
+### 12.4 `lint` — static analysis, style and quality warnings
 
-- Runs without executing user code: it lexes, parses, resolves imports and
-  names, and reports **definite** errors before the program runs. Nothing with
-  side effects is evaluated.
-- Checks include syntax errors, misplaced `return`/`break`/`continue`,
+- Lints without executing code: it lexes, parses, resolves imports and names,
+  and reports **definite** errors before the program runs. Nothing with side
+  effects is evaluated.
+- Definite errors include syntax errors, misplaced `return`/`break`/`continue`,
   undefined variable references where resolution is definite, reads of
   uninitialized function-wide locals, invalid assignment targets, place or
   mutating-method writes to captured/imported/read-only bindings, unresolvable
   or circular imports, import-name conflicts under §9, and variant pattern
-  heads that statically resolve to an unknown enum variant or field.
+  heads that statically resolve to an unknown enum variant or field. Definite
+  errors fail the lint run (exit code `1`).
 - Respects dynamic language semantics: because functions can refer to module
   globals and dynamically dispatched values, it reports only diagnostics that
   are certain to fail; it never rejects a program that would run.
 - **Match analysis (advisory):** when the scrutinee's possible shapes are
   statically known (for example a freshly constructed enum variant, a boolean
-  expression, or `none`), `check` warns about non-exhaustive matches, naming
+  expression, or `none`), `lint` warns about non-exhaustive matches, naming
   the missing variants or values (guarded arms never count as coverage), and
   about arms that can never be reached (for example arms after an unguarded
   binding or `_`, or arms naming a variant a known scrutinee cannot have).
@@ -3814,22 +3814,18 @@ Started by `celeris` with no arguments or by `celeris repl`.
   to fail (a known scrutinee no arm can match, with no wildcard or binding
   arm) is a definite error. Runtime failure remains governed by §6.6.
 - Builds the same static resolver and slot information the bytecode VM uses
-  (§13.4), so checker and runtime agree on names and captures; parameter
-  default expressions are included in function-wide local analysis and
-  free-variable capture sets (§6.3, §6.4).
-
-### 12.5 `lint` — style and quality warnings
-
-- Lints without executing code. Diagnostics are warnings by default and do not
-  change the exit code; `--deny-warnings` makes them exit `1`.
-- Rules flag likely mistakes and style drift, for example unused bindings,
-  shadowed builtins, suspicious float equality, or redundant conditions. Each
-  rule has a stable identifier so message wording can evolve; rules can be
-  enabled, disabled, or configured in `celeris.toml` (for example under a
-  `[lint]` table).
+  (§13.4), so lint and runtime agree on names and captures; parameter default
+  expressions are included in function-wide local analysis and free-variable
+  capture sets (§6.3, §6.4).
+- Style and quality rules are warnings by default and do not change the exit
+  code; `--deny-warnings` makes them exit `1`. They flag likely mistakes and
+  style drift, for example unused bindings, shadowed builtins, suspicious
+  float equality, or redundant conditions. Each rule has a stable identifier
+  so message wording can evolve; rules can be enabled, disabled, or configured
+  in `celeris.toml` (for example under a `[lint]` table).
 - Lint rules must not contradict the language's deliberate semantics (§1.4).
 
-### 12.6 `test` — built-in test runner
+### 12.5 `test` — built-in test runner
 
 - Discovers test files by convention (`*_test.cel`; default
   `<project-root>/tests/` when it exists, otherwise the project root or the
@@ -3849,7 +3845,7 @@ Started by `celeris` with no arguments or by `celeris repl`.
   normal script execution; the runner adds no startup cost to
   `celeris <file.cel>`.
 
-### 12.7 `fmt` — canonical formatter
+### 12.6 `fmt` — canonical formatter
 
 - Built on a full-fidelity syntax tree that preserves comments, blank-line
   structure, and literal spellings (including quote style of strings and bytes
@@ -3891,7 +3887,7 @@ Started by `celeris` with no arguments or by `celeris repl`.
   the file names.
 - Formatting never depends on evaluation.
 
-### 12.8 Shared front end and zero runtime cost
+### 12.7 Shared front end and zero runtime cost
 
 - All tools share one lexer, parser, diagnostics engine, and module resolver.
   The parser retains trivia (comments and spacing) for the formatter and
@@ -3981,8 +3977,8 @@ guarantee.
 - **Cheap values.** Preserve copy-on-write so copies stay pointer copies;
   avoid eager container copies, per-call captures beyond what semantics
   require, and unnecessary allocations in hot paths.
-- **Compile only what is needed.** Tooling features (`fmt`, `lint`, `check`,
-  `test`) and the VM compiler must fit inside the cold-start budget; the
+- **Compile only what is needed.** Tooling features (`fmt`, `lint`, `test`)
+  and the VM compiler must fit inside the cold-start budget; the
   benchmark harness gates this.
 - **Measure every change.** Cold start, total time, warm time, and peak memory
   are compared before and after performance-sensitive changes.
@@ -3998,7 +3994,7 @@ this specification (§14.4), the specification is authoritative.
   variables in parameter default expressions), free-variable capture sets,
   read-only binding flags for captured/imported bindings, uninitialized-local
   checks, and `try`/`catch`/`finally` targets. It is shared with
-  `celeris check` (§12.4).
+  `celeris lint` (§12.4).
 - **VM architecture:** a compact bytecode VM (stack-based or register-based,
   chosen by measurement). Values remain copy-on-write `Rc` handles for normal
   containers; cells and host values are shared handles; captures are read-only.
@@ -4202,7 +4198,7 @@ authoritative.
 
 - **Modules and project root:** no imports/packages or module resolution; every
   program is a single file. The CLI parses `--root` for its subcommands, and
-  `check`/`lint`/`test`/`fmt` use the nearest `celeris.toml` (or `--root`) as
+  `lint`/`test`/`fmt` use the nearest `celeris.toml` (or `--root`) as
   their scanning root, but there is no module loading/import system yet.
   (Specified in §9, §12.)
 - **Standard library, native interop, and shared state:** no modules beyond the
@@ -4250,7 +4246,7 @@ authoritative.
   when no cells are created. 0.1.0 also has no general GC or cyclic data
   structures.
 - **Tooling:** the runner and REPL are complete for the 0.1.0 subset, and
-  initial `check`, `lint`, `test`, and `fmt` subcommands exist with a small
+  initial `lint`, `test`, and `fmt` subcommands exist with a small
   rule/format subset; deeper static resolution, lint configuration,
   full-fidelity formatting, and `std.test` integration remain to be built.
   (Specified in §12.)
@@ -4317,10 +4313,12 @@ details that do not change the language contract:
   `std.test` (§10.5). `std.math` and `std.json` are settled.
 - **Formatter edge cases:** layout details within the fixed canonical style
   (2-space indentation, K&R braces, 100-column target, semicolon-free
-  statements) that preserve the same syntax tree and comments (§12.7).
+  statements) that preserve the same syntax tree and comments (§12.6).
 - **Lint rule catalogue:** exact rule identifiers and default severities,
-  configurable through `celeris.toml` (§12.5).
+  configurable through `celeris.toml` (§12.4).
 - **Rust host API names:** exact public type, method, and module-path names of
   the host and embedding API (§10.6) may be refined before 1.0; its semantics
   are settled.
+
+ettled.
 

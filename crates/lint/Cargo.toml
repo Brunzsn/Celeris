@@ -7,3 +7,4 @@ edition.workspace = true
 celeris-core.workspace = true
 celeris-diagnostics.workspace = true
 celeris-stdlib.workspace = true
+celeris-resolver.workspace = true

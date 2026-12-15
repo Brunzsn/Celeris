@@ -16,21 +16,10 @@ name = "celeris-bench"
 version = "0.1.0"
 
 [[package]]
-name = "celeris-check"
-version = "0.1.0"
-dependencies = [
- "celeris-core",
- "celeris-diagnostics",
- "celeris-resolver",
- "celeris-stdlib",
-]
-
-[[package]]
 name = "celeris-cli"
 version = "0.1.0"
 dependencies = [
  "celeris",
- "celeris-check",
  "celeris-core",
  "celeris-diagnostics",
  "celeris-executor",
@@ -70,6 +59,7 @@ version = "0.1.0"
 dependencies = [
  "celeris-core",
  "celeris-diagnostics",
+ "celeris-resolver",
  "celeris-stdlib",
 ]
 

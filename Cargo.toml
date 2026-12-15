@@ -14,7 +14,6 @@ celeris-diagnostics = { path = "crates/diagnostics" }
 celeris-stdlib = { path = "crates/stdlib" }
 celeris-executor = { path = "crates/executor" }
 celeris-resolver = { path = "crates/resolver" }
-celeris-check = { path = "crates/check" }
 celeris-lint = { path = "crates/lint" }
 celeris-fmt = { path = "crates/fmt" }
 celeris-test = { path = "crates/test" }
