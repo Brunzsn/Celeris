@@ -3,7 +3,7 @@
 
 use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
-use super::{ChildEntry, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TryState};
+use super::{channel_task_waker, ChannelWait, ChildEntry, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TryState};
 use super::super::{
     call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
@@ -12,14 +12,17 @@ use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
 use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
 use levitas_core::host::{AsyncNativeStart, HostError, HostOpContext, HostWaker, NativeFnVal, NativeResult, Poll};
+use levitas_core::channel::{ChannelOpError, TryReceive, TrySend, UnregisterOutcome, WaitOutcome, WaitToken, SEND_ON_CLOSED_CHANNEL_MESSAGE};
+use levitas_core::transfer::TransferSnapshot;
 use levitas_core::value::{
-    validate_map_key, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
+    validate_map_key, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
 use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
 enum Step {
     Continue,
@@ -27,6 +30,14 @@ enum Step {
     /// The running task suspended at `await`; its frame segment stays
     /// on the VM stack for the scheduler slice to save into the task.
     Suspended,
+}
+
+/// Result of executing a freshly started channel operation
+/// (SPEC 10.7): an immediate task outcome, or a core wait token
+/// the task suspends on.
+enum ChannelStart {
+    Immediate(Result<Value, RuntimeError>),
+    Waiting(WaitToken),
 }
 
 /// Outcome of one scheduler slice of a task (SPEC 6.7).
@@ -686,6 +697,8 @@ impl Interpreter {
             waiters: Vec::new(),
             outcome: None,
             pending_await: None,
+            channel_wait: None,
+            channel_delivery: None,
             host_op: None,
             body_outcome: None,
             pending_cancelled: false,
@@ -861,6 +874,110 @@ impl Interpreter {
         true
     }
 
+    /// If `key` is suspended on a std.channel operation and now has
+    /// an unmasked pending request, cancel the core wait: the waiter
+    /// entry is removed (a waiting send's snapshot is dropped, no
+    /// message is consumed or reordered) and the task is requeued at
+    /// the ready tail to complete with the cancellation error at its
+    /// operation. An already-committed outcome handed back by
+    /// `WaitToken::cancel` is stored as the delivery so committed
+    /// success is never retroactively cancelled. Shielded tasks wait
+    /// normally (delivery masked) and return false. This is also the
+    /// path cross-isolate cancellation takes: apply_external_cancel
+    /// runs vm_cancel_task_tree, which reaches channel-waiting
+    /// descendants here.
+    pub(in crate::interpreter) fn vm_cancel_channel_waiter(&mut self, key: usize) -> bool {
+        let token = {
+            let runtime = match self.tasks.get(&key) {
+                Some(r) => r.clone(),
+                None => return false,
+            };
+            let t = runtime.borrow();
+            if matches!(t.state, TaskState::Completed) || !t.pending_cancelled || t.shielded {
+                return false;
+            }
+            match &t.channel_wait {
+                Some(wait) => wait.token.clone(),
+                None => return false,
+            }
+        };
+        match token.cancel() {
+            UnregisterOutcome::Removed => {
+                self.vm_enqueue_task(key);
+                true
+            }
+            UnregisterOutcome::AlreadyCompleted(outcome) => {
+                if let Some(runtime) = self.tasks.get(&key) {
+                    let mut t = runtime.borrow_mut();
+                    if t.channel_delivery.is_none() {
+                        t.channel_delivery = Some(outcome);
+                    }
+                }
+                self.vm_enqueue_task(key);
+                true
+            }
+        }
+    }
+
+    /// Drain thread-safe channel wake keys into the FIFO ready queue
+    /// (SPEC 10.7): stale/completed/duplicate keys are filtered by
+    /// vm_enqueue_task. Called at channel-operation points and by
+    /// the scheduler loop, always on the isolate thread. Never
+    /// initializes the wake sink for channel-free scripts.
+    fn vm_drain_channel_wakes(&mut self) {
+        let Some(queue) = self.channel_wakes_if_initialized() else { return };
+        if queue.is_empty() {
+            return;
+        }
+        let mut keys: VecDeque<usize> = VecDeque::new();
+        queue.drain_into(&mut keys);
+        for key in keys {
+            self.vm_enqueue_task(key);
+        }
+    }
+
+    /// Whether any task is suspended on a channel operation that an
+    /// external holder could still complete: a pending condition
+    /// for the scheduler's blocked wait (like a pending host
+    /// operation), so a parent isolate blocked receiving from a
+    /// child wakes on the channel waker instead of deadlocking.
+    /// External interest is counted from the shared core itself:
+    /// the global external-ref count exceeds this isolate's
+    /// accounted references (its tracked wrappers plus one core
+    /// waiter hold per waiting task here) only when another
+    /// isolate or embedder holds a wrapper that may send, receive,
+    /// or close. A purely local wait with no external holder can
+    /// never progress (no local task is ready to run) and keeps
+    /// the ordinary deadlock outcome instead of hanging.
+    fn vm_has_pending_channel_waits(&self) -> bool {
+        use std::collections::HashMap as StdHashMap;
+        let mut waiters_per_channel: StdHashMap<usize, u64> = StdHashMap::new();
+        let mut channels: Vec<Arc<ChannelShared>> = Vec::new();
+        for runtime in self.tasks.values() {
+            let Ok(t) = runtime.try_borrow() else { continue };
+            if let Some(wait) = &t.channel_wait {
+                let key = Arc::as_ptr(&wait.channel) as usize;
+                *waiters_per_channel.entry(key).or_insert(0) += 1;
+                if !channels.iter().any(|c| Arc::ptr_eq(c, &wait.channel)) {
+                    channels.push(wait.channel.clone());
+                }
+            }
+        }
+        for channel in channels {
+            let key = Arc::as_ptr(&channel) as usize;
+            let tracked_wrappers = self
+                .live_channels
+                .get(&key)
+                .map(|tracked| tracked.wrappers.len() as u64)
+                .unwrap_or(0);
+            let local_accounted = tracked_wrappers + waiters_per_channel.get(&key).copied().unwrap_or(0);
+            if channel.external_ref_count() > local_accounted {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Record a sticky cancellation request on `root_key` and every
     /// live owned descendant, recursively (SPEC 6.7 `std.task.cancel`
     /// and scope-closing teardown). Idempotent: a task that already
@@ -916,6 +1033,7 @@ impl Interpreter {
                 continue;
             }
             self.vm_wake_cancelled_waiter(key);
+            self.vm_cancel_channel_waiter(key);
             for child in child_keys.iter().rev() {
                 stack.push(*child);
             }
@@ -1012,6 +1130,11 @@ impl Interpreter {
             t.init = None;
             t.pending_await = None;
             let pending_host_op = t.host_op.take();
+            // Completed operations keep no waiter: dropping a still-
+            // pending token here cancels its core entry (defensive;
+            // normal completion already consumed the outcome).
+            t.channel_wait = None;
+            t.channel_delivery = None;
             t.body_outcome = None;
             // Release this task's own scope bookkeeping; its cached
             // outcome stays in `t.outcome` for reachable handles.
@@ -1217,6 +1340,9 @@ impl Interpreter {
             HostOpResume,
             Adopt,
             External,
+            ChannelSend { channel: Arc<ChannelShared>, value: Value, line: usize },
+            ChannelReceive { channel: Arc<ChannelShared>, line: usize },
+            ChannelWait,
         }
         let runtime = match self.tasks.get(&key) {
             Some(r) => r.clone(),
@@ -1239,6 +1365,8 @@ impl Interpreter {
                 // the slice polls the operation (or cancels it when an
                 // unmasked cancellation request is pending).
                 (Start::HostOpResume, Vec::new(), pending, false)
+            } else if t.channel_wait.is_some() {
+                (Start::ChannelWait, Vec::new(), pending, false)
             } else if adopt_pending {
                 // A scope/shield task resuming from adopting its
                 // callable's returned task: no frames run; the delivery
@@ -1263,6 +1391,8 @@ impl Interpreter {
                     }
                     TaskKind::ModuleInit => (Start::Instant(Err(err_kind(0, "task", "internal error: module init task without progress"))), Vec::new(), pending, cancel_at_start),
                     TaskKind::YieldNow | TaskKind::Orphan => (Start::Instant(Ok(Value::None)), Vec::new(), pending, cancel_at_start),
+                    TaskKind::ChannelSend { channel, value, line } => (Start::ChannelSend { channel, value, line }, Vec::new(), pending, false),
+                    TaskKind::ChannelReceive { channel, line } => (Start::ChannelReceive { channel, line }, Vec::new(), pending, false),
                     TaskKind::External => (Start::External, Vec::new(), pending, cancel_at_start),
                 }
             }
@@ -1275,6 +1405,63 @@ impl Interpreter {
             // `cancel_at_start` so an external task can never
             // complete locally without that join.
             runtime.borrow_mut().kind = TaskKind::External;
+            return;
+        }
+        if matches!(start, Start::ChannelWait) {
+            // Resumption of a suspended channel operation (SPEC
+            // 10.7): consume the delivered outcome (a detached
+            // committed delivery wins; otherwise the token's) and
+            // settle it as this task's body outcome. Cancellation
+            // reaches here as a Cancelled outcome (its waiter was
+            // already removed by the cancellation path). A failed
+            // materialization front-requeues the snapshot (see
+            // vm_channel_outcome_result) so no message is lost.
+            let (wait, delivery) = {
+                let mut t = runtime.borrow_mut();
+                (t.channel_wait.take(), t.channel_delivery.take())
+            };
+            let line = wait.as_ref().map(|w| w.line).unwrap_or(0);
+            let send = wait.as_ref().map(|w| w.send).unwrap_or(false);
+            let channel = wait.as_ref().map(|w| w.channel.clone());
+            let outcome = delivery.or_else(|| wait.as_ref().and_then(|w| w.token.take_completion()));
+            let result = self.vm_channel_outcome_result(send, channel.as_ref(), outcome, line);
+            runtime.borrow_mut().body_outcome = Some(result);
+            drop(wait);
+            self.vm_drain_channel_wakes();
+            return;
+        }
+        if let Start::ChannelSend { channel, value, line } = start {
+            match self.vm_execute_channel_send(key, &channel, value, line) {
+                ChannelStart::Immediate(result) => {
+                    runtime.borrow_mut().body_outcome = Some(result);
+                }
+                ChannelStart::Waiting(token) => {
+                    token.set_waker(&channel_task_waker(&self.channel_wakes_handle(), key));
+                    let completed = token.is_completed();
+                    runtime.borrow_mut().channel_wait = Some(ChannelWait { token, line, send: true, channel });
+                    if completed {
+                        self.vm_enqueue_task(key);
+                    }
+                }
+            }
+            self.vm_drain_channel_wakes();
+            return;
+        }
+        if let Start::ChannelReceive { channel, line } = start {
+            match self.vm_execute_channel_receive(key, &channel, line) {
+                ChannelStart::Immediate(result) => {
+                    runtime.borrow_mut().body_outcome = Some(result);
+                }
+                ChannelStart::Waiting(token) => {
+                    token.set_waker(&channel_task_waker(&self.channel_wakes_handle(), key));
+                    let completed = token.is_completed();
+                    runtime.borrow_mut().channel_wait = Some(ChannelWait { token, line, send: false, channel });
+                    if completed {
+                        self.vm_enqueue_task(key);
+                    }
+                }
+            }
+            self.vm_drain_channel_wakes();
             return;
         }
         if cancel_at_start {
@@ -1407,6 +1594,7 @@ impl Interpreter {
             Start::Adopt => unreachable!("adoption resumption handled above"),
             Start::Instant(_) => unreachable!("instant starts returned above"),
             Start::External => unreachable!("external starts returned above"),
+            Start::ChannelSend { .. } | Start::ChannelReceive { .. } | Start::ChannelWait => unreachable!("channel starts handled above"),
             }
         };
         let mut remaining: Option<Vec<Frame>> = Some(self.vm_frames.drain(base..).collect());
@@ -1754,12 +1942,13 @@ impl Interpreter {
             // taken at the top of this iteration and the wait returns
             // immediately -- no missed wake, no busy spin.
             self.vm_drain_host_wakes();
+            self.vm_drain_channel_wakes();
             if self.external_queue.has_events() {
                 self.process_external_events();
                 continue;
             }
             if self.ready_queue.is_empty() {
-                if self.external_queue.pending_count() > 0 || self.vm_has_pending_host_ops() {
+                if self.external_queue.pending_count() > 0 || self.vm_has_pending_host_ops() || self.vm_has_pending_channel_waits() {
                     self.external_queue.wait_for_change_since(external_generation);
                     continue;
                 }
@@ -1932,6 +2121,164 @@ impl Interpreter {
                 }
                 Ok(Step::Suspended)
             }
+        }
+    }
+
+    /// Execute a started std.channel send (SPEC 10.7): unmasked
+    /// pending cancellation fails before anything is built,
+    /// committed, or enqueued; the value is transferred into a core
+    /// snapshot (every send, even within one isolate); then the
+    /// atomic registration commits, closes, or suspends FIFO.
+    fn vm_execute_channel_send(&mut self, key: usize, channel: &Arc<ChannelShared>, value: Value, line: usize) -> ChannelStart {
+        if self.vm_task_unmasked_pending(key) {
+            return ChannelStart::Immediate(Err(Self::vm_cancelled_error(line)));
+        }
+        let resolver = super::super::ChannelTransferResolver::for_build(self.id);
+        let snapshot = match TransferSnapshot::from_value_with(&value, &resolver) {
+            Ok(snapshot) => snapshot,
+            Err(e) => return ChannelStart::Immediate(Err(host_err(line, &e))),
+        };
+        // Register snapshot channel targets with the graph (weak
+        // entries only; core registration manages edge counts).
+        for target in snapshot.channel_handles() {
+            self.channel_graph().register(&target);
+        }
+        let cancelled = self.vm_task_unmasked_pending(key);
+        match channel.try_send(snapshot, cancelled) {
+            Ok(TrySend::Committed) => ChannelStart::Immediate(Ok(Value::None)),
+            Ok(TrySend::Waiting(token)) => ChannelStart::Waiting(token),
+            Err(ChannelOpError::Cancelled) => ChannelStart::Immediate(Err(Self::vm_cancelled_error(line))),
+            Err(ChannelOpError::SendOnClosed) => {
+                ChannelStart::Immediate(Err(err_kind(line, "channel", SEND_ON_CLOSED_CHANNEL_MESSAGE)))
+            }
+            Err(e) => ChannelStart::Immediate(Err(host_err(line, &e.to_host_error()))),
+        }
+    }
+
+    /// Execute a started std.channel receive (SPEC 10.7) with
+    /// materialize-before-commit: the head message is peeked and
+    /// materialized WITHOUT consuming it, so a materialization
+    /// failure (e.g. a host Transfer restore error) errors this
+    /// task while the message stays queued -- never lost, never
+    /// reordered, edges unconverted. On success the real pop
+    /// recognizes the same snapshot by id and delivers the
+    /// already-materialized graph; a cross-isolate race that pops
+    /// a different snapshot falls back to materializing the popped
+    /// one, front-requeueing it on failure.
+    fn vm_execute_channel_receive(&mut self, key: usize, channel: &Arc<ChannelShared>, line: usize) -> ChannelStart {
+        if self.vm_task_unmasked_pending(key) {
+            return ChannelStart::Immediate(Err(Self::vm_cancelled_error(line)));
+        }
+        let cancelled = self.vm_task_unmasked_pending(key);
+        let mut peek_materialized: Option<(u64, Value)> = None;
+        if let Some(peeked) = channel.peek_receive_snapshot() {
+            match self.vm_materialize_snapshot_value(&peeked, line) {
+                Ok(value) => peek_materialized = Some((peeked.id(), value)),
+                Err(e) => return ChannelStart::Immediate(Err(e)),
+            }
+        }
+        match channel.try_receive(cancelled) {
+            Ok(TryReceive::Received(snapshot)) => {
+                if let Some((_peek_id, value)) = peek_materialized.filter(|(id, _)| *id == snapshot.id()) {
+                    self.note_values_deep(&value);
+                    ChannelStart::Immediate(Ok(Value::list(vec![Value::Bool(true), value])))
+                } else {
+                    match self.vm_materialize_snapshot_value(&snapshot, line) {
+                        Ok(value) => {
+                            self.note_values_deep(&value);
+                            ChannelStart::Immediate(Ok(Value::list(vec![Value::Bool(true), value])))
+                        }
+                        Err(e) => {
+                            channel.requeue_received_snapshot(snapshot);
+                            ChannelStart::Immediate(Err(e))
+                        }
+                    }
+                }
+            }
+            Ok(TryReceive::ClosedEmpty) => ChannelStart::Immediate(Ok(Self::channel_closed_empty())),
+            Ok(TryReceive::Waiting(token)) => ChannelStart::Waiting(token),
+            Err(ChannelOpError::Cancelled) => ChannelStart::Immediate(Err(Self::vm_cancelled_error(line))),
+            Err(e) => ChannelStart::Immediate(Err(host_err(line, &e.to_host_error()))),
+        }
+    }
+
+    fn channel_closed_empty() -> Value {
+        Value::list(vec![Value::Bool(false), Value::None])
+    }
+
+    /// Materialize one received snapshot into a detached
+    /// destination value through this isolate's channel resolver
+    /// (fresh cells/types/functions; host policies). No registry
+    /// noting happens here: callers note the delivered value only
+    /// after commit is certain, so a discarded peek materialization
+    /// never tracks wrappers whose external reference was never
+    /// charged by a delivery conversion.
+    fn vm_materialize_snapshot_value(&mut self, snapshot: &TransferSnapshot, line: usize) -> IResult<Value> {
+        let resolver = self
+            .channel_materialize_resolver(snapshot)
+            .map_err(|e| host_err(line, &e))?;
+        snapshot.materialize(&resolver).map_err(|e| host_err(line, &e))
+    }
+
+    /// Translate a completed channel wait outcome into the task's
+    /// result (SPEC 10.7): committed sends complete none, received
+    /// snapshots materialize (failures front-requeue the snapshot
+    /// with exact edge rollback, then error), closed-empty yields
+    /// [false, none], closed sends and cancellations raise their
+    /// exact catchable errors.
+    fn vm_channel_outcome_result(&mut self, send: bool, channel: Option<&Arc<ChannelShared>>, outcome: Option<WaitOutcome>, line: usize) -> Result<Value, RuntimeError> {
+        match outcome {
+            Some(WaitOutcome::Sent { .. }) if send => Ok(Value::None),
+            Some(WaitOutcome::Sent { .. }) => Err(Self::vm_cancelled_error(line)),
+            Some(WaitOutcome::Received { snapshot, .. }) => {
+                match self.vm_materialize_snapshot_value(&snapshot, line) {
+                    Ok(value) => {
+                        self.note_values_deep(&value);
+                        Ok(Value::list(vec![Value::Bool(true), value]))
+                    }
+                    Err(e) => {
+                        if let Some(channel) = channel {
+                            channel.requeue_received_snapshot(snapshot);
+                        }
+                        Err(e)
+                    }
+                }
+            }
+            Some(WaitOutcome::ClosedEmpty { .. }) => Ok(Self::channel_closed_empty()),
+            Some(WaitOutcome::SendClosed { .. }) => Err(err_kind(line, "channel", SEND_ON_CLOSED_CHANNEL_MESSAGE)),
+            Some(WaitOutcome::Cancelled) | None => Err(Self::vm_cancelled_error(line)),
+        }
+    }
+
+    /// vm_method_call interception for std.channel methods (SPEC
+    /// 7.1/10.7): send/receive build lazy unstarted operation tasks
+    /// holding the shared handle (and the argument, whose transfer
+    /// snapshot is built when the task starts); close() is the
+    /// synchronous shared-handle exception -- no mutable place, any
+    /// binding kind, idempotent -- followed by the guarded graph
+    /// sweep. Arity/keyword rules are the uniform method rules
+    /// (keywords were rejected by the caller paths); copy() never
+    /// reaches here.
+    fn vm_channel_method(&mut self, receiver: &Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+        let shared = receiver.as_channel_shared().expect("channel receiver");
+        self.note_channel_value(receiver);
+        match method {
+            "send" => {
+                arity("send()", args, &[1], line)?;
+                Ok(self.vm_make_task(TaskKind::ChannelSend { channel: shared, value: args[0].clone(), line }, false))
+            }
+            "receive" => {
+                arity("receive()", args, &[0], line)?;
+                Ok(self.vm_make_task(TaskKind::ChannelReceive { channel: shared, line }, false))
+            }
+            "close" => {
+                arity("close()", args, &[0], line)?;
+                shared.close();
+                self.vm_drain_channel_wakes();
+                self.collect_channel_graph();
+                Ok(Value::None)
+            }
+            _ => Err(err_kind(line, "type", format!("channel has no method '{}'", method))),
         }
     }
 
@@ -3500,6 +3847,11 @@ impl Interpreter {
                             self.vm_store_dest(fi, dest, out);
                             return Ok(());
                         }
+                        if method != "copy" && matches!(probe, Value::Channel(_)) {
+                            let out = self.vm_channel_method(&probe, method, args_slice, line)?;
+                            self.vm_store_dest(fi, dest, out);
+                            return Ok(());
+                        }
                         if Self::is_mutating_method(&probe, method) {
                             drop(probe);
                             let target = self.vm_frames[fi].registers[slot].as_mut().expect("checked local");
@@ -3534,6 +3886,11 @@ impl Interpreter {
                 }
                 if method != "copy" && matches!(owned, Value::Host(_)) {
                     let out = self.dispatch_host_method(&owned, &method, &args.positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                if method != "copy" && matches!(owned, Value::Channel(_)) {
+                    let out = self.vm_channel_method(&owned, &method, &args.positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
@@ -3574,6 +3931,16 @@ impl Interpreter {
                 }
                 if matches!(receiver_value, Value::Host(_)) {
                     let out = self.dispatch_host_method(&receiver_value, &method, &args.positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                // Channel methods act through the shared handle and
+                // never require a mutable place (SPEC 7.1): send/
+                // receive are read-only lazy tasks and close() is the
+                // shared-handle mutating exception, including on
+                // captured/imported bindings and temporaries.
+                if method != "copy" && matches!(receiver_value, Value::Channel(_)) {
+                    let out = self.vm_channel_method(&receiver_value, &method, &args.positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }

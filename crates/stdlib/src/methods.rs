@@ -13,13 +13,39 @@ pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], 
         Value::Str(_) => string_method(receiver, method, args, line),
         Value::Bytes(_) => bytes_method(receiver, method, args, line),
         Value::Cell(cell) => cell_method(cell, method, args, line),
-        // No task/channel methods yet (SPEC 6.7/7.1/10.7): only the
-        // any-value `copy()` above applies; later runtime slices add
-        // std.task/std.channel operations. Fallback message matches
-        // the generic `other` arm via type_name.
+        // No task methods beyond the any-value `copy()` above
+        // (SPEC 6.7/7.1): std.task operations are bundled functions.
         Value::Task(_) => Err(err_kind(line, "type", format!("task has no method '{}'", method))),
-        Value::Channel(_) => Err(err_kind(line, "type", format!("channel has no method '{}'", method))),
+        Value::Channel(ch) => channel_method(ch, method, args, line),
         other => Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
+    }
+}
+
+fn channel_method(ch: &levitas_core::value::ChannelVal, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match method {
+        // Synchronous mutating shared-handle method (SPEC 7.1/10.7):
+        // closes through the shared core, idempotent, never requires a
+        // mutable place. The executor intercepts channel methods for
+        // its graph sweep hook; this arm covers direct stdlib callers
+        // with identical thread-safe semantics.
+        "close" => {
+            arity("close()", args, &[0], line)?;
+            ch.shared().close();
+            Ok(Value::None)
+        }
+        // Async methods (SPEC 10.7): the executor's method dispatch
+        // intercepts send/receive before reaching this pure stdlib
+        // function to build the lazy operation task; a direct caller
+        // without the task runtime cannot start them.
+        "send" => {
+            arity("send()", args, &[1], line)?;
+            Err(err_kind(line, "host", "send() requires the executor task runtime"))
+        }
+        "receive" => {
+            arity("receive()", args, &[0], line)?;
+            Err(err_kind(line, "host", "receive() requires the executor task runtime"))
+        }
+        _ => Err(err_kind(line, "type", format!("channel has no method '{}'", method))),
     }
 }
 

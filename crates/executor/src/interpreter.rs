@@ -7,6 +7,8 @@ use levitas_core::host::{
     NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
 use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
+use levitas_core::transfer::{EnumTypeKey, NativeFunctionIdentity, RecordTypeKey, TransferResolver, TransferSnapshot, VmFunctionIdentity};
+use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
 use levitas_stdlib::call_builtin_with_stdio;
 use std::cmp::Ordering;
@@ -313,6 +315,17 @@ pub struct Interpreter {
     // adoption or explicit access, so channel-free scripts never
     // initialize the channel collector (SPEC 10.7 zero-cost gate).
     channel_graph: OnceLock<Arc<ChannelGraph>>,
+    // std.channel runtime (SPEC 10.7): opaque id labels for fresh
+    // channels, the lazily initialized thread-safe wake sink for
+    // channel-operation completions (initialized on first channel
+    // wait, so channel-free scripts pay nothing), and cross-isolate
+    // module-id aliases ((source interpreter id, source module id)
+    // -> this isolate's module id) recorded at isolate-spawn
+    // handoffs so channel messages carrying functions rebind
+    // through this isolate's copied module environments (#26/#30).
+    next_channel_id: u64,
+    channel_wakes: OnceLock<Arc<vm::ChannelWakeQueue>>,
+    module_aliases: HashMap<(u64, usize), usize>,
     vm_protos: Vec<Rc<vm::Proto>>,
     vm_frames: Vec<vm::Frame>,
     vm_frame_pool: Vec<vm::Frame>,
@@ -408,6 +421,9 @@ impl Interpreter {
             channel_creation_epoch_seen: 0,
             channel_creations_since_sweep: 0,
             channel_graph: OnceLock::new(),
+            next_channel_id: 1,
+            channel_wakes: OnceLock::new(),
+            module_aliases: HashMap::new(),
             vm_protos: Vec::new(),
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
@@ -743,6 +759,86 @@ impl Interpreter {
     pub fn collect_channel_graph(&mut self) -> ChannelGraphSweepReport {
         self.prune_dead_channel_wrappers();
         self.graph_handle().sweep_unreachable()
+    }
+
+    /// Engine side of std.channel construction (SPEC 10.7): a fresh
+    /// shared handle whose creating reference is the core's initial
+    /// external reference (1); noted (uncharged) in the tracked
+    /// wrapper registry so its death releases that one reference
+    /// exactly once (#32 tracked-wrapper model). The channel graph
+    /// initializes lazily here, on first channel adoption.
+    pub(crate) fn engine_channel_new(&mut self, capacity: usize) -> Value {
+        let id = self.next_channel_id;
+        self.next_channel_id += 1;
+        let value = Value::channel_with_capacity(id, capacity);
+        self.note_channel_value(&value);
+        value
+    }
+
+    /// The thread-safe channel wake sink for this isolate,
+    /// initialized on first use (first channel wait) so
+    /// channel-free scripts never allocate it. Wakes also notify
+    /// this isolate's ExternalWakeQueue (one blocked-wait
+    /// discipline for channel/host/isolate wakes).
+    pub(crate) fn channel_wakes_handle(&self) -> Arc<vm::ChannelWakeQueue> {
+        self.channel_wakes
+            .get_or_init(|| Arc::new(vm::ChannelWakeQueue::new(self.external_queue.clone())))
+            .clone()
+    }
+
+    /// Build the materialize-side channel resolver for one
+    /// received snapshot in this isolate: freshly initialize (once)
+    /// each referenced native module, resolve each snapshot
+    /// function identity's source module through the recorded
+    /// cross-isolate aliases, and reuse this isolate's existing
+    /// record/enum declarations where they match (the same
+    /// destination-environment discipline as isolate results).
+    pub(crate) fn channel_materialize_resolver(
+        &mut self,
+        snapshot: &TransferSnapshot,
+    ) -> Result<ChannelTransferResolver, HostError> {
+        use levitas_core::transfer::TransferNode;
+        let mut native_names: Vec<String> = Vec::new();
+        let mut module_aliases: HashMap<usize, usize> = HashMap::new();
+        for node in snapshot.nodes() {
+            match node {
+                TransferNode::NativeFunction(identity) => {
+                    if !native_names.contains(&identity.module) {
+                        native_names.push(identity.module.clone());
+                    }
+                }
+                TransferNode::VmFunction { identity, .. } => {
+                    if identity.source_interpreter_id != self.id {
+                        if let Some(dest) = self
+                            .module_aliases
+                            .get(&(identity.source_interpreter_id, identity.module_id))
+                        {
+                            module_aliases.insert(identity.module_id, *dest);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut native_exports: HashMap<String, HashMap<String, Value>> = HashMap::new();
+        for name in &native_names {
+            let id = self.ensure_native_module(name)?;
+            native_exports.insert(name.clone(), self.modules[id].exports.clone());
+        }
+        let (record_types, enum_types) = self.parent_type_registry();
+        Ok(ChannelTransferResolver {
+            dest_interpreter_id: self.id,
+            module_aliases,
+            native_exports,
+            record_types,
+            enum_types,
+        })
+    }
+
+    /// The wake sink if initialized (scheduler drains must not
+    /// initialize it for channel-free scripts).
+    pub(crate) fn channel_wakes_if_initialized(&self) -> Option<Arc<vm::ChannelWakeQueue>> {
+        self.channel_wakes.get().cloned()
     }
 
     /// Deep variant used for values crossing the native boundary: track
@@ -1358,7 +1454,7 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Enable every bundled standard-library module (std.math, std.json, std.cell, std.task, std.time)
+    /// Enable every bundled standard-library module (std.math, std.json, std.cell, std.task, std.isolate, std.time, std.channel)
     /// by registering their descriptors (SPEC 10.5/10.6). The CLI enables
     /// all bundled modules this way; an embedder may instead register a
     /// subset via register_bundled_module. An interpreter created with
@@ -2049,6 +2145,9 @@ impl HostContext for EngineHostContext<'_> {
     fn isolate_spawn(&mut self, callable: &Value, args: &[Value]) -> NativeResult {
         self.interp.engine_isolate_spawn(callable, args)
     }
+    fn channel_new(&mut self, capacity: usize) -> NativeResult {
+        Ok(self.interp.engine_channel_new(capacity))
+    }
     fn interpreter_id(&self) -> u64 {
         self.interp.id
     }
@@ -2082,6 +2181,124 @@ enum CycleNode {
     },
 }
 
+/// Executor transfer resolver for channel messages (SPEC 10.7):
+/// every send -- even within one isolate -- builds a core
+/// TransferSnapshot through the build-side hooks and the receiver
+/// materializes through this resolver, so cells copy independently
+/// and cycles/aliasing are preserved by snapshot node identity.
+/// Build-side identity is the core default (function code identity,
+/// native module/export, record/enum descriptors, host policies:
+/// Local rejected, Shared/Transfer via descriptor). Materialize
+/// rebinds through THIS isolate's environments (the #26/#30
+/// destination-environment discipline): user functions resolve
+/// their source module id through the recorded cross-isolate
+/// aliases to this isolate's copied module environment, native
+/// functions to this isolate's freshly initialized exports by
+/// module/export identity, and record/enum types to this
+/// isolate's existing declarations where they match nominally.
+pub(crate) struct ChannelTransferResolver {
+    dest_interpreter_id: u64,
+    /// Snapshot source module id -> this isolate's module id,
+    /// resolved for the snapshot's sender interpreter.
+    module_aliases: HashMap<usize, usize>,
+    native_exports: HashMap<String, HashMap<String, Value>>,
+    record_types: Vec<(RecordTypeKey, Rc<RecordTypeVal>)>,
+    enum_types: Vec<(EnumTypeKey, Rc<EnumTypeVal>)>,
+}
+
+impl ChannelTransferResolver {
+    fn for_build(interpreter_id: u64) -> Self {
+        ChannelTransferResolver {
+            dest_interpreter_id: interpreter_id,
+            module_aliases: HashMap::new(),
+            native_exports: HashMap::new(),
+            record_types: Vec::new(),
+            enum_types: Vec::new(),
+        }
+    }
+}
+
+impl TransferResolver for ChannelTransferResolver {
+    fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
+        Ok(self
+            .record_types
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| key.to_type()))
+    }
+
+    fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
+        Ok(self
+            .enum_types
+            .iter()
+            .find(|(k, _)| {
+                k.name == key.name
+                    && k.variants.len() == key.variants.len()
+                    && k.variants
+                        .iter()
+                        .zip(key.variants.iter())
+                        .all(|(a, b)| a.name == b.name && a.fields == b.fields)
+            })
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| key.to_type()))
+    }
+
+    fn resolve_vm_function(
+        &self,
+        identity: &VmFunctionIdentity,
+        captures: Vec<Option<Value>>,
+    ) -> Result<Value, HostError> {
+        let module_id = if identity.source_interpreter_id == self.dest_interpreter_id {
+            identity.module_id
+        } else {
+            self.module_aliases.get(&identity.module_id).copied().ok_or_else(|| {
+                HostError::host("channel message function refers to a module outside the transfer graph")
+            })?
+        };
+        Ok(Value::VmFunction(Rc::new(VmFunctionVal {
+            name: identity.name.clone(),
+            proto_id: identity.proto_id,
+            captures: Rc::from(captures),
+            module_id,
+            interpreter_id: self.dest_interpreter_id,
+        })))
+    }
+
+    fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
+        // Destination-fresh rebinding when this resolver was built
+        // with this isolate's native exports (materialize path);
+        // otherwise fall back to the stored producer pointer bound
+        // to this isolate (same-process native functions).
+        if let Some(value) = self
+            .native_exports
+            .get(&identity.module)
+            .and_then(|exports| exports.get(&identity.name))
+        {
+            return Ok(value.clone());
+        }
+        let val = match identity.async_func {
+            Some(f) => NativeFnVal::new_async(
+                identity.module.clone(),
+                identity.name.clone(),
+                identity.arity,
+                f,
+                self.dest_interpreter_id,
+            ),
+            None => NativeFnVal::new_sync(
+                identity.module.clone(),
+                identity.name.clone(),
+                identity.arity,
+                identity.func,
+                self.dest_interpreter_id,
+            ),
+        };
+        Ok(Value::NativeFunction(Rc::new(val)))
+    }
+    // Builtins rebound by name, host values per descriptor policy
+    // (core defaults).
+}
+
 /// Empty a garbage task runtime: drop suspended/unstarted frames, the
 /// unstarted frame in `kind`, cached outcomes and module-init state,
 /// and waiter/child bookkeeping. The registry entry is removed by the
@@ -2098,6 +2315,10 @@ fn clear_task_runtime(runtime: &Rc<RefCell<vm::TaskRuntime>>) {
         if let Some(mut pending) = t.host_op.take() {
             pending.op.cancel();
         }
+        // Dropping a suspended channel wait token cancels its core
+        // waiter entry (removing it without consuming a message).
+        t.channel_wait = None;
+        t.channel_delivery = None;
         t.init = None;
         t.waiters.clear();
         t.children.clear();
@@ -2184,6 +2405,9 @@ impl CycleNode {
                 }
                 if let vm::TaskKind::VmFrame(frame) = &t.kind {
                     for_each_frame_child(frame, f);
+                }
+                if let vm::TaskKind::ChannelSend { value, .. } = &t.kind {
+                    f(value);
                 }
                 if let vm::TaskKind::HostOp(start) = &t.kind {
                     match start {

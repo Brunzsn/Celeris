@@ -2060,6 +2060,63 @@ impl ChannelShared {
         }
     }
 
+    /// Clone of the head message a receiver would consume next --
+    /// the oldest buffered snapshot, else the head live waiting
+    /// sender's snapshot (rendezvous) -- without popping it or
+    /// converting any channel-graph edges. Lets an executor
+    /// materialize-before-commit: if materialization fails the
+    /// message stays queued (or with its waiting sender) untouched
+    /// and unreordered; if it succeeds the real receive pops the
+    /// same snapshot (recognizable by `TransferSnapshot::id`).
+    /// Advisory only: concurrent receivers may consume the head
+    /// first, in which case callers fall back to materializing the
+    /// actually-popped snapshot (and `requeue_received_snapshot`
+    /// on failure).
+    pub fn peek_receive_snapshot(&self) -> Option<TransferSnapshot> {
+        let state = lock(&self.inner.state);
+        if let Some(snapshot) = state.queue.front() {
+            return Some(snapshot.clone());
+        }
+        for entry in &state.senders {
+            if entry.token.is_completed() {
+                continue;
+            }
+            return Some(entry.snapshot.clone());
+        }
+        None
+    }
+
+    /// Roll back one delivered snapshot back to the FRONT of this
+    /// channel's queue (SPEC 10.7 atomic transfer): the exact
+    /// inverse of a delivery -- per distinct channel handle in the
+    /// snapshot, the internal->external conversion is undone
+    /// (internal +1, external -1) with in-flight claims raised
+    /// first and settled under each target's own lock, so the
+    /// guarded sweep stands down throughout and edge counts end
+    /// exactly as before delivery. The snapshot then pumps to any
+    /// waiting receivers FIFO. Used when a receiver materialized
+    /// a popped snapshot and materialization failed: the message
+    /// is neither lost nor reordered (it predates everything
+    /// queued behind it; a transient over-capacity length is the
+    /// restored, previously delivered message itself).
+    pub fn requeue_received_snapshot(&self, snapshot: TransferSnapshot) {
+        for target in snapshot.channel_handles() {
+            atomic_inc(&target.inner.in_flight_edges);
+            let _guard = lock(&target.inner.state);
+            atomic_inc(&target.inner.internal_refs);
+            atomic_dec(&target.inner.external_refs);
+            atomic_dec(&target.inner.in_flight_edges);
+        }
+        let mut effects = Effects::default();
+        {
+            let mut state = lock(&self.inner.state);
+            state.queue.push_front(snapshot);
+            pump_locked(&self.inner, self.capacity, &mut state, &mut effects);
+            self.inner.changed.notify_all();
+        }
+        finish_effects(effects);
+    }
+
     /// Blocking send for synchronous callers: registers through the
     /// same engine and waits its token. Not for executor threads.
     pub fn send_blocking(&self, snapshot: TransferSnapshot) -> Result<(), ChannelOpError> {
