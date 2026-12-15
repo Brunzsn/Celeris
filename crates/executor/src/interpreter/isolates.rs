@@ -657,15 +657,16 @@ impl Interpreter {
         // over shared channels BEFORE its completion event is
         // processed rebind correctly; the authoritative
         // reverse_modules at completion overwrite these entries.
-        // A spawner failure leaves only stale entries keyed by a
-        // never-reused id.
+        // Only the child-module-id to parent-module-id direction is
+        // recorded: both directions share the (interpreter, module)
+        // key space, and inserting the parent direction too lets a
+        // later source id overwrite an earlier predicted child id
+        // (source ids and predicted dest ids overlap numerically),
+        // rebinding channel-sent functions to the wrong parent module.
+        // A spawner failure removes the entries again (below), so a
+        // failed spawn leaves no stale aliases behind.
         let child_interpreter_id = super::next_interpreter_id();
         for (index, source_id) in prepared.source_module_ids().iter().enumerate() {
-            self.module_aliases.insert((child_interpreter_id, *source_id), index + 1);
-            // Reverse direction (child -> parent), keyed by the
-            // predicted child module id, for functions the child
-            // sends back over shared channels before its completion
-            // event is processed.
             self.module_aliases.insert((child_interpreter_id, index + 1), *source_id);
         }
         let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
@@ -688,7 +689,16 @@ impl Interpreter {
             .isolate_spawner
             .clone()
             .unwrap_or_else(|| Arc::new(DedicatedThreadIsolateSpawner));
-        let join_handle = spawner.spawn_isolate_thread(job)?;
+        let join_handle = match spawner.spawn_isolate_thread(job) {
+            Ok(handle) => handle,
+            Err(e) => {
+                // Atomic failure: drop the predicted aliases recorded
+                // above so repeated failed spawns cannot grow the map
+                // with entries keyed by never-reused child ids.
+                self.module_aliases.retain(|(src, _), _| *src != child_interpreter_id);
+                return Err(e);
+            }
+        };
         shared.store_join(join_handle);
         self.external_queue.register_pending();
         let key = self.vm_register_task(handle.clone(), TaskKind::External, false);
@@ -709,8 +719,67 @@ impl Interpreter {
 /// Child-thread entry: build a fresh interpreter, materialize the
 /// prepared transfer, drive the root invoke task to completion, and
 /// deliver the outcome snapshot/error to the parent queue.
+///
+/// A panic anywhere in child execution (a panicking native function,
+/// a panicking host transfer/restore hook, or runtime code reached
+/// from them) must never hang the parent: without containment the
+/// thread would unwind out of the job, no completion would ever be
+/// delivered, and the parent task would block on its insertion queue
+/// forever. The wrapper catches the unwind and delivers a catchable
+/// "host" error outcome instead; if the panic landed after the real
+/// outcome was already queued (e.g. during child teardown), the
+/// fallback delivery is simply a stale duplicate the parent ignores.
+/// Native code is still expected to return HostError rather than
+/// panic (SPEC 10.6); this is containment, not a panic API.
 #[allow(clippy::too_many_arguments)]
 fn run_child_isolate(
+    prepared: super::module_transfer::PreparedModuleTransfer,
+    shared_program: Vec<SharedProto>,
+    config: IsolateChildConfig,
+    parent_queue: Arc<ExternalWakeQueue>,
+    parent_task_key: usize,
+    shared: Arc<IsolateShared>,
+    child_queue: Arc<ExternalWakeQueue>,
+    signal: Arc<CancelSignal>,
+    initial_shielded: bool,
+    initial_masked_pending: bool,
+    parent_interpreter_id: u64,
+    child_interpreter_id: u64,
+) {
+    let fallback_queue = parent_queue.clone();
+    let fallback_shared = shared.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_child_isolate_inner(
+            prepared,
+            shared_program,
+            config,
+            parent_queue,
+            parent_task_key,
+            shared,
+            child_queue,
+            signal,
+            initial_shielded,
+            initial_masked_pending,
+            parent_interpreter_id,
+            child_interpreter_id,
+        )
+    }));
+    if result.is_err() {
+        fallback_queue.push_completion(ExternalEvent {
+            task_key: parent_task_key,
+            shared: fallback_shared,
+            outcome: ExternalOutcome::Error {
+                kind: "host".to_string(),
+                message: "isolate panicked".to_string(),
+            },
+            reverse_modules: HashMap::new(),
+            child_interpreter_id,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_child_isolate_inner(
     prepared: super::module_transfer::PreparedModuleTransfer,
     shared_program: Vec<SharedProto>,
     config: IsolateChildConfig,
