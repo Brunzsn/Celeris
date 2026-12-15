@@ -764,6 +764,17 @@ impl Interpreter {
         self.register_values_deep_inner(value, true, true);
     }
 
+    /// Forced deep noting for values this interpreter just
+    /// materialized from a snapshot whose channel handles were
+    /// already external-charged by conversion
+    /// (`materialize_snapshot_internal_edges`, as on the isolate
+    /// result handoff): wrappers are tracked without charging, and
+    /// the scan is forced so bare-cell/container roots on this
+    /// thread cannot be epoch-gated away.
+    pub(crate) fn note_values_deep(&mut self, value: &Value) {
+        self.register_values_deep_inner(value, false, true);
+    }
+
     fn register_values_deep_inner(&mut self, value: &Value, charge_channels: bool, force: bool) {
         match value {
             Value::Cell(_) => {
@@ -781,7 +792,6 @@ impl Interpreter {
                 // leak or be stolen by the source isolate's release.
                 let scan_interior = force
                     || self.channels_ever_existed
-                    || !self.tasks.is_empty()
                     || levitas_core::value::channel_creation_epoch() != self.channel_creation_epoch_seen;
                 if !scan_interior {
                     return;

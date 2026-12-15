@@ -27,7 +27,10 @@ use levitas_core::transfer::{
     VmFunctionIdentity,
 };
 use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value, VmFunctionVal};
-use levitas_core::ChannelGraph;
+use levitas_core::{
+    materialize_snapshot_internal_edges, register_snapshot_internal_edges,
+    release_snapshot_internal_edges, ChannelGraph,
+};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -224,6 +227,26 @@ impl ExternalWakeQueue {
         inner.pending = inner.pending.saturating_sub(1);
         Some(event)
     }
+
+    /// Release the snapshot internal edges of every still-queued
+    /// completion (see `run_child_isolate`: edges are registered
+    /// before `push_completion` and converted/released exactly once
+    /// by the consumer). Dropping the queue without processing —
+    /// isolate teardown with pending deliveries — must not leak
+    /// those edges: after release, the channels are ordinary
+    /// external-zero candidates for the next graph sweep on any
+    /// isolate sharing the graph.
+    fn release_queued_snapshot_edges(&self) {
+        let events: Vec<ExternalEvent> = {
+            let mut inner = self.lock();
+            inner.events.drain(..).collect()
+        };
+        for event in &events {
+            if let ExternalOutcome::Value(snapshot) = &event.outcome {
+                release_snapshot_internal_edges(snapshot);
+            }
+        }
+    }
     pub(crate) fn notify_all(&self) {
         {
             let mut inner = self.lock();
@@ -248,6 +271,16 @@ impl ExternalWakeQueue {
         while inner.events.is_empty() && inner.generation == generation {
             inner = self.cond.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
+    }
+}
+
+/// Dropping the queue releases internal edges of completions that
+/// were never processed (stale/teardown path), exactly once each;
+/// processed events already converted or released their edges
+/// before leaving the queue.
+impl Drop for ExternalWakeQueue {
+    fn drop(&mut self) {
+        self.release_queued_snapshot_edges();
     }
 }
 
@@ -447,6 +480,12 @@ impl Interpreter {
                 .map(|r| !matches!(r.borrow().state, TaskState::Completed))
                 .unwrap_or(false);
             if !live {
+                // Stale delivery: nobody will materialize this
+                // snapshot, so release the child's registered
+                // internal edges exactly once before dropping it.
+                if let ExternalOutcome::Value(snapshot) = &event.outcome {
+                    release_snapshot_internal_edges(snapshot);
+                }
                 event.shared.join_thread();
                 continue;
             }
@@ -455,17 +494,29 @@ impl Interpreter {
                 ExternalOutcome::Value(snapshot) => {
                     match self.materialize_isolate_result(&snapshot, &event.reverse_modules) {
                         Ok(value) => {
-                            // Charged adoption (SPEC 10.7): result
-                            // snapshots were never internal-registered,
-                            // so each materialized channel wrapper in
-                            // the parent is charged one external
-                            // reference here — released when it dies in
-                            // this heap, independent of the child's own
-                            // wrapper charge released at child exit.
-                            self.adopt_values_deep(&value);
+                            // Convert the child's registered internal
+                            // edges to parent external references
+                            // (exactly one charge per distinct channel,
+                            // replacing adopt-charge for this handoff),
+                            // then note the materialized wrappers
+                            // without charging again. The conversion
+                            // happens before the child thread is joined
+                            // below; either race order (child Drop
+                            // sweep before/after this conversion) keeps
+                            // the channel alive: internal edges block
+                            // the sweep until conversion, the converted
+                            // external blocks it afterwards.
+                            materialize_snapshot_internal_edges(&snapshot);
+                            self.note_values_deep(&value);
                             Ok(value)
                         }
-                        Err(e) => Err(err_kind(0, e.kind(), e.message())),
+                        Err(e) => {
+                            // Materialization failed atomically: no
+                            // wrapper was published, so release the
+                            // registered internal edges exactly once.
+                            release_snapshot_internal_edges(&snapshot);
+                            Err(err_kind(0, e.kind(), e.message()))
+                        }
                     }
                 }
             };
@@ -681,7 +732,22 @@ fn run_child_isolate(
     let result = child.vm_drive_scheduler(root_key);
     let outcome = match result {
         Ok(value) => match TransferSnapshot::from_value(&value) {
-            Ok(snapshot) => ExternalOutcome::Value(snapshot),
+            Ok(snapshot) => {
+                // Protect snapshot channels across the handoff
+                // (SPEC 10.7): register one internal edge per
+                // distinct channel in the result snapshot BEFORE
+                // delivery. The child interpreter drops (and its
+                // Drop releases wrapper externals + sweeps the
+                // shared graph) before the parent materializes;
+                // the guarded sweep then refuses these channels
+                // (internal count exceeds edges enumerated from
+                // candidate queues) instead of sweeping a channel
+                // the parent is about to adopt. The parent converts
+                // the edges on materialize, or releases them on
+                // stale/error/drop paths — exactly once either way.
+                register_snapshot_internal_edges(&snapshot);
+                ExternalOutcome::Value(snapshot)
+            }
             Err(e) => ExternalOutcome::Error {
                 kind: e.kind().to_string(),
                 message: e.message().to_string(),
