@@ -3,6 +3,7 @@
 //! End-to-end tests for bundled std.json through the CLI binary
 //! (SPEC 10.5/10.6): the CLI enables all bundled modules in file mode.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,4 +164,71 @@ fn cli_run_subcommand_enables_bundled_modules() {
     let out = run_cli(&["run", project.entry().to_str().expect("path")]);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "[1,2.0,null]");
+}
+
+fn run_cli_stdin(args: &[&str], stdin_data: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_celeris"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn celeris");
+    {
+        let stdin = child.stdin.as_mut().expect("repl stdin");
+        stdin.write_all(stdin_data.as_bytes()).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait celeris")
+}
+
+#[test]
+fn repl_noarg_and_subcommand_import_std_json_both_forms() {
+    // Both REPL entry points (`celeris` with no args and `celeris repl`)
+    // must expose bundled std.json (SPEC 10.6: the CLI enables all).
+    let input = "from std.json import parse, stringify\nprint(parse(\"[1, 2.5]\"))\nimport std.json\nprint(json.stringify({\"a\": 1}))\nprint(parse == json.parse)\nprint(stringify(parse(\"{\\\"x\\\": 1}\")))\nexit\n";
+    let project = TempProject::new("repl-json");
+    for args in [
+        vec![],
+        vec!["repl", "--root", project.dir.to_str().expect("root")],
+    ] {
+        let out = run_cli_stdin(&args, input);
+        assert!(
+            out.status.success(),
+            "args={:?} stderr={}",
+            args,
+            stderr(&out)
+        );
+        let text = stdout(&out);
+        assert!(text.contains("[1, 2.5]"), "args={:?} stdout={}", args, text);
+        assert!(
+            text.contains("{\"a\":1}"),
+            "args={:?} stdout={}",
+            args,
+            text
+        );
+        assert!(
+            text.contains("{\"x\":1}"),
+            "args={:?} stdout={}",
+            args,
+            text
+        );
+        assert!(
+            !stderr(&out).contains("not found"),
+            "stderr={}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn repl_also_exposes_std_math() {
+    let project = TempProject::new("repl-math");
+    let out = run_cli_stdin(
+        &["repl", "--root", project.dir.to_str().expect("root")],
+        "from std.math import idiv\nprint(idiv(-7, 2))\nimport std.math\nprint(math.floor(2.7))\nprint(math.divmod(7, -2))\nexit\n",
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("-4"), "stdout={}", text);
+    assert!(text.contains("[-4, -1]"), "stdout={}", text);
 }

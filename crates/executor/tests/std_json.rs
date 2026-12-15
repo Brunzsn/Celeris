@@ -58,7 +58,7 @@ fn interp(name: &str) -> (TempProject, Interpreter) {
     let project = TempProject::new(name);
     let mut interp = Interpreter::new();
     interp
-        .register_all_bundled_modules()
+        .register_bundled_modules()
         .expect("register bundled modules");
     interp.set_project_root(project.dir.clone());
     (project, interp)
@@ -406,12 +406,12 @@ fn std_json_is_not_available_without_bundled_registration() {
             .is_err()
     );
     interp
-        .register_all_bundled_modules()
+        .register_bundled_modules()
         .expect("bundled registration");
-    assert!(interp.register_all_bundled_modules().is_err());
+    assert!(interp.register_bundled_modules().is_err());
     assert!(
         interp
-            .register_bundled_native_module(NativeModule::new("myapp.x"))
+            .register_bundled_module(NativeModule::new("myapp.x"))
             .is_err()
     );
 }
@@ -430,7 +430,7 @@ fn std_resolution_precedes_filesystem_and_initializes_once() {
     );
     let mut interp = Interpreter::new();
     interp
-        .register_all_bundled_modules()
+        .register_bundled_modules()
         .expect("register bundled");
     interp
         .run_entry_file(&project.entry())
