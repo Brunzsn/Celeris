@@ -10,7 +10,7 @@
 
 use levitas_core::host::{
     Arity, AsyncNativeStart, HostAsyncDriver, HostContext, HostError, HostOp, HostOpContext,
-    HostType, HostWaker, NativeModule, NativeResult, Poll,
+    HostType, HostWaker, LazyTimerDriver, NativeModule, NativeResult, Poll,
 };
 use levitas_core::Value;
 use levitas_executor::Interpreter;
@@ -18,7 +18,7 @@ use levitas_syntax::{lexer, parser};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Tests sharing the static counters serialize on this lock.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -630,4 +630,53 @@ function cb() { return thing.get() }
 "#,
     );
     assert_eq!(v, "[15, \"task\", 12]");
+}
+fn run_ok(interp: &mut Interpreter, src: &str) {
+    let stmts = parse(src);
+    interp.run_repl(&stmts).expect("script should run");
+}
+
+#[test]
+fn isolate_awaiting_host_op_wakes_parent() {
+    let mut interp = interp();
+    interp.set_host_async_driver(Some(Arc::new(LazyTimerDriver::new())));
+    run_ok(&mut interp, "from std.isolate import spawn\nfrom std.time import sleep\n");
+    let v = eval_repr(
+        &mut interp,
+        r#"
+async function nap(x) { await sleep(10); return x + 1 }
+async function main() { t = spawn(nap, 41); return [type(t), await t] }
+await main()
+"#,
+    );
+    assert_eq!(v, "[\"task\", 42]");
+}
+
+#[test]
+fn external_cancel_reaches_task_pending_on_host_op() {
+    let mut interp = interp();
+    interp.set_host_async_driver(Some(Arc::new(LazyTimerDriver::new())));
+    run_ok(
+        &mut interp,
+        "from std.isolate import spawn\nfrom std.time import sleep\nfrom std.task import cancel, yield_now\n",
+    );
+    let start = Instant::now();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+async function nap() { await sleep(5000); return "slept" }
+async function main() {
+    t = spawn(nap)
+    await yield_now()
+    await yield_now()
+    cancel(t)
+    msgs = []
+    try { await t } catch e { msgs.append(e.kind + "|" + e.message) }
+    return msgs
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[\"cancelled|task cancelled\"]");
+    assert!(start.elapsed() < Duration::from_secs(4), "external cancel did not reach the pending host op promptly: {:?}", start.elapsed());
 }
