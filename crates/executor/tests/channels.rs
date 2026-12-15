@@ -991,3 +991,508 @@ await main()
 
 
 
+
+#[test]
+fn constructor_edge_capacities_exact_errors_and_behavior() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.task import spawn, yield_now
+msgs = []
+try { channel(1e30) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { channel(-2.0) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { channel(-0.5) } catch e { msgs.append(e.kind + "|" + e.message) }
+huge = channel(9223372036854775807)
+log = []
+nz = channel(-0.0)
+async function nzsend() { await nz.send(1); log.append("nz-sent") }
+nzt = nzsend(); spawn(nzt)
+await yield_now(); await yield_now(); await yield_now()
+mid = log.copy()
+nzpair = await nz.receive()
+nzdone = await nzt
+fch = channel(2.0)
+await fch.send(1)
+await fch.send(2)
+flog = []
+async function third() { await fch.send(3); flog.append("third-sent"); return "third-done" }
+tt = third(); spawn(tt)
+await yield_now(); await yield_now(); await yield_now()
+fmid = flog.copy()
+p1 = await fch.receive()
+tres = await tt
+p2 = await fch.receive()
+p3 = await fch.receive()
+[msgs, type(huge), mid, nzpair, nzdone == none, log, fmid, p1, tres, p2, p3]
+"##,
+    );
+    assert_eq!(
+        v,
+        r#"[["type|channel() capacity must be an integer", "value|channel() capacity must not be negative", "type|channel() capacity must be an integer"], "channel", [], [true, 1], true, ["nz-sent"], [], [true, 1], "third-done", [true, 2], [true, 3]]"#
+    );
+}
+
+#[test]
+fn channel_methods_on_namespace_temporaries_and_captured_bindings() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+import std.channel as sc
+out = []
+tmp = sc.channel(1)
+await tmp.send("ns")
+out.append(await tmp.receive())
+function outer() {
+    cch = channel(1)
+    go = () => cch.send("cap")
+    back = () => cch.receive()
+    closer = () => cch.close()
+    return [go, back, closer]
+}
+pf = outer()
+await pf[0]()
+out.append(await pf[1]())
+out.append(pf[2]() == none)
+out.append(await pf[1]())
+msgs = []
+try { sc.channel(1).foo() } catch e { msgs.append(e.kind + "|" + e.message) }
+try { sc.channel(1).send(x=1) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { sc.channel(1).receive(1) } catch e { msgs.append(e.kind + "|" + e.message) }
+out.append(sc.channel(1).close() == none)
+out.append(type(sc.channel(1).send(1)))
+out.append(type(sc.channel(1).receive()))
+[out, msgs]
+"##,
+    );
+    assert_eq!(
+        v,
+        r#"[[[true, "ns"], [true, "cap"], true, [false, none], true, "task", "task"], ["type|channel has no method 'foo'", "arity|send() does not accept keyword arguments", "arity|receive() expects 0 argument(s), got 1"]]"#
+    );
+}
+
+#[test]
+fn cross_isolate_channel_functions_resolve_destination_module_envs() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.isolate import spawn
+from std.cell import cell
+G = 1000
+box = cell(0)
+function addg(x) { return x + G }
+function bump() { box.set(box.get() + 1); return box.get() }
+async function child_read(c) {
+    pair = await c.receive(); f = pair[1]
+    return [f(1), f == addg]
+}
+async function child_bump(c) {
+    pair = await c.receive(); bf = pair[1]
+    r1 = bf(); r2 = bf()
+    await c.send(bf)
+    return [r1, r2, box.get()]
+}
+async function main() {
+    ch = channel(1)
+    t = spawn(child_read, ch)
+    await ch.send(addg)
+    ra = await t
+    ch2 = channel(1)
+    t2 = spawn(child_bump, ch2)
+    await ch2.send(bump)
+    cres = await t2
+    pf = (await ch2.receive())[1]
+    pr = pf()
+    return [ra, cres, pr, box.get(), pf == bump, addg(1)]
+}
+await main()
+"##,
+    );
+    // Parent -> child: the received handle IS the child's copied
+    // module binding and reads the child's G copy. Child -> parent:
+    // bump mutates only the child's copied cell (reaching 2 there);
+    // back in the parent the same binding mutates the parent's own
+    // cell from 0 to 1.
+    assert_eq!(v, r#"[[1001, true], [1, 2, 2], 1, 1, true, 1001]"#);
+}
+
+#[test]
+fn cross_isolate_imported_module_functions_resolve_both_directions() {
+    let project = TempProject::new("channel-imported-fn");
+    project.write(
+        "helper.lv",
+        "from std.cell import cell\nHG = 500\ncellbox = cell(0)\nfunction addh(x) { return x + HG }\nfunction bump_h() { cellbox.set(cellbox.get() + 1); return cellbox.get() }\nfunction get_h() { return cellbox.get() }\n",
+    );
+    project.write(
+        "main.lv",
+        r##"
+from std.channel import channel
+from std.isolate import spawn
+import helper
+HG = 7
+async function child(c) {
+    hf = (await c.receive())[1]
+    bf = (await c.receive())[1]
+    b1 = bf(); b2 = bf()
+    await c.send([hf, helper.addh, helper.HG, bf])
+    return [hf(1), hf == helper.addh, bf == helper.bump_h, b1, b2, helper.get_h(), helper.HG]
+}
+async function main() {
+    ch = channel(2)
+    t = spawn(child, ch)
+    await ch.send(helper.addh)
+    await ch.send(helper.bump_h)
+    cres = await t
+    back = (await ch.receive())[1]
+    pr = back[3]()
+    helper_cell = helper.get_h()
+    result = [cres, back[0] == back[1], back[0](2), back[2], pr, helper_cell, helper.HG, helper.addh(1)]
+    return result
+}
+mainres = await main()
+"##,
+    );
+    let mut interp = interp();
+    interp
+        .run_entry_file(&project.entry())
+        .expect("entry should run");
+    let v = eval_repr(&mut interp, "mainres");
+    // The helper functions read the helper module's own globals in
+    // whichever isolate executes them (HG 500, not the entry's 7):
+    // the child's bump_h advances only the child's copied cell to 2,
+    // the parent's copy starts from 0 and reaches 1.
+    assert_eq!(
+        v,
+        r#"[[501, true, true, 1, 2, 2, 500], true, 502, 500, 1, 1, 500, 501]"#
+    );
+}
+
+#[test]
+fn grandchild_channel_functions_resolve_to_child_and_grandparent() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.isolate import spawn
+G = 1000
+function addg(x) { return x + G }
+async function grandchild(c) { await c.send(addg); return "gc-done" }
+async function child_self(c) {
+    gt = spawn(grandchild, c)
+    pair = await c.receive()
+    return [pair[1](5), await gt, pair[1] == addg]
+}
+async function child_to_parent(c) {
+    gt = spawn(grandchild, c)
+    return await gt
+}
+async function main() {
+    ch1 = channel(1)
+    t1 = spawn(child_self, ch1)
+    r1 = await t1
+    ch2 = channel(1)
+    t2 = spawn(child_to_parent, ch2)
+    pair = await ch2.receive()
+    r2 = [pair[1](5), pair[1] == addg, await t2]
+    return [r1, r2]
+}
+await main()
+"##,
+    );
+    assert_eq!(v, r#"[[1005, "gc-done", true], [1005, true, "gc-done"]]"#);
+}
+
+#[test]
+fn cross_isolate_close_cancel_and_shield_wake_waiting_senders() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.isolate import spawn
+from std.task import cancel, shield, spawn as tspawn, yield_now
+async function sender(c, val) {
+    try { await c.send(val); return "sent" } catch e { return e.kind + "|" + e.message }
+}
+async function spawn_sender(c) { t = spawn(sender, c, 9); return await t }
+async function main() {
+    out = []
+    ch = channel()
+    t = spawn(sender, ch, 9)
+    c2 = channel(1); await c2.send(1); c2.close()
+    t2 = spawn(sender, c2, 9)
+    r2 = await t2
+    ch.close()
+    r1 = await t
+    drained = await ch.receive()
+    out.append([r1, r2, drained])
+    ch3 = channel()
+    t3 = spawn(sender, ch3, 1)
+    t4 = spawn(sender, ch3, 2)
+    await yield_now()
+    cancel(t3)
+    cr = "not-cancelled"
+    try { await t3 } catch e { cr = e.kind + "|" + e.message }
+    pair = await ch3.receive()
+    sr = await t4
+    out.append([cr, pair, sr])
+    ch4 = channel()
+    st = shield(spawn_sender, ch4)
+    tspawn(st)
+    cancel(st)
+    spair = await ch4.receive()
+    sres = await st
+    out.append([spair, sres])
+    return out
+}
+await main()
+"##,
+    );
+    assert_eq!(
+        v,
+        r#"[["channel|send on closed channel", "channel|send on closed channel", [false, none]], ["cancelled|task cancelled", [true, 2], "sent"], [[true, 9], "sent"]]"#
+    );
+}
+
+#[test]
+fn cross_isolate_transfer_failures_are_atomic_in_both_directions() {
+    let mut interp = interp_with_flaky();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.isolate import spawn
+from std.task import yield_now
+from myapp.flaky import make
+async function receiver(c) {
+    msgs = []
+    try { await c.receive() } catch e { msgs.append(e.kind + "|" + e.message) }
+    pair = await c.receive()
+    return [msgs, pair[0], pair[1].get()]
+}
+async function bad_sender(c) {
+    dummy = yield_now()
+    msgs = []
+    try { await c.send(dummy) } catch e { msgs.append(e.kind + "|" + e.message) }
+    await c.send(44)
+    return msgs
+}
+async function main() {
+    out = []
+    chw = channel()
+    tw = spawn(receiver, chw)
+    await chw.send(make(7))
+    out.append(await tw)
+    chb = channel(1)
+    await chb.send(make(11))
+    tb = spawn(receiver, chb)
+    out.append(await tb)
+    chs = channel(1)
+    ts = spawn(bad_sender, chs)
+    pair = await chs.receive()
+    sres = await ts
+    out.append([pair, sres])
+    return out
+}
+await main()
+"##,
+    );
+    // Waiting-receiver and buffered-peek materialization failures in
+    // the child lose nothing: the first receive errors, the second
+    // delivers the same message intact. A build-side transfer
+    // failure in the child enqueues nothing; the next good send is
+    // the first thing received.
+    assert_eq!(
+        v,
+        r#"[[["host|restore boom"], true, 7], [["host|restore boom"], true, 11], [[true, 44], ["value|cannot transfer task across isolate boundary"]]]"#
+    );
+}
+
+#[test]
+fn cross_isolate_channel_cycle_releases_everything_on_drop() {
+    let mut interp = interp();
+    let vals = eval(
+        &mut interp,
+        "from std.channel import channel\nfrom std.isolate import spawn\na = channel(1)\nb = channel(1)\n[a, b]",
+    );
+    let (a_shared, b_shared) = match &vals {
+        Value::List(items) => (
+            items[0].as_channel_shared().expect("a channel").clone(),
+            items[1].as_channel_shared().expect("b channel").clone(),
+        ),
+        other => panic!("expected [a, b] list, got {:?}", other),
+    };
+    let weak_a = std::sync::Arc::downgrade(&a_shared);
+    let weak_b = std::sync::Arc::downgrade(&b_shared);
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.cell import cell
+async function child(x, y) {
+    cx = cell(y)
+    await x.send(cx)
+    await y.send(() => x)
+    return "cycled"
+}
+async function main() { t = spawn(child, a, b); return await t }
+await main()
+"##,
+    );
+    assert_eq!(v, "\"cycled\"");
+    // The child completed and its interpreter dropped; the queued
+    // snapshots still form the a <-> b cycle (a's queue holds a cell
+    // containing b, b's queue holds a closure capturing a), kept
+    // alive only by the parent's two globals.
+    assert_eq!(a_shared.external_ref_count(), 1);
+    assert_eq!(b_shared.external_ref_count(), 1);
+    assert_eq!(a_shared.internal_ref_count(), 1);
+    assert_eq!(b_shared.internal_ref_count(), 1);
+    assert!(!a_shared.is_swept() && !b_shared.is_swept());
+    assert_eq!(interp.live_channel_count(), 2);
+
+    // Dropping every remaining alias (script globals, then the
+    // host-held list) and running the safepoints releases each
+    // external reference exactly once and sweeps the whole cycle:
+    // no registry entry, no strong reference, no count leaks.
+    eval_repr(&mut interp, "a = none\nb = none\n1");
+    drop(vals);
+    interp.collect_scoped_cycles();
+    interp.collect_channel_graph();
+    assert!(a_shared.is_swept() && b_shared.is_swept());
+    assert_eq!(a_shared.external_ref_count(), 0);
+    assert_eq!(b_shared.external_ref_count(), 0);
+    assert_eq!(a_shared.internal_ref_count(), 0);
+    assert_eq!(b_shared.internal_ref_count(), 0);
+    assert_eq!(interp.live_channel_count(), 0);
+    assert_eq!(interp.channel_graph().registered_count(), 0);
+    drop(a_shared);
+    drop(b_shared);
+    assert!(weak_a.upgrade().is_none(), "channel a leaked a strong ref");
+    assert!(weak_b.upgrade().is_none(), "channel b leaked a strong ref");
+}
+
+#[test]
+fn closed_buffered_and_live_waiter_keep_channels_alive_until_release() {
+    let mut interp = interp();
+    // Closed-with-buffered-messages: alive while externally held.
+    let held = eval(
+        &mut interp,
+        "from std.channel import channel\nch = channel(2)\nawait ch.send(1)\nawait ch.send(2)\nch.close()\nch",
+    );
+    let shared = held.as_channel_shared().expect("held channel").clone();
+    interp
+        .run_repl(&parse("ch = none"))
+        .expect("drop script global");
+    let report = interp.collect_channel_graph();
+    assert_eq!(report.channels_swept, 0);
+    assert!(!shared.is_swept());
+    assert_eq!(shared.external_ref_count(), 1, "host-held wrapper roots it");
+    assert_eq!(shared.queued_count(), 2);
+    assert_eq!(interp.live_channel_count(), 1);
+    drop(held);
+    // The completed REPL root still caches the held value as its
+    // outcome (one wrapper clone survives the host drop); the scoped
+    // safepoint clears that completed task, which releases the last
+    // external reference and sweeps the closed channel with its two
+    // buffered messages still queued.
+    let first = interp.collect_channel_graph();
+    assert_eq!(first.channels_swept, 0);
+    interp.collect_scoped_cycles();
+    assert!(shared.is_swept());
+    assert_eq!(shared.queued_count(), 0);
+    assert_eq!(shared.external_ref_count(), 0);
+    assert_eq!(interp.live_channel_count(), 0);
+
+    // Live waiter: the channel survives losing its script global
+    // while a receiver task is suspended on it (held via the cell),
+    // the waiter observes close, and only then does everything
+    // release.
+    let v = eval(
+        &mut interp,
+        r##"
+from std.cell import cell
+from std.task import spawn, yield_now
+holder = cell(none)
+async function recv(c) { return await c.receive() }
+async function main() {
+    ch = channel()
+    holder.set(ch)
+    rt = recv(holder.get())
+    spawn(rt)
+    await yield_now(); await yield_now(); await yield_now()
+    ch = none
+    closed = holder.get().close()
+    pair = await rt
+    return [pair, closed == none, holder.get()]
+}
+await main()
+"##,
+    );
+    let (pair, closed_ok, waited_shared) = match &v {
+        Value::List(items) => (
+            items[0].repr(),
+            items[1].repr(),
+            items[2]
+                .as_channel_shared()
+                .expect("waited channel")
+                .clone(),
+        ),
+        other => panic!("expected waiter result list, got {:?}", other),
+    };
+    assert_eq!(pair, "[false, none]");
+    assert_eq!(closed_ok, "true");
+    assert_eq!(waited_shared.waiting_receiver_count(), 0);
+    assert_eq!(interp.live_channel_count(), 1, "holder cell still roots it");
+    assert!(!waited_shared.is_swept());
+
+    eval_repr(&mut interp, "holder = none\n1");
+    drop(v);
+    interp.collect_scoped_cycles();
+    interp.collect_channel_graph();
+    assert!(waited_shared.is_swept());
+    assert_eq!(waited_shared.external_ref_count(), 0);
+    assert_eq!(interp.live_channel_count(), 0);
+    assert_eq!(interp.channel_graph().registered_count(), 0);
+}
+
+#[test]
+fn repeated_cross_isolate_channel_cycles_leak_nothing() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.cell import cell
+from std.isolate import spawn
+async function child(x, y) {
+    cx = cell(y)
+    await x.send(cx)
+    await y.send(() => x)
+    return none
+}
+async function once() {
+    a = channel(1)
+    b = channel(1)
+    t = spawn(child, a, b)
+    await t
+    return none
+}
+async function main() {
+    for i in range(16) { await once() }
+    return "done"
+}
+await main()
+"##,
+    );
+    assert_eq!(v, "\"done\"");
+    interp.collect_scoped_cycles();
+    interp.collect_channel_graph();
+    assert_eq!(interp.live_channel_count(), 0);
+    assert_eq!(interp.channel_graph().registered_count(), 0);
+}
