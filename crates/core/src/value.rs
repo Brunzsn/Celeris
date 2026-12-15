@@ -1,6 +1,6 @@
 use crate::ast::{Param, Stmt};
 use crate::host::{HostValue, NativeFnVal};
-use std::cell::RefCell;
+use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -193,8 +193,22 @@ pub struct CellVal {
     interior: RefCell<Option<Value>>,
 }
 
+thread_local! {
+    // Monotonic per-thread count of cells ever constructed. The interpreter
+    // uses it to know when a native/host boundary first needs to deep-scan a
+    // container for cells (SPEC 10.5/10.6), while cell-free threads pay zero
+    // scan cost.
+    static CELL_CREATION_EPOCH: StdCell<u64> = const { StdCell::new(0) };
+}
+
+/// Monotonic count of cells constructed on the current thread.
+pub fn cell_creation_epoch() -> u64 {
+    CELL_CREATION_EPOCH.with(|epoch| epoch.get())
+}
+
 impl CellVal {
     pub fn new(initial: Value) -> Self {
+        CELL_CREATION_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
         CellVal { interior: RefCell::new(Some(initial)) }
     }
     pub fn get(&self) -> Value {

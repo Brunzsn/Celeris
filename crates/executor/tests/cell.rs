@@ -52,6 +52,10 @@ fn raw_cell_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 
 /// A manually constructed (never ctx-registered) cyclic cell holding a
 /// DropBox: registration must happen at the host boundary that returns it.
+fn nested_cyclic_cell_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    Ok(Value::list(vec![manual_cyclic_cell()?]))
+}
+
 fn manual_cyclic_cell() -> NativeResult {
     let desc = HostType::<DropBox>::new("dropbox").display(dropbox_display).build()?;
     let dropbox = desc.wrap(DropBox { id: 7 })?;
@@ -145,6 +149,7 @@ fn celltest_module() -> NativeModule {
         .function("make_holder", Arity::Exact(1), make_holder_fn)
         .function("drop_count", Arity::Exact(0), drop_count_fn)
         .function("raw_cell", Arity::Exact(1), raw_cell_fn)
+        .function("nested_cyclic", Arity::Exact(0), nested_cyclic_cell_fn)
         .function("make_manual_seq", Arity::Exact(0), make_manual_seq_fn)
         .function("make_invoker", Arity::Exact(0), make_invoker_fn)
         .function("big_list", Arity::Exact(0), big_list_fn)
@@ -660,6 +665,39 @@ fn collector_tracks_cells_returned_by_native_code_without_registration() {
     );
     assert_eq!(interp.collect_cell_cycles(), 1);
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn collector_tracks_first_cell_nested_in_native_container() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let (_p, mut interp) = repl_interp("nestedfirst");
+    // No std.cell creation happens first: this native call's list contains
+    // the very first cell this interpreter sees.
+    run_ok(&mut interp, r#"
+from myapp.celltest import nested_cyclic
+c = nested_cyclic()[0]
+c.set([c])
+c = none
+"#);
+    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    assert_eq!(interp.live_cell_count(), 0);
+}
+
+#[test]
+fn collector_tracks_cells_passed_to_call_function() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let (_p, mut interp) = repl_interp("callargcell");
+    run_ok(&mut interp, "function install(xs) { c = xs[0]\nc.set([c]) }\n");
+    let install = interp.get_global("install").expect("install function");
+    let cell = Value::cell(Value::None);
+    let arg = Value::list(vec![cell]);
+    interp.call_function(&install, &[arg.clone()]).expect("call install");
+    drop(arg);
+    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(interp.live_cell_count(), 0);
 }
 
 #[test]

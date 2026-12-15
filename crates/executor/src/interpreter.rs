@@ -325,6 +325,10 @@ pub struct Interpreter {
     // Set once any cell has ever been registered; gates deep scans of
     // native/host results so cell-free scripts allocate/scan nothing.
     cells_ever_existed: bool,
+    // Last thread-local cell creation epoch observed by a deep boundary
+    // scan; catches the first cell arriving nested inside a native/host
+    // container without making cell-free calls scan repeatedly.
+    cell_creation_epoch_seen: u64,
     cell_sweep_count: u64,
 }
 
@@ -358,6 +362,7 @@ impl Interpreter {
             live_cells: HashMap::new(),
             cell_creations_since_sweep: 0,
             cells_ever_existed: false,
+            cell_creation_epoch_seen: 0,
             cell_sweep_count: 0,
         }
     }
@@ -439,12 +444,17 @@ impl Interpreter {
                 return;
             }
             Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::Function(_) => {
-                if !self.cells_ever_existed {
+                // If no cell has ever been registered and no cell has been
+                // constructed anywhere on this thread, a container cannot
+                // contain one: keep cell-free native/host calls allocation-free.
+                let epoch = celeris_core::value::cell_creation_epoch();
+                if !self.cells_ever_existed && epoch == self.cell_creation_epoch_seen {
                     return;
                 }
             }
             _ => return,
         }
+        let epoch = celeris_core::value::cell_creation_epoch();
         let mut seen: HashSet<usize> = HashSet::new();
         let mut stack: Vec<Value> = vec![value.clone()];
         while let Some(current) = stack.pop() {
@@ -486,6 +496,7 @@ impl Interpreter {
                 _ => {}
             }
         }
+        self.cell_creation_epoch_seen = epoch;
     }
 
     /// Number of still-live registered cells (prunes dead Weak entries).
@@ -2208,7 +2219,18 @@ impl Interpreter {
     /// A function defined by a different interpreter (including one that
     /// has been dropped) is a catchable 'host' error.
     pub fn call_function(&mut self, func: &Value, args: &[Value]) -> NativeResult {
-        self.call_value(func, args.to_vec(), 0).map_err(HostError::from)
+        // Values handed in from Rust are a native boundary too: register any
+        // nested cells so Cell-rooted cycles they participate in are tracked
+        // (SPEC 10.5/10.6).
+        self.register_cells_deep(func);
+        for arg in args {
+            self.register_cells_deep(arg);
+        }
+        let result = self.call_value(func, args.to_vec(), 0).map_err(HostError::from);
+        if let Ok(value) = &result {
+            self.register_cells_deep(value);
+        }
+        result
     }
 
     /// Positional-only internal call (e.g. a `sort` key function): omitted
