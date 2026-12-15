@@ -1773,7 +1773,7 @@ impl Interpreter {
         let handle = self.vm_make_task(TaskKind::Invoke {
             callable: callable.clone(),
             args: args.to_vec(),
-        });
+        }, false);
         if shielded {
             let key = Self::vm_task_key_of(&handle);
             self.vm_task_runtime(key).borrow_mut().shielded = true;
