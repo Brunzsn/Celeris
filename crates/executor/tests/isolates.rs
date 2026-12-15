@@ -49,6 +49,21 @@ fn counter_set(_ctx: &mut dyn HostContext, c: &SharedCounter, args: &[Value]) ->
     c.changed.notify_all();
     Ok(Value::None)
 }
+fn counter_wait_until_timeout(_ctx: &mut dyn HostContext, c: &SharedCounter, args: &[Value]) -> NativeResult {
+    let target = args[0].as_i64()?;
+    let millis = args[1].as_i64()?.max(0) as u64;
+    let deadline = Instant::now() + Duration::from_millis(millis);
+    let mut v = c.value.lock().unwrap();
+    while *v < target {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(Value::Bool(false));
+        }
+        let (guard, _) = c.changed.wait_timeout(v, remaining).unwrap();
+        v = guard;
+    }
+    Ok(Value::Bool(true))
+}
 fn counter_wait_until(_ctx: &mut dyn HostContext, c: &SharedCounter, args: &[Value]) -> NativeResult {
     let target = args[0].as_i64()?;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -71,6 +86,7 @@ fn shared_counter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
         .mutating_method("inc", Arity::exact(0), counter_inc)
         .mutating_method("set", Arity::exact(1), counter_set)
         .read_only_method("wait_until", Arity::exact(1), counter_wait_until)
+        .read_only_method("wait_until_timeout", Arity::exact(2), counter_wait_until_timeout)
         .build()
 }
 fn make_shared_counter(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
@@ -999,6 +1015,96 @@ await main()
 "#,
     );
     assert_eq!(v, "[true, true]");
+}
+#[test]
+fn cancel_child_awaiting_gated_nested_isolate_no_lost_wake() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    // Regression (PR #30 review): B (child) root is suspended awaiting
+    // nested isolate C, so B's scheduler blocks on its insertion
+    // queue with an empty ready queue. Cancelling B from the parent
+    // must wake B (even though the request can land between B's
+    // cancellation check and its wait), B must cancel C, C's finally
+    // must run, and both threads must join before the parent task
+    // completes. The bounded wait turns a lost wake into a failed
+    // assertion (gate released as cleanup) instead of a hang.
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.task import cancel
+from myapp.iso import make_shared_counter
+function looper(stage, gate, stopped) {
+    stage.inc()
+    spin = 0
+    try {
+        while gate.get() == 0 { spin = spin + 1 }
+    } finally {
+        stopped.inc()
+    }
+}
+async function outer(stage, gate, stopped) {
+    t = spawn(looper, stage, gate, stopped)
+    return await t
+}
+async function main() {
+    stage = make_shared_counter(0)
+    gate = make_shared_counter(0)
+    stopped = make_shared_counter(0)
+    tb = spawn(outer, stage, gate, stopped)
+    stage.wait_until(1)
+    cancel(tb)
+    released = stopped.wait_until_timeout(1, 5000)
+    if released == false { gate.set(1) }
+    out = []
+    try { await tb } catch e { out.append([e.kind, e.message]) }
+    stopped_now = stopped.get()
+    spin = 0
+    while spin < 1000 { spin = spin + 1 }
+    return [released, out, stopped_now, stopped.get() == stopped_now]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, [[\"cancelled\", \"task cancelled\"]], 1, true]");
+}
+
+#[test]
+fn inherited_pending_at_spawn_cancels_child_without_running_body() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    // A task with a pending cancellation request spawns an isolate:
+    // the child root inherits the request and completes cancelled
+    // at its first slice without running the callable body.
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.task import cancel, yield_now
+from std.cell import cell
+from myapp.iso import make_shared_counter
+function side_effect(c) { c.inc(); return 1 }
+holder = cell(none)
+async function victim(c) {
+    cancel(holder.get())
+    try { await yield_now() } catch e { caught = e.kind }
+    holder.set(none)
+    t = spawn(side_effect, c)
+    out = []
+    try { await t } catch e2 { out.append([e2.kind, e2.message]) }
+    out.append(c.get())
+    return out
+}
+async function main() {
+    c = make_shared_counter(0)
+    v = victim(c)
+    holder.set(v)
+    return await v
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[\"cancelled\", \"task cancelled\"], 0]");
 }
 #[test]
 fn spawn_returned_function_rebinds_to_parent_module() {

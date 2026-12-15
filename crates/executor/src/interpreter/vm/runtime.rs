@@ -1544,6 +1544,13 @@ impl Interpreter {
         self.driving = true;
         let mut final_outcome: Option<Result<Value, RuntimeError>> = None;
         while final_outcome.is_none() {
+            // Snapshot the insertion-queue generation *before*
+            // checking the external cancellation flag: a request (or
+            // event push) landing after this check would otherwise
+            // bump the generation before a later wait captures it
+            // and the scheduler would sleep through the wake.
+            // Waiting since this snapshot makes that ordering safe.
+            let external_generation = self.external_queue.generation();
             // Cross-thread cancellation of this isolate's root (when
             // running as a spawned child) applies before each slice.
             self.apply_external_cancel();
@@ -1562,16 +1569,17 @@ impl Interpreter {
             // Cross-thread completions (SPEC 10.7): drain the insertion
             // queue whenever it holds events, and block on it when no
             // local task is ready but external isolate work is pending.
-            // No busy-spin and no missing-wake race: pushes and
-            // cancellation notifications bump the queue generation
-            // under the same lock the wait uses.
+            // Waiting since the generation snapshot taken at the top
+            // of this iteration (before the cancellation check) makes
+            // a lost wake impossible for both cancellation requests
+            // and event pushes landing in the wait window.
             if self.external_queue.has_events() {
                 self.process_external_events();
                 continue;
             }
             let Some(key) = self.ready_queue.pop_front() else {
                 if self.external_queue.pending_count() > 0 {
-                    self.external_queue.wait_for_change();
+                    self.external_queue.wait_for_change_since(external_generation);
                     continue;
                 }
                 final_outcome = Some(Err(err_kind(0, "task", "deadlock: no ready tasks")));

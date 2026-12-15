@@ -111,9 +111,13 @@ impl CancelSignal {
         CancelSignal { flag: AtomicBool::new(false), queue }
     }
     pub(crate) fn request_cancel(&self) {
-        if !self.flag.swap(true, Ordering::SeqCst) {
-            self.queue.notify_all();
-        }
+        // Notify on *every* request (repeats are harmless spurious
+        // wakes): the flag store precedes `notify_all`, which bumps
+        // the queue generation under the queue lock, so a scheduler
+        // that snapshotted the generation before checking the flag
+        // (see `vm_drive_scheduler`) always observes the bump.
+        self.flag.store(true, Ordering::SeqCst);
+        self.queue.notify_all();
     }
     pub(crate) fn is_requested(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
@@ -226,11 +230,20 @@ impl ExternalWakeQueue {
         }
         self.cond.notify_all();
     }
-    /// Block until an event arrives or a notification (e.g. a
-    /// cancellation request) bumps the generation.
-    pub(crate) fn wait_for_change(&self) {
+    /// Current queue generation (bumped under the lock by every
+    /// event push and every notification). Schedulers snapshot this
+    /// *before* checking external state (e.g. a cancellation flag),
+    /// then wait for a change since the snapshot: any push/request
+    /// landing between the check and the wait therefore flips the
+    /// generation first and the wait returns immediately instead of
+    /// sleeping through a missed wake.
+    pub(crate) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+    /// Block until an event arrives or the generation moves past
+    /// `generation` (a push or notification since the snapshot).
+    pub(crate) fn wait_for_change_since(&self, generation: u64) {
         let mut inner = self.lock();
-        let generation = inner.generation;
         while inner.events.is_empty() && inner.generation == generation {
             inner = self.cond.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
