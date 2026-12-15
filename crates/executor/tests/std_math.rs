@@ -311,8 +311,8 @@ fn missing_from_import_and_unknown_std_module_are_not_found() {
         "{}",
         e.msg
     );
-    let e2 = run_err(&mut interp2, "import std.json\n");
-    assert!(e2.msg.contains("module 'std.json' not found"), "{}", e2.msg);
+    let e2 = run_err(&mut interp2, "import std.unknown\n");
+    assert!(e2.msg.contains("module 'std.unknown' not found"), "{}", e2.msg);
 }
 
 #[test]
@@ -345,12 +345,12 @@ fn bundled_registration_rules() {
         .register_bundled_module(NativeModule::new("myapp.x"))
         .unwrap_err();
     assert!(err3.contains("bundled modules live under 'std.'"), "{err3}");
-    // The central bundled list is exactly std.math.
+    // The central bundled list is exactly the bundled modules (std.math, std.json).
     let names: Vec<String> = bundled_modules()
         .iter()
         .map(|m| m.name().to_string())
         .collect();
-    assert_eq!(names, ["std.math"]);
+    assert_eq!(names, ["std.math", "std.json"]);
 }
 
 #[test]
