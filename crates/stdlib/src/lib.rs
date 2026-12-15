@@ -1,17 +1,23 @@
+#![forbid(unsafe_code)]
+
 mod builtins;
+mod math;
 mod methods;
 
 pub use builtins::{call_builtin, call_builtin_with_stdio, is_builtin};
+pub use math::math_module;
 pub use methods::call_method_on_value;
 
-/// Descriptors for every bundled 'std.*' module compiled into the
-/// runtime (SPEC 10.5/10.6). Registration is lazy: this only records
-/// descriptors, allocates no namespace, and runs no module code; a
-/// module is materialized on first import. Bundled modules register
-/// themselves here as they are implemented, so the embedding builder's
-/// enable-all selection picks up every module in this registry.
-pub fn bundled_modules() -> Vec<celeris_core::NativeModule> {
-    Vec::new()
+use celeris_core::NativeModule;
+
+/// Every bundled native module (SPEC 10.5/10.6), as descriptors only:
+/// building this list allocates no namespaces and runs no module code, so
+/// an embedder that never imports a module pays nothing for it. The CLI
+/// enables all bundled modules; embedders may register a subset. Future
+/// bundled modules (e.g. std.json) register themselves here, and the
+/// embedding builder's enable-all/subset selection picks them up.
+pub fn bundled_modules() -> Vec<NativeModule> {
+    vec![math_module()]
 }
 
 /// Names of the bundled modules in 'bundled_modules()', in registry order.

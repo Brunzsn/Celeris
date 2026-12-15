@@ -364,33 +364,48 @@ impl Interpreter {
     /// `std` namespace, duplicate module names, and structurally invalid
     /// descriptors (bad names, duplicate exports, bad arities).
     pub fn register_native_module(&mut self, module: NativeModule) -> Result<(), String> {
-        self.register_module(module, false)
-    }
-
-    /// Register a bundled 'std.*' module descriptor (SPEC 10.2/10.5).
-    /// This is the runtime's own registration path for the modules in
-    /// the bundled registry; embedder registration goes through
-    /// 'register_native_module', which rejects the reserved 'std'
-    /// namespace. Like native registration, this only records the
-    /// descriptor: nothing is materialized until first import.
-    pub fn register_bundled_module(&mut self, module: NativeModule) -> Result<(), String> {
-        self.register_module(module, true)
-    }
-
-    fn register_module(&mut self, module: NativeModule, bundled: bool) -> Result<(), String> {
         let name = module.name().to_string();
-        let is_std = name == "std" || name.starts_with("std.");
-        if !bundled && is_std {
+        if name == "std" || name.starts_with("std.") {
             return Err(format!("cannot register native module '{}': 'std' is reserved", name));
-        }
-        if bundled && !is_std {
-            return Err(format!("cannot register bundled module '{}': bundled modules live under 'std'", name));
         }
         module.validate()?;
         if self.native_modules.contains_key(&name) {
             return Err(format!("cannot register native module '{}': already registered", name));
         }
         self.native_modules.insert(name, module);
+        Ok(())
+    }
+
+    /// Register a bundled native module descriptor (SPEC 10.5/10.6). This is
+    /// the internal counterpart of register_native_module for the
+    /// reserved std.* namespace: embedder-registered modules are rejected
+    /// there, bundled ones are accepted here. Registration only records
+    /// the descriptor; the module materializes lazily, once, on first
+    /// import (see load_module_graph).
+    pub fn register_bundled_module(&mut self, module: NativeModule) -> Result<(), String> {
+        let name = module.name().to_string();
+        if !name.starts_with("std.") {
+            return Err(format!("cannot register bundled module '{}': bundled modules live under 'std.'", name));
+        }
+        module.validate()?;
+        if self.native_modules.contains_key(&name) {
+            return Err(format!("cannot register native module '{}': already registered", name));
+        }
+        self.native_modules.insert(name, module);
+        Ok(())
+    }
+
+    /// Enable every bundled standard-library module (currently std.math)
+    /// by registering their descriptors (SPEC 10.5/10.6). The CLI enables
+    /// all bundled modules this way; an embedder may instead register a
+    /// subset via register_bundled_module. An interpreter created with
+    /// Interpreter::new() has no bundled modules enabled, so importing
+    /// std.* is a module-not-found load error until this is called
+    /// (capability scoping, SPEC 10.2/10.6).
+    pub fn register_bundled_modules(&mut self) -> Result<(), String> {
+        for module in celeris_stdlib::bundled_modules() {
+            self.register_bundled_module(module)?;
+        }
         Ok(())
     }
 

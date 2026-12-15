@@ -100,9 +100,10 @@ fn unknown_option(option: &str) -> i32 {
 
 fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf>) -> i32 {
     // The CLI is an embedder of the public 'celeris' crate: it enables
-    // every bundled module, passes script arguments and the project
-    // root through the builder, and renders uncaught errors as in
-    // SPEC 11.1 via the embedding error report.
+    // every bundled module (currently std.math, via the stdlib bundled
+    // registry), passes script arguments and the project root through
+    // the builder, and renders uncaught errors as in SPEC 11.1 via the
+    // embedding error report.
     let mut builder = celeris::Interpreter::builder()
         .enable_all_bundled_modules()
         .args(script_args);
