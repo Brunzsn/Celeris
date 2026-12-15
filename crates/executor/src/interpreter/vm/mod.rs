@@ -57,6 +57,11 @@ pub(crate) enum TaskState {
 /// prologue/code) run only once the frame starts executing.
 pub(crate) enum TaskKind {
     VmFrame(Frame),
+    /// A `std.task.scope`/`std.task.shield` task (SPEC 6.7): when the
+    /// task starts it invokes `callable(args...)` as its body in its own
+    /// fresh structured scope. If the invocation returns a task value,
+    /// the invoking task awaits and adopts that task as its result.
+    Invoke { callable: Value, args: Vec<Value> },
     /// The lazy task behind `std.task.yield_now()` (SPEC 6.7).
     YieldNow,
     /// A bare `Value::task` shell with no bound callable (host-made
@@ -85,6 +90,18 @@ pub(crate) struct PendingAwait {
     pub frame_pos: usize,
     pub dest: u16,
     pub delivery: Option<Result<Value, RuntimeError>>,
+    /// True when this suspension is a scope/shield task adopting the
+    /// task its callable returned (`frame_pos`/`dest` are dummies; the
+    /// delivery becomes the invoking task's body outcome on resumption).
+    pub adopt: bool,
+    /// Source line of the `await` (for cancellation delivery errors).
+    /// This slot is also the engine hook for the parallel channel/host
+    /// slices: async channel and host operations suspend through this
+    /// same pending-operation slot, check `vm_check_task_cancelled`
+    /// before committing or registering a waiter, and a suspended
+    /// waiter is cancelled via `vm_wake_cancelled_waiter` without
+    /// consuming a message or corrupting the target's cached outcome.
+    pub line: usize,
 }
 
 /// One step of resumable module initialization in the root task
@@ -124,12 +141,33 @@ pub(crate) struct TaskRuntime {
     pub outcome: Option<Result<Value, RuntimeError>>,
     pub pending_await: Option<PendingAwait>,
     pub body_outcome: Option<Result<Value, RuntimeError>>,
-    /// Sticky cancellation/shielding hooks for the cancellation slice
-    /// (SPEC 6.7): recorded on every task, always `false` in this slice
-    /// (no cancellation delivery exists yet), so the next slice only
-    /// adds delivery points and the `scope`/`shield`/`cancel` entries.
+    /// Sticky persistent cancellation request (SPEC 6.7): set by
+    /// `std.task.cancel` (propagated recursively to owned descendants
+    /// and inherited at attachment), never cleared by delivery or
+    /// catching; discarded only when the task completes.
     pub pending_cancelled: bool,
+    /// Sticky shielding (SPEC 6.7): true for tasks created by
+    /// `std.task.shield` and inherited by owned descendants at
+    /// attachment. Requests are still recorded but delivery is masked.
     pub shielded: bool,
+    /// True only when this task inherited a pending request from its
+    /// owner at attachment (and is not shielded): the task then
+    /// completes with the cancellation error at its first start
+    /// without running defaults or body (SPEC 6.7 spawn rule). A
+    /// request recorded later, after attachment, is delivered at the
+    /// task's next cancellation point instead.
+    pub cancel_at_start: bool,
+    /// Scope-closing state (SPEC 6.7): `close_started` flips when the
+    /// body outcome is first observed by scope closing;
+    /// `cancelled_during_close` records a request that arrived while
+    /// the task was already waiting for live children (switching a
+    /// normally-completing task to the abnormal cancellation path);
+    /// `close_final` freezes the teardown outcome (original body
+    /// error, first unobserved child error, or cancellation) so
+    /// errors/cancellations produced during teardown never replace it.
+    pub close_started: bool,
+    pub cancelled_during_close: bool,
+    pub close_final: Option<RuntimeError>,
     pub init: Option<ModuleInitProgress>,
 }
 

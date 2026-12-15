@@ -399,6 +399,7 @@ fn binary_opcode(op: BinaryOp) -> Option<u8> {
 #[derive(Clone, Copy)]
 enum JumpKind {
     Jump24,
+    LoopJump24,
     Reg16(u32),
     AbsFalse,
     AbsBound,
@@ -491,6 +492,11 @@ struct FnCompiler<'a> {
     root_flow_line: usize,
     loops: Vec<LoopCtx>,
     finally_stack: Vec<FinallyCtx>,
+    /// Loop-stack depths at entry to each `finally` body currently
+    /// being compiled: a `continue` compiled at the recorded depth
+    /// belongs to that finally (and overrides pending cancellation,
+    /// SPEC 6.7), so it stays a plain jump, not a loop safepoint.
+    finally_body_loop_depths: Vec<usize>,
 }
 
 fn compile_proto(
@@ -571,6 +577,7 @@ fn compile_proto(
         root_flow_line: 0,
         loops: Vec::new(),
         finally_stack: Vec::new(),
+        finally_body_loop_depths: Vec::new(),
     };
     if is_function {
         c.compile_function(params, body)?;
@@ -617,6 +624,16 @@ impl<'a> FnCompiler<'a> {
         let pos = self.code.len();
         self.push_word(OP_JUMP as u32, line);
         self.fixups.push(JumpFixup { pos, label, kind: JumpKind::Jump24 });
+    }
+
+    /// Loop back-edge jump (loop-body end and direct `continue` to the
+    /// header): the VM's cancellation safepoint (SPEC 6.7). Internal
+    /// compiler jumps (finally dispatch routing, `continue` inside a
+    /// `finally`) stay plain `OP_JUMP` so they never safepoint.
+    fn emit_loop_jump(&mut self, label: usize, line: usize) {
+        let pos = self.code.len();
+        self.push_word(OP_LOOP_JUMP as u32, line);
+        self.fixups.push(JumpFixup { pos, label, kind: JumpKind::LoopJump24 });
     }
 
     fn emit_wide_a_prefix(&mut self, value: u32, line: usize) {
@@ -897,7 +914,7 @@ impl<'a> FnCompiler<'a> {
                 });
                 self.compile_block(shared, body)?;
                 self.loops.pop();
-                self.emit_jump(start, line);
+                self.emit_loop_jump(start, line);
                 self.place_label(end);
                 self.release_to(mark);
             }
@@ -925,7 +942,7 @@ impl<'a> FnCompiler<'a> {
                 });
                 self.compile_block(shared, body)?;
                 self.loops.pop();
-                self.emit_jump(start, line);
+                self.emit_loop_jump(start, line);
                 self.place_label(end);
                 self.release_to(mark);
             }
@@ -990,9 +1007,20 @@ impl<'a> FnCompiler<'a> {
                         let ctx = self.finally_stack.last().cloned().expect("finally ctx");
                         self.emit(OP_SET_TRY_JUMP, ctx.try_id as u32, kind, 0, flow_line);
                         self.emit_jump(ctx.finally_label, flow_line);
+                    } else if is_break {
+                        self.emit_jump(loop_ctx.break_label, flow_line);
+                    } else if self
+                        .finally_body_loop_depths
+                        .last()
+                        .map(|&depth| self.loops.len() == depth)
+                        .unwrap_or(false)
+                    {
+                        // `continue` inside the finally body it belongs
+                        // to overrides pending cancellation (SPEC 6.7);
+                        // it is not a loop-back-edge safepoint.
+                        self.emit_jump(loop_ctx.continue_label, flow_line);
                     } else {
-                        let target = if is_break { loop_ctx.break_label } else { loop_ctx.continue_label };
-                        self.emit_jump(target, flow_line);
+                        self.emit_loop_jump(loop_ctx.continue_label, flow_line);
                     }
                 } else if let Some(ctx) = self.finally_stack.last().cloned() {
                     self.emit(OP_SET_TRY_JUMP, ctx.try_id as u32, kind, 0, flow_line);
@@ -1190,8 +1218,10 @@ impl<'a> FnCompiler<'a> {
         }
 
         self.finally_stack.pop();
+        self.finally_body_loop_depths.push(self.loops.len());
         self.place_label(finally_label);
         self.compile_block(shared, finally_body.expect("finally present"))?;
+        self.finally_body_loop_depths.pop();
 
         let target_depth = loop_info.map(|(_, _, d)| d).unwrap_or(0);
         let route_outer_jump = ctx_index > target_depth && outer.is_some();
@@ -1713,11 +1743,12 @@ impl<'a> FnCompiler<'a> {
             let pos = fix.pos as i64;
             let delta = target - pos;
             match fix.kind {
-                JumpKind::Jump24 => {
+                JumpKind::Jump24 | JumpKind::LoopJump24 => {
                     if delta < -(1 << 23) || delta >= (1 << 23) {
                         return Err(err_kind(0, "value", "internal error: jump out of range"));
                     }
-                    self.code[fix.pos] = jump_word(OP_JUMP, delta as i32);
+                    let opcode = if matches!(fix.kind, JumpKind::LoopJump24) { OP_LOOP_JUMP } else { OP_JUMP };
+                    self.code[fix.pos] = jump_word(opcode, delta as i32);
                 }
                 JumpKind::Reg16(reg) => {
                     if delta < i16::MIN as i64 || delta > i16::MAX as i64 {
