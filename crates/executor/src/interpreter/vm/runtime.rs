@@ -1967,10 +1967,11 @@ impl Interpreter {
                         *slot = None;
                     }
                 }
-                if (!self.live_cells.is_empty() || !self.tasks.is_empty())
-                    && (self.cell_creations_since_sweep >= 16 || self.task_creations_since_sweep >= 16) {
-                    self.collect_scoped_cycles();
-                }
+                // Statement-boundary safepoint (SPEC 10.7): scoped
+                // cell/task cycle collection plus channel-wrapper
+                // pruning and guarded channel-graph collection when
+                // due; a no-op for shared-handle-free scripts.
+                self.scoped_cycle_safepoint();
             }
             OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
                 let uop = match op {

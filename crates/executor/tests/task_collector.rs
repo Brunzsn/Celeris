@@ -533,7 +533,9 @@ c.set([c, ch])
 c = none
 ch = none
 "#);
-    assert_eq!(shared_channel_count(), 2, "static + swept cell interior");
+    // Static observer + isolate channel-tracking registry Arc +
+    // the swept cell's interior wrapper (SPEC 10.7 tracking).
+    assert_eq!(shared_channel_count(), 3, "static + tracking registry + swept cell interior");
     assert_eq!(interp.collect_scoped_cycles(), 1);
     assert_eq!(shared_channel_count(), 1, "sweep released the local channel handle");
 }
