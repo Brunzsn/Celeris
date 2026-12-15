@@ -1,12 +1,28 @@
 use celeris_core::ast::*;
 use celeris_core::error::{err_kind, IResult, RuntimeError};
 use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
+use celeris_core::host::{
+    validate_exports, Callback, CallbackScope, HostContext, HostError, NativeExport, NativeResult,
+    NativeFnVal, NativeModule,
+};
 use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value};
 use celeris_stdlib::{call_builtin, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_interpreter_id() -> u64 {
+    NEXT_INTERPRETER_ID.fetch_add(1, AtomicOrdering::SeqCst)
+}
+
+fn host_err(line: usize, e: &HostError) -> RuntimeError {
+    err_kind(line, e.kind(), e.message())
+}
 
 enum Flow { Normal, Break, Continue, Return(Value) }
 
@@ -173,6 +189,7 @@ fn collect_function_locals(name: Option<&str>, params: &[Param], body: &[Stmt]) 
 enum Segment { Index(Value), Key(String) }
 
 pub struct Interpreter {
+    id: u64,
     modules: Vec<ModuleEnv>,
     frames: Vec<Frame>,
     script_args: Vec<String>,
@@ -180,7 +197,9 @@ pub struct Interpreter {
     project_root: PathBuf,
     project_root_override: Option<PathBuf>,
     module_cache: HashMap<String, usize>,
-    native_modules: HashMap<String, HashMap<String, Value>>,
+    native_modules: HashMap<String, NativeModule>,
+    callback_scope: Rc<CallbackScope>,
+    next_callback_id: u64,
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
@@ -197,6 +216,7 @@ impl Interpreter {
             initialized: false,
         };
         Interpreter {
+            id: next_interpreter_id(),
             modules: vec![root],
             frames: Vec::new(),
             script_args: Vec::new(),
@@ -205,6 +225,8 @@ impl Interpreter {
             project_root_override: None,
             module_cache: HashMap::new(),
             native_modules: HashMap::new(),
+            callback_scope: Rc::new(RefCell::new(HashMap::new())),
+            next_callback_id: 1,
         }
     }
 
@@ -225,15 +247,78 @@ impl Interpreter {
     /// native modules are registered by default, so `std.*` lookups fail
     /// with module-not-found). Registration is rejected for the reserved
     /// `std` namespace and for duplicate names (\u00a710.2).
-    pub fn register_native_module(&mut self, name: &str, exports: HashMap<String, Value>) -> Result<(), String> {
+    /// This interpreter's unique identity. Values materialized for this
+    /// interpreter (native functions, callbacks) are bound to it.
+    pub fn interpreter_id(&self) -> u64 { self.id }
+
+    /// Register a native module descriptor (SPEC 10.2/10.6). Registration
+    /// only records the descriptor: no namespace is allocated and no
+    /// module code runs until first import. Rejected for the reserved
+    /// `std` namespace, duplicate module names, and structurally invalid
+    /// descriptors (bad names, duplicate exports, bad arities).
+    pub fn register_native_module(&mut self, module: NativeModule) -> Result<(), String> {
+        let name = module.name().to_string();
         if name == "std" || name.starts_with("std.") {
             return Err(format!("cannot register native module '{}': 'std' is reserved", name));
         }
-        if self.native_modules.contains_key(name) {
+        module.validate()?;
+        if self.native_modules.contains_key(&name) {
             return Err(format!("cannot register native module '{}': already registered", name));
         }
-        self.native_modules.insert(name.to_string(), exports);
+        self.native_modules.insert(name, module);
         Ok(())
+    }
+
+    fn make_callback(&mut self, callee: &Value) -> Callback {
+        let id = self.next_callback_id;
+        self.next_callback_id += 1;
+        self.callback_scope.borrow_mut().insert(id, callee.clone());
+        Callback::scope_owned(Rc::downgrade(&self.callback_scope), self.id, id)
+    }
+
+    fn invoke_callback(&mut self, callback: &Callback, args: &[Value], line: usize) -> IResult<Value> {
+        if callback.interpreter_id() != self.id {
+            return Err(err_kind(line, "host", "callback belongs to a different interpreter"));
+        }
+        let callee = callback.resolve().map_err(|e| host_err(line, &e))?;
+        self.call_value(&callee, args.to_vec(), line)
+    }
+
+    fn host_context(&mut self, line: usize) -> EngineHostContext<'_> {
+        EngineHostContext { interp: self, line }
+    }
+
+    fn dispatch_host_method(&mut self, receiver: &Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+        let host = match receiver {
+            Value::Host(h) => h.clone(),
+            other => return Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
+        };
+        let mut ctx = self.host_context(line);
+        host.call_method(&mut ctx, method, args).map_err(|e| host_err(line, &e))
+    }
+
+    fn host_property(&mut self, receiver: &Value, name: &str, line: usize) -> IResult<Value> {
+        let host = match receiver {
+            Value::Host(h) => h.clone(),
+            other => return Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
+        };
+        let mut ctx = self.host_context(line);
+        host.property(&mut ctx, name).map_err(|e| host_err(line, &e))
+    }
+
+    fn get_attribute_ctx(&mut self, base: &Value, name: &str, line: usize) -> IResult<Value> {
+        match base {
+            Value::Host(_) => self.host_property(base, name, line),
+            _ => get_attribute(base, name, line),
+        }
+    }
+
+    fn host_iterator_step(&mut self, receiver: &Value, line: usize) -> IResult<Option<Value>> {
+        let host = match receiver {
+            Value::Host(h) => h.clone(),
+            _ => return Err(err_kind(line, "type", "cannot iterate over host")),
+        };
+        host.step().map_err(|e| host_err(line, &e))
     }
 
     fn active_module_id(&self) -> usize {
@@ -451,6 +536,23 @@ impl Interpreter {
             }
             StmtKind::For { pattern, iter, body } => {
                 let iter_value = self.eval(iter)?;
+                // Iterator host values are consumed lazily, one native
+                // step per iteration, with no snapshot or prefetch
+                // (SPEC 6.1/10.3). iter_value is held for the whole loop
+                // and dropped on every exit path, releasing the iterator
+                // when it was the only handle.
+                if matches!(&iter_value, Value::Host(h) if h.descriptor().is_iterator()) {
+                    loop {
+                        let Some(item) = self.host_iterator_step(&iter_value, stmt.line)? else { break };
+                        self.bind_pattern(pattern, &item, stmt.line)?;
+                        match self.exec_block(body)? {
+                            Flow::Normal | Flow::Continue => {}
+                            Flow::Break => break,
+                            flow @ Flow::Return(_) => return Ok(flow),
+                        }
+                    }
+                    return Ok(Flow::Normal);
+                }
                 let items = self.iter_items(&iter_value, stmt.line)?;
                 for item in items {
                     self.bind_pattern(pattern, &item, stmt.line)?;
@@ -588,14 +690,14 @@ impl Interpreter {
         Ok(cur)
     }
 
-    fn read_place(&self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
+    fn read_place(&mut self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
         let mut cur = self.lookup(root, line)?;
         for seg in segments {
             cur = match seg {
                 Segment::Index(v) => index_value(&cur, v, line)?,
                 Segment::Key(k) => match &cur {
                     Value::Module(mv) => self.module_export_value(mv, k, line)?,
-                    _ => get_attribute(&cur, k, line)?,
+                    _ => self.get_attribute_ctx(&cur, k, line)?,
                 },
             };
         }
@@ -604,14 +706,14 @@ impl Interpreter {
 
     // Read a place receiver by value with normal expression Get/Index
     // semantics, reusing already-evaluated segments (no re-evaluation).
-    fn read_place_by_value(&self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
+    fn read_place_by_value(&mut self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
         let mut cur = self.lookup(root, line)?;
         for seg in segments {
             cur = match seg {
                 Segment::Index(v) => index_value(&cur, v, line)?,
                 Segment::Key(k) => match &cur {
                     Value::Module(mv) => self.module_export_value(mv, k, line)?,
-                    _ => get_attribute(&cur, k, line)?,
+                    _ => self.get_attribute_ctx(&cur, k, line)?,
                 },
             };
         }
@@ -735,6 +837,7 @@ impl Interpreter {
                 let base = self.eval(obj)?;
                 match &base {
                     Value::Module(mv) => self.module_export_value(mv, name, expr.line),
+                    Value::Host(_) => self.host_property(&base, name, expr.line),
                     _ => get_attribute(&base, name, expr.line),
                 }
             }
@@ -891,6 +994,9 @@ impl Interpreter {
                     return self.call_module_export_value(&receiver_value, method, args, line);
                 }
                 reject_keywords(&args)?;
+                if method != "copy" && matches!(receiver_value, Value::Host(_)) {
+                    return self.dispatch_host_method(&receiver_value, method, &args.positional, line);
+                }
                 if !Self::is_mutating_method(&receiver_value, method) {
                     return call_method_on_value(&mut receiver_value, method, &args.positional, line);
                 }
@@ -918,6 +1024,9 @@ impl Interpreter {
             return self.call_module_export_value(&owned, method, args, line);
         }
         reject_keywords(&args)?;
+        if method != "copy" && matches!(owned, Value::Host(_)) {
+            return self.dispatch_host_method(&owned, method, &args.positional, line);
+        }
         call_method_on_value(&mut owned, method, &args.positional, line)
     }
 
@@ -990,6 +1099,9 @@ impl Interpreter {
                 if matches!(base, Value::Module(_)) {
                     return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args, keywords: Vec::new() }, line);
                 }
+                if matches!(base, Value::Host(_)) {
+                    return self.dispatch_host_method(&base, "sort", &args, line);
+                }
                 let items: Vec<Value> = match &base {
                     Value::List(items) => (**items).clone(),
                     other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
@@ -1017,6 +1129,9 @@ impl Interpreter {
         let base = self.eval(receiver)?;
         if matches!(base, Value::Module(_)) {
             return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args, keywords: Vec::new() }, line);
+        }
+        if matches!(base, Value::Host(_)) {
+            return self.dispatch_host_method(&base, "sort", &args, line);
         }
         let items: Vec<Value> = match &base {
             Value::List(items) => (**items).clone(),
@@ -1108,9 +1223,40 @@ impl Interpreter {
             }
             if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
             let mapped = mapped_module_path(root, &segments);
-            let Some(exports) = self.native_modules.get(dotted).cloned() else {
+            let Some(module) = self.native_modules.get(dotted).cloned() else {
                 return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
             };
+            // Lazy materialization (SPEC 10.6): registration recorded
+            // only the descriptor; the init hook (if any) runs now, once
+            // per interpreter, and its failure aborts loading before the
+            // importing module's body runs.
+            let declared: Vec<NativeExport> = match module.init_hook() {
+                Some(hook) => {
+                    let mut ctx = self.host_context(0);
+                    let produced = hook(&mut ctx).map_err(|e| host_err(0, &e))?;
+                    validate_exports(dotted, &produced).map_err(|m| err_kind(0, "host", m))?;
+                    produced
+                }
+                None => module.exports().to_vec(),
+            };
+            let mut exports: HashMap<String, Value> = HashMap::new();
+            for export in declared {
+                match export {
+                    NativeExport::Function { name, arity, func } => {
+                        let value = Value::NativeFunction(Rc::new(NativeFnVal {
+                            module: dotted.to_string(),
+                            name: name.clone(),
+                            arity,
+                            func,
+                            interpreter_id: self.id,
+                        }));
+                        exports.insert(name, value);
+                    }
+                    NativeExport::Constant { name, value } => {
+                        exports.insert(name, value);
+                    }
+                }
+            }
             let id = self.modules.len();
             self.modules.push(ModuleEnv {
                 display: dotted.to_string(),
@@ -1370,6 +1516,18 @@ impl Interpreter {
                     Flow::Continue => Err(err_kind(line, "value", "'continue' outside a loop")),
                 }
             }
+            Value::NativeFunction(nf) => {
+                let nf = nf.clone();
+                if !args.keywords.is_empty() {
+                    return Err(err_kind(line, "arity", format!("native function {}() does not accept keyword arguments", nf.qualified_name())));
+                }
+                if nf.interpreter_id != 0 && nf.interpreter_id != self.id {
+                    return Err(err_kind(line, "host", format!("cannot call native function {} from a different interpreter", nf.qualified_name())));
+                }
+                nf.arity.check(&nf.name, args.positional.len()).map_err(|e| host_err(line, &e))?;
+                let mut ctx = self.host_context(line);
+                (nf.func)(&mut ctx, &args.positional).map_err(|e| host_err(line, &e))
+            }
             Value::Builtin(name) => {
                 // Builtins are positional-only; keywords are rejected before
                 // the arity check (SPEC §6.3, §8; kind "arity", §11.4).
@@ -1380,6 +1538,26 @@ impl Interpreter {
             }
             other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
+    }
+}
+
+struct EngineHostContext<'a> {
+    interp: &'a mut Interpreter,
+    line: usize,
+}
+
+impl HostContext for EngineHostContext<'_> {
+    fn call(&mut self, callee: &Value, args: &[Value]) -> NativeResult {
+        self.interp.call_value(callee, args.to_vec(), self.line).map_err(|e| HostError::from(e))
+    }
+    fn callback(&mut self, callee: &Value) -> Callback {
+        self.interp.make_callback(callee)
+    }
+    fn invoke(&mut self, callback: &Callback, args: &[Value]) -> NativeResult {
+        self.interp.invoke_callback(callback, args, self.line).map_err(|e| HostError::from(e))
+    }
+    fn interpreter_id(&self) -> u64 {
+        self.interp.id
     }
 }
 
