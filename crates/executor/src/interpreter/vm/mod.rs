@@ -41,6 +41,98 @@ impl Default for TryState {
     }
 }
 
+/// Lifecycle state of one task in its isolate (SPEC 6.7): unstarted,
+/// running (including suspended/ready), or completed with a cached
+/// outcome (value or error value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskState {
+    Unstarted,
+    Running,
+    Completed,
+}
+
+/// What a task executes when it starts. `VmFrame` is the pre-built call
+/// frame of an async-function call: argument-binding checks already ran
+/// at the call site, while default expressions and the body (the proto
+/// prologue/code) run only once the frame starts executing.
+pub(crate) enum TaskKind {
+    VmFrame(Frame),
+    /// The lazy task behind `std.task.yield_now()` (SPEC 6.7).
+    YieldNow,
+    /// A bare `Value::task` shell with no bound callable (host-made
+    /// handles): starting it completes with `none`.
+    Orphan,
+    /// Root-task module initialization: the resumable step machine in
+    /// `TaskRuntime::init` drives dependency-first module bodies.
+    ModuleInit,
+}
+
+/// One owned-child record in an owner's attachment order (SPEC 6.7
+/// structured scope closing): live children stay listed until they
+/// complete; `unobserved_error` retains only the kind/message/line
+/// needed to fail the owner at scope close.
+pub(crate) struct ChildEntry {
+    pub key: usize,
+    pub completed: bool,
+    pub unobserved_error: Option<RuntimeError>,
+}
+
+/// A task suspended at `await`: where the result lands on resumption.
+/// `delivery` is filled when the target completes (or preset for the
+/// `yield_now` requeue), and consumed at the head of the next slice.
+pub(crate) struct PendingAwait {
+    pub target: usize,
+    pub frame_pos: usize,
+    pub dest: u16,
+    pub delivery: Option<Result<Value, RuntimeError>>,
+}
+
+/// One step of resumable module initialization in the root task
+/// (SPEC 6.7/9.5): dependencies initialize and bind before the importer
+/// body, dependency-first and sequentially.
+#[derive(Clone)]
+pub(crate) enum InitStep {
+    Bind { importer: usize, decl: super::ImportDeclInfo },
+    Run { module_id: usize, dynamic: bool, flow_line_zero: bool, repl_result: bool },
+    Freeze { module_id: usize },
+}
+
+/// Resumable module-initialization state, taken out of the root task
+/// runtime for the duration of each scheduler slice.
+pub(crate) struct ModuleInitProgress {
+    pub loaded: Vec<super::LoadedModule>,
+    pub steps: Vec<InitStep>,
+    pub pos: usize,
+    pub frame_started: bool,
+    /// Value of the most recently finished Run step (the REPL result).
+    pub result: Value,
+}
+
+/// Scheduler-owned state for one task handle (SPEC 6.7). Frames are the
+/// suspended segment while the task is not running; outcomes are cached
+/// here so every alias of the handle observes the same one-shot result.
+#[allow(dead_code)]
+pub(crate) struct TaskRuntime {
+    pub key: usize,
+    pub handle: Value,
+    pub state: TaskState,
+    pub kind: TaskKind,
+    pub frames: Vec<Frame>,
+    pub owner: Option<usize>,
+    pub children: Vec<ChildEntry>,
+    pub waiters: Vec<usize>,
+    pub outcome: Option<Result<Value, RuntimeError>>,
+    pub pending_await: Option<PendingAwait>,
+    pub body_outcome: Option<Result<Value, RuntimeError>>,
+    /// Sticky cancellation/shielding hooks for the cancellation slice
+    /// (SPEC 6.7): recorded on every task, always `false` in this slice
+    /// (no cancellation delivery exists yet), so the next slice only
+    /// adds delivery points and the `scope`/`shield`/`cancel` entries.
+    pub pending_cancelled: bool,
+    pub shielded: bool,
+    pub init: Option<ModuleInitProgress>,
+}
+
 pub struct Frame {
     pub proto_id: usize,
     pub module_id: usize,

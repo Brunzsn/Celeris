@@ -776,6 +776,47 @@ fn call_function_script_errors_cross_as_host_error_with_original_kind() {
 }
 
 #[test]
+fn call_function_on_async_returns_unstarted_task_without_running_body() {
+    let (builder, out) = captured();
+    let mut interp = builder.enable_all_bundled_modules().build().expect("build");
+    interp
+        .run_source(
+            "from std.task import spawn\nasync function af(a, b = 10) { print(\"af-body\", a + b); return a + b }\nfunction spawn_it(t) { spawn(t); return none }\n",
+        )
+        .expect("run");
+    let af = interp.get_global("af").expect("af global");
+    // Binding checks run immediately through the embedding boundary...
+    let err = interp.call_function(&af, &[]).expect_err("missing required");
+    assert_eq!(err.kind(), "arity");
+    assert_eq!(err.message(), "function 'af' missing required argument(s): 'a'");
+    // ...but the body (and the default) do not run: the call itself
+    // returns an unstarted task handle.
+    let task = interp.call_function(&af, &[Value::int(5)]).expect("async call");
+    assert_eq!(task.type_name(), "task");
+    assert_eq!(format!("{}", task), "<task>");
+    assert_eq!(out.text(), "", "async body must not run at call time");
+    // Driving the task (here: spawning it from a synchronous function
+    // called through the same boundary, whose scope drains ownership)
+    // runs the deferred defaults and body exactly once.
+    let spawn_it = interp.get_global("spawn_it").expect("spawn_it global");
+    let driven = interp.call_function(&spawn_it, &[task]).expect("drive");
+    assert_eq!(driven, Value::None);
+    assert_eq!(out.text(), "af-body 15\n");
+}
+
+#[test]
+fn run_source_top_level_await_and_std_task() {
+    let (builder, _out) = captured();
+    let mut interp = builder.enable_all_bundled_modules().build().expect("build");
+    interp
+        .run_source(
+            "from std.task import spawn, yield_now\nlog = []\nasync function worker(name) { log.append(name + \"1\"); await yield_now(); log.append(name + \"2\") }\na = worker(\"a\")\nb = worker(\"b\")\nspawn(a)\nspawn(b)\nawait yield_now()\nlog.append(\"root-after-yield\")\nawait a\nawait b\n",
+        )
+        .expect("run with top-level await and std.task");
+    let log = interp.get_global("log").expect("log global");
+    assert_eq!(log.repr(), "[\"a1\", \"b1\", \"root-after-yield\", \"a2\", \"b2\"]");
+}
+#[test]
 fn call_function_builtins_and_host_methods() {
     let (builder, _out) = captured();
     let mut interp = builder.native_module(hosts_module()).build().expect("build");

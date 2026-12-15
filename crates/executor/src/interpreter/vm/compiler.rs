@@ -41,6 +41,7 @@ pub fn compile_program(
         None,
         &[],
         stmts,
+        false,
         module,
         options,
         base_proto_id,
@@ -455,6 +456,7 @@ struct FnCompiler<'a> {
     base_proto_id: usize,
     protos: &'a mut Vec<Option<Proto>>,
     is_function: bool,
+    is_async: bool,
     flow_line_zero: bool,
     has_repl_result: bool,
     scope_locals: HashMap<String, u16>,
@@ -497,6 +499,7 @@ fn compile_proto(
     name: Option<&str>,
     params: &[Param],
     body: &[Stmt],
+    is_async: bool,
     module: &ModuleContext,
     options: RootOptions,
     base_proto_id: usize,
@@ -535,6 +538,7 @@ fn compile_proto(
         base_proto_id,
         protos,
         is_function,
+        is_async,
         flow_line_zero: options.flow_line_zero,
         has_repl_result: options.repl_result,
         scope_locals: scope.locals.clone(),
@@ -926,14 +930,8 @@ impl<'a> FnCompiler<'a> {
                 self.release_to(mark);
             }
             StmtKind::FnDef { name, params, body, is_async } => {
-                // Temporary bridge: the async runtime slice owns async
-                // semantics; compiling an async definition is a clear
-                // compile error until then (sync definitions unchanged).
-                if *is_async {
-                    return Err(err_kind(line, "value", "async functions are not yet supported"));
-                }
                 let mark = self.next_reg;
-                let child_id = self.compile_child(shared, stmt as *const Stmt as usize, Some(name.as_str()), params, body)?;
+                let child_id = self.compile_child(shared, stmt as *const Stmt as usize, Some(name.as_str()), params, body, *is_async)?;
                 let dest = self.alloc_temp();
                 let global_child = (shared.base_proto_id + child_id) as u32;
                 self.children.push(global_child as usize);
@@ -1325,8 +1323,10 @@ impl<'a> FnCompiler<'a> {
                     UnaryOp::Neg => OP_UNARY_NEG,
                     UnaryOp::Not => OP_UNARY_NOT,
                     UnaryOp::BitNot => OP_UNARY_BITNOT,
-                    // Temporary bridge (see FnDef above).
-                    UnaryOp::Await => return Err(err_kind(line, "value", "'await' is not yet supported")),
+                    // Suspension point (SPEC 6.7): the scheduler saves
+                    // the whole frame segment and resumes at the next
+                    // instruction once the target task completes.
+                    UnaryOp::Await => OP_AWAIT,
                 };
                 self.emit(opc, dest as u32, r as u32, 0, line);
                 self.release_to(mark);
@@ -1427,11 +1427,8 @@ impl<'a> FnCompiler<'a> {
                 self.release_to(mark);
             }
             ExprKind::Function { name, params, body, is_async } => {
-                if *is_async {
-                    return Err(err_kind(line, "value", "async functions are not yet supported"));
-                }
                 let mark = self.next_reg;
-                let child_id = self.compile_child(shared, expr as *const Expr as usize, name.as_deref(), params, body)?;
+                let child_id = self.compile_child(shared, expr as *const Expr as usize, name.as_deref(), params, body, *is_async)?;
                 let global_child = (shared.base_proto_id + child_id) as u32;
                 self.children.push(global_child as usize);
                 self.emit(OP_MAKE_CLOSURE, dest as u32, global_child, 0, line);
@@ -1676,6 +1673,7 @@ impl<'a> FnCompiler<'a> {
         name: Option<&str>,
         params: &[Param],
         body: &[Stmt],
+        is_async: bool,
     ) -> IResult<usize> {
         let child_scope = self.graph.child_scope(self.scope_id, node_ptr);
         compile_proto(
@@ -1684,6 +1682,7 @@ impl<'a> FnCompiler<'a> {
             name,
             params,
             body,
+            is_async,
             &shared.module,
             RootOptions { flow_line_zero: false, repl_result: false },
             shared.base_proto_id,
@@ -1787,6 +1786,7 @@ impl<'a> FnCompiler<'a> {
         Ok(Proto {
             name: name.map(|n| n.to_string()),
             is_function: self.is_function,
+            is_async: self.is_async,
             flow_line_zero: self.flow_line_zero,
             has_repl_result: self.has_repl_result,
             code: self.code,
