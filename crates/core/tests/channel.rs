@@ -1198,3 +1198,84 @@ fn graph_sweep_never_sweeps_a_delivering_snapshots_target() {
         }
     }
 }
+
+#[test]
+fn live_source_concurrent_enqueue_never_sweeps_queued_target() {
+    for round in 0..40u64 {
+        let graph = ChannelGraph::new();
+        let live = chan(round * 2 + 1, 1);
+        let target = chan(round * 2 + 2, 0);
+        graph.register(&live);
+        graph.register(&target);
+        let held = Value::list(vec![Value::channel_with_shared(target.clone())]);
+        let snapshot = snap(&held);
+        assert!(target.release_external_ref().reached_zero);
+        // Sender hot-spins on a release flag (already scheduled on
+        // its core); releasing it and sweeping concurrently means
+        // the entry in-flight claim lands while the sweep is still
+        // marking/checking — the exact race the claim exists for.
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_live = live.clone();
+        let thread_go = go.clone();
+        let thread_ready = ready.clone();
+        let handle = std::thread::spawn(move || {
+            thread_ready.store(true, Ordering::Relaxed);
+            while !thread_go.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+            match thread_live.try_send(snapshot, false).expect("live enqueue") {
+                TrySend::Committed => {}
+                other => panic!("bounded live enqueue must commit, got {other:?}"),
+            }
+        });
+        // Wait until the sender is hot-spinning, then release it and
+        // sweep concurrently: its entry claim lands while the sweep
+        // is still in its mark phase.
+        while !ready.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+        go.store(true, Ordering::Relaxed);
+        // Brief scheduling bias: the hot sender reaches its entry
+        // claim within microseconds of release; without it, this
+        // thread can complete the whole sweep before the sender
+        // thread is scheduled at all (wake latency, not the engine
+        // race under test — the in-flight window itself is pinned
+        // deterministically in the channel unit tests).
+        std::thread::sleep(std::time::Duration::from_micros(100));
+        let _report = graph.sweep_unreachable();
+        handle.join().expect("enqueue thread");
+        assert_eq!(
+            live.queued_count(),
+            1,
+            "round {round}: snapshot queued in live source"
+        );
+        assert!(
+            !target.is_swept(),
+            "round {round}: target swept while its snapshot is queued in a live channel"
+        );
+        assert!(graph.is_reachable(&target), "round {round}");
+        assert_eq!(received_value(&live), held);
+    }
+}
+
+#[test]
+fn token_clone_drop_only_last_owner_cancels() {
+    let ch = chan(1, 0);
+    let token = waiting_receive(&ch);
+    let clone = token.clone();
+    drop(token);
+    assert_eq!(
+        ch.waiting_receiver_count(),
+        1,
+        "non-last clone drop must not cancel"
+    );
+    assert!(!clone.is_completed());
+    drop(clone);
+    assert_eq!(
+        ch.waiting_receiver_count(),
+        0,
+        "last clone drop cancels the wait"
+    );
+    assert_eq!(ch.external_ref_count(), 1);
+}

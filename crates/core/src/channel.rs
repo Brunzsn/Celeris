@@ -340,13 +340,14 @@ pub(crate) struct ChannelInner {
     pub(crate) changed: Condvar,
     pub(crate) external_refs: AtomicU64,
     pub(crate) internal_refs: AtomicU64,
-    /// Edges of snapshots already popped for delivery whose
-    /// internal-to-external conversion is deferred to the post-lock
-    /// phase. Incremented (lock-free) at pop time under the source
-    /// channel lock; decremented inside the target lock when the
-    /// deferred conversion applies. The guarded sweep refuses to
-    /// sweep a channel with a nonzero in-flight count, so a delivery
-    /// racing collection is never swept out from under its receiver.
+    /// Deferred edge adjustments recorded but not yet applied under
+    /// this channel's lock (register/release/materialize), plus
+    /// registration-entry claims for send snapshots in flight.
+    /// Raised (lock-free) at record/entry time; decremented inside
+    /// the target lock when the deferred adjustment applies (or via
+    /// rollback). The guarded sweep refuses to sweep a channel with
+    /// a nonzero in-flight count, so an enqueue, delivery, or drop
+    /// racing collection is never swept out from under its operator.
     pub(crate) in_flight_edges: AtomicU64,
 }
 
@@ -407,7 +408,31 @@ enum DeferredEdge {
     Materialize(Arc<ChannelShared>),
 }
 
+/// Raise in-flight claims for a send snapshot at registration
+/// entry — before any channel lock is taken. From this moment a
+/// guarded sweep of any target channel observes the pending edge
+/// and stands down, covering the whole commit window (verdict,
+/// locks, pump), not just the record point. Each claim is settled
+/// exactly once: transferred to the deferred Register entry at
+/// record time (decremented when that entry applies or is rolled
+/// back), or released directly when the snapshot is dropped as a
+/// losing/dead endpoint.
+fn raise_registration_claims(snapshot: &TransferSnapshot) {
+    for target in snapshot.channel_handles() {
+        atomic_inc(&target.inner.in_flight_edges);
+    }
+}
+
+fn release_registration_claims(snapshot: &TransferSnapshot) {
+    for target in snapshot.channel_handles() {
+        atomic_dec(&target.inner.in_flight_edges);
+    }
+}
+
 fn defer_register_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
+    // Transfer the entry claim (see raise_registration_claims): the
+    // Register arm decrements it under the target lock when applied
+    // (or rollback_deferred settles it). No counter change here.
     for target in snapshot.channel_handles() {
         effects.deferred_edges.push(DeferredEdge::Register(target));
     }
@@ -415,7 +440,23 @@ fn defer_register_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
 
 fn defer_release_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
+        atomic_inc(&target.inner.in_flight_edges);
         effects.deferred_edges.push(DeferredEdge::Release(target));
+    }
+}
+
+/// Undo deferred edges recorded since `mark` (abandoned-delivery
+/// rollback): truncate the queue and settle the in-flight counts
+/// raised at record time. Counters themselves were never touched.
+fn rollback_deferred(effects: &mut Effects, mark: usize) {
+    let removed: Vec<DeferredEdge> = effects.deferred_edges.split_off(mark);
+    for edge in removed {
+        let target = match edge {
+            DeferredEdge::Register(target)
+            | DeferredEdge::Release(target)
+            | DeferredEdge::Materialize(target) => target,
+        };
+        atomic_dec(&target.inner.in_flight_edges);
     }
 }
 
@@ -439,11 +480,13 @@ fn apply_deferred_edges(edges: Vec<DeferredEdge>) {
             DeferredEdge::Register(target) => {
                 let _guard = lock(&target.inner.state);
                 atomic_inc(&target.inner.internal_refs);
+                atomic_dec(&target.inner.in_flight_edges);
                 continue;
             }
             DeferredEdge::Release(target) => {
                 let _guard = lock(&target.inner.state);
                 atomic_dec(&target.inner.internal_refs);
+                atomic_dec(&target.inner.in_flight_edges);
                 continue;
             }
             DeferredEdge::Materialize(target) => target,
@@ -497,10 +540,18 @@ struct TokenState {
     phase: TokenPhase,
     outcome: Option<WaitOutcome>,
     taken: bool,
+    /// Set when the last `WaitToken` owner dropped the token while
+    /// the wait was Pending or Reserved. A reserver that observes it
+    /// at store time must roll its delivery back and complete the
+    /// token as `Cancelled` instead of storing the intended outcome.
+    abandoned: bool,
 }
 
 struct WaitInner {
     id: u64,
+    /// Number of live `WaitToken` clones (owner counting for Drop:
+    /// only the last clone's drop abandons/cancels the wait).
+    owners: AtomicU64,
     state: Mutex<TokenState>,
     changed: Condvar,
     waker: Mutex<Option<Waker>>,
@@ -516,10 +567,12 @@ impl WaitInner {
     fn new(channels: Vec<Arc<ChannelInner>>) -> Self {
         WaitInner {
             id: NEXT_WAIT_ID.fetch_add(1, SeqCst),
+            owners: AtomicU64::new(1),
             state: Mutex::new(TokenState {
                 phase: TokenPhase::Pending,
                 outcome: None,
                 taken: false,
+                abandoned: false,
             }),
             changed: Condvar::new(),
             waker: Mutex::new(None),
@@ -574,9 +627,20 @@ impl WaitInner {
 /// (by `take_completion`, `wait_blocking`, or a consuming cancel that
 /// finds it already completed). Dropping a still-pending token
 /// cancels its wait (see the `Drop` impl).
-#[derive(Clone)]
 pub struct WaitToken {
     inner: Arc<WaitInner>,
+}
+
+/// Cloning a token adds an owner: the wait is abandoned only when
+/// the *last* clone drops (see the Drop impl). Dropping any single
+/// clone while others remain has no effect on the wait.
+impl Clone for WaitToken {
+    fn clone(&self) -> Self {
+        self.inner.owners.fetch_add(1, SeqCst);
+        WaitToken {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for WaitToken {
@@ -645,15 +709,34 @@ impl WaitToken {
 }
 
 impl Drop for WaitToken {
-    /// Dropping a token whose wait is still pending cancels the wait
-    /// (entries removed, waiting send snapshots dropped, nothing
-    /// consumed), exactly like `cancel`. Dropping after completion
-    /// (or while a pump has the token Reserved and is about to store
-    /// its outcome) is a no-op here: the completer's cleanup removes
-    /// any remaining entries. Runtimes that hand tokens to tasks
-    /// therefore never leak zombie waiters when a task is dropped.
+    /// Only the *last* clone's drop acts. If the wait is Pending it
+    /// is cancelled outright (entries removed, waiting send
+    /// snapshots dropped, nothing consumed), exactly like `cancel`.
+    /// If a pump currently has the token Reserved, the drop marks it
+    /// abandoned instead: the reserver observes the flag when storing
+    /// its outcome, rolls the delivery back (entries/payloads
+    /// restored, deferred edges undone), and completes the token as
+    /// `Cancelled` — so no zombie entry can survive a rollback back
+    /// to Pending. After completion, dropping is a no-op.
     fn drop(&mut self) {
-        if self.inner.is_pending() {
+        if self.inner.owners.fetch_sub(1, SeqCst) != 1 {
+            return;
+        }
+        let cancel_now = {
+            let mut state = lock(&self.inner.state);
+            match state.phase {
+                TokenPhase::Pending => {
+                    state.abandoned = true;
+                    true
+                }
+                TokenPhase::Reserved => {
+                    state.abandoned = true;
+                    false
+                }
+                TokenPhase::Completed => false,
+            }
+        };
+        if cancel_now {
             let _ = unregister_token(&self.inner);
         }
     }
@@ -673,15 +756,28 @@ pub fn unregister_wait(token: &WaitToken) -> UnregisterOutcome {
     unregister_token(&token.inner)
 }
 
+/// Result of storing a reserved token's outcome.
+enum StoreResult {
+    Stored,
+    /// The token was abandoned (last owner dropped) or not actually
+    /// Reserved; the intended outcome is handed back so the caller
+    /// can roll its delivery back (restore entries/payloads, undo
+    /// deferred edges) before completing the token as `Cancelled`.
+    Abandoned(WaitOutcome),
+}
+
 fn store_reserved_outcome(
     token: &Arc<WaitInner>,
     outcome: WaitOutcome,
     effects: &mut Effects,
-) -> bool {
+) -> StoreResult {
     {
         let mut state = lock(&token.state);
         if state.phase != TokenPhase::Reserved {
-            return false;
+            return StoreResult::Abandoned(outcome);
+        }
+        if state.abandoned && !matches!(outcome, WaitOutcome::Cancelled) {
+            return StoreResult::Abandoned(outcome);
         }
         state.outcome = Some(outcome);
         state.phase = TokenPhase::Completed;
@@ -691,11 +787,27 @@ fn store_reserved_outcome(
         effects.wakes.push(waker);
     }
     effects.completed_tokens.push(token.clone());
-    true
+    StoreResult::Stored
 }
 
 fn complete_token(token: &Arc<WaitInner>, outcome: WaitOutcome, effects: &mut Effects) -> bool {
-    token.try_reserve() && store_reserved_outcome(token, outcome, effects)
+    if !token.try_reserve() {
+        return false;
+    }
+    match store_reserved_outcome(token, outcome, effects) {
+        StoreResult::Stored => true,
+        StoreResult::Abandoned(intended) => {
+            // Owner dropped the token mid-completion: the intended
+            // outcome's payload (if any) is the caller's to roll
+            // back; here there is none (close/sweep completions carry
+            // no snapshot), so complete as Cancelled instead.
+            drop(intended);
+            matches!(
+                store_reserved_outcome(token, WaitOutcome::Cancelled, effects),
+                StoreResult::Stored
+            )
+        }
+    }
 }
 
 fn remove_token_entries_locked(
@@ -859,18 +971,43 @@ fn pump_locked(
             if !token.try_reserve() {
                 break;
             }
+            let deferred_mark = effects.deferred_edges.len();
             let receiver = state.receivers.pop_front().expect("receiver checked");
             let snapshot = state.queue.pop_front().expect("message checked");
             atomic_dec(&inner.external_refs);
             defer_materialize_edges(effects, &snapshot);
-            store_reserved_outcome(
+            match store_reserved_outcome(
                 &receiver.token,
                 WaitOutcome::Received {
                     endpoint_index: receiver.endpoint_index,
                     snapshot,
                 },
                 effects,
-            );
+            ) {
+                StoreResult::Stored => {}
+                StoreResult::Abandoned(outcome) => {
+                    // Owner dropped the token mid-delivery: restore
+                    // queue/entry positions and waiter hold, undo the
+                    // deferred conversion, and complete as Cancelled.
+                    // The message stays queued for the next receiver.
+                    let snapshot = outcome
+                        .into_snapshot()
+                        .expect("receiver outcome carries its snapshot");
+                    rollback_deferred(effects, deferred_mark);
+                    state.queue.push_front(snapshot);
+                    state.receivers.push_front(receiver);
+                    atomic_inc(&inner.external_refs);
+                    // receiver was moved above; re-borrow via front entry
+                    let token = state
+                        .receivers
+                        .front()
+                        .expect("restored receiver")
+                        .token
+                        .clone();
+                    token.release_reservation();
+                    complete_token(&token, WaitOutcome::Cancelled, effects);
+                }
+            }
             continue;
         }
         if state.closed {
@@ -900,26 +1037,72 @@ fn pump_locked(
                 receiver_token.release_reservation();
                 break;
             }
+            let deferred_mark = effects.deferred_edges.len();
             let receiver = state.receivers.pop_front().expect("receiver checked");
             let sender = state.senders.pop_front().expect("sender checked");
             atomic_dec(&inner.external_refs);
             atomic_dec(&inner.external_refs);
             defer_materialize_edges(effects, &sender.snapshot);
-            store_reserved_outcome(
+            match store_reserved_outcome(
                 &receiver.token,
                 WaitOutcome::Received {
                     endpoint_index: receiver.endpoint_index,
                     snapshot: sender.snapshot,
                 },
                 effects,
-            );
-            store_reserved_outcome(
+            ) {
+                StoreResult::Stored => {}
+                StoreResult::Abandoned(outcome) => {
+                    // Receiver abandoned mid-match: restore both
+                    // entries and both waiter holds, undo the deferred
+                    // conversion, release both reservations, and
+                    // complete the receiver as Cancelled. The sender
+                    // stays queued for the next receiver.
+                    let snapshot = outcome
+                        .into_snapshot()
+                        .expect("receiver outcome carries its snapshot");
+                    rollback_deferred(effects, deferred_mark);
+                    state.senders.push_front(SenderEntry {
+                        token: sender.token.clone(),
+                        endpoint_index: sender.endpoint_index,
+                        snapshot,
+                    });
+                    state.receivers.push_front(receiver);
+                    atomic_inc(&inner.external_refs);
+                    atomic_inc(&inner.external_refs);
+                    let receiver_token = state
+                        .receivers
+                        .front()
+                        .expect("restored receiver")
+                        .token
+                        .clone();
+                    let sender_token = state
+                        .senders
+                        .front()
+                        .expect("restored sender")
+                        .token
+                        .clone();
+                    receiver_token.release_reservation();
+                    sender_token.release_reservation();
+                    complete_token(&receiver_token, WaitOutcome::Cancelled, effects);
+                    continue;
+                }
+            }
+            // Sender abandoned at store time: its snapshot was already
+            // delivered to the receiver above, which stands; the
+            // sender token completes as Cancelled instead of Sent.
+            match store_reserved_outcome(
                 &sender.token,
                 WaitOutcome::Sent {
                     endpoint_index: sender.endpoint_index,
                 },
                 effects,
-            );
+            ) {
+                StoreResult::Stored => {}
+                StoreResult::Abandoned(_) => {
+                    complete_token(&sender.token, WaitOutcome::Cancelled, effects);
+                }
+            }
             continue;
         }
         // 3. Buffer space -> promote head sender into the queue.
@@ -941,13 +1124,28 @@ fn pump_locked(
             // Internal edges were registered when the sender waited;
             // the snapshot now waits in the buffer instead.
             state.queue.push_back(sender.snapshot);
-            store_reserved_outcome(
+            match store_reserved_outcome(
                 &sender.token,
                 WaitOutcome::Sent {
                     endpoint_index: sender.endpoint_index,
                 },
                 effects,
-            );
+            ) {
+                StoreResult::Stored => {}
+                StoreResult::Abandoned(_) => {
+                    // Sender abandoned at store time: withdraw the
+                    // just-promoted snapshot from the queue tail
+                    // (dropping it and releasing its edges) and
+                    // complete the sender as Cancelled.
+                    let snapshot = state
+                        .queue
+                        .pop_back()
+                        .expect("just-promoted snapshot is at the tail");
+                    defer_release_edges(effects, &snapshot);
+                    effects.dropped_snapshots.push(snapshot);
+                    complete_token(&sender.token, WaitOutcome::Cancelled, effects);
+                }
+            }
             continue;
         }
         break;
@@ -1090,6 +1288,7 @@ fn drain_losing_snapshots(endpoints: &mut [Option<RawEndpoint>], effects: &mut E
             ..
         }) = endpoint.take()
         {
+            release_registration_claims(&snapshot);
             effects.dropped_snapshots.push(snapshot);
         }
     }
@@ -1223,6 +1422,7 @@ fn insert_waiting(
                     state.closed || state.swept
                 };
                 if is_closed {
+                    release_registration_claims(&snapshot);
                     effects.dropped_snapshots.push(snapshot);
                 } else {
                     defer_register_edges(effects, &snapshot);
@@ -1265,6 +1465,14 @@ fn register_wait_inner(
     }
     if endpoints.is_empty() {
         return Err(ChannelOpError::EmptyWait);
+    }
+    // In-flight claims for every send snapshot, raised before any
+    // lock: a concurrent guarded sweep of a target channel observes
+    // them and stands down for the whole registration window.
+    for endpoint in &endpoints {
+        if let RawKind::Send(snapshot) = &endpoint.kind {
+            raise_registration_claims(snapshot);
+        }
     }
     // Distinct channels in fixed (address) lock order.
     let mut slots: Vec<ChannelSlot> = Vec::new();
@@ -1331,6 +1539,7 @@ fn register_wait_inner(
                                     .iter()
                                     .position(|slot| slot.key == key)
                                     .expect("slot exists for endpoint channel")];
+                                let deferred_mark = effects.deferred_edges.len();
                                 let receiver = state
                                     .receivers
                                     .pop_front()
@@ -1343,18 +1552,61 @@ fn register_wait_inner(
                                 // gains exactly one (delivery).
                                 defer_register_edges(&mut effects, &snapshot);
                                 defer_materialize_edges(&mut effects, &snapshot);
-                                store_reserved_outcome(
+                                match store_reserved_outcome(
                                     &receiver.token,
                                     WaitOutcome::Received {
                                         endpoint_index: receiver.endpoint_index,
                                         snapshot,
                                     },
                                     &mut effects,
-                                );
-                                drain_losing_snapshots(&mut options, &mut effects);
-                                WaitRegistration::Completed(WaitOutcome::Sent {
-                                    endpoint_index: index,
-                                })
+                                ) {
+                                    StoreResult::Stored => {
+                                        drain_losing_snapshots(&mut options, &mut effects);
+                                        WaitRegistration::Completed(WaitOutcome::Sent {
+                                            endpoint_index: index,
+                                        })
+                                    }
+                                    StoreResult::Abandoned(outcome) => {
+                                        // Receiver abandoned mid-handoff:
+                                        // restore its entry/hold, undo the
+                                        // deferred edges, complete it as
+                                        // Cancelled, and wait normally.
+                                        let snapshot = outcome
+                                            .into_snapshot()
+                                            .expect("receiver outcome carries its snapshot");
+                                        rollback_deferred(&mut effects, deferred_mark);
+                                        state.receivers.push_front(receiver);
+                                        atomic_inc(&inner.external_refs);
+                                        let token = state
+                                            .receivers
+                                            .front()
+                                            .expect("restored receiver")
+                                            .token
+                                            .clone();
+                                        token.release_reservation();
+                                        complete_token(
+                                            &token,
+                                            WaitOutcome::Cancelled,
+                                            &mut effects,
+                                        );
+                                        // Rollback settled the original
+                                        // claim; re-raise it for the
+                                        // waiting-sender registration.
+                                        raise_registration_claims(&snapshot);
+                                        options[index] = Some(RawEndpoint {
+                                            key,
+                                            inner: inner.clone(),
+                                            capacity,
+                                            kind: RawKind::Send(snapshot),
+                                        });
+                                        insert_waiting(
+                                            &slots,
+                                            &mut guards,
+                                            &mut options,
+                                            &mut effects,
+                                        )
+                                    }
+                                }
                             }
                             _ => {
                                 options[index] = Some(RawEndpoint {
@@ -1398,6 +1650,7 @@ fn register_wait_inner(
                             state.senders.front().map(|entry| entry.token.clone())
                         {
                             if sender_token.try_reserve() {
+                                let deferred_mark = effects.deferred_edges.len();
                                 let sender = state
                                     .senders
                                     .pop_front()
@@ -1405,14 +1658,42 @@ fn register_wait_inner(
                                 atomic_dec(&inner.external_refs);
                                 defer_materialize_edges(&mut effects, &sender.snapshot);
                                 let snapshot = sender.snapshot;
-                                store_reserved_outcome(
+                                match store_reserved_outcome(
                                     &sender.token,
                                     WaitOutcome::Sent {
                                         endpoint_index: sender.endpoint_index,
                                     },
                                     &mut effects,
-                                );
-                                Some(snapshot)
+                                ) {
+                                    StoreResult::Stored => Some(snapshot),
+                                    StoreResult::Abandoned(_) => {
+                                        // Sender abandoned: restore its
+                                        // entry/hold, undo the deferred
+                                        // conversion, complete it as
+                                        // Cancelled, and fall back to
+                                        // registering this receive.
+                                        rollback_deferred(&mut effects, deferred_mark);
+                                        state.senders.push_front(SenderEntry {
+                                            token: sender.token.clone(),
+                                            endpoint_index: sender.endpoint_index,
+                                            snapshot,
+                                        });
+                                        atomic_inc(&inner.external_refs);
+                                        let token = state
+                                            .senders
+                                            .front()
+                                            .expect("restored sender")
+                                            .token
+                                            .clone();
+                                        token.release_reservation();
+                                        complete_token(
+                                            &token,
+                                            WaitOutcome::Cancelled,
+                                            &mut effects,
+                                        );
+                                        None
+                                    }
+                                }
                             } else {
                                 None
                             }
@@ -2094,6 +2375,100 @@ mod tests {
         assert!(!target.is_swept());
         atomic_dec(&target.inner.in_flight_edges);
         assert!(target.sweep_if_unreachable(1).is_some());
+        assert!(target.is_swept());
+    }
+
+    /// Last-owner drop while a pump has the token Reserved marks it
+    /// abandoned; when the reservation is released and a later pump
+    /// re-reserves, stores, and must roll back, the token completes
+    /// as Cancelled and no zombie entry blocks FIFO.
+    #[test]
+    fn abandoned_reserved_receiver_rolls_back_pump_and_completes_cancelled() {
+        let a = Arc::new(ChannelShared::new_with_capacity(3, 0));
+        let receiver_token = match a.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        let receiver_inner = receiver_token.inner.clone();
+        assert!(receiver_token.inner.try_reserve());
+        // Sender waits behind the Reserved receiver (not pending).
+        let sender_token = match a.try_send(snap_int(7), false).expect("send") {
+            TrySend::Waiting(token) => token,
+            other => panic!("expected sender Waiting, got {other:?}"),
+        };
+        assert_eq!(a.waiting_receiver_count(), 1);
+        assert_eq!(a.waiting_sender_count(), 1);
+        // Last owner drops during the Reserved window: abandonment only.
+        drop(receiver_token);
+        receiver_inner.release_reservation();
+        // Pump re-reserves, pops both, finds abandonment at store
+        // time, rolls back (entries + deferred edges restored), and
+        // completes the receiver as Cancelled.
+        {
+            let mut effects = Effects::default();
+            {
+                let mut state = lock(&a.inner.state);
+                pump_locked(&a.inner, 0, &mut state, &mut effects);
+            }
+            finish_effects(effects);
+        }
+        assert_eq!(
+            a.waiting_receiver_count(),
+            0,
+            "abandoned entry must not zombify"
+        );
+        assert_eq!(
+            a.waiting_sender_count(),
+            1,
+            "sender survives receiver rollback"
+        );
+        match receiver_inner.take_outcome() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+        // Next receiver gets the sender's snapshot; sender completes.
+        match a.try_receive(false).expect("receive") {
+            TryReceive::Received(snapshot) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(7)
+                );
+            }
+            other => panic!("expected Received(7), got {other:?}"),
+        }
+        match sender_token.take_completion() {
+            Some(WaitOutcome::Sent { endpoint_index: 0 }) => {}
+            other => panic!("expected Sent, got {other:?}"),
+        }
+        assert_eq!(a.external_ref_count(), 1);
+    }
+
+    #[test]
+    fn deferred_register_raises_in_flight_and_blocks_guarded_sweep() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let target = Arc::new(ChannelShared::new_with_capacity(4, 0));
+        assert!(target.release_external_ref().reached_zero);
+        let held = Value::channel_with_shared(target.clone());
+        let snapshot = snap_value(&held);
+        let mut effects = Effects::default();
+        raise_registration_claims(&snapshot);
+        defer_register_edges(&mut effects, &snapshot);
+        assert_eq!(target.inner.in_flight_edges.load(SeqCst), 1);
+        assert_eq!(target.internal_ref_count(), 0, "deferred: not yet applied");
+        // Candidate-only prediction (0): in-flight blocks the sweep.
+        assert!(target.sweep_if_unreachable(0).is_none());
+        assert!(!target.is_swept());
+        apply_deferred_edges(std::mem::take(&mut effects.deferred_edges));
+        assert_eq!(target.internal_ref_count(), 1);
+        assert_eq!(target.inner.in_flight_edges.load(SeqCst), 0);
+        // Applied edge still mismatches a candidate-only prediction.
+        assert!(target.sweep_if_unreachable(0).is_none());
+        defer_release_edges(&mut effects, &snapshot);
+        assert_eq!(target.inner.in_flight_edges.load(SeqCst), 1);
+        apply_deferred_edges(std::mem::take(&mut effects.deferred_edges));
+        assert_eq!(target.internal_ref_count(), 0);
+        assert_eq!(target.inner.in_flight_edges.load(SeqCst), 0);
+        assert!(target.sweep_if_unreachable(0).is_some());
         assert!(target.is_swept());
     }
 }
