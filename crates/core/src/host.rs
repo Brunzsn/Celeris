@@ -134,6 +134,20 @@ pub trait HostContext {
     /// reclaim unreachable cycles through it. The engine overrides this;
     /// the default is a no-op for contexts without a collector.
     fn register_cell(&mut self, _cell: &Value) {}
+    /// Start an unstarted task as an owned child of the currently
+    /// executing task (SPEC 6.7 `std.task.spawn`): the engine attaches
+    /// it and appends it to the isolate FIFO ready queue, returning the
+    /// same handle. The default errors so minimal HostContext
+    /// implementations keep working; the engine overrides this.
+    fn task_spawn(&mut self, _task: &Value) -> NativeResult {
+        Err(HostError::host("std.task.spawn is not available in this host context"))
+    }
+    /// Create the unstarted lazy task behind `std.task.yield_now()`
+    /// (SPEC 6.7): awaiting it requeues the awaiting task at the ready
+    /// tail. The default errors; the engine overrides this.
+    fn task_yield_now(&mut self) -> NativeResult {
+        Err(HostError::host("std.task.yield_now is not available in this host context"))
+    }
     fn interpreter_id(&self) -> u64;
     /// Write text to the interpreter's configured standard output
     /// (SPEC 10.6 embedding standard I/O). The default discards output so

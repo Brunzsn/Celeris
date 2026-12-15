@@ -1,0 +1,765 @@
+#![forbid(unsafe_code)]
+
+//! Single-isolate async runtime (SPEC 6.7/10.7): lazy async calls, task
+//! values and one-shot cached outcomes, await suspension/resumption,
+//! the FIFO cooperative scheduler, `std.task.spawn`/`yield_now`, basic
+//! structured ownership without cancellation, top-level await, and
+//! reentrant synchronous host calls. Cancellation/shielding and the
+//! `scope`/`shield`/`cancel` entries are the next slice and are
+//! asserted absent here.
+
+use levitas_core::host::{HostContext, NativeModule, NativeResult};
+use levitas_core::{Arity, RuntimeError, Value};
+use levitas_executor::Interpreter;
+use levitas_syntax::{lexer, parser};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn call1_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    ctx.call(&args[0], &[args[1].clone()])
+}
+
+fn call0_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    ctx.call(&args[0], &[])
+}
+
+fn apply_cb_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let cb = ctx.callback(&args[0]);
+    ctx.invoke(&cb, &[args[1].clone()])
+}
+
+fn rt_module() -> NativeModule {
+    NativeModule::new("myapp.rt")
+        .function("call1", Arity::Exact(2), call1_fn)
+        .function("call0", Arity::Exact(1), call0_fn)
+        .function("apply_cb", Arity::Exact(2), apply_cb_fn)
+}
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempProject {
+    dir: PathBuf,
+}
+
+impl TempProject {
+    fn new(name: &str) -> TempProject {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "levitas-async-{}-{}-{}",
+            std::process::id(),
+            name,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp project");
+        TempProject { dir }
+    }
+    fn write(&self, rel: &str, contents: &str) {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(&path, contents).expect("write file");
+    }
+    fn entry(&self) -> PathBuf {
+        self.dir.join("main.lv")
+    }
+}
+
+impl Drop for TempProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
+    let tokens = lexer::lex(src).expect("lex");
+    parser::parse(tokens).expect("parse")
+}
+
+fn repl_interp() -> Interpreter {
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.register_native_module(rt_module()).expect("rt module");
+    interp
+}
+
+fn eval(interp: &mut Interpreter, src: &str) -> Value {
+    let stmts = parse(src);
+    interp
+        .run_repl(&stmts)
+        .expect("script should run")
+        .expect("expected trailing value")
+}
+
+fn eval_repr(interp: &mut Interpreter, src: &str) -> String {
+    eval(interp, src).repr()
+}
+
+fn eval_err(interp: &mut Interpreter, src: &str) -> RuntimeError {
+    let stmts = parse(src);
+    interp.run_repl(&stmts).expect_err("script should fail")
+}
+
+fn run_entry(name: &str, files: &[(&str, &str)]) -> (TempProject, Interpreter) {
+    let project = TempProject::new(name);
+    for (rel, contents) in files {
+        project.write(rel, contents);
+    }
+    let mut interp = repl_interp();
+    interp.run_entry_file(&project.entry()).expect("entry should run");
+    (project, interp)
+}
+
+#[test]
+fn async_callable_forms_are_plain_functions_returning_tasks() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+async function named(a, b = 2) { return a + b }
+byexpr = async function(x) { return x * 3 }
+single = async x => x + 1
+paren = async (a, b = 5) => a + b
+function syncfn() { return 9 }
+async function callssync() { return syncfn() + await named(1) }
+t = named(1)
+[type(named), type(byexpr), type(single), string(named), named == named.copy(), type(t), await named(1), await named(1, 10), await byexpr(4), await single(1), await paren(1), syncfn(), await callssync()]
+"#,
+    );
+    assert_eq!(
+        v,
+        "[\"function\", \"function\", \"function\", \"<fn named>\", true, \"task\", 3, 11, 12, 2, 6, 9, 12]"
+    );
+}
+
+#[test]
+fn async_captures_and_named_recursion() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+function make() {
+    v = 7
+    f = async () => v
+    v = 9
+    return f
+}
+async function fact(n) {
+    if n <= 1 { return 1 }
+    return n * await fact(n - 1)
+}
+factexpr = async function f2(n) {
+    if n <= 1 { return 1 }
+    return n * await f2(n - 1)
+}
+[await make()(), await fact(5), await factexpr(4)]
+"#,
+    );
+    assert_eq!(v, "[7, 120, 24]");
+}
+
+#[test]
+fn lazy_call_defers_defaults_and_body_but_not_arguments() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.cell import cell
+log = []
+counter = cell(0)
+function mark(v) { log.append(v); return v }
+async function f(a, bad = mark("default"), also = mark("also")) {
+    log.append("body")
+    counter.set(counter.get() + 1)
+    return [a, bad, also]
+}
+t = f(mark("arg"))
+log.append("after-call")
+mid = log.copy()
+r = await t
+[mid, r, log, counter.get()]
+"#,
+    );
+    assert_eq!(
+        v,
+        "[[\"arg\", \"after-call\"], [\"arg\", \"default\", \"also\"], [\"arg\", \"after-call\", \"default\", \"also\", \"body\"], 1]"
+    );
+}
+
+#[test]
+fn supplied_arguments_skip_async_defaults() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+log = []
+function mark(v) { log.append(v); return v }
+async function f(a, bad = mark("default")) { log.append("body"); return [a, bad] }
+t = f(1, "given")
+r = await t
+[log, r]
+"#,
+    );
+    assert_eq!(v, "[[\"body\"], [1, \"given\"]]");
+}
+
+#[test]
+fn async_defaults_read_earlier_params_and_captures() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+async function f(a, b = a + 1, c = b + 1) { return [a, b, c] }
+function make() { v = 5; return async (a, b = a + v) => b }
+[await f(1), await f(1, 10), await make()(3)]
+"#,
+    );
+    assert_eq!(v, "[[1, 2, 3], [1, 10, 11], 8]");
+}
+
+#[test]
+fn async_binding_errors_are_immediate_and_skip_defaults() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+log = []
+msgs = []
+function mark(v) { log.append(v); return v }
+async function f(a, b = mark("dflt")) { log.append("body"); return a }
+try { f() } catch e { msgs.append(e.kind + "|" + e.message) }
+try { f(1, 2, 3) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { f(1, bogus = 2) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { f(1, a = 2) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { f(b = 2) } catch e { msgs.append(e.kind + "|" + e.message) }
+g = async (a) => a
+try { g() } catch e { msgs.append(e.kind + "|" + e.message) }
+[msgs, log]
+"#,
+    );
+    assert_eq!(
+        v,
+        "[[\"arity|function 'f' missing required argument(s): 'a'\", \"arity|function 'f' expects at most 2 argument(s), got 3\", \"arity|function 'f' got an unexpected keyword argument 'bogus'\", \"arity|function 'f' got multiple values for argument 'a'\", \"arity|function 'f' missing required argument(s): 'a'\", \"arity|function '<function>' missing required argument(s): 'a'\"], []]"
+    );
+}
+
+#[test]
+fn host_context_call_on_async_is_lazy_and_binds_immediately() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from myapp.rt import call1, call0
+log = []
+function mark(v) { log.append(v); return v }
+async function f(a, b = mark("dflt")) { log.append("body"); return a }
+t = call1(f, 3)
+after = log.copy()
+r = await t
+[type(t), after, r, log]
+"#,
+    );
+    assert_eq!(v, "[\"task\", [], 3, [\"dflt\", \"body\"]]");
+    // A binding failure through the host bridge raises at the call.
+    let v2 = eval_repr(
+        &mut interp,
+        r#"
+msg = ""
+try { call0(f) } catch e { msg = e.kind + "|" + e.message }
+msg
+"#,
+    );
+    assert_eq!(v2, "\"arity|function 'f' missing required argument(s): 'a'\"");
+}
+
+#[test]
+fn await_outcomes_are_cached_and_errors_re_raise() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+log = []
+async function ok() { log.append("ok-ran"); return 42 }
+async function bad() { throw "boom" }
+async function main() {
+    out = []
+    t = ok()
+    out.append(await t)
+    out.append(await t)
+    try { await 5 } catch e { out.append(e.kind + "|" + e.message) }
+    try { await "text" } catch e { out.append(e.kind + "|" + e.message) }
+    t2 = bad()
+    try { await t2 } catch e { out.append(e.kind + "|" + e.message) }
+    try { await t2 } catch e { out.append(e.kind + "|" + e.message) }
+    return out
+}
+[await main(), log]
+"#,
+    );
+    assert_eq!(
+        v,
+        "[[42, 42, \"type|await expects a task, got number\", \"type|await expects a task, got string\", \"user|boom\", \"user|boom\"], [\"ok-ran\"]]"
+    );
+}
+
+#[test]
+fn awaiting_own_task_is_an_error_not_a_deadlock() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+holder = none
+async function selfish() { return await holder }
+holder = selfish()
+msg = ""
+try { await holder } catch e { msg = e.kind + "|" + e.message }
+msg
+"#,
+    );
+    assert_eq!(v, "\"task|task cannot await itself\"");
+}
+
+#[test]
+fn multiple_awaiters_wake_fifo_with_the_same_outcome() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn, yield_now
+log = []
+async function produce() {
+    log.append("produce-start")
+    await yield_now()
+    log.append("produce-end")
+    return 7
+}
+async function waiter(name, t) {
+    v = await t
+    log.append(name + ":" + string(v))
+    return name
+}
+async function main() {
+    shared = produce()
+    w1 = waiter("w1", shared)
+    w2 = waiter("w2", shared)
+    spawn(shared)
+    spawn(w1)
+    spawn(w2)
+    await w1
+    await w2
+    return log
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[\"produce-start\", \"produce-end\", \"w1:7\", \"w2:7\"]");
+}
+
+#[test]
+fn spawn_returns_same_handle_continues_parent_and_checks_state() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn
+async function w() { return 1 }
+async function main() {
+    out = []
+    try { spawn(5) } catch e { out.append(e.kind + "|" + e.message) }
+    try { spawn("s") } catch e { out.append(e.kind + "|" + e.message) }
+    t = w()
+    same = spawn(t)
+    out.append(same == t)
+    try { spawn(t) } catch e { out.append(e.kind + "|" + e.message) }
+    v = await t
+    try { spawn(t) } catch e { out.append(e.kind + "|" + e.message) }
+    out.append(v)
+    return out
+}
+await main()
+"#,
+    );
+    assert_eq!(
+        v,
+        "[\"type|std.task.spawn() argument must be a task, got number\", \"type|std.task.spawn() argument must be a task, got string\", true, \"task|task has already started\", \"task|task has already completed\", 1]"
+    );
+}
+
+#[test]
+fn spawn_from_sync_helper_attaches_to_the_running_task() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn
+log = []
+async function child() { log.append("child-ran"); return 3 }
+function spawner(t) { return spawn(t) }
+async function main() {
+    log.append("before-spawn")
+    handle = child()
+    same = spawner(handle) == handle
+    log.append("after-spawn")
+    v = await handle
+    return [same, v, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, 3, [\"before-spawn\", \"after-spawn\", \"child-ran\"]]");
+}
+
+#[test]
+fn fifo_order_for_spawn_and_yield_now() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn, yield_now
+log = []
+async function worker(name) {
+    log.append(name + "1")
+    await yield_now()
+    log.append(name + "2")
+}
+async function main() {
+    a = worker("a")
+    b = worker("b")
+    spawn(a)
+    spawn(b)
+    log.append("main-yield")
+    await yield_now()
+    log.append("main-after-yield")
+    await a
+    await b
+    return log
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[\"main-yield\", \"a1\", \"b1\", \"main-after-yield\", \"a2\", \"b2\"]");
+}
+
+#[test]
+fn yield_now_tasks_are_lazy_and_resolve_none() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+import std.task
+async function main() {
+    a = await task.yield_now()
+    b = await task.yield_now()
+    return [a == none, b == none, type(task.yield_now())]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, true, \"task\"]");
+}
+
+#[test]
+fn cancellation_slice_apis_are_not_registered_yet() {
+    // Deliberately absent in this slice: no stub scope/shield/cancel.
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+import std.task
+msgs = []
+try { x = task.scope } catch e { msgs.append(e.kind + "|" + e.message) }
+try { x = task.shield } catch e { msgs.append(e.kind + "|" + e.message) }
+try { x = task.cancel } catch e { msgs.append(e.kind + "|" + e.message) }
+msgs
+"#,
+    );
+    assert_eq!(
+        v,
+        "[\"key|module 'std.task' has no exported name 'scope'\", \"key|module 'std.task' has no exported name 'shield'\", \"key|module 'std.task' has no exported name 'cancel'\"]"
+    );
+}
+
+#[test]
+fn await_resumes_across_loops_calls_match_and_guards() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+async function id(x) { return x }
+async function combine(a, b) { return a + b }
+async function main() {
+    sum = 0
+    for i in [1, 2, 3] { sum = sum + await id(i) }
+    total = await combine(await id(10), await id(32))
+    choice = match await id(4) {
+        4 => "four"
+        _ => "other"
+    }
+    guarded = match await id(7) {
+        x if await id(true) => "guarded"
+        _ => "plain"
+    }
+    n = 0
+    while n < 3 { n = n + await id(1) }
+    return [sum, total, choice, guarded, n]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[6, 42, \"four\", \"guarded\", 3]");
+}
+
+#[test]
+fn await_inside_try_catch_and_finally() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+async function flaky() { throw "kaput" }
+async function ok() { return 5 }
+async function main() {
+    out = []
+    try { await flaky() } catch e { out.append("caught:" + e.message) } finally { out.append("fin") }
+    try { await flaky() } catch e { out.append("caught2") } finally { x = await ok(); out.append("fin-await:" + string(x)) }
+    try { try { await flaky() } finally { await ok(); out.append("inner-fin") } } catch e { out.append("outer:" + e.message) }
+    try { y = await ok(); out.append("try:" + string(y)) } finally { out.append("fin-normal") }
+    return out
+}
+await main()
+"#,
+    );
+    assert_eq!(
+        v,
+        "[\"caught:kaput\", \"fin\", \"caught2\", \"fin-await:5\", \"inner-fin\", \"outer:kaput\", \"try:5\", \"fin-normal\"]"
+    );
+}
+
+#[test]
+fn scope_close_waits_children_then_propagates_earliest_unobserved_error() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn
+log = []
+async function fail(msg) { throw msg }
+async function ok() { log.append("ok-ran"); return 5 }
+async function main() {
+    spawn(fail("first-error"))
+    spawn(ok())
+    spawn(fail("second-error"))
+    log.append("main-body-done")
+    return "main-value"
+}
+outcome = ""
+try { await main() } catch e { outcome = e.kind + ":" + e.message }
+[outcome, log]
+"#,
+    );
+    assert_eq!(v, "[\"user:first-error\", [\"main-body-done\", \"ok-ran\"]]");
+}
+
+#[test]
+fn owner_await_observes_child_error_so_scope_close_passes() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+async function fail(msg) { throw msg }
+async function main() {
+    t = fail("seen-error")
+    try { await t } catch e { return "caught:" + e.message }
+    return "unreached"
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "\"caught:seen-error\"");
+}
+
+#[test]
+fn non_owner_await_does_not_clear_the_owners_obligation() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn
+async function fail2(msg) { throw msg }
+async function observer(t) {
+    try { await t } catch e { return "other-saw-it" }
+    return "?"
+}
+async function main() {
+    t = fail2("still-pending")
+    spawn(t)
+    o = observer(t)
+    spawn(o)
+    r = await o
+    return r
+}
+outcome = ""
+try { await main() } catch e { outcome = e.kind + ":" + e.message }
+outcome
+"#,
+    );
+    assert_eq!(v, "\"user:still-pending\"");
+}
+
+#[test]
+fn abnormal_completion_preserves_the_original_error_after_waiting() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn
+log = []
+async function fail(msg) { log.append("child-ran"); throw msg }
+async function main() {
+    spawn(fail("child-error"))
+    throw "original"
+}
+outcome = ""
+try { await main() } catch e { outcome = e.kind + ":" + e.message }
+[outcome, log]
+"#,
+    );
+    assert_eq!(v, "[\"user:original\", [\"child-ran\"]]");
+}
+
+#[test]
+fn normal_completion_waits_for_live_children_before_completing() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn
+log = []
+async function slow() { log.append("slow-ran"); return 1 }
+async function main() {
+    spawn(slow())
+    log.append("main-body")
+    return "returned"
+}
+out = await main()
+[out, log]
+"#,
+    );
+    assert_eq!(v, "[\"returned\", [\"main-body\", \"slow-ran\"]]");
+}
+
+#[test]
+fn completed_child_outcome_stays_cached_through_the_handle() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn
+log = []
+async function worker() { log.append("worker-ran"); return 9 }
+async function main() {
+    t = worker()
+    spawn(t)
+    return t
+}
+h = await main()
+a = await h
+b = await h
+[a, b, log]
+"#,
+    );
+    assert_eq!(v, "[9, 9, [\"worker-ran\"]]");
+}
+
+#[test]
+fn reentrant_host_calls_work_around_awaits() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from myapp.rt import call1, apply_cb
+log = []
+function inc(x) { return x + 1 }
+async function ainc(x) { log.append("ainc-body"); return x + 10 }
+async function tick() { return none }
+async function main() {
+    r1 = call1(inc, 41)
+    t = call1(ainc, 1)
+    after_call = log.copy()
+    r2 = await t
+    await tick()
+    r3 = apply_cb(inc, 1)
+    xs = [3, 1, 2]
+    ys = xs.copy()
+    function keyback(x) { return -call1(inc, x) }
+    ys.sort(keyback)
+    return [r1, after_call, r2, r3, ys]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[42, [], 11, 2, [3, 2, 1]]");
+}
+
+#[test]
+fn root_uncaught_error_keeps_kind_message_and_line() {
+    let mut interp = repl_interp();
+    let err = eval_err(
+        &mut interp,
+        "async function bad() {\n    throw \"boom\"\n}\nawait bad()\n",
+    );
+    assert_eq!(err.kind, "user");
+    assert_eq!(err.msg, "boom");
+    assert_eq!(err.line, 2);
+}
+
+#[test]
+fn top_level_await_in_run_and_repl_persistence() {
+    // `run` path: top-level await drives to completion.
+    let mut interp = repl_interp();
+    let stmts = parse(
+        "log = []\nasync function id(x) { log.append(x); return x }\na = await id(1)\nb = await id(2)\n",
+    );
+    interp.run(&stmts).expect("run should complete");
+    assert_eq!(eval_repr(&mut interp, "log"), "[1, 2]");
+
+    // REPL path: globals and async functions persist across inputs.
+    let mut interp = repl_interp();
+    let first = parse("async function id(x) { return x }\nval = await id(3)\n");
+    let got = interp.run_repl(&first).expect("first input runs");
+    assert_eq!(got, None);
+    assert_eq!(eval_repr(&mut interp, "val + await id(4)"), "7");
+}
+
+#[test]
+fn entry_top_level_await_and_dependency_top_level_await() {
+    let (_project, mut interp) = run_entry(
+        "dep-await",
+        &[
+            (
+                "dep.lv",
+                "from std.task import spawn\norder = []\nasync function worker() { order.append(\"worker\") }\nasync function awaited() { order.append(\"dep-awaited\"); return none }\nasync function double(x) { return x * 2 }\nspawn(worker())\norder.append(\"dep-before-await\")\nawait awaited()\norder.append(\"dep-after-await\")\nvalue = 41\n",
+            ),
+            (
+                "main.lv",
+                "import dep\nasync function fin() { return 100 }\nbase = await fin()\nresult = dep.order + [dep.value, base, await dep.double(21)]\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        eval_repr(&mut interp, "result"),
+        "[\"dep-before-await\", \"worker\", \"dep-awaited\", \"dep-after-await\", 41, 100, 42]"
+    );
+}
+
+#[test]
+fn entry_script_top_level_await_without_modules() {
+    let (_project, mut interp) = run_entry(
+        "entry-await",
+        &[(
+            "main.lv",
+            "async function id(x) { return x }\nresult = await id(3) + await id(4)\n",
+        )],
+    );
+    assert_eq!(eval_repr(&mut interp, "result"), "7");
+}

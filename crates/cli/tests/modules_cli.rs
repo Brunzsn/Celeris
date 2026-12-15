@@ -175,3 +175,50 @@ fn repl_enables_std_cell_bundled_module() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert!(stdout(&out).contains("4"), "{}", stdout(&out));
 }
+#[test]
+fn cli_top_level_await_fifo_order_via_file() {
+    let project = TempProject::new("asyncfifo");
+    project.write(
+        "main.lv",
+        "from std.task import spawn, yield_now\nasync function worker(name) { print(name + \"1\"); await yield_now(); print(name + \"2\") }\na = worker(\"a\")\nb = worker(\"b\")\nspawn(a)\nspawn(b)\nprint(\"root-yield\")\nawait yield_now()\nprint(\"root-after\")\nawait a\nawait b\n",
+    );
+    let entry = project.dir.join("main.lv");
+    let out = run_cli(&[entry.to_str().expect("path")], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out).lines().collect::<Vec<_>>(),
+        ["root-yield", "a1", "b1", "root-after", "a2", "b2"]
+    );
+}
+
+#[test]
+fn cli_async_uncaught_error_exits_one_with_line() {
+    let project = TempProject::new("asyncerr");
+    project.write(
+        "main.lv",
+        "async function bad() {\n    throw \"boom\"\n}\nawait bad()\n",
+    );
+    let entry = project.dir.join("main.lv");
+    let out = run_cli(&[entry.to_str().expect("path")], None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("line 2"), "{}", err);
+    assert!(err.contains("boom"), "{}", err);
+}
+
+#[test]
+fn repl_top_level_await_and_spawn_drain_via_stdin() {
+    let project = TempProject::new("asyncfarerepl");
+    let root = project.dir.to_str().expect("root").to_string();
+    let input = "from std.task import spawn, yield_now\nasync function w() { print(\"w1\"); await yield_now(); print(\"w2\") }\nt = w()\nspawn(t)\nprint(\"repl-main\")\nawait t\nprint(\"repl-done\")\nexit\n";
+    let out = run_cli(&["repl", "--root", &root], Some(input));
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    let p1 = text.find("w1").expect("w1 printed");
+    let p2 = text.find("w2").expect("w2 printed");
+    let pm = text.find("repl-main").expect("repl-main printed");
+    let pd = text.find("repl-done").expect("repl-done printed");
+    // The spawn input's root task drains its owned child before the
+    // next REPL input runs; the already-completed task awaits cached.
+    assert!(p1 < p2 && p2 < pm && pm < pd, "output: {}", text);
+}

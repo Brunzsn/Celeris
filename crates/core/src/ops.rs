@@ -197,8 +197,10 @@ pub fn apply_unary(op: UnaryOp, v: &Value, line: usize) -> IResult<Value> {
         },
         UnaryOp::BitNot => Ok(Value::int(!to_i64(v, line, "bitwise operand")?)),
         UnaryOp::Not => Ok(Value::Bool(!v.truthy())),
-        // Temporary bridge: the async runtime slice owns 'await' semantics.
-        UnaryOp::Await => Err(err_kind(line, "value", "'await' is not yet supported")),
+        // 'await' is a VM suspension (SPEC 6.7), never a plain unary
+        // operation: the compiler emits OP_AWAIT, handled by the task
+        // scheduler. Reaching this arm is an internal error.
+        UnaryOp::Await => Err(err_kind(line, "value", "internal error: 'await' outside the async VM")), 
     }
 }
 

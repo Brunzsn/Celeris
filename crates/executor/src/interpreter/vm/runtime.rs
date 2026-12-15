@@ -3,7 +3,7 @@
 
 use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
-use super::{Completion, Frame, Proto, TryState};
+use super::{ChildEntry, Completion, Frame, InitStep, ModuleInitProgress, PendingAwait, Proto, TaskKind, TaskRuntime, TaskState, TryState};
 use super::super::{
     captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
@@ -11,16 +11,29 @@ use super::super::{
 use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
 use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
+use levitas_core::host::{HostError, NativeResult};
 use levitas_core::value::{
     validate_map_key, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
 use levitas_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 enum Step {
     Continue,
     Finished(Value),
+    /// The running task suspended at `await`; its frame segment stays
+    /// on the VM stack for the scheduler slice to save into the task.
+    Suspended,
+}
+
+/// Outcome of one scheduler slice of a task (SPEC 6.7).
+enum SliceResult {
+    Suspended,
+    Finished(Value),
+    Failed(RuntimeError),
 }
 
 #[derive(Clone)]
@@ -242,36 +255,56 @@ impl Interpreter {
 
     pub(in crate::interpreter) fn vm_run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
         let decls = super::super::extract_import_decls(stmts);
-        if !decls.is_empty() {
-            self.load_repl_imports(stmts, &decls)?;
-        }
         let has_trailing_expr = stmts
             .last()
             .map(|s| matches!(s.kind, levitas_syntax::ast::StmtKind::Expr(_)))
             .unwrap_or(false);
-        let root_id = self.vm_compile_unit(stmts, 0, true, true, false)?;
-        let frame = self.vm_root_frame(root_id, 0);
-        let base = self.vm_frames.len();
-        self.vm_frames.push(frame);
-        let value = self.vm_run_until(base)?;
-        if has_trailing_expr { Ok(Some(value)) } else { Ok(None) }
-    }
-
-    pub(in crate::interpreter) fn vm_run_module(&mut self, stmts: &[Stmt], module_id: usize, flow_line_zero: bool) -> IResult<()> {
-        let root_id = self.vm_compile_unit(stmts, module_id, false, false, flow_line_zero)?;
-        let frame = self.vm_root_frame(root_id, module_id);
-        let base = self.vm_frames.len();
-        self.vm_frames.push(frame);
-        self.vm_run_until(base)?;
-        Ok(())
+        let mut loaded: Vec<super::super::LoadedModule> = Vec::new();
+        let mut steps: Vec<InitStep> = Vec::new();
+        if !decls.is_empty() {
+            let (prepared_loaded, resolved) = self.prepare_repl_imports(stmts, &decls)?;
+            loaded = prepared_loaded;
+            // One shared planned set across decls: a dependency shared by
+            // two imports initializes once, at its first step position.
+            let mut planned: HashSet<usize> = HashSet::new();
+            for decl in &resolved {
+                let dep_id = decl.dep_id.expect("resolved repl import");
+                self.expand_module_init_steps(&loaded, dep_id, &mut steps, &mut planned);
+                steps.push(InitStep::Bind { importer: 0, decl: decl.clone() });
+            }
+        }
+        // The REPL input itself runs as the final module-init step of
+        // the same root task, so top-level await in imports and in the
+        // input suspends one task (SPEC 6.7/9.7).
+        loaded.push(super::super::LoadedModule { id: 0, stmts: stmts.to_vec(), decls: Vec::new() });
+        steps.push(InitStep::Run { module_id: 0, dynamic: true, flow_line_zero: false, repl_result: true });
+        let loaded_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
+        match self.vm_drive_module_init(loaded, steps) {
+            Ok(value) => Ok(if has_trailing_expr { Some(value) } else { None }),
+            Err(err) => {
+                // As with load-time failures: modules this input loaded
+                // but never finished initializing leave the session cache
+                // so a retry reloads them; initialized modules stay.
+                for id in loaded_ids {
+                    if id != 0 && !self.modules[id].initialized {
+                        let stale: Vec<String> = self.module_cache.iter()
+                            .filter(|(_, v)| **v == id)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for key in stale {
+                            self.module_cache.remove(&key);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(in crate::interpreter) fn vm_run_stmts(&mut self, stmts: &[Stmt]) -> IResult<()> {
-        let root_id = self.vm_compile_unit(stmts, 0, false, true, true)?;
-        let frame = self.vm_root_frame(root_id, 0);
-        let base = self.vm_frames.len();
-        self.vm_frames.push(frame);
-        self.vm_run_until(base)?;
+        let loaded = vec![super::super::LoadedModule { id: 0, stmts: stmts.to_vec(), decls: Vec::new() }];
+        let steps = vec![InitStep::Run { module_id: 0, dynamic: true, flow_line_zero: true, repl_result: false }];
+        self.vm_drive_module_init(loaded, steps)?;
         Ok(())
     }
 
@@ -284,7 +317,24 @@ impl Interpreter {
         if f.interpreter_id != 0 && f.interpreter_id != self.id {
             return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
         }
+        let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
+        if is_async {
+            // Lazy call (SPEC 6.7): binding checks 1-3 ran while building
+            // the frame; defaults and body run only when the task starts.
+            let frame = self.vm_build_callee_frame(&f, args, line, None, true)?;
+            return Ok(self.vm_make_task(TaskKind::VmFrame(frame)));
+        }
         let frame = self.vm_build_callee_frame(&f, args, line, None, true)?;
+        if self.current_task.is_none() && !self.driving {
+            // External synchronous entry (embedding call_function or a
+            // host callback invoked outside any task): run the function
+            // as its own task scope so spawns attach to it and its owned
+            // children drain before the call returns (SPEC 6.7).
+            let handle = self.vm_make_task(TaskKind::VmFrame(frame));
+            let key = Self::vm_task_key_of(&handle);
+            self.vm_enqueue_task(key);
+            return self.vm_drive_scheduler(key);
+        }
         let base = self.vm_frames.len();
         self.vm_frames.push(frame);
         self.vm_run_until(base)
@@ -479,6 +529,9 @@ impl Interpreter {
             match self.vm_step() {
                 Ok(Step::Continue) => {}
                 Ok(Step::Finished(value)) => return Ok(value),
+                Ok(Step::Suspended) => {
+                    return Err(err_kind(0, "task", "internal error: await suspended outside a task slice"));
+                }
                 Err(err) => {
                     if self.vm_frames.len() <= base_depth {
                         return Err(err);
@@ -598,6 +651,572 @@ impl Interpreter {
         };
         self.vm_recycle_frame(frame);
         err_kind(line, "value", msg)
+    }
+
+    // ---- task scheduler (SPEC 6.7, single-isolate FIFO executor) -----------
+
+    fn vm_task_key_of(handle: &Value) -> usize {
+        match handle {
+            Value::Task(rc) => Rc::as_ptr(rc) as usize,
+            _ => 0,
+        }
+    }
+
+    fn vm_task_runtime(&self, key: usize) -> Rc<RefCell<TaskRuntime>> {
+        self.tasks.get(&key).expect("registered task runtime").clone()
+    }
+
+    fn vm_register_task(&mut self, handle: Value, kind: TaskKind) -> usize {
+        let key = Self::vm_task_key_of(&handle);
+        let runtime = TaskRuntime {
+            key,
+            handle,
+            state: TaskState::Unstarted,
+            kind,
+            frames: Vec::new(),
+            owner: None,
+            children: Vec::new(),
+            waiters: Vec::new(),
+            outcome: None,
+            pending_await: None,
+            body_outcome: None,
+            pending_cancelled: false,
+            shielded: false,
+            init: None,
+        };
+        self.tasks.insert(key, Rc::new(RefCell::new(runtime)));
+        key
+    }
+
+    fn vm_make_task(&mut self, kind: TaskKind) -> Value {
+        let id = self.next_task_id;
+        self.next_task_id += 1;
+        let handle = Value::task(id);
+        self.vm_register_task(handle.clone(), kind);
+        handle
+    }
+
+    /// Look up a task handle, registering a bare orphan shell on first
+    /// sight (host-made `Value::task` handles carry no callable).
+    fn vm_ensure_task(&mut self, handle: &Value) -> usize {
+        let key = Self::vm_task_key_of(handle);
+        if key != 0 && !self.tasks.contains_key(&key) {
+            self.vm_register_task(handle.clone(), TaskKind::Orphan);
+        }
+        key
+    }
+
+    fn vm_enqueue_task(&mut self, key: usize) {
+        if key == 0 || self.queued_tasks.contains(&key) {
+            return;
+        }
+        let completed = !matches!(self.tasks.get(&key), Some(runtime) if !matches!(runtime.borrow().state, TaskState::Completed));
+        if completed {
+            return;
+        }
+        self.queued_tasks.insert(key);
+        self.ready_queue.push_back(key);
+    }
+
+    fn vm_attach_child(&mut self, owner_key: usize, target_key: usize) {
+        {
+            let target = self.vm_task_runtime(target_key);
+            let mut t = target.borrow_mut();
+            if t.owner.is_some() {
+                return;
+            }
+            t.owner = Some(owner_key);
+        }
+        let owner = self.vm_task_runtime(owner_key);
+        let mut o = owner.borrow_mut();
+        if !o.children.iter().any(|c| c.key == target_key) {
+            o.children.push(ChildEntry { key: target_key, completed: false, unobserved_error: None });
+        }
+    }
+
+    fn vm_mark_observed(&mut self, owner_key: usize, target_key: usize) {
+        if let Some(runtime) = self.tasks.get(&owner_key) {
+            let mut o = runtime.borrow_mut();
+            if let Some(entry) = o.children.iter_mut().find(|c| c.key == target_key) {
+                entry.unobserved_error = None;
+            }
+        }
+    }
+
+    /// Finalize a task whose scope has closed: cache the outcome, drop
+    /// its frames/kind, wake waiters FIFO at the ready tail, record the
+    /// outcome in the owner's bookkeeping, and let the owner close.
+    fn vm_complete_task(&mut self, key: usize, outcome: Result<Value, RuntimeError>) {
+        let (owner, waiters, frames) = {
+            let runtime = match self.tasks.get(&key) {
+                Some(r) => r.clone(),
+                None => return,
+            };
+            let mut t = runtime.borrow_mut();
+            if matches!(t.state, TaskState::Completed) {
+                return;
+            }
+            t.state = TaskState::Completed;
+            t.outcome = Some(outcome.clone());
+            t.kind = TaskKind::Orphan;
+            t.init = None;
+            t.pending_await = None;
+            t.body_outcome = None;
+            let frames = std::mem::take(&mut t.frames);
+            (t.owner, std::mem::take(&mut t.waiters), frames)
+        };
+        for frame in frames {
+            self.vm_recycle_frame(frame);
+        }
+        if let Some(owner_key) = owner {
+            if let Some(runtime) = self.tasks.get(&owner_key).cloned() {
+                let mut o = runtime.borrow_mut();
+                if let Some(entry) = o.children.iter_mut().find(|c| c.key == key) {
+                    entry.completed = true;
+                    if let Err(err) = &outcome {
+                        entry.unobserved_error = Some(err.clone());
+                    }
+                }
+            }
+        }
+        let owner_was_waiter = matches!(owner, Some(o) if waiters.contains(&o));
+        for waiter in &waiters {
+            let mut wake = false;
+            if let Some(runtime) = self.tasks.get(waiter).cloned() {
+                let mut t = runtime.borrow_mut();
+                if let Some(p) = &mut t.pending_await {
+                    if p.target == key && p.delivery.is_none() {
+                        p.delivery = Some(outcome.clone());
+                        wake = true;
+                    }
+                }
+            }
+            if wake {
+                self.vm_enqueue_task(*waiter);
+            }
+        }
+        if let Some(owner_key) = owner {
+            if owner_was_waiter {
+                self.vm_mark_observed(owner_key, key);
+            }
+            self.vm_progress_close(owner_key);
+        }
+    }
+
+    /// Scope closing (SPEC 6.7, non-cancellation path): once the body
+    /// outcome exists and every live owned child has completed, the task
+    /// completes with its own value unless an unobserved child error
+    /// (earliest in ownership order) replaces it; an abnormal body
+    /// outcome always wins over child errors.
+    fn vm_progress_close(&mut self, key: usize) {
+        let final_outcome = {
+            let runtime = match self.tasks.get(&key) {
+                Some(r) => r.clone(),
+                None => return,
+            };
+            let t = runtime.borrow();
+            if matches!(t.state, TaskState::Completed) {
+                return;
+            }
+            let Some(body) = &t.body_outcome else { return };
+            if t.children.iter().any(|c| !c.completed) {
+                return;
+            }
+            match body {
+                Ok(value) => match t.children.iter().find_map(|c| c.unobserved_error.clone()) {
+                    Some(err) => Err(err),
+                    None => Ok(value.clone()),
+                },
+                Err(err) => Err(err.clone()),
+            }
+        };
+        self.vm_complete_task(key, final_outcome);
+    }
+
+    /// Run the restored frame segment until it finishes, fails, or
+    /// suspends at an await. Errors already delivered by the scheduler
+    /// (an awaited task's cached error) go through the same handler
+    /// machinery as ordinary runtime errors.
+    fn vm_run_segment(&mut self, base: usize) -> SliceResult {
+        loop {
+            match self.vm_step() {
+                Ok(Step::Continue) => {}
+                Ok(Step::Suspended) => return SliceResult::Suspended,
+                Ok(Step::Finished(value)) => return SliceResult::Finished(value),
+                Err(err) => {
+                    if self.vm_frames.len() <= base {
+                        return SliceResult::Failed(err);
+                    }
+                    match self.vm_handle_error(err, base) {
+                        Ok(()) => {}
+                        Err(err) => return SliceResult::Failed(err),
+                    }
+                }
+            }
+        }
+    }
+
+    fn vm_run_slice(&mut self, key: usize) {
+        enum Start {
+            Frames,
+            Init(ModuleInitProgress),
+            Instant(Result<Value, RuntimeError>),
+        }
+        let runtime = match self.tasks.get(&key) {
+            Some(r) => r.clone(),
+            None => return,
+        };
+        let (start, saved_frames, pending) = {
+            let mut t = runtime.borrow_mut();
+            if matches!(t.state, TaskState::Completed) {
+                return;
+            }
+            t.state = TaskState::Running;
+            let pending = t.pending_await.take();
+            if t.init.is_some() {
+                let progress = t.init.take().expect("module init progress");
+                let frames = std::mem::take(&mut t.frames);
+                (Start::Init(progress), frames, pending)
+            } else if !t.frames.is_empty() {
+                (Start::Frames, std::mem::take(&mut t.frames), pending)
+            } else {
+                match std::mem::replace(&mut t.kind, TaskKind::Orphan) {
+                    TaskKind::VmFrame(frame) => {
+                        t.frames = vec![frame];
+                        (Start::Frames, std::mem::take(&mut t.frames), pending)
+                    }
+                    TaskKind::ModuleInit => (Start::Instant(Err(err_kind(0, "task", "internal error: module init task without progress"))), Vec::new(), pending),
+                    TaskKind::YieldNow | TaskKind::Orphan => (Start::Instant(Ok(Value::None)), Vec::new(), pending),
+                }
+            }
+        };
+        if let Start::Instant(outcome) = start {
+            let mut t = runtime.borrow_mut();
+            t.body_outcome = Some(outcome);
+            return;
+        }
+        let prev_current = self.current_task.replace(key);
+        let base = self.vm_frames.len();
+        let prev_base = self.active_slice_base.replace(base);
+        for frame in saved_frames {
+            self.vm_frames.push(frame);
+        }
+        let mut delivery_error: Option<RuntimeError> = None;
+        if let Some(p) = &pending {
+            match &p.delivery {
+                Some(Ok(value)) => {
+                    let fi = base + p.frame_pos;
+                    self.reg_set(fi, p.dest as u32, value.clone());
+                }
+                Some(Err(err)) => delivery_error = Some(err.clone()),
+                None => {}
+            }
+        }
+        let result = match start {
+            Start::Frames => match delivery_error {
+                Some(err) => match self.vm_handle_error(err, base) {
+                    Ok(()) => self.vm_run_segment(base),
+                    Err(err) => SliceResult::Failed(err),
+                },
+                None => self.vm_run_segment(base),
+            },
+            Start::Init(mut progress) => {
+                let init_result = match delivery_error {
+                    Some(err) => match self.vm_handle_error(err, base) {
+                        Ok(()) => self.vm_run_init_progress(&mut progress, base),
+                        Err(err) => SliceResult::Failed(err),
+                    },
+                    None => self.vm_run_init_progress(&mut progress, base),
+                };
+                {
+                    let mut t = runtime.borrow_mut();
+                    t.init = Some(progress);
+                }
+                init_result
+            }
+            Start::Instant(_) => unreachable!("instant starts returned above"),
+        };
+        let mut remaining: Option<Vec<Frame>> = Some(self.vm_frames.drain(base..).collect());
+        self.current_task = prev_current;
+        self.active_slice_base = prev_base;
+        let body_outcome = match &result {
+            SliceResult::Suspended => None,
+            SliceResult::Finished(value) => Some(Ok(value.clone())),
+            SliceResult::Failed(err) => Some(Err(err.clone())),
+        };
+        {
+            let mut t = runtime.borrow_mut();
+            if matches!(result, SliceResult::Suspended) {
+                t.frames = remaining.take().expect("suspended frames");
+            } else if let Some(outcome) = body_outcome {
+                t.body_outcome = Some(outcome);
+            }
+        }
+        if let Some(frames) = remaining {
+            for frame in frames {
+                self.vm_recycle_frame(frame);
+            }
+        }
+    }
+
+    /// Drive resumable module initialization for the root task: bind,
+    /// run (suspending at top-level awaits), and freeze steps in order.
+    fn vm_run_init_progress(&mut self, progress: &mut ModuleInitProgress, base: usize) -> SliceResult {
+        loop {
+            let step = match progress.steps.get(progress.pos) {
+                None => return SliceResult::Finished(progress.result.clone()),
+                Some(step) => step.clone(),
+            };
+            match step {
+                InitStep::Bind { importer, decl } => match self.bind_import_decl(importer, &decl) {
+                    Ok(()) => progress.pos += 1,
+                    Err(err) => return SliceResult::Failed(err),
+                },
+                InitStep::Freeze { module_id } => {
+                    self.freeze_exports(module_id);
+                    progress.pos += 1;
+                }
+                InitStep::Run { module_id, dynamic, flow_line_zero, repl_result } => {
+                    if !progress.frame_started {
+                        let Some(loaded) = progress.loaded.iter().find(|m| m.id == module_id) else {
+                            return SliceResult::Failed(err_kind(0, "value", "internal error: module not loaded"));
+                        };
+                        let proto_id = match self.vm_compile_unit(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
+                            Ok(id) => id,
+                            Err(err) => return SliceResult::Failed(err),
+                        };
+                        let frame = self.vm_root_frame(proto_id, module_id);
+                        self.vm_frames.push(frame);
+                        progress.frame_started = true;
+                    }
+                    match self.vm_run_segment(base) {
+                        SliceResult::Finished(value) => {
+                            progress.frame_started = false;
+                            progress.result = value;
+                            progress.pos += 1;
+                        }
+                        SliceResult::Suspended => return SliceResult::Suspended,
+                        SliceResult::Failed(err) => return SliceResult::Failed(err),
+                    }
+                }
+            }
+        }
+    }
+
+    /// FIFO drive loop: run ready tasks at the tail discipline (SPEC
+    /// 6.7 scheduling) until the root task completes, scope drained.
+    fn vm_drive_scheduler(&mut self, root_key: usize) -> IResult<Value> {
+        if self.driving {
+            return Err(err_kind(0, "task", "internal error: nested scheduler drive"));
+        }
+        self.driving = true;
+        let mut final_outcome: Option<Result<Value, RuntimeError>> = None;
+        while final_outcome.is_none() {
+            let root_done = self.tasks.get(&root_key).map(|r| {
+                let t = r.borrow();
+                match (&t.state, &t.outcome) {
+                    (TaskState::Completed, Some(outcome)) => Some(outcome.clone()),
+                    (TaskState::Completed, None) => Some(Err(err_kind(0, "task", "internal error: completed task without outcome"))),
+                    _ => None,
+                }
+            });
+            if let Some(Some(outcome)) = root_done {
+                final_outcome = Some(outcome);
+                break;
+            }
+            let Some(key) = self.ready_queue.pop_front() else {
+                final_outcome = Some(Err(err_kind(0, "task", "deadlock: no ready tasks")));
+                break;
+            };
+            self.queued_tasks.remove(&key);
+            let completed = matches!(self.tasks.get(&key), Some(r) if matches!(r.borrow().state, TaskState::Completed));
+            if completed {
+                continue;
+            }
+            self.vm_run_slice(key);
+            let has_body = matches!(self.tasks.get(&key), Some(r) if r.borrow().body_outcome.is_some());
+            if has_body {
+                self.vm_progress_close(key);
+            }
+        }
+        self.driving = false;
+        match final_outcome {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(err)) => Err(err),
+            None => Err(err_kind(0, "task", "internal error: scheduler drive ended without an outcome")),
+        }
+    }
+
+    /// Create the root task for a module-initialization step sequence
+    /// and drive the isolate to its completion (SPEC 6.7/10.7).
+    pub(in crate::interpreter) fn vm_drive_module_init(&mut self, loaded: Vec<super::super::LoadedModule>, steps: Vec<InitStep>) -> IResult<Value> {
+        let handle = self.vm_make_task(TaskKind::ModuleInit);
+        let key = Self::vm_task_key_of(&handle);
+        {
+            let runtime = self.vm_task_runtime(key);
+            let mut t = runtime.borrow_mut();
+            t.init = Some(ModuleInitProgress { loaded, steps, pos: 0, frame_started: false, result: Value::None });
+        }
+        self.vm_enqueue_task(key);
+        self.vm_drive_scheduler(key)
+    }
+
+    /// Linearize dependency-first initialization (SPEC 9.5) into steps:
+    /// each dependency expands (run + freeze), then binds into its
+    /// importer, before the importer's own run step.
+    pub(in crate::interpreter) fn expand_module_init_steps(
+        &self,
+        loaded: &[super::super::LoadedModule],
+        target_id: usize,
+        steps: &mut Vec<InitStep>,
+        planned: &mut HashSet<usize>,
+    ) {
+        if self.modules[target_id].initialized || planned.contains(&target_id) {
+            return;
+        }
+        let Some(lm) = loaded.iter().find(|m| m.id == target_id) else { return };
+        planned.insert(target_id);
+        for decl in lm.decls.clone() {
+            let dep_id = decl.dep_id.expect("resolved import dependency");
+            self.expand_module_init_steps(loaded, dep_id, steps, planned);
+            steps.push(InitStep::Bind { importer: target_id, decl });
+        }
+        steps.push(InitStep::Run { module_id: target_id, dynamic: false, flow_line_zero: target_id == 0, repl_result: false });
+        steps.push(InitStep::Freeze { module_id: target_id });
+    }
+
+    pub(in crate::interpreter) fn module_init_steps(&self, loaded: &[super::super::LoadedModule], target_id: usize) -> Vec<InitStep> {
+        let mut steps = Vec::new();
+        let mut planned = HashSet::new();
+        self.expand_module_init_steps(loaded, target_id, &mut steps, &mut planned);
+        steps
+    }
+
+    /// `await` semantics (SPEC 6.7): completed targets deliver inline;
+    /// unstarted targets attach as owned children and start at the
+    /// ready tail; running targets suspend the current task as a FIFO
+    /// waiter. The `yield_now` task completes inline and requeues the
+    /// current task at the tail with a preset `none` delivery.
+    fn vm_op_await(&mut self, fi: usize, dest: u16, target: &Value, line: usize) -> IResult<Step> {
+        let Value::Task(rc) = target else {
+            return Err(err_kind(line, "type", format!("await expects a task, got {}", target.type_name())));
+        };
+        let target_key = Rc::as_ptr(rc) as usize;
+        let frame_pos = fi.saturating_sub(self.active_slice_base.unwrap_or(0));
+        let Some(current_key) = self.current_task else {
+            self.vm_ensure_task(target);
+            let outcome = self.vm_task_runtime(target_key).borrow().outcome.clone();
+            return match outcome {
+                Some(Ok(value)) => {
+                    self.reg_set(fi, dest as u32, value);
+                    Ok(Step::Continue)
+                }
+                Some(Err(err)) => Err(err),
+                None => Err(err_kind(line, "task", "await outside a running task")),
+            };
+        };
+        if target_key == current_key {
+            return Err(err_kind(line, "task", "task cannot await itself"));
+        }
+        self.vm_ensure_task(target);
+        enum Screen {
+            Completed(Result<Value, RuntimeError>),
+            YieldDirect,
+            Incomplete { unstarted: bool },
+        }
+        let screen = {
+            let runtime = self.vm_task_runtime(target_key);
+            let t = runtime.borrow();
+            if let Some(outcome) = &t.outcome {
+                Screen::Completed(outcome.clone())
+            } else if matches!(t.state, TaskState::Unstarted) && matches!(t.kind, TaskKind::YieldNow) && t.owner.is_none() {
+                Screen::YieldDirect
+            } else {
+                Screen::Incomplete { unstarted: matches!(t.state, TaskState::Unstarted) }
+            }
+        };
+        match screen {
+            Screen::Completed(outcome) => {
+                self.vm_mark_observed(current_key, target_key);
+                match outcome {
+                    Ok(value) => {
+                        self.reg_set(fi, dest as u32, value);
+                        Ok(Step::Continue)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Screen::YieldDirect => {
+                self.vm_attach_child(current_key, target_key);
+                self.vm_complete_task(target_key, Ok(Value::None));
+                {
+                    let runtime = self.vm_task_runtime(current_key);
+                    let mut t = runtime.borrow_mut();
+                    t.pending_await = Some(PendingAwait { target: target_key, frame_pos, dest, delivery: Some(Ok(Value::None)) });
+                }
+                self.vm_enqueue_task(current_key);
+                Ok(Step::Suspended)
+            }
+            Screen::Incomplete { unstarted } => {
+                let has_owner = self.vm_task_runtime(target_key).borrow().owner.is_some();
+                if !has_owner {
+                    self.vm_attach_child(current_key, target_key);
+                }
+                if unstarted {
+                    {
+                        let runtime = self.vm_task_runtime(target_key);
+                        let mut t = runtime.borrow_mut();
+                        t.state = TaskState::Running;
+                    }
+                    self.vm_enqueue_task(target_key);
+                }
+                {
+                    let runtime = self.vm_task_runtime(target_key);
+                    let mut t = runtime.borrow_mut();
+                    if !t.waiters.contains(&current_key) {
+                        t.waiters.push(current_key);
+                    }
+                }
+                {
+                    let runtime = self.vm_task_runtime(current_key);
+                    let mut t = runtime.borrow_mut();
+                    t.pending_await = Some(PendingAwait { target: target_key, frame_pos, dest, delivery: None });
+                }
+                Ok(Step::Suspended)
+            }
+        }
+    }
+
+    /// Engine side of `std.task.spawn` (SPEC 6.7): state checks, attach
+    /// as an owned child of the current task, append to the ready tail.
+    pub(in crate::interpreter) fn engine_task_spawn(&mut self, task: &Value) -> NativeResult {
+        let Value::Task(_) = task else {
+            return Err(HostError::type_error(format!("std.task.spawn() argument must be a task, got {}", task.type_name())));
+        };
+        let key = self.vm_ensure_task(task);
+        let state = self.vm_task_runtime(key).borrow().state;
+        match state {
+            TaskState::Completed => return Err(HostError::task("task has already completed")),
+            TaskState::Running => return Err(HostError::task("task has already started")),
+            TaskState::Unstarted => {}
+        }
+        let Some(current_key) = self.current_task else {
+            return Err(HostError::task("std.task.spawn() called outside a running task"));
+        };
+        self.vm_attach_child(current_key, key);
+        {
+            let runtime = self.vm_task_runtime(key);
+            let mut t = runtime.borrow_mut();
+            t.state = TaskState::Running;
+        }
+        self.vm_enqueue_task(key);
+        Ok(task.clone())
+    }
+
+    /// Engine side of `std.task.yield_now` (SPEC 6.7): a fresh unstarted
+    /// lazy task; awaiting it requeues the waiter at the ready tail.
+    pub(in crate::interpreter) fn engine_task_yield_now(&mut self) -> Value {
+        self.vm_make_task(TaskKind::YieldNow)
     }
 
     #[inline(always)]
@@ -951,8 +1570,19 @@ impl Interpreter {
                         if f.interpreter_id != 0 && f.interpreter_id != self.id {
                             return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
                         }
-                        let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, Some(dest), false)?;
-                        self.vm_frames.push(frame);
+                        let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
+                        if is_async {
+                            // Lazy call (SPEC 6.7): build_callee validates
+                            // binding steps 1-3 against the caller's
+                            // registers now; the frame itself (defaults
+                            // prologue included) runs only at task start.
+                            let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, None, false)?;
+                            let task = self.vm_make_task(TaskKind::VmFrame(frame));
+                            self.reg_set(fi, dest as u32, task);
+                        } else {
+                            let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, Some(dest), false)?;
+                            self.vm_frames.push(frame);
+                        }
                     }
                     Value::BuiltinRef(_) | Value::Builtin(_) if meta.keywords.is_empty() => {
                         let name: &str = match &callee {
@@ -1264,6 +1894,10 @@ impl Interpreter {
             OP_RAISE => {
                 let meta = &proto.raises[a as usize];
                 return Err(err_kind(line, &meta.kind, &meta.message));
+            }
+            OP_AWAIT => {
+                let target = self.reg_get(fi, b)?;
+                return self.vm_op_await(fi, a as u16, &target, line);
             }
             OP_FOR_PREPARE => {
                 let base = a as usize;

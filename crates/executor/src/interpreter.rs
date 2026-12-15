@@ -107,7 +107,7 @@ enum ImportKind {
 }
 
 #[derive(Clone)]
-struct ImportDeclInfo {
+pub(crate) struct ImportDeclInfo {
     dotted: String,
     kind: ImportKind,
     dep_id: Option<usize>,
@@ -123,7 +123,7 @@ impl ImportDeclInfo {
 }
 
 #[derive(Clone)]
-struct LoadedModule {
+pub(crate) struct LoadedModule {
     id: usize,
     stmts: Vec<Stmt>,
     decls: Vec<ImportDeclInfo>,
@@ -151,7 +151,6 @@ pub struct Interpreter {
     id: u64,
     modules: Vec<ModuleEnv>,
     script_args: Vec<String>,
-    current_module: usize,
     project_root: PathBuf,
     project_root_override: Option<PathBuf>,
     module_cache: HashMap<String, usize>,
@@ -178,6 +177,17 @@ pub struct Interpreter {
     vm_protos: Vec<Rc<vm::Proto>>,
     vm_frames: Vec<vm::Frame>,
     vm_frame_pool: Vec<vm::Frame>,
+    // Single-isolate task runtime (SPEC 6.7): every task handle this
+    // interpreter creates registers one runtime here, keyed by the
+    // TaskVal allocation address (identity is the allocation). The
+    // runtime holds the handle Value, keeping the key address stable.
+    tasks: HashMap<usize, Rc<RefCell<vm::TaskRuntime>>>,
+    ready_queue: std::collections::VecDeque<usize>,
+    queued_tasks: HashSet<usize>,
+    current_task: Option<usize>,
+    active_slice_base: Option<usize>,
+    driving: bool,
+    next_task_id: u64,
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
@@ -189,7 +199,6 @@ impl Interpreter {
             id: next_interpreter_id(),
             modules: vec![root],
             script_args: Vec::new(),
-            current_module: 0,
             project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             project_root_override: None,
             module_cache: HashMap::new(),
@@ -205,6 +214,13 @@ impl Interpreter {
             vm_protos: Vec::new(),
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
+            tasks: HashMap::new(),
+            ready_queue: std::collections::VecDeque::new(),
+            queued_tasks: HashSet::new(),
+            current_task: None,
+            active_slice_base: None,
+            driving: false,
+            next_task_id: 1,
         }
     }
     pub fn set_script_args(&mut self, args: Vec<String>) { self.script_args = args; }
@@ -495,7 +511,7 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Enable every bundled standard-library module (std.math, std.json, std.cell)
+    /// Enable every bundled standard-library module (std.math, std.json, std.cell, std.task)
     /// by registering their descriptors (SPEC 10.5/10.6). The CLI enables
     /// all bundled modules this way; an embedder may instead register a
     /// subset via register_bundled_module. An interpreter created with
@@ -745,26 +761,6 @@ impl Interpreter {
         }
     }
 
-    fn init_module(&mut self, loaded: &[LoadedModule], module_id: usize) -> IResult<()> {
-        if self.modules[module_id].initialized { return Ok(()); }
-        let lm = loaded.iter().find(|m| m.id == module_id)
-            .ok_or_else(|| err_kind(0, "value", "internal error: module not loaded"))?
-            .clone();
-        let decls = lm.decls.clone();
-        for decl in &decls {
-            let dep_id = decl.dep_id.ok_or_else(|| err_kind(0, "value", "internal error: unresolved import"))?;
-            self.init_module(loaded, dep_id)?;
-            self.bind_import_decl(module_id, decl)?;
-        }
-        let prev = self.current_module;
-        self.current_module = module_id;
-        let result = self.vm_run_module(&lm.stmts, module_id, module_id == 0);
-        self.current_module = prev;
-        result?;
-        self.freeze_exports(module_id);
-        Ok(())
-    }
-
     fn load_module_graph(&mut self, loaded: &mut Vec<LoadedModule>, stack: &mut Vec<LoadFrame>, dotted: &str, root: &Path) -> IResult<usize> {
         let segments: Vec<&str> = dotted.split('.').collect();
         let is_native_name = segments.first() == Some(&"std") || self.native_modules.contains_key(dotted);
@@ -870,10 +866,11 @@ impl Interpreter {
         Ok(id)
     }
 
-    fn load_repl_imports(&mut self, stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<()> {
+    fn prepare_repl_imports(&mut self, stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<(Vec<LoadedModule>, Vec<ImportDeclInfo>)> {
         validate_import_decls(stmts, decls)?;
         let mut loaded: Vec<LoadedModule> = Vec::new();
-        let result = self.load_repl_imports_inner(decls, &mut loaded);
+        let mut resolved: Vec<ImportDeclInfo> = decls.to_vec();
+        let result = self.prepare_repl_imports_inner(decls, &mut loaded, &mut resolved);
         if result.is_err() {
             // Do not leave failed (never-initialized) modules in the session
             // cache: their statements live only in this call's `loaded` vec,
@@ -892,13 +889,12 @@ impl Interpreter {
                 }
             }
         }
-        result
+        result.map(|()| (loaded, resolved))
     }
 
-    fn load_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>) -> IResult<()> {
+    fn prepare_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>, resolved: &mut Vec<ImportDeclInfo>) -> IResult<()> {
         let root = self.project_root.clone();
         let mut stack: Vec<LoadFrame> = vec![LoadFrame { id: 0, identity: "repl:root".to_string(), display: "main".to_string() }];
-        let mut resolved: Vec<ImportDeclInfo> = decls.to_vec();
         for decl in resolved.iter_mut() {
             let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root)?;
             decl.dep_id = Some(dep_id);
@@ -917,11 +913,9 @@ impl Interpreter {
                 return Err(err_kind(0, "value", format!("cannot bind import name '{}': already defined in this module", binding)));
             }
         }
-        for decl in &resolved {
-            let dep_id = decl.dep_id.ok_or_else(|| err_kind(0, "value", "internal error: unresolved import"))?;
-            self.init_module(loaded, dep_id)?;
-            self.bind_import_decl(0, decl)?;
-        }
+        // Initialization itself runs as root-task steps in vm_run_repl,
+        // so a dependency top-level await suspends the root task
+        // instead of recursing through Rust module loading (SPEC 6.7).
         Ok(())
     }
 
@@ -975,7 +969,6 @@ impl Interpreter {
             env.exports.clear();
             env.initialized = false;
         }
-        self.current_module = 0;
         self.module_cache.insert(identity.clone(), 0);
         let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls: decls.clone() }];
         let mut stack: Vec<LoadFrame> = vec![LoadFrame { id: 0, identity: identity.clone(), display: stem.clone() }];
@@ -987,7 +980,8 @@ impl Interpreter {
         for lm in loaded.iter() {
             validate_import_decls(&lm.stmts, &lm.decls)?;
         }
-        let result = self.init_module(&loaded, 0);
+        let steps = self.module_init_steps(&loaded, 0);
+        let result = self.vm_drive_module_init(loaded, steps).map(|_| ());
         self.collect_cell_cycles();
         result
     }
@@ -1011,7 +1005,8 @@ impl Interpreter {
             for lm in loaded.iter() {
                 validate_import_decls(&lm.stmts, &lm.decls)?;
             }
-            self.init_module(&loaded, id)?;
+            let steps = self.module_init_steps(&loaded, id);
+            self.vm_drive_module_init(loaded.clone(), steps)?;
             Ok(id)
         })();
         match result {
@@ -1145,6 +1140,12 @@ impl HostContext for EngineHostContext<'_> {
     }
     fn register_cell(&mut self, cell: &Value) {
         self.interp.register_cell_value(cell);
+    }
+    fn task_spawn(&mut self, task: &Value) -> NativeResult {
+        self.interp.engine_task_spawn(task)
+    }
+    fn task_yield_now(&mut self) -> NativeResult {
+        Ok(self.interp.engine_task_yield_now())
     }
     fn interpreter_id(&self) -> u64 {
         self.interp.id
@@ -1529,12 +1530,9 @@ mod tests {
     }
 
     #[test]
-    fn async_syntax_is_a_clear_compile_error_until_runtime_lands() {
-        // Temporary bridge: async definitions and 'await' fail to compile
-        // with a clear message instead of panicking or being ignored.
-        err_contains("async function f() { return 1 }\nf()", "async functions are not yet supported");
-        err_contains("x = async () => 1", "async functions are not yet supported");
-        err_contains("await t", "'await' is not yet supported");
+    fn async_functions_and_top_level_await_run() {
+        assert_eq!(ok_value("async function f() { return 1 }\nawait f()").repr(), "1");
+        assert_eq!(ok_value("x = async () => 2\nawait x()").repr(), "2");
         // Synchronous programs are unaffected.
         assert_eq!(ok_value("function f() { return 1 }\nf()").repr(), "1");
     }

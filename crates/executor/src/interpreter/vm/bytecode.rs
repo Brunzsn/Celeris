@@ -95,6 +95,7 @@ pub const OP_CONSTRUCT_PREPARE: u8 = 72; // a=prefix_reg b=prepare_idx c=flag_re
 pub const OP_CONSTRUCT_CHECK: u8 = 73;   // a=head_reg (validate before fields)
 pub const OP_JUMP_IF_FALSE_ABS: u8 = 74;  // a=cond, next word = absolute target ip
 pub const OP_JUMP_IF_BOUND_ABS: u8 = 75;  // a=param, next word = absolute target ip
+pub const OP_AWAIT: u8 = 76;             // a=dest b=src (task suspension, SPEC 6.7)
 
 // ---- operands / metadata --------------------------------------------------
 
@@ -261,6 +262,10 @@ pub struct ExceptionHandler {
 pub struct Proto {
     pub name: Option<String>,
     pub is_function: bool,
+    /// Async callable (SPEC 6.7): calling it returns an unstarted task
+    /// instead of entering the frame. Root/module protos are false;
+    /// top-level code still may `await` inside the root task.
+    pub is_async: bool,
     pub flow_line_zero: bool,
     #[allow(dead_code)]
     pub has_repl_result: bool,
