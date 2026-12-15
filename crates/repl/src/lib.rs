@@ -13,6 +13,11 @@ pub fn run(version: &str) -> i32 {
 pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
     println!("celeris {} - type 'exit' to quit, multi-line blocks are joined automatically", version);
     let mut interp = Interpreter::new();
+    // The CLI enables all bundled modules (SPEC 10.6), including in the REPL.
+    if let Err(e) = interp.register_bundled_modules() {
+        eprintln!("Error: {}", e);
+        return 1;
+    }
     match root {
         Some(root) => interp.set_project_root(root),
         None => {
