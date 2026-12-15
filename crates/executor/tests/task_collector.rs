@@ -655,3 +655,72 @@ fn no_shared_handles_pays_zero_collector_cost() {
     assert_eq!(interp.live_task_count(), 0);
 }
 
+#[test]
+fn cancelled_task_cycles_stress_is_reclaimed() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let mut interp = repl_interp();
+    let v = run_value(&mut interp, r#"
+from std.task import cancel, spawn, yield_now
+from std.cell import cell
+from myapp.tcoll import make_dropbox, drop_count
+async function cyc(c, h) {
+    await yield_now()
+    return h
+}
+async function main() {
+    ok = 0
+    for i in range(40) {
+        c = cell(none)
+        t = cyc(c, make_dropbox())
+        c.set([c, t])
+        cancel(t)
+        kind = ""
+        try { await t } catch e { kind = e.kind }
+        if kind == "cancelled" { ok = ok + 1 }
+        t = none
+        c = none
+    }
+    return [ok, drop_count()]
+}
+await main()
+"#);
+    assert_eq!(v.repr(), "[40, 40]", "every cancelled frame dropbox drops during the loop");
+    let _ = interp.collect_scoped_cycles();
+    assert_eq!(drops(), 40);
+    assert_eq!(interp.live_task_count(), 0);
+    assert_eq!(interp.live_cell_count(), 0);
+
+    DROPS.store(0, Ordering::SeqCst);
+    let mut interp2 = repl_interp();
+    run_ok(&mut interp2, r#"
+from std.task import cancel, spawn, yield_now
+from std.cell import cell
+from myapp.tcoll import make_dropbox
+holder = cell(none)
+async function victim() {
+    h = make_dropbox()
+    c = cell(none)
+    c.set([c, holder.get()])
+    try { await yield_now(); await yield_now() } catch e { return [c, h, e.kind] }
+    return [c, h, "ran"]
+}
+t = victim()
+holder.set(t)
+spawn(t)
+await yield_now()
+await yield_now()
+cancel(t)
+r = await t
+holder = none
+t = none
+r = none
+"#);
+    assert_eq!(drops(), 0, "cancelled result cycle is garbage-but-not-yet-collected");
+    let reclaimed = interp2.collect_scoped_cycles();
+    assert!(reclaimed >= 2, "holder cell + victim cell + task reclaimed, got {}", reclaimed);
+    assert_eq!(drops(), 1);
+    assert_eq!(interp2.live_task_count(), 0);
+    assert_eq!(interp2.live_cell_count(), 0);
+}
+
