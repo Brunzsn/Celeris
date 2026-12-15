@@ -141,6 +141,10 @@ pub struct NativeFunctionIdentity {
     pub name: String,
     pub arity: crate::host::Arity,
     pub func: NativeFn,
+    /// Async producer for async native values (SPEC 10.6); `None`
+    /// for synchronous functions. Carried like `func` so the default
+    /// same-process resolver can rebuild an equivalent value.
+    pub async_func: Option<crate::host::AsyncNativeFn>,
     pub source_interpreter_id: u64,
 }
 
@@ -164,6 +168,7 @@ impl NativeFunctionIdentity {
             name: func.name.clone(),
             arity: func.arity,
             func: func.func,
+            async_func: func.async_func,
             source_interpreter_id: func.interpreter_id,
         }
     }
@@ -333,13 +338,23 @@ pub trait TransferResolver {
     /// Rebind a native function by module/export to the destination's
     /// fresh native instance.
     fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
-        Ok(Value::NativeFunction(Rc::new(NativeFnVal {
-            module: identity.module.clone(),
-            name: identity.name.clone(),
-            arity: identity.arity,
-            func: identity.func,
-            interpreter_id: identity.source_interpreter_id,
-        })))
+        let val = match identity.async_func {
+            Some(f) => NativeFnVal::new_async(
+                identity.module.clone(),
+                identity.name.clone(),
+                identity.arity,
+                f,
+                identity.source_interpreter_id,
+            ),
+            None => NativeFnVal::new_sync(
+                identity.module.clone(),
+                identity.name.clone(),
+                identity.arity,
+                identity.func,
+                identity.source_interpreter_id,
+            ),
+        };
+        Ok(Value::NativeFunction(Rc::new(val)))
     }
 
     /// Rebind a builtin by name.

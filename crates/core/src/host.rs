@@ -5,12 +5,36 @@
 //! rule: never hold a RefCell borrow guard of host state across a call
 //! into the engine (call/invoke); copy out what is needed, release
 //! the borrow, call, then re-borrow.
+//!
+//! Async host operations (SPEC 10.6 "Call contract", 6.7, 10.7): an
+//! async native callable's producer runs on the calling isolate's
+//! thread when its lazy task starts. It validates/converts its
+//! arguments to owned host data, then either returns an immediately
+//! ready result or a pending owned `HostOp`. The runtime polls the
+//! operation on the isolate thread; the operation's waker
+//! (`HostWaker`) is `Send + Sync` and may be triggered from any
+//! thread to append the owning task to the ready queue. A `HostOp`
+//! must not call back into the engine from `poll`/`cancel` (its
+//! context is engine-neutral and carries no `HostContext`), must
+//! not hold `RefCell`/`Mutex` guards across a `Pending` return,
+//! and must not retain strong `Value` handles after the producer
+//! returns `Pending`. Cancellation is delivered (when unmasked and
+//! unshielded) by the runtime calling `cancel`, dropping the
+//! operation, and resuming the task with the `"cancelled"` error;
+//! the parallel cancellation slice owns
+//! `HostContext::check_cancelled` for synchronous native calls —
+//! this module deliberately does not declare that method. The
+//! executor suspension bridge and `std.time` are the next slice;
+//! until then, calling an async native value through the synchronous
+//! executor path yields a clear "not wired yet" host error.
 
 use crate::value::{Number, Value};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Stable Levitas error kinds used by the host API (SPEC 6.2).
 pub const KIND_HOST: &str = "host";
@@ -123,6 +147,323 @@ impl Arity {
 
 pub type NativeFn = fn(&mut dyn HostContext, &[Value]) -> NativeResult;
 pub type NativeInitFn = fn(&mut dyn HostContext) -> Result<Vec<NativeExport>, HostError>;
+/// Result of polling a host operation (SPEC 10.6): the operation is
+/// either complete or must be polled again after its waker fires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Poll<T> {
+    Ready(T),
+    Pending,
+}
+
+impl<T> Poll<T> {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Poll::Ready(_))
+    }
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Poll::Pending)
+    }
+    pub fn ready(self) -> Option<T> {
+        match self {
+            Poll::Ready(v) => Some(v),
+            Poll::Pending => None,
+        }
+    }
+}
+
+impl<T> From<T> for Poll<T> {
+    fn from(v: T) -> Self {
+        Poll::Ready(v)
+    }
+}
+
+/// Engine-agnostic wake callback behind a `HostWaker`. Implementations
+/// must be safe to call from any thread; the runtime implementation
+/// appends the owning task to its isolate ready queue (SPEC 10.6).
+pub trait WakeHandler: Send + Sync {
+    fn wake(&self);
+}
+
+struct FnWake<F>(F);
+
+impl<F: Fn() + Send + Sync> WakeHandler for FnWake<F> {
+    fn wake(&self) {
+        (self.0)();
+    }
+}
+
+struct NoopWake;
+
+impl WakeHandler for NoopWake {
+    fn wake(&self) {}
+}
+
+/// A clonable, `Send + Sync` handle that may be triggered from any
+/// thread to notify the runtime that the owning task may be ready to
+/// poll again. Clones share one underlying handler (and identity).
+/// Operations store a clone in their external completion source
+/// (timer, socket, reactor registration) and call `wake` when ready;
+/// they must not poll the operation themselves from that thread.
+#[derive(Clone)]
+pub struct HostWaker {
+    inner: Arc<dyn WakeHandler>,
+    token: Arc<()>,
+}
+
+impl std::fmt::Debug for HostWaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostWaker").field("identity", &self.identity()).finish()
+    }
+}
+
+impl HostWaker {
+    pub fn new<H: WakeHandler + 'static>(handler: H) -> Self {
+        HostWaker { inner: Arc::new(handler), token: Arc::new(()) }
+    }
+    pub fn from_arc(inner: Arc<dyn WakeHandler>) -> Self {
+        HostWaker { inner, token: Arc::new(()) }
+    }
+    pub fn from_fn<F: Fn() + Send + Sync + 'static>(f: F) -> Self {
+        Self::new(FnWake(f))
+    }
+    /// A waker that does nothing; useful for operations that are
+    /// driven purely by polling (tests, immediate-ready ops).
+    pub fn noop() -> Self {
+        Self::new(NoopWake)
+    }
+    pub fn wake(&self) {
+        self.inner.wake();
+    }
+    /// Stable identity of the shared handler, for driver registries
+    /// keyed by waker. Clones share an identity; distinct wakers differ.
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.token) as usize
+    }
+    /// True when both wakers share one underlying handler.
+    pub fn same_handler(&self, other: &HostWaker) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl WakeHandler for HostWaker {
+    fn wake(&self) {
+        self.inner.wake();
+    }
+}
+
+/// Optional embedder-supplied reactor for pending host operations
+/// (SPEC 10.6 "Embedding API"). The executor stores the configured
+/// driver (this slice) and the next slice's suspension bridge will
+/// construct `HostOpContext`s carrying it, so an operation can
+/// register its waker, or ask to be woken after a delay, without ever
+/// calling into the engine. Implementations must be `Send + Sync`,
+/// non-blocking, and must not call the engine (they may be invoked
+/// from `poll` on the isolate thread); `wake` may be called from
+/// any thread the driver owns — and the driver must start such
+/// threads lazily, only when an operation actually needs it
+/// (SPEC 13.3: no startup threads for sync scripts).
+pub trait HostAsyncDriver: Send + Sync {
+    /// Human-readable driver name for diagnostics/config surfacing.
+    fn name(&self) -> &str {
+        "unnamed host async driver"
+    }
+    /// Register `waker` for notification when the pending operation's
+    /// external prerequisite completes. Default: unsupported.
+    fn register_waker(&self, _waker: &HostWaker) -> Result<(), HostError> {
+        Err(HostError::host("host async driver does not register wakers"))
+    }
+    /// Arrange for `waker` to be woken after `delay` (timer drivers).
+    /// Default: unsupported.
+    fn schedule_wake(&self, _delay: Duration, _waker: HostWaker) -> Result<(), HostError> {
+        Err(HostError::host("host async driver does not schedule wakeups"))
+    }
+    /// Best-effort detach of a previously registered waker (on
+    /// completion, cancellation, or drop). Default: no-op.
+    fn unregister_waker(&self, _waker: &HostWaker) {}
+}
+
+fn no_driver_error() -> HostError {
+    HostError::host("no host async driver configured for this interpreter")
+}
+
+/// Engine-neutral context handed to `HostOp::poll`. It carries no
+/// `HostContext`, so a pending operation cannot call back into the
+/// engine; it exposes only the task waker and the optional configured
+/// `HostAsyncDriver`.
+pub struct HostOpContext {
+    waker: HostWaker,
+    driver: Option<Arc<dyn HostAsyncDriver>>,
+}
+
+impl HostOpContext {
+    pub fn new(waker: HostWaker) -> Self {
+        HostOpContext { waker, driver: None }
+    }
+    pub fn with_driver(waker: HostWaker, driver: Option<Arc<dyn HostAsyncDriver>>) -> Self {
+        HostOpContext { waker, driver }
+    }
+    pub fn waker(&self) -> &HostWaker {
+        &self.waker
+    }
+    pub fn wake(&self) {
+        self.waker.wake();
+    }
+    pub fn driver(&self) -> Option<&Arc<dyn HostAsyncDriver>> {
+        self.driver.as_ref()
+    }
+    pub fn has_driver(&self) -> bool {
+        self.driver.is_some()
+    }
+    /// Hand this task's waker to the configured driver. Called by an
+    /// operation during `poll` when it has arranged its external
+    /// prerequisite with that driver.
+    pub fn register_pending(&self) -> Result<(), HostError> {
+        match &self.driver {
+            Some(d) => d.register_waker(&self.waker),
+            None => Err(no_driver_error()),
+        }
+    }
+    /// Ask the configured driver to wake this task after `delay`.
+    pub fn schedule_wake_after(&self, delay: Duration) -> Result<(), HostError> {
+        match &self.driver {
+            Some(d) => d.schedule_wake(delay, self.waker.clone()),
+            None => Err(no_driver_error()),
+        }
+    }
+    /// Detach this task's waker from the configured driver, if any.
+    pub fn unregister_pending(&self) {
+        if let Some(d) = &self.driver {
+            d.unregister_waker(&self.waker);
+        }
+    }
+}
+
+/// An owned asynchronous host operation (SPEC 10.6). Created by an
+/// async native producer at task start, polled by the runtime on the
+/// owning isolate's thread, and dropped deterministically on
+/// completion, cancellation, or task teardown. The operation itself
+/// is isolate-thread-owned and deliberately not `Send`: `Value`s are
+/// isolate-local `Rc` handles, and only the `HostWaker` (plus any
+/// `Send` state the operation shares with its external completion
+/// source behind its own synchronization) crosses threads.
+///
+/// Contract:
+/// - `poll` must not call into the engine, hold host-state borrows
+///   across returning `Pending`, or retain strong `Value` handles
+///   (convert arguments to owned data in the producer, before
+///   returning `Pending`).
+/// - `cancel` is the cancellation hook: the runtime calls it when
+///   an unmasked cancellation is delivered to a task suspended on
+///   this operation, then drops the operation. (While shielded, the
+///   request is recorded but `cancel` is not called — SPEC 6.7.)
+///   `cancel` and `Drop` must release host resources and leave no
+///   callbacks or background work referencing isolate state; a cloned
+///   `HostWaker` held by an external source is the only permitted
+///   back-reference, and waking a dropped operation must be harmless
+///   (the runtime ignores stale wakes).
+pub trait HostOp {
+    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult>;
+    /// Cancellation hook (SPEC 6.7/10.6). Default: no-op.
+    fn cancel(&mut self) {}
+}
+
+pub type BoxedHostOp = Box<dyn HostOp>;
+
+/// A `HostOp` that is ready on its first poll. Polling again (a
+/// runtime bug) yields a catchable host error rather than panicking.
+pub struct ReadyHostOp {
+    result: Option<NativeResult>,
+}
+
+impl ReadyHostOp {
+    pub fn new(result: NativeResult) -> Self {
+        ReadyHostOp { result: Some(result) }
+    }
+    pub fn ready(value: Value) -> Self {
+        Self::new(Ok(value))
+    }
+}
+
+impl HostOp for ReadyHostOp {
+    fn poll(&mut self, _context: &HostOpContext) -> Poll<NativeResult> {
+        match self.result.take() {
+            Some(r) => Poll::Ready(r),
+            None => Poll::Ready(Err(HostError::host("host operation polled after completion"))),
+        }
+    }
+    fn cancel(&mut self) {
+        self.result = None;
+    }
+}
+
+/// Convenience constructor for an immediately-ready boxed operation.
+pub fn ready_host_op(result: NativeResult) -> BoxedHostOp {
+    Box::new(ReadyHostOp::new(result))
+}
+
+/// What an async native producer returns at task start: either an
+/// immediately ready result, or a pending owned operation the runtime
+/// will poll. A producer `Err` is a start failure surfaced at the
+/// awaiting call site exactly like a synchronous native `Err`.
+pub enum AsyncNativeStart {
+    Ready(NativeResult),
+    Pending(BoxedHostOp),
+}
+
+impl std::fmt::Debug for AsyncNativeStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AsyncNativeStart::Ready(r) => f.debug_tuple("Ready").field(r).finish(),
+            AsyncNativeStart::Pending(_) => f.write_str("Pending(<host op>)"),
+        }
+    }
+}
+
+impl AsyncNativeStart {
+    pub fn ready(value: Value) -> Self {
+        AsyncNativeStart::Ready(Ok(value))
+    }
+    pub fn ready_result(result: NativeResult) -> Self {
+        AsyncNativeStart::Ready(result)
+    }
+    pub fn pending(op: BoxedHostOp) -> Self {
+        AsyncNativeStart::Pending(op)
+    }
+    pub fn pending_op(op: impl HostOp + 'static) -> Self {
+        AsyncNativeStart::Pending(Box::new(op))
+    }
+    pub fn is_ready(&self) -> bool {
+        matches!(self, AsyncNativeStart::Ready(_))
+    }
+    pub fn is_pending(&self) -> bool {
+        matches!(self, AsyncNativeStart::Pending(_))
+    }
+}
+
+impl From<NativeResult> for AsyncNativeStart {
+    fn from(r: NativeResult) -> Self {
+        AsyncNativeStart::Ready(r)
+    }
+}
+
+impl From<BoxedHostOp> for AsyncNativeStart {
+    fn from(op: BoxedHostOp) -> Self {
+        AsyncNativeStart::Pending(op)
+    }
+}
+
+/// Producer shape of an async native module function (SPEC 10.6):
+/// invoked by the bridge only when the lazy task starts, after arity
+/// validation. The producer extracts owned arguments and returns an
+/// immediate result or a pending `HostOp`; it must not retain strong
+/// `Value` handles in a returned pending operation.
+pub type AsyncNativeFn =
+    fn(&mut dyn HostContext, &[Value]) -> Result<AsyncNativeStart, HostError>;
+
+/// Producer shape of an async host-value method: like
+/// `AsyncNativeFn` plus the receiver. Same producer/ownership rules.
+pub type AsyncHostMethodFn<T> =
+    fn(&mut dyn HostContext, &T, &[Value]) -> Result<AsyncNativeStart, HostError>;
+
 
 /// The only window from native code back into the engine (SPEC 10.6).
 pub trait HostContext {
@@ -350,9 +691,28 @@ fn is_valid_dotted_name(name: &str) -> bool {
 pub enum MethodKind {
     ReadOnly,
     Mutating,
+    /// Async host operation (SPEC 10.6/10.7): calling the method
+    /// behaves like calling an `async function` — the producer runs
+    /// at task start and yields a `HostOp`, never a synchronous
+    /// result. Host methods act through the shared handle either
+    /// way, so `Async` replaces (not combines with) the other kinds.
+    Async,
+}
+
+impl MethodKind {
+    pub fn is_async(&self) -> bool {
+        matches!(self, MethodKind::Async)
+    }
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, MethodKind::ReadOnly)
+    }
+    pub fn is_mutating(&self) -> bool {
+        matches!(self, MethodKind::Mutating)
+    }
 }
 
 pub type HostMethodFn<T> = fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult;
+/// (Async producer shape: see `AsyncHostMethodFn` above.)
 pub type HostPropertyFn<T> = fn(&mut dyn HostContext, &T) -> NativeResult;
 pub type HostDisplayFn<T> = fn(&T) -> String;
 pub type HostEqFn<T> = fn(&T, &T) -> bool;
@@ -361,6 +721,9 @@ pub type HostStepFn<T> = fn(&T) -> Result<Option<Value>, HostError>;
 pub type HostCloseFn<T> = fn(&T) -> Result<(), HostError>;
 
 type ErasedMethodFn = Rc<dyn Fn(&mut dyn HostContext, &dyn Any, &[Value]) -> NativeResult>;
+type ErasedAsyncMethodFn = Rc<
+    dyn Fn(&mut dyn HostContext, &dyn Any, &[Value]) -> Result<AsyncNativeStart, HostError>,
+>;
 type ErasedPropertyFn = Rc<dyn Fn(&mut dyn HostContext, &dyn Any) -> NativeResult>;
 type ErasedDisplayFn = Rc<dyn Fn(&dyn Any) -> String>;
 type ErasedEqFn = Rc<dyn Fn(&dyn Any, &dyn Any) -> bool>;
@@ -373,7 +736,10 @@ struct ErasedMethod {
     name: String,
     arity: Arity,
     kind: MethodKind,
-    func: ErasedMethodFn,
+    /// Synchronous producer; `None` exactly when `kind` is `Async`.
+    func: Option<ErasedMethodFn>,
+    /// Async producer; `Some` exactly when `kind` is `Async`.
+    async_func: Option<ErasedAsyncMethodFn>,
 }
 
 #[derive(Clone)]
@@ -426,6 +792,21 @@ impl HostDescriptor {
     }
     pub fn method_names(&self) -> Vec<String> {
         self.methods.iter().map(|m| m.name.clone()).collect()
+    }
+    /// Method classification by name (`Async` for async producers),
+    /// or `None` when the descriptor declares no such method.
+    pub fn method_kind(&self, name: &str) -> Option<MethodKind> {
+        self.methods.iter().find(|m| m.name == name).map(|m| m.kind)
+    }
+    pub fn is_async_method(&self, name: &str) -> bool {
+        self.method_kind(name) == Some(MethodKind::Async)
+    }
+    pub fn async_method_names(&self) -> Vec<String> {
+        self.methods
+            .iter()
+            .filter(|m| m.kind.is_async())
+            .map(|m| m.name.clone())
+            .collect()
     }
     pub fn wrap<T: 'static>(self: &Rc<Self>, value: T) -> Result<Value, HostError> {
         if TypeId::of::<T>() != self.type_id {
@@ -525,7 +906,58 @@ impl HostValue {
         if self.closed.get() {
             return Err(self.closed_error());
         }
-        (m.func)(ctx, &*self.state, args)
+        if m.kind.is_async() {
+            return Err(HostError::host(format!(
+                "async host method '{}' on '{}' is not wired yet: executor async host-operation bridge lands in next slice",
+                method, desc.name
+            )));
+        }
+        match &m.func {
+            Some(f) => f(ctx, &*self.state, args),
+            None => Err(HostError::host(format!(
+                "host method '{}' on '{}' has no synchronous producer",
+                method, desc.name
+            ))),
+        }
+    }
+    /// True when `method` is declared async on this value's descriptor.
+    pub fn is_async_method(&self, method: &str) -> bool {
+        self.descriptor.is_async_method(method)
+    }
+    /// Start an async host method (SPEC 10.6): the bridge entry point
+    /// for the next slice's executor. Arity is checked here (the
+    /// bridge contract), closed handles are rejected, and the
+    /// producer runs now — at task start — so it can extract owned
+    /// arguments before returning `Pending`. Calling this on a
+    /// synchronous or unknown method is a host error, never a fake
+    /// synchronous result.
+    pub fn start_async_method(
+        &self,
+        ctx: &mut dyn HostContext,
+        method: &str,
+        args: &[Value],
+    ) -> Result<AsyncNativeStart, HostError> {
+        let desc = &self.descriptor;
+        let Some(m) = desc.methods.iter().find(|m| m.name == method) else {
+            return Err(HostError::type_error(format!("host has no method '{}'", method)));
+        };
+        m.arity.check(method, args.len())?;
+        if self.closed.get() {
+            return Err(self.closed_error());
+        }
+        if !m.kind.is_async() {
+            return Err(HostError::host(format!(
+                "host method '{}' on '{}' is not async; use call_method",
+                method, desc.name
+            )));
+        }
+        match &m.async_func {
+            Some(f) => f(ctx, &*self.state, args),
+            None => Err(HostError::host(format!(
+                "async host method '{}' on '{}' has no producer",
+                method, desc.name
+            ))),
+        }
     }
     pub fn property(&self, ctx: &mut dyn HostContext, name: &str) -> NativeResult {
         if self.closed.get() {
@@ -565,6 +997,7 @@ pub struct HostType<T> {
     name: String,
     display: Option<HostDisplayFn<T>>,
     methods: Vec<(String, Arity, MethodKind, HostMethodFn<T>)>,
+    async_methods: Vec<(String, Arity, AsyncHostMethodFn<T>)>,
     properties: Vec<(String, HostPropertyFn<T>)>,
     eq: Option<HostEqFn<T>>,
     hash: Option<HostHashFn<T>>,
@@ -578,6 +1011,7 @@ impl<T: 'static> HostType<T> {
             name: name.into(),
             display: None,
             methods: Vec::new(),
+            async_methods: Vec::new(),
             properties: Vec::new(),
             eq: None,
             hash: None,
@@ -595,6 +1029,14 @@ impl<T: 'static> HostType<T> {
     }
     pub fn mutating_method(self, name: impl Into<String>, arity: Arity, f: HostMethodFn<T>) -> Self {
         self.method(name, arity, MethodKind::Mutating, f)
+    }
+    /// Declare an async method (SPEC 10.6): `f` is the producer run
+    /// at task start; it must extract owned arguments and return an
+    /// immediate result or a pending `HostOp` (see `HostOp`).
+    /// Classified `MethodKind::Async` in the built descriptor.
+    pub fn async_method(mut self, name: impl Into<String>, arity: Arity, f: AsyncHostMethodFn<T>) -> Self {
+        self.async_methods.push((name.into(), arity, f));
+        self
     }
     pub fn property(mut self, name: impl Into<String>, f: HostPropertyFn<T>) -> Self {
         self.properties.push((name.into(), f));
@@ -615,7 +1057,13 @@ impl<T: 'static> HostType<T> {
             return Err(HostError::host("host type name must not be empty"));
         }
         let mut seen: HashSet<&str> = HashSet::new();
-        for (name, arity, _, _) in &self.methods {
+        let declared: Vec<(&String, &Arity)> = self
+            .methods
+            .iter()
+            .map(|(name, arity, _, _)| (name, arity))
+            .chain(self.async_methods.iter().map(|(name, arity, _)| (name, arity)))
+            .collect();
+        for (name, arity) in declared {
             if !is_valid_export_name(name) {
                 return Err(HostError::host(format!("invalid method name '{}' in host type '{}'", name, self.name)));
             }
@@ -651,17 +1099,30 @@ impl<T: 'static> HostType<T> {
                 None => "<host>".to_string(),
             }) as ErasedDisplayFn
         });
-        let methods = self.methods.into_iter().map(|(name, arity, kind, f)| ErasedMethod {
+        let mut methods: Vec<ErasedMethod> = self.methods.into_iter().map(|(name, arity, kind, f)| ErasedMethod {
             name,
             arity,
             kind,
-            func: Rc::new(move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
+            func: Some(Rc::new(move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
                 match state.downcast_ref::<T>() {
                     Some(t) => f(ctx, t, args),
                     None => Err(HostError::host("host value has unexpected type")),
                 }
-            }),
+            })),
+            async_func: None,
         }).collect();
+        methods.extend(self.async_methods.into_iter().map(|(name, arity, f)| ErasedMethod {
+            name,
+            arity,
+            kind: MethodKind::Async,
+            func: None,
+            async_func: Some(Rc::new(move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
+                match state.downcast_ref::<T>() {
+                    Some(t) => f(ctx, t, args),
+                    None => Err(HostError::host("host value has unexpected type")),
+                }
+            })),
+        }));
         let properties = self.properties.into_iter().map(|(name, f)| ErasedProperty {
             name,
             func: Rc::new(move |ctx: &mut dyn HostContext, state: &dyn Any| {
@@ -712,16 +1173,77 @@ impl<T: 'static> HostType<T> {
     }
 }
 
+fn async_native_not_wired(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    Err(HostError::host(
+        "async native function called synchronously: use the async host-operation bridge (executor bridge lands in next slice)",
+    ))
+}
+
 #[derive(Debug)]
 pub struct NativeFnVal {
     pub module: String,
     pub name: String,
     pub arity: Arity,
+    /// Synchronous producer. For async values this is a stub that
+    /// always errors: the real producer is `async_func` and must be
+    /// invoked by the async bridge at task start, never here.
     pub func: NativeFn,
+    /// Async producer, present exactly for async native values
+    /// (SPEC 10.6). `None` for ordinary synchronous functions.
+    pub async_func: Option<AsyncNativeFn>,
     pub interpreter_id: u64,
 }
 
 impl NativeFnVal {
+    pub fn new_sync(
+        module: impl Into<String>,
+        name: impl Into<String>,
+        arity: Arity,
+        func: NativeFn,
+        interpreter_id: u64,
+    ) -> Self {
+        NativeFnVal { module: module.into(), name: name.into(), arity, func, async_func: None, interpreter_id }
+    }
+    pub fn new_async(
+        module: impl Into<String>,
+        name: impl Into<String>,
+        arity: Arity,
+        func: AsyncNativeFn,
+        interpreter_id: u64,
+    ) -> Self {
+        NativeFnVal {
+            module: module.into(),
+            name: name.into(),
+            arity,
+            func: async_native_not_wired,
+            async_func: Some(func),
+            interpreter_id,
+        }
+    }
+    /// Start this async native value (SPEC 10.6 bridge entry for
+    /// the next slice's executor): arity is checked here, then the
+    /// producer runs — at task start, never at call-site evaluation.
+    /// Synchronous values are rejected; use `func` for those.
+    pub fn start_async(
+        &self,
+        ctx: &mut dyn HostContext,
+        args: &[Value],
+    ) -> Result<AsyncNativeStart, HostError> {
+        self.arity.check(&self.name, args.len())?;
+        match self.async_func {
+            Some(f) => f(ctx, args),
+            None => Err(HostError::host(format!(
+                "native function {} is not async; use its synchronous producer",
+                self.qualified_name()
+            ))),
+        }
+    }
+    pub fn is_async(&self) -> bool {
+        self.async_func.is_some()
+    }
+    pub fn is_sync(&self) -> bool {
+        self.async_func.is_none()
+    }
     pub fn qualified_name(&self) -> String { format!("{}.{}", self.module, self.name) }
     pub fn display(&self) -> String { format!("<native {}>", self.qualified_name()) }
 }
@@ -729,6 +1251,10 @@ impl NativeFnVal {
 #[derive(Debug, Clone)]
 pub enum NativeExport {
     Function { name: String, arity: Arity, func: NativeFn },
+    /// Async native callable (SPEC 10.6): calling it returns an
+    /// unstarted lazy task; `func` is its producer, invoked by the
+    /// bridge at task start after arity validation.
+    AsyncFunction { name: String, arity: Arity, func: AsyncNativeFn },
     Constant { name: String, value: Value },
 }
 
@@ -736,13 +1262,32 @@ impl NativeExport {
     pub fn function(name: impl Into<String>, arity: Arity, func: NativeFn) -> Self {
         NativeExport::Function { name: name.into(), arity, func }
     }
+    pub fn async_function(name: impl Into<String>, arity: Arity, func: AsyncNativeFn) -> Self {
+        NativeExport::AsyncFunction { name: name.into(), arity, func }
+    }
     pub fn constant(name: impl Into<String>, value: Value) -> Self {
         NativeExport::Constant { name: name.into(), value }
     }
     pub fn name(&self) -> &str {
         match self {
             NativeExport::Function { name, .. } => name,
+            NativeExport::AsyncFunction { name, .. } => name,
             NativeExport::Constant { name, .. } => name,
+        }
+    }
+    pub fn is_async(&self) -> bool {
+        matches!(self, NativeExport::AsyncFunction { .. })
+    }
+    pub fn is_function(&self) -> bool {
+        matches!(self, NativeExport::Function { .. } | NativeExport::AsyncFunction { .. })
+    }
+    /// Declared arity for function exports (sync or async); `None`
+    /// for constants.
+    pub fn arity(&self) -> Option<Arity> {
+        match self {
+            NativeExport::Function { arity, .. } => Some(*arity),
+            NativeExport::AsyncFunction { arity, .. } => Some(*arity),
+            NativeExport::Constant { .. } => None,
         }
     }
 }
@@ -757,7 +1302,7 @@ pub fn validate_exports(module_name: &str, exports: &[NativeExport]) -> Result<(
         if !seen.insert(name) {
             return Err(format!("duplicate export '{}' in native module '{}'", name, module_name));
         }
-        if let NativeExport::Function { arity, .. } = export {
+        if let Some(arity) = export.arity() {
             arity.validate().map_err(|e| format!("invalid arity for export '{}' in native module '{}': {}", name, module_name, e.message()))?;
         }
     }
@@ -787,6 +1332,14 @@ impl NativeModule {
     }
     pub fn function(mut self, name: impl Into<String>, arity: Arity, func: NativeFn) -> Self {
         self.exports.push(NativeExport::function(name, arity, func));
+        self
+    }
+    /// Declare an async native function export (SPEC 10.6): the
+    /// materialized value is an ordinary native function value;
+    /// calling it (in the next slice's executor bridge) returns an
+    /// unstarted lazy task whose start runs `func` as the producer.
+    pub fn async_function(mut self, name: impl Into<String>, arity: Arity, func: AsyncNativeFn) -> Self {
+        self.exports.push(NativeExport::async_function(name, arity, func));
         self
     }
     pub fn constant(mut self, name: impl Into<String>, value: Value) -> Self {
@@ -882,6 +1435,20 @@ mod tests {
             (Value::float(1.0), Value::str("b")),
         ]).unwrap();
         assert_eq!(m.repr(), "{1: \"b\"}");
+    }
+
+    #[test]
+    fn poll_and_ready_op_unit() {
+        assert!(Poll::<i32>::Pending.is_pending());
+        assert_eq!(Poll::Ready(1).ready(), Some(1));
+        let ctx = HostOpContext::new(HostWaker::noop());
+        let mut op = ReadyHostOp::ready(Value::int(3));
+        assert_eq!(op.poll(&ctx), Poll::Ready(Ok(Value::int(3))));
+        let w1 = HostWaker::noop();
+        let w2 = w1.clone();
+        assert!(w1.same_handler(&w2));
+        let w3 = HostWaker::noop();
+        assert!(!w3.same_handler(&w1));
     }
 
     #[test]
