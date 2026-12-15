@@ -395,7 +395,7 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Enable every bundled standard-library module (currently std.math)
+    /// Enable every bundled standard-library module (std.math, std.json)
     /// by registering their descriptors (SPEC 10.5/10.6). The CLI enables
     /// all bundled modules this way; an embedder may instead register a
     /// subset via register_bundled_module. An interpreter created with

@@ -73,7 +73,10 @@ impl ErrorReport {
 
     /// Render as in SPEC 11.1 (file wrapper output for file runs).
     pub fn render(&self) -> String {
-        if self.kind == "parse" && self.line > 0 {
+        // Lex/parse position errors carry a column; runtime errors
+        // whose kind is merely "parse" (e.g. from std.json) have
+        // column 0 and render in the runtime 'Error: line N:' form.
+        if self.kind == "parse" && self.line > 0 && self.column > 0 {
             format!(
                 "{}:{}:{}: {}",
                 self.path.as_deref().unwrap_or("<source>"),

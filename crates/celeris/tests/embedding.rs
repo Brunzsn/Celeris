@@ -975,6 +975,22 @@ fn bundled_std_math_default_rejects_subset_and_all_enable() {
 }
 
 #[test]
+fn runtime_parse_kind_error_renders_as_runtime_not_position() {
+    // A native runtime failure with kind "parse" is not a lex/parse
+    // position error: it renders as 'Error: line N: ...' (SPEC 11.1).
+    let (builder, _out) = captured();
+    let mut interp = builder.enable_all_bundled_modules().build().expect("build");
+    let err = interp
+        .run_source("from std.json import parse\nx = parse(\"{bad\")\n")
+        .expect_err("json parse failure");
+    assert_eq!(err.kind(), "parse");
+    assert_eq!(err.line(), 2);
+    assert_eq!(err.column(), 0);
+    assert!(err.render().starts_with("Error: line 2: "), "{}", err.render());
+    assert!(err.message().contains("expected string key"), "{}", err.message());
+}
+
+#[test]
 fn number_values_round_trip_through_call_function() {
     let mut interp = Interpreter::builder().build().expect("build");
     interp
