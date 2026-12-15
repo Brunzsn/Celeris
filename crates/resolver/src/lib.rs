@@ -80,6 +80,7 @@ fn collect_block_bindings(stmts: &[Stmt], bound: &mut HashSet<String>) {
                     collect_block_bindings(body, bound);
                 }
             }
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
             StmtKind::Break | StmtKind::Continue | StmtKind::Return(None) | StmtKind::Throw(_) => {}
         }
     }
@@ -288,6 +289,7 @@ fn walk_stmt(
             }
         }
         StmtKind::Throw(expr) => walk_expr(expr, globals, scopes, is_builtin, out),
+        StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
         StmtKind::Break | StmtKind::Continue => {}
     }
 }

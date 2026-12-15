@@ -19,6 +19,14 @@ pub struct FunctionVal {
     /// in the closure raises the uninitialized-local error instead of falling
     /// back to a module global or builtin. Disjoint from captured.
     pub captured_uninitialized: HashSet<String>,
+    pub module_id: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleVal {
+    pub id: usize,
+    pub display: String,
+    pub identity: String,
 }
 
 /// A record declaration: nominal identity is this allocation (Rc identity),
@@ -189,6 +197,7 @@ pub enum Value {
     Builtin(String),
     EnumType(Rc<EnumTypeVal>),
     EnumValue(Rc<EnumVal>),
+    Module(ModuleVal),
     RecordType(Rc<RecordTypeVal>),
     Record(Rc<RecordVal>),
     Error(Rc<ErrorVal>),
@@ -216,6 +225,7 @@ impl Value {
             Value::List(_) => "list".to_string(),
             Value::Map(_) => "map".to_string(),
             Value::Function(_) | Value::Builtin(_) => "function".to_string(),
+            Value::Module(_) => "module".to_string(),
             Value::Error(_) => "error".to_string(),
             Value::EnumType(_) | Value::RecordType(_) => "type".to_string(),
             Value::EnumValue(v) => v.enum_type.name.clone(),
@@ -323,6 +333,7 @@ impl fmt::Display for Value {
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
             Value::EnumType(d) => write!(f, "<enum {}>", d.name),
             Value::EnumValue(v) => write!(f, "{}", v.render()),
+            Value::Module(m) => write!(f, "<module {}>", m.display),
             Value::Error(payload) => write!(f, "{}", payload.message),
         }
     }
@@ -376,6 +387,7 @@ impl PartialEq for Value {
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => a == b,
             (Value::EnumType(a), Value::EnumType(b)) => Rc::ptr_eq(a, b),
+            (Value::Module(a), Value::Module(b)) => a.identity == b.identity,
             (Value::RecordType(a), Value::RecordType(b)) => Rc::ptr_eq(a, b),
             (Value::Record(a), Value::Record(b)) => {
                 Rc::ptr_eq(&a.typ, &b.typ)
@@ -566,6 +578,7 @@ mod tests {
             body: Rc::new(Vec::new()),
             captured: HashMap::from([("x".to_string(), nan())]),
             captured_uninitialized: HashSet::new(),
+            module_id: 0,
         }));
         assert!(!contains_nan(&func));
     }

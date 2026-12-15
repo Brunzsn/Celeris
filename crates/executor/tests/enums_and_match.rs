@@ -527,4 +527,85 @@ fn records_and_enums_mixed() {
     // Enum equality never crosses into records with the same fields.
     assert!(!boolean("record R { x }\nenum E { V { x } }\nR { x: 1 } == E.V { x: 1 }"));
 }
+struct TempProject { dir: std::path::PathBuf }
+
+impl TempProject {
+    fn new(name: &str) -> TempProject {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("celeris-enum-modules-{}-{}-{}", std::process::id(), name, n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp project");
+        TempProject { dir }
+    }
+    fn write(&self, rel: &str, contents: &str) {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).expect("create parent"); }
+        std::fs::write(&path, contents).expect("write file");
+    }
+    fn entry(&self) -> std::path::PathBuf { self.dir.join("main.cel") }
+}
+
+impl Drop for TempProject {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+}
+
+fn entry_result(name: &str, files: &[(&str, &str)]) -> Value {
+    let project = TempProject::new(name);
+    for (rel, contents) in files { project.write(rel, contents); }
+    let mut interp = Interpreter::new();
+    interp.run_entry_file(&project.entry()).expect("entry should run");
+    let tokens = lexer::lex("result").expect("lex");
+    let stmts = parser::parse(tokens).expect("parse");
+    interp.run_repl(&stmts).expect("eval should run").expect("result value")
+}
+
+fn entry_err(name: &str, files: &[(&str, &str)]) -> String {
+    let project = TempProject::new(name);
+    for (rel, contents) in files { project.write(rel, contents); }
+    let mut interp = Interpreter::new();
+    interp.run_entry_file(&project.entry()).expect_err("entry should fail").to_string()
+}
+
+#[test]
+fn module_exported_enums_construct_and_match() {
+    let shapes = "enum Shape { Circle { radius }, Empty }\n";
+    // Construction through a module namespace (dotted head).
+    let v = entry_result("nsconstruct", &[("shapes.cel", shapes), ("main.cel", "import shapes\nresult = shapes.Shape.Circle { radius: 2 }\n")]);
+    assert_eq!(v.repr(), "Shape.Circle { radius: 2 }");
+    // From-imported enum type constructs variants directly.
+    let v = entry_result("fromconstruct", &[("shapes.cel", shapes), ("main.cel", "from shapes import Shape\nresult = Shape.Empty\n")]);
+    assert_eq!(v.repr(), "Shape.Empty");
+    // Variant patterns with namespace and imported heads.
+    let v = entry_result("nspattern", &[("shapes.cel", shapes), ("main.cel", "import shapes\nresult = match (shapes.Shape.Circle { radius: 7 }) { shapes.Shape.Circle { radius } => radius _ => 0 }\n")]);
+    assert_eq!(v.repr(), "7");
+    let v = entry_result("frompattern", &[("shapes.cel", shapes), ("main.cel", "from shapes import Shape\nresult = match (Shape.Circle { radius: 8 }) { Shape.Circle { radius } => radius _ => 0 }\n")]);
+    assert_eq!(v.repr(), "8");
+    // Exported enum values keep their declaring module's nominal identity.
+    let v = entry_result("nsvalue", &[("shapes.cel", "enum Color { Red }\nc = Color.Red\n"), ("main.cel", "import shapes\nresult = [shapes.c, type(shapes.c), shapes.c == shapes.Color.Red]\n")]);
+    assert_eq!(v.repr(), "[Color.Red, \"Color\", true]");
+}
+
+#[test]
+fn module_enum_identity_and_privacy() {
+    // A same-named local declaration is a different enum type.
+    let v = entry_result("identity", &[("shapes.cel", "enum Shape { Circle { radius } }\n"), ("main.cel", "import shapes\nenum Shape { Circle { radius } }\nresult = shapes.Shape.Circle { radius: 1 } == Shape.Circle { radius: 1 }\n")]);
+    assert_eq!(v.repr(), "false");
+    let v = entry_result("identitypat", &[("shapes.cel", "enum Shape { Circle { radius } }\n"), ("main.cel", "import shapes\nenum Shape { Circle { radius } }\nresult = match (shapes.Shape.Circle { radius: 1 }) { Shape.Circle { radius } => 'local' _ => 'other' }\n")]);
+    assert_eq!(v.repr(), "\"other\"");
+    // Private (_-prefixed) enum declarations are not exported.
+    let err = entry_err("privateattr", &[("shapes.cel", "enum _Hidden { A }\n"), ("main.cel", "import shapes\nresult = shapes._Hidden\n")]);
+    assert!(err.contains("is private"), "{}", err);
+    let err = entry_err("privatefrom", &[("shapes.cel", "enum _Hidden { A }\n"), ("main.cel", "from shapes import _Hidden\nresult = _Hidden.A\n")]);
+    assert!(err.contains("is private"), "{}", err);
+    // Namespaces and imported enum bindings are read-only.
+    let err = entry_err("nsreadonly", &[("shapes.cel", "enum Shape { Empty }\n"), ("main.cel", "import shapes\nshapes.Shape = 5\n")]);
+    assert!(err.contains("read-only"), "{}", err);
+    let err = entry_err("impreadonly", &[("shapes.cel", "enum Shape { Empty }\n"), ("main.cel", "from shapes import Shape\nShape = 5\n")]);
+    assert!(err.contains("import"), "{}", err);
+    // Records and enums mixed across modules.
+    let v = entry_result("mixedmod", &[("geo.cel", "record Point { x, y }\nenum E { V { p } }\n"), ("main.cel", "import geo\nresult = match (geo.E.V { p: geo.Point { x: 4, y: 5 } }) { geo.E.V { p } => p.x + p.y _ => 0 }\n")]);
+    assert_eq!(v.repr(), "9");
+}
 
