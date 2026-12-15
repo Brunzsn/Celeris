@@ -28,8 +28,10 @@ Suite layout:
   interpreter setup stay small relative to the measured op.
 - `startup`: interpreter construction, bundled-module descriptor creation,
   and empty-source run paths.
-- `oracle_tree_walker`: representative scripts run on the AST tree-walker for
-  regression comparison against the bytecode VM.
+- `allocations`: counting-allocator report over direct core operations and
+  all language scripts (allocations, bytes, reallocations, deallocations per
+  iteration), written to `target/criterion/allocations.md` and
+  `allocations.json` (or `$CRITERION_HOME`).
 
 Criterion is configured with a short warm-up/measurement window for the large
 suite; override it on the command line (for example `--warm-up-time 3
@@ -40,4 +42,5 @@ The GitHub Actions workflow `.github/workflows/bench.yml` runs on pull requests
 comparing the PR's target base ref (input) against the PR's own head ref
 (candidate). It can also be run manually with explicit `input_ref` and
 `output_ref` values. Results are written as a delta comparison to the job
-summary and uploaded as an artifact.
+summary (including deterministic allocation count deltas) and uploaded as an
+artifact.

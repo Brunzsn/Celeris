@@ -43,6 +43,47 @@ def load_results(root: Path) -> dict[str, Result]:
     return results
 
 
+def load_allocations(root: Path) -> dict[str, dict]:
+    path = root / "allocations.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, dict] = {}
+    if not isinstance(data, list):
+        return out
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("benchmark")
+        if not isinstance(name, str):
+            continue
+        try:
+            out[name] = {
+                "allocations": int(row["allocations"]),
+                "bytes": int(row["bytes"]),
+                "reallocations": int(row["reallocations"]),
+                "deallocations": int(row["deallocations"]),
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def fmt_count(value: int | None) -> str:
+    if value is None:
+        return "—"
+    return f"{value:,}"
+
+
+def fmt_count_delta(delta: int | None) -> str:
+    if delta is None:
+        return "—"
+    return f"{delta:+,}"
+
+
 def fmt_time(ns: float | None) -> str:
     if ns is None:
         return "—"
@@ -82,9 +123,96 @@ def delta_cell(delta_pct: float | None, threshold: float) -> str:
     return f"{icon}{delta_pct:+.2f}%"
 
 
+def allocation_section(
+    input_allocations: dict[str, dict],
+    output_allocations: dict[str, dict],
+) -> list[str]:
+    if not input_allocations and not output_allocations:
+        return []
+    lines: list[str] = ["## Allocations", ""]
+    all_ids = sorted(set(input_allocations) | set(output_allocations))
+    changed = []
+    unchanged = 0
+    new_count = 0
+    removed_count = 0
+    for bench_id in all_ids:
+        base = input_allocations.get(bench_id)
+        head = output_allocations.get(bench_id)
+        if base is None:
+            new_count += 1
+            changed.append((bench_id, None, head))
+        elif head is None:
+            removed_count += 1
+            changed.append((bench_id, base, None))
+        elif base == head:
+            unchanged += 1
+        else:
+            changed.append((bench_id, base, head))
+
+    lines.append(
+        f"- {len(changed)} changed, {unchanged} unchanged, {new_count} new, "
+        f"{removed_count} removed ({len(all_ids)} tracked)"
+    )
+    lines.append("")
+    if not changed:
+        lines.append("Allocation counts are identical between input and output.")
+        lines.append("")
+    else:
+        lines.append(
+            "| Benchmark | Input allocs | Output allocs | Δ allocs | Input bytes | Output bytes | Δ bytes |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|")
+        for bench_id, base, head in changed:
+            base_allocs = base["allocations"] if base else None
+            head_allocs = head["allocations"] if head else None
+            base_bytes = base["bytes"] if base else None
+            head_bytes = head["bytes"] if head else None
+            delta_allocs = (
+                head_allocs - base_allocs
+                if base_allocs is not None and head_allocs is not None
+                else None
+            )
+            delta_bytes = (
+                head_bytes - base_bytes
+                if base_bytes is not None and head_bytes is not None
+                else None
+            )
+            lines.append(
+                f"| `{bench_id}` | {fmt_count(base_allocs)} | {fmt_count(head_allocs)} | "
+                f"{fmt_count_delta(delta_allocs)} | {fmt_count(base_bytes)} | "
+                f"{fmt_count(head_bytes)} | {fmt_count_delta(delta_bytes)} |"
+            )
+        lines.append("")
+
+    display = output_allocations or input_allocations
+    if display:
+        top = sorted(
+            display.items(),
+            key=lambda item: (item[1]["bytes"], item[1]["allocations"]),
+            reverse=True,
+        )[:15]
+        lines.append("<details>")
+        lines.append("<summary>Largest allocation consumers</summary>")
+        lines.append("")
+        lines.append("| Benchmark | Allocations | Bytes | Reallocations | Deallocations |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for bench_id, row in top:
+            lines.append(
+                f"| `{bench_id}` | {fmt_count(row['allocations'])} | "
+                f"{fmt_count(row['bytes'])} | {fmt_count(row['reallocations'])} | "
+                f"{fmt_count(row['deallocations'])} |"
+            )
+        lines.append("")
+        lines.append("</details>")
+        lines.append("")
+    return lines
+
+
 def build_markdown(
     input_results: dict[str, Result],
     output_results: dict[str, Result],
+    input_allocs: dict[str, dict],
+    output_allocs: dict[str, dict],
     input_label: str,
     output_label: str,
     filter_text: str,
@@ -136,8 +264,9 @@ def build_markdown(
     lines.append("")
 
     if not rows:
-        lines.append("No benchmark results were found.")
+        lines.append("No benchmark timing results were found.")
         lines.append("")
+        lines.extend(allocation_section(input_allocs, output_allocs))
         return "\n".join(lines)
 
     compared = [row for row in rows if row["delta"] is not None]
@@ -179,6 +308,8 @@ def build_markdown(
         lines.append("None.")
     lines.append("")
 
+    lines.extend(allocation_section(input_allocs, output_allocs))
+
     lines.append("<details>")
     lines.append(f"<summary>All benchmark deltas ({len(rows)})</summary>")
     lines.append("")
@@ -204,15 +335,19 @@ def main() -> int:
     parser.add_argument("--input-label", default="input")
     parser.add_argument("--output-label", default="output")
     parser.add_argument("--filter", default="")
-    parser.add_argument("--threshold", type=float, default=1.0, help="Delta percent treated as noise")
+    parser.add_argument("--threshold", type=float, default=5.0, help="Delta percent treated as noise")
     parser.add_argument("--markdown", help="Write markdown to this file")
     args = parser.parse_args()
 
     input_results = load_results(Path(args.input))
     output_results = load_results(Path(args.output))
+    input_allocs = load_allocations(Path(args.input))
+    output_allocs = load_allocations(Path(args.output))
     markdown = build_markdown(
         input_results,
         output_results,
+        input_allocs,
+        output_allocs,
         args.input_label,
         args.output_label,
         args.filter,

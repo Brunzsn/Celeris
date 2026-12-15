@@ -104,6 +104,12 @@ jobs:
           fi
           cargo "${args[@]}"
 
+      - name: Allocation report input ref
+        working-directory: input
+        env:
+          CRITERION_HOME: ${{ github.workspace }}/bench-results/input
+        run: cargo bench -p levitas-bench --bench allocations --locked
+
       - name: Benchmark output ref
         working-directory: output
         env:
@@ -115,6 +121,12 @@ jobs:
             args+=("$FILTER")
           fi
           cargo "${args[@]}"
+
+      - name: Allocation report output ref
+        working-directory: output
+        env:
+          CRITERION_HOME: ${{ github.workspace }}/bench-results/output
+        run: cargo bench -p levitas-bench --bench allocations --locked
 
       - name: Write benchmark summary
         if: always()

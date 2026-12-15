@@ -14,6 +14,11 @@ name = "language"
 path = "benches/language.rs"
 harness = false
 
+[[bench]]
+name = "allocations"
+path = "benches/allocations.rs"
+harness = false
+
 [dependencies]
 levitas-analysis = { workspace = true }
 levitas-core = { workspace = true }
@@ -24,3 +29,4 @@ levitas-syntax = { workspace = true }
 [dev-dependencies]
 levitas = { workspace = true }
 criterion = "0.8"
+stats_alloc = "0.1.10"

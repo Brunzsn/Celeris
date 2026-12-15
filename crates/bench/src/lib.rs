@@ -6,7 +6,7 @@ pub mod cases;
 pub mod host;
 
 use levitas_core::host::BoxedStdio;
-use levitas_executor::{Engine, Interpreter};
+use levitas_executor::Interpreter;
 use levitas_syntax::ast::Stmt;
 use std::io;
 use std::path::PathBuf;
@@ -122,12 +122,7 @@ pub fn fixtures_dir() -> PathBuf {
 /// Constructing this is intentionally outside the timed routine in script
 /// benchmarks; the script loop itself is what is measured.
 pub fn quiet_interpreter(root: Option<&str>) -> Interpreter {
-    quiet_interpreter_on(Engine::Bytecode, root)
-}
-
-/// Like `quiet_interpreter`, but with an explicit execution engine.
-pub fn quiet_interpreter_on(engine: Engine, root: Option<&str>) -> Interpreter {
-    let mut interp = Interpreter::with_engine(engine);
+    let mut interp = Interpreter::new();
     interp
         .register_bundled_modules()
         .expect("bundled std modules must register");

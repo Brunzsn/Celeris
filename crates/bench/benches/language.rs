@@ -1,8 +1,6 @@
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use levitas_analysis::{analyze, collect_bindings};
-use levitas_bench::{
-    frontend_sources, parse_program, quiet_interpreter, quiet_interpreter_on, script_cases,
-};
+use levitas_bench::{frontend_sources, parse_program, quiet_interpreter, script_cases};
 use levitas_core::ops::{
     apply_binary, apply_unary, compare_values, index_slice, index_value, to_byte, to_i64,
 };
@@ -12,7 +10,6 @@ use levitas_core::value::{
 };
 use levitas_core::{Number, Value};
 use levitas_executor::vm::compiler::{compile_program, ModuleContext, RootOptions};
-use levitas_executor::Engine;
 use levitas_stdlib::{call_builtin, call_method_on_value, is_builtin, parse_json, stringify_json};
 use levitas_syntax::ast::{BinaryOp, UnaryOp};
 use levitas_syntax::{lexer, parse_source, parse_tool, parser};
@@ -680,48 +677,10 @@ fn startup_benches(c: &mut Criterion) {
     group.finish();
 }
 
-fn oracle_benches(c: &mut Criterion) {
-    let cases = script_cases();
-    let wanted = [
-        ("calls_direct_small", "lang_calls", "direct_small"),
-        ("calls_closure", "lang_closures", "closure_call"),
-        ("control_for_range", "lang_control", "for_range"),
-        ("lists_index", "lang_lists", "index"),
-        ("maps_lookup_16", "lang_maps", "lookup_16"),
-        ("strings_fstring", "lang_strings", "fstring_simple"),
-        ("records_read", "lang_records", "read"),
-        ("match_enum", "lang_match", "enum_variant"),
-    ];
-    let mut group = c.benchmark_group("oracle_tree_walker");
-    for (label, group_name, name) in wanted {
-        let Some(case) = cases
-            .iter()
-            .find(|case| case.group == group_name && case.name == name)
-        else {
-            continue;
-        };
-        let stmts = parse_program(case.source);
-        let root = case.root;
-        group.bench_function(label, |b| {
-            b.iter_batched(
-                || quiet_interpreter_on(Engine::TreeWalker, root),
-                |mut interp| {
-                    interp
-                        .run_parsed_source(&stmts, case.name)
-                        .expect("oracle benchmark script must run");
-                    black_box(());
-                },
-                BatchSize::SmallInput,
-            )
-        });
-    }
-    group.finish();
-}
-
 criterion_group! {
     name = benches;
     config = criterion_config();
     targets = frontend_benches, core_value_benches, core_ops_benches, core_stdlib_benches,
-        script_benches, startup_benches, oracle_benches,
+        script_benches, startup_benches,
 }
 criterion_main!(benches);
