@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use celeris_core::host::{
-    HostContext, HostDescriptor, HostType, NativeModule, NativeResult,
+    Callback, HostContext, HostDescriptor, HostError, HostType, NativeModule, NativeResult,
 };
 use celeris_core::{lexer, parser, Arity, RuntimeError, Value};
 use celeris_executor::Interpreter;
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 static DROPS: AtomicUsize = AtomicUsize::new(0);
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -49,6 +50,71 @@ fn raw_cell_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     Ok(Value::cell(args[0].clone()))
 }
 
+/// A manually constructed (never ctx-registered) cyclic cell holding a
+/// DropBox: registration must happen at the host boundary that returns it.
+fn manual_cyclic_cell() -> NativeResult {
+    let desc = HostType::<DropBox>::new("dropbox").display(dropbox_display).build()?;
+    let dropbox = desc.wrap(DropBox { id: 7 })?;
+    let value = Value::cell(Value::None);
+    if let Value::Cell(cell) = &value {
+        cell.set(Value::list(vec![value.clone(), dropbox]));
+    }
+    Ok(value)
+}
+
+fn holder_manual_prop(_ctx: &mut dyn HostContext, _h: &Holder) -> NativeResult {
+    manual_cyclic_cell()
+}
+
+struct ManualCellSeq {
+    done: RefCell<bool>,
+}
+
+fn manual_seq_step(s: &ManualCellSeq) -> Result<Option<Value>, HostError> {
+    if *s.done.borrow() {
+        return Ok(None);
+    }
+    *s.done.borrow_mut() = true;
+    manual_cyclic_cell().map(Some)
+}
+
+fn make_manual_seq_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    let desc = HostType::<ManualCellSeq>::new("manualseq").iterator(manual_seq_step).build()?;
+    desc.wrap(ManualCellSeq { done: RefCell::new(false) })
+}
+
+struct Invoker {
+    cb: RefCell<Option<Callback>>,
+}
+
+fn invoker_store(ctx: &mut dyn HostContext, inv: &Invoker, args: &[Value]) -> NativeResult {
+    *inv.cb.borrow_mut() = Some(ctx.callback(&args[0]));
+    Ok(Value::None)
+}
+
+fn invoker_fire(ctx: &mut dyn HostContext, inv: &Invoker, _args: &[Value]) -> NativeResult {
+    let cb = inv.cb.borrow().clone();
+    match cb {
+        Some(cb) => {
+            let cell = manual_cyclic_cell()?;
+            ctx.invoke(&cb, &[cell])
+        }
+        None => Err(HostError::host("no callback stored")),
+    }
+}
+
+fn make_invoker_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    let desc = HostType::<Invoker>::new("invoker")
+        .mutating_method("store_callback", Arity::Exact(1), invoker_store)
+        .mutating_method("fire", Arity::Exact(0), invoker_fire)
+        .build()?;
+    desc.wrap(Invoker { cb: RefCell::new(None) })
+}
+
+fn big_list_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    Ok(Value::list((0..1000).map(Value::int).collect()))
+}
+
 struct Holder {
     held: RefCell<Option<Value>>,
 }
@@ -60,6 +126,7 @@ fn holder_held(_ctx: &mut dyn HostContext, h: &Holder, _args: &[Value]) -> Nativ
 fn make_holder_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let desc = HostType::<Holder>::new("holder")
         .read_only_method("held", Arity::Exact(0), holder_held)
+        .property("manual", holder_manual_prop)
         .build()?;
     desc.wrap(Holder { held: RefCell::new(Some(args[0].clone())) })
 }
@@ -78,6 +145,9 @@ fn celltest_module() -> NativeModule {
         .function("make_holder", Arity::Exact(1), make_holder_fn)
         .function("drop_count", Arity::Exact(0), drop_count_fn)
         .function("raw_cell", Arity::Exact(1), raw_cell_fn)
+        .function("make_manual_seq", Arity::Exact(0), make_manual_seq_fn)
+        .function("make_invoker", Arity::Exact(0), make_invoker_fn)
+        .function("big_list", Arity::Exact(0), big_list_fn)
         .host_type(dropbox_desc)
         .host_type(holder_desc)
 }
@@ -668,4 +738,81 @@ fn unimported_std_cell_costs_nothing_and_other_std_modules_stay_missing() {
     interp.register_bundled_modules().expect("register bundled modules");
     assert_eq!(interp.cell_sweep_count(), 0);
     assert_eq!(run_value(&mut interp, "from std.cell import cell\ntype(cell(1))"), Value::str("cell"));
+}
+#[test]
+fn collector_reclaims_cells_arriving_via_host_property() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let (_p, mut interp) = collector_run(
+        "propertycell",
+        "from myapp.celltest import make_holder\nh = make_holder(0)\nc = h.manual\nc = none\nh = none\n",
+    );
+    assert_eq!(DROPS.load(Ordering::SeqCst), 0, "cycle must be leaked-but-not-yet-collected before the sweep");
+    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 1, "dropbox inside the property-returned manual cell must drop");
+    assert_eq!(interp.live_cell_count(), 0);
+}
+
+#[test]
+fn collector_reclaims_cells_arriving_via_iterator_step_and_next() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let (_p, mut interp) = collector_run(
+        "iteratorcell",
+        "from myapp.celltest import make_manual_seq\nit = make_manual_seq()\nfor x in it { }\nx = none\nit = none\n",
+    );
+    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+
+    DROPS.store(0, Ordering::SeqCst);
+    let (_p2, mut interp2) = collector_run(
+        "nextcell",
+        "from myapp.celltest import make_manual_seq\nit = make_manual_seq()\npair = it.next()\ngot = pair[1]\npair = none\ngot = none\nit = none\n",
+    );
+    assert_eq!(interp2.collect_cell_cycles(), 1);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn collector_reclaims_cells_arriving_via_callback_invoke_args() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let (_p, mut interp) = collector_run(
+        "callbackcell",
+        "from std.cell import cell\nfrom myapp.celltest import make_invoker\nholder = cell(none)\ninv = make_invoker()\ninv.store_callback(function(v) { holder.set(v) })\ninv.fire()\ninv = none\nholder.set(none)\n",
+    );
+    assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn repeated_get_on_large_cell_never_sweeps() {
+    let (_p, mut interp) = repl_interp("bigget");
+    run_ok(&mut interp, "from std.cell import cell\nc = cell(range(100000))\n");
+    let before = interp.cell_sweep_count();
+    let started = Instant::now();
+    run_ok(&mut interp, "for i in range(2000) { x = c.get() }\n");
+    assert_eq!(interp.cell_sweep_count(), before, "mere uses of a known cell must never trigger a sweep");
+    assert!(started.elapsed() < Duration::from_secs(5), "repeated get must stay O(1) per call");
+    assert_eq!(run_value(&mut interp, "length(c.get())"), Value::int(100000));
+}
+
+#[test]
+fn cell_free_native_and_host_calls_never_register_or_sweep() {
+    let (_p, mut interp) = repl_interp("cellfreehost");
+    run_ok(&mut interp, r#"
+from myapp.celltest import big_list, drop_count, make_holder
+total = 0
+for i in range(100) {
+    xs = big_list()
+    h = make_holder(0)
+    n = drop_count()
+    total = total + h.held() + xs.length()
+}
+"#);
+    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(interp.live_cell_count(), 0);
+    assert_eq!(run_value(&mut interp, "length(big_list())"), Value::int(1000));
+    assert_eq!(interp.cell_sweep_count(), 0);
 }

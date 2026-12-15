@@ -306,7 +306,12 @@ pub struct Interpreter {
     // Empty (and never allocated beyond the map itself) for cell-free
     // scripts, which therefore pay zero collector cost.
     live_cells: HashMap<usize, Weak<CellVal>>,
-    cells_since_sweep: usize,
+    // Creations (new handles) since the last sweep; mere uses/dispatches
+    // of already-known cells never increment this (SPEC 10.5 trigger).
+    cell_creations_since_sweep: usize,
+    // Set once any cell has ever been registered; gates deep scans of
+    // native/host results so cell-free scripts allocate/scan nothing.
+    cells_ever_existed: bool,
     cell_sweep_count: u64,
 }
 
@@ -337,7 +342,8 @@ impl Interpreter {
             next_callback_id: 1,
             pending_flow: None,
             live_cells: HashMap::new(),
-            cells_since_sweep: 0,
+            cell_creations_since_sweep: 0,
+            cells_ever_existed: false,
             cell_sweep_count: 0,
         }
     }
@@ -382,16 +388,42 @@ impl Interpreter {
     /// (covering handles constructed by embedder Rust code).
     fn register_cell_value(&mut self, value: &Value) {
         if let Value::Cell(cell) = value {
-            self.live_cells.insert(Rc::as_ptr(cell) as usize, Rc::downgrade(cell));
-            self.cells_since_sweep += 1;
+            let ptr = Rc::as_ptr(cell) as usize;
+            // Already-known live handles are free: no re-insert and no
+            // trigger-counter increment on mere uses (method dispatch
+            // calls this on every cell method call).
+            if let Some(weak) = self.live_cells.get(&ptr) {
+                if weak.upgrade().is_some() {
+                    return;
+                }
+            }
+            self.live_cells.insert(ptr, Rc::downgrade(cell));
+            self.cells_ever_existed = true;
+            self.cell_creations_since_sweep += 1;
         }
     }
 
     /// Deep variant used for values crossing the native boundary: track
     /// every cell in the returned graph (cycle-safe via a visited set).
-    /// Only native/host results take this path; ordinary script values
-    /// and builtins never pay for the scan.
+    /// Only native/host boundaries take this path; ordinary script values
+    /// and builtins never pay for the scan. Zero-cost gate (SPEC 13.3):
+    /// a top-level cell registers in O(1) with no allocation, and
+    /// container scans run only once some cell has ever existed
+    /// (cells_ever_existed) - cell-free native/host results allocate
+    /// no Vec/HashSet and are not traversed at all.
     fn register_cells_deep(&mut self, value: &Value) {
+        match value {
+            Value::Cell(_) => {
+                self.register_cell_value(value);
+                return;
+            }
+            Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::Function(_) => {
+                if !self.cells_ever_existed {
+                    return;
+                }
+            }
+            _ => return,
+        }
         let mut seen: HashSet<usize> = HashSet::new();
         let mut stack: Vec<Value> = vec![value.clone()];
         while let Some(current) = stack.pop() {
@@ -448,7 +480,7 @@ impl Interpreter {
     }
 
     fn maybe_collect_cells(&mut self) {
-        if self.live_cells.is_empty() || self.cells_since_sweep < 16 {
+        if self.live_cells.is_empty() || self.cell_creations_since_sweep < 16 {
             return;
         }
         self.collect_cell_cycles();
@@ -458,7 +490,8 @@ impl Interpreter {
     /// return how many unreachable cells were reclaimed.
     ///
     /// Trigger timing: automatically after statements once at least 16
-    /// cell creations/uses accumulated since the last sweep, forcibly at
+    /// new cell creations accumulated since the last sweep (uses of
+    /// already-known cells never count), forcibly at
     /// the end of run/module initialization, and on demand via this
     /// method. Sweeps never run when no cells exist.
     ///
@@ -474,7 +507,7 @@ impl Interpreter {
     /// cycle (every cycle passes through a cell), and dropping the
     /// sweep's holders then frees the whole unreachable graph.
     pub fn collect_cell_cycles(&mut self) -> usize {
-        self.cells_since_sweep = 0;
+        self.cell_creations_since_sweep = 0;
         if self.live_cells.is_empty() {
             return 0;
         }
@@ -605,6 +638,7 @@ impl Interpreter {
     }
 
     fn make_callback(&mut self, callee: &Value) -> Callback {
+        self.register_cells_deep(callee);
         let id = self.next_callback_id;
         self.next_callback_id += 1;
         self.callback_scope.borrow_mut().insert(id, callee.clone());
@@ -614,6 +648,9 @@ impl Interpreter {
     fn invoke_callback(&mut self, callback: &Callback, args: &[Value], line: usize) -> IResult<Value> {
         if callback.interpreter_id() != self.id {
             return Err(err_kind(line, "host", "callback belongs to a different interpreter"));
+        }
+        for arg in args {
+            self.register_cells_deep(arg);
         }
         let callee = callback.resolve().map_err(|e| host_err(line, &e))?;
         self.call_value(&callee, args.to_vec(), line)
@@ -632,6 +669,16 @@ impl Interpreter {
         let result = host.call_method(&mut ctx, method, args).map_err(|e| host_err(line, &e));
         if let Ok(value) = &result {
             self.register_cells_deep(value);
+            // The iterator protocol wraps each stepped value in a
+            // [true, value] pair list (core host bridge), so also
+            // register the payload element directly (O(1) for a cell).
+            if method == "next" {
+                if let Value::List(items) = value {
+                    if let Some(payload) = items.get(1) {
+                        self.register_cells_deep(payload);
+                    }
+                }
+            }
         }
         result
     }
@@ -642,7 +689,11 @@ impl Interpreter {
             other => return Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
         };
         let mut ctx = self.host_context(line);
-        host.property(&mut ctx, name).map_err(|e| host_err(line, &e))
+        let result = host.property(&mut ctx, name).map_err(|e| host_err(line, &e));
+        if let Ok(value) = &result {
+            self.register_cells_deep(value);
+        }
+        result
     }
 
     fn get_attribute_ctx(&mut self, base: &Value, name: &str, line: usize) -> IResult<Value> {
@@ -657,7 +708,11 @@ impl Interpreter {
             Value::Host(h) => h.clone(),
             _ => return Err(err_kind(line, "type", "cannot iterate over host")),
         };
-        host.step().map_err(|e| host_err(line, &e))
+        let result = host.step().map_err(|e| host_err(line, &e));
+        if let Ok(Some(value)) = &result {
+            self.register_cells_deep(value);
+        }
+        result
     }
 
     fn active_module_id(&self) -> usize {
@@ -2155,13 +2210,25 @@ struct EngineHostContext<'a> {
 
 impl HostContext for EngineHostContext<'_> {
     fn call(&mut self, callee: &Value, args: &[Value]) -> NativeResult {
-        self.interp.call_value(callee, args.to_vec(), self.line).map_err(|e| HostError::from(e))
+        self.interp.register_cells_deep(callee);
+        for arg in args {
+            self.interp.register_cells_deep(arg);
+        }
+        let result = self.interp.call_value(callee, args.to_vec(), self.line).map_err(|e| HostError::from(e));
+        if let Ok(value) = &result {
+            self.interp.register_cells_deep(value);
+        }
+        result
     }
     fn callback(&mut self, callee: &Value) -> Callback {
         self.interp.make_callback(callee)
     }
     fn invoke(&mut self, callback: &Callback, args: &[Value]) -> NativeResult {
-        self.interp.invoke_callback(callback, args, self.line).map_err(|e| HostError::from(e))
+        let result = self.interp.invoke_callback(callback, args, self.line).map_err(|e| HostError::from(e));
+        if let Ok(value) = &result {
+            self.interp.register_cells_deep(value);
+        }
+        result
     }
     fn register_cell(&mut self, cell: &Value) {
         self.interp.register_cell_value(cell);
@@ -4841,6 +4908,31 @@ p
 "#, "<builtin print>");
     }
 
+
+    #[test]
+    fn cell_free_deep_registration_is_gated_and_free() {
+        let mut interp = Interpreter::new();
+        // No cell has ever existed: container results (native/host
+        // boundaries) must not be scanned, allocated for, or registered.
+        interp.register_cells_deep(&Value::int(1));
+        interp.register_cells_deep(&Value::list(vec![Value::int(1), Value::list(vec![Value::int(2)])]));
+        interp.register_cells_deep(&Value::str("x"));
+        assert!(interp.live_cells.is_empty());
+        assert_eq!(interp.cell_creations_since_sweep, 0);
+        assert!(!interp.cells_ever_existed);
+        // A top-level cell still registers O(1) and flips the gate.
+        let top = Value::cell(Value::int(1));
+        interp.register_cells_deep(&top);
+        assert!(interp.cells_ever_existed);
+        assert_eq!(interp.live_cell_count(), 1);
+        // Re-registering a known handle is a no-op for the trigger.
+        let known = Value::cell(Value::int(2));
+        interp.register_cell_value(&known);
+        let creations = interp.cell_creations_since_sweep;
+        interp.register_cell_value(&known);
+        interp.register_cell_value(&known);
+        assert_eq!(interp.cell_creations_since_sweep, creations);
+    }
 
     #[test]
     fn builtin_only_root_mutating_method_calls_are_undefined() {
