@@ -401,17 +401,16 @@ impl Default for LazyTimerDriver {
 impl HostAsyncDriver for LazyTimerDriver {
     fn name(&self) -> &str { "lazy std timer driver" }
 
-    fn register_waker(&self, _waker: &HostWaker) -> Result<(), HostError> {
-        Ok(())
-    }
-
     fn schedule_wake(&self, delay: Duration, waker: HostWaker) -> Result<(), HostError> {
         {
             let mut inner = self.state.inner.lock().unwrap();
             if inner.shutdown {
                 return Err(HostError::host("timer driver has been shut down"));
             }
-            let deadline = std::time::Instant::now() + delay;
+            let deadline = match std::time::Instant::now().checked_add(delay) {
+                Some(deadline) => deadline,
+                None => return Err(HostError::value("wakeup delay is too large")),
+            };
             let seq = inner.next_seq;
             inner.next_seq += 1;
             inner.entries.push((deadline, seq, waker));
@@ -455,6 +454,7 @@ fn lazy_timer_loop(state: Arc<LazyTimerState>) {
                 }
                 inner.entries = keep;
                 if !due_entries.is_empty() {
+                    due_entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
                     break due_entries.into_iter().map(|(_, _, w)| w).collect();
                 }
                 match inner.entries.iter().map(|(d, _, _)| *d).min() {

@@ -9,7 +9,7 @@
 
 use levitas_core::host::{
     AsyncHostMethodFn, AsyncNativeFn, AsyncNativeStart, BoxedHostOp, Callback, HostAsyncDriver,
-    HostContext, HostError, HostOp, HostOpContext, HostType, HostWaker, MethodKind, NativeExport,
+    HostContext, HostError, HostOp, HostOpContext, HostType, HostWaker, LazyTimerDriver, MethodKind, NativeExport,
     NativeFnVal, NativeModule, NativeResult, Poll, ReadyHostOp,
 };
 use levitas_core::Value;
@@ -429,4 +429,21 @@ fn host_op_context_driver_hooks_and_no_driver_errors() {
     let err = bare.schedule_wake_after(Duration::from_millis(1)).unwrap_err();
     assert_eq!(err.kind(), "host");
     bare.unregister_pending(); // no driver: harmless no-op
+}
+
+#[test]
+fn lazy_timer_driver_oversized_delay_errors_without_panic_or_thread() {
+    let driver = LazyTimerDriver::new();
+    assert!(!driver.thread_started());
+    let err = driver
+        .schedule_wake(Duration::from_secs(u64::MAX), HostWaker::noop())
+        .unwrap_err();
+    assert_eq!(err.kind(), "value");
+    assert!(err.message().contains("too large"), "{}", err.message());
+    assert!(!driver.thread_started(), "failed schedule must not start the thread");
+    assert_eq!(driver.pending_wakes(), 0);
+    // Bare registration inherits the trait default error: the timer
+    // driver only wakes on scheduled deadlines.
+    let err = driver.register_waker(&HostWaker::noop()).unwrap_err();
+    assert_eq!(err.kind(), "host");
 }

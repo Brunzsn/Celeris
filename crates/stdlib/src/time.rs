@@ -49,6 +49,14 @@ fn unix_ms_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
         .map_err(|_| HostError::value("unix time is out of range"))
 }
 
+/// Longest accepted `sleep` delay: one year. `Instant` range is
+/// platform-specific, so `checked_add` alone would accept absurd
+/// delays (e.g. `i64::MAX` ms) on some platforms and schedule a wakeup
+/// effectively forever; the cap makes oversized sleeps a deterministic
+/// catchable `value` error everywhere. One year is representable by
+/// every platform `Instant`, so accepted sleeps never overflow later.
+const MAX_SLEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// Validate the `sleep` argument and convert it to an owned duration.
 /// Runs in the producer at task start, so these errors surface at the
 /// `await` (like an async function body's first error), not at the call.
@@ -62,25 +70,28 @@ fn sleep_duration(value: &Value) -> Result<Duration, HostError> {
             )));
         }
     };
-    match number {
+    let duration = match number {
         Number::Int(i) => {
             if i < 0 {
-                Err(HostError::value("sleep() argument must not be negative"))
-            } else {
-                Ok(Duration::from_millis(i as u64))
+                return Err(HostError::value("sleep() argument must not be negative"));
             }
+            Duration::from_millis(i as u64)
         }
         Number::Float(f) => {
             if !f.is_finite() {
-                Err(HostError::value("sleep() argument must be finite"))
-            } else if f < 0.0 {
-                Err(HostError::value("sleep() argument must not be negative"))
-            } else {
-                Duration::try_from_secs_f64(f / 1000.0)
-                    .map_err(|_| HostError::value("sleep() argument is too large"))
+                return Err(HostError::value("sleep() argument must be finite"));
             }
+            if f < 0.0 {
+                return Err(HostError::value("sleep() argument must not be negative"));
+            }
+            Duration::try_from_secs_f64(f / 1000.0)
+                .map_err(|_| HostError::value("sleep() argument is too large"))?
         }
+    };
+    if duration > MAX_SLEEP {
+        return Err(HostError::value("sleep() argument is too large"));
     }
+    Ok(duration)
 }
 
 /// Owned timer operation behind `sleep(ms)`: retains only the delay and
@@ -100,7 +111,10 @@ impl HostOp for SleepOp {
         }
         if !self.scheduled {
             self.scheduled = true;
-            self.deadline = Some(Instant::now() + self.delay);
+            self.deadline = match Instant::now().checked_add(self.delay) {
+                Some(deadline) => Some(deadline),
+                None => return Poll::Ready(Err(HostError::value("sleep() argument is too large"))),
+            };
             return match context.schedule_wake_after(self.delay) {
                 Ok(()) => Poll::Pending,
                 Err(e) => Poll::Ready(Err(e)),

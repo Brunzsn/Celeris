@@ -186,6 +186,39 @@ msgs
 }
 
 #[test]
+fn oversized_sleep_is_a_catchable_error_not_a_panic() {
+    let (mut interp, _driver) = with_driver();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.time import sleep
+msgs = []
+try { await sleep(9223372036854775807) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { await sleep(1e22) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { await sleep(1e30) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { await sleep(1e308) } catch e { msgs.append(e.kind + "|" + e.message) }
+msgs
+"#,
+    );
+    assert_eq!(
+        v,
+        "[\"value|sleep() argument is too large\", \"value|sleep() argument is too large\", \"value|sleep() argument is too large\", \"value|sleep() argument is too large\"]"
+    );
+}
+
+#[test]
+fn sleep_zero_and_fractional_boundaries_complete() {
+    let (mut interp, _driver) = with_driver();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.time import sleep
+[await sleep(0), await sleep(0.0), await sleep(-0.0), await sleep(0.5), await sleep(1)]
+"#,
+    );
+    assert_eq!(v, "[none, none, none, none, none]");
+}
+#[test]
 fn sleep_without_a_driver_fails_with_a_clear_host_error() {
     let mut interp = Interpreter::new();
     interp.register_bundled_modules().expect("bundled modules");
