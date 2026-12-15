@@ -26,6 +26,18 @@ fn host_err(line: usize, e: &HostError) -> RuntimeError {
 
 enum Flow { Normal, Break, Continue, Return(Value) }
 
+/// Convert a completed call-frame control-flow outcome into a call result
+/// (SPEC 6.2/6.3): normal falls off as none, return yields its value, and a
+/// break/continue that targets no loop in this frame is an error.
+fn flow_value_result(flow: Flow, line: usize) -> IResult<Value> {
+    match flow {
+        Flow::Normal => Ok(Value::None),
+        Flow::Return(v) => Ok(v),
+        Flow::Break => Err(err_kind(line, "value", "'break' outside a loop")),
+        Flow::Continue => Err(err_kind(line, "value", "'continue' outside a loop")),
+    }
+}
+
 struct Frame {
     // Function-wide local slots (SPEC 6.4): every statically bound name is
     // present from frame entry; None is an uninitialized slot.
@@ -2263,6 +2275,14 @@ impl Interpreter {
                     if let Some(default) = &param.default {
                         match self.eval(default) {
                             Ok(value) => {
+                                // A block arm inside a default expression can raise
+                                // return/break/continue via pending_flow. It belongs
+                                // to this call frame, never to the caller's loop or
+                                // function (SPEC 6.3/6.6).
+                                if let Some(flow) = self.pending_flow.take() {
+                                    self.frames.pop();
+                                    return flow_value_result(flow, line);
+                                }
                                 if let Some(frame) = self.frames.last_mut() {
                                     frame.locals.insert(param.name.clone(), Some(value));
                                 }
@@ -2277,12 +2297,7 @@ impl Interpreter {
                 }
                 let result = self.exec_block(&f.body);
                 self.frames.pop();
-                match result? {
-                    Flow::Normal => Ok(Value::None),
-                    Flow::Return(v) => Ok(v),
-                    Flow::Break => Err(err_kind(line, "value", "'break' outside a loop")),
-                    Flow::Continue => Err(err_kind(line, "value", "'continue' outside a loop")),
-                }
+                flow_value_result(result?, line)
             }
             Value::NativeFunction(nf) => {
                 let nf = nf.clone();
@@ -4078,6 +4093,35 @@ mod tests {
         err_contains("function f(a, b) { return a }\nf(1, 2, 3)", "function 'f' expects at most 2 argument(s), got 3");
         // Non-callable values keep their existing error shape.
         err_contains("x=1\nx()", "cannot call value of type number");
+    }
+
+    #[test]
+    fn default_expression_control_flow_stays_in_callee_frame() {
+        // A break/continue block arm in a default belongs to the callee frame:
+        // it is an outside-loop error, never control flow for the caller's loop.
+        assert_error(
+            "function f(x = match 1 { _ => { break } }) {\n}\nwhile true {\n  f()\n  break\n}\n",
+            "'break' outside a loop",
+        );
+        assert_error(
+            "function f(x = match 1 { _ => { continue } }) {\n}\nwhile true {\n  f()\n  break\n}\n",
+            "'continue' outside a loop",
+        );
+        // A return in a default returns from the callee, not the caller.
+        assert_repr(
+            "function f(x = match 1 { _ => { return 5 } }) {\n}\nfunction g() {\n  y = f()\n  return [y, \"g\"]\n}\ng()",
+            "[5, \"g\"]",
+        );
+        // Returning from a default skips later defaults and the body.
+        assert_repr(
+            "function f(a = match 1 { _ => { return 7 } }, b = 1 / 0) { return a }\nf()",
+            "7",
+        );
+        // The outside-loop error is catchable and finally still runs.
+        assert_repr(
+            "function f(x = match 1 { _ => { break } }) {\n}\nwhile true {\n  try { f() } catch e { result = [e.kind, e.message]\n  break }\n}\nresult",
+            "[\"value\", \"'break' outside a loop\"]",
+        );
     }
 
     #[test]
