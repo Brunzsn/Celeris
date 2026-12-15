@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 pub mod vm;
+pub mod module_transfer;
 
 
 static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
@@ -59,6 +60,13 @@ struct ModuleEnv {
     global_index: HashMap<String, usize>,
     global_slots: Vec<Option<Value>>,
     imports: HashMap<String, Value>,
+    /// Symbolic import wiring (SPEC 10.7 module-environment transfer):
+    /// binding name -> (dependency module id, exported name for
+    /// `from ... import` bindings, `None` for namespace imports). The
+    /// `imports` values alone cannot identify the dependency of a
+    /// plain-data `from` import, so transfer rebuilds bindings from
+    /// this map by module/export identity instead of copying values.
+    import_sources: HashMap<String, (usize, Option<String>)>,
     exports: HashMap<String, Value>,
     initialized: bool,
 }
@@ -73,6 +81,7 @@ impl ModuleEnv {
             global_index: HashMap::new(),
             global_slots: Vec::new(),
             imports: HashMap::new(),
+            import_sources: HashMap::new(),
             exports: HashMap::new(),
             initialized: false,
         }
@@ -765,6 +774,7 @@ impl Interpreter {
             ImportKind::Import { binding } => {
                 let value = self.namespace_value(dep_id);
                 self.modules[importer_id].imports.insert(binding.clone(), value);
+                self.modules[importer_id].import_sources.insert(binding.clone(), (dep_id, None));
                 Ok(())
             }
             ImportKind::From { items } => {
@@ -780,6 +790,7 @@ impl Interpreter {
                         }
                     };
                     self.modules[importer_id].imports.insert(binding.clone(), value);
+                    self.modules[importer_id].import_sources.insert(binding.clone(), (dep_id, Some(export_name.clone())));
                 }
                 Ok(())
             }
@@ -1004,6 +1015,7 @@ impl Interpreter {
             env.canonical = canonical;
             env.globals_clear();
             env.imports.clear();
+            env.import_sources.clear();
             env.exports.clear();
             env.initialized = false;
         }
