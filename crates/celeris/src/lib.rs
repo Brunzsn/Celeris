@@ -422,15 +422,6 @@ impl InterpreterBuilder {
     }
 }
 
-fn has_imports(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| {
-        matches!(
-            s.kind,
-            celeris_core::ast::StmtKind::Import { .. } | celeris_core::ast::StmtKind::FromImport { .. }
-        )
-    })
-}
-
 fn parse_with_report(source: &str, display: &str) -> Result<Vec<Stmt>, ErrorReport> {
     let tokens = lexer::lex(source).map_err(|e| ErrorReport {
         kind: "parse".to_string(),
@@ -501,16 +492,14 @@ impl Interpreter {
     /// Like 'run_source', naming the source 'name' in diagnostics.
     pub fn run_source_named(&mut self, name: &str, source: &str) -> Result<(), ErrorReport> {
         let stmts = parse_with_report(source, name)?;
-        if has_imports(&stmts) {
-            self.inner
-                .run_parsed_source(&stmts, name)
-                .map_err(ErrorReport::from_runtime)
-        } else {
-            // Single-module source: no module machinery (and no
-            // project-root probes), matching the interpreter's
-            // plain-run semantics including line-0 flow errors.
-            self.inner.run(&stmts).map_err(ErrorReport::from_runtime)
-        }
+        // Every run executes as a fresh entry module in the
+        // project-root environment, regardless of whether the source
+        // contains imports: entry globals from a previous run do not
+        // leak into the next one. (Single-module sources still pay no
+        // manifest probes; see the executor entry path.)
+        self.inner
+            .run_parsed_source(&stmts, name)
+            .map_err(ErrorReport::from_runtime)
     }
 
     /// Run a file as the entry module in the project-root environment
@@ -526,13 +515,13 @@ impl Interpreter {
             path: Some(display.clone()),
         })?;
         let stmts = parse_with_report(&source, &display)?;
-        if has_imports(&stmts) {
-            self.inner
-                .run_parsed_entry(path, &stmts)
-                .map_err(ErrorReport::from_runtime)
-        } else {
-            self.inner.run(&stmts).map_err(ErrorReport::from_runtime)
-        }
+        // Always the entry-module path: the entry file's directory is
+        // the project-root fallback for import-free files (no manifest
+        // probes, SPEC 9.2), and the result is remembered so follow-up
+        // 'load_module' calls resolve under the same root.
+        self.inner
+            .run_parsed_entry(path, &stmts)
+            .map_err(ErrorReport::from_runtime)
     }
 
     /// Load a module by dotted name, initializing it (and its

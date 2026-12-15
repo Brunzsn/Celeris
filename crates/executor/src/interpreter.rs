@@ -1537,13 +1537,18 @@ impl Interpreter {
         }
         Err(err_kind(line, "value", format!("no match for value {}", scrut.repr())))
     }
-    fn exec_top_block(&mut self, stmts: &[Stmt]) -> IResult<()> {
+    fn exec_top_block(&mut self, stmts: &[Stmt], entry: bool) -> IResult<()> {
         for stmt in stmts {
+            // Entry-module top-level flow errors carry line 0, matching
+            // the plain-run rendering (SPEC 11.1 'Error: msg' form) that
+            // file mode has always produced; dependency modules keep
+            // their statement lines.
+            let flow_line = if entry { 0 } else { stmt.line };
             match self.exec_stmt(stmt)? {
                 Flow::Normal => {}
-                Flow::Break => return Err(err_kind(stmt.line, "value", "'break' outside a loop")),
-                Flow::Continue => return Err(err_kind(stmt.line, "value", "'continue' outside a loop")),
-                Flow::Return(_) => return Err(err_kind(stmt.line, "value", "'return' outside a function")),
+                Flow::Break => return Err(err_kind(flow_line, "value", "'break' outside a loop")),
+                Flow::Continue => return Err(err_kind(flow_line, "value", "'continue' outside a loop")),
+                Flow::Return(_) => return Err(err_kind(flow_line, "value", "'return' outside a function")),
             }
         }
         Ok(())
@@ -1598,7 +1603,7 @@ impl Interpreter {
         }
         let prev = self.current_module;
         self.current_module = module_id;
-        let result = self.exec_top_block(&lm.stmts);
+        let result = self.exec_top_block(&lm.stmts, module_id == 0);
         self.current_module = prev;
         result?;
         self.freeze_exports(module_id);
@@ -1818,6 +1823,7 @@ impl Interpreter {
 
     fn run_entry_inner(&mut self, stmts: &[Stmt], stem: String, identity: String, canonical: Option<PathBuf>, root: PathBuf) -> IResult<()> {
         let decls = extract_import_decls(stmts);
+        self.pending_flow = None;
         self.project_root = root.clone();
         {
             let env = &mut self.modules[0];

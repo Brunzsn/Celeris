@@ -884,6 +884,97 @@ fn load_module_after_run_file_uses_discovered_root() {
 }
 
 #[test]
+fn import_free_run_file_sets_entry_dir_root_for_load_module() {
+    // No imports in the entry file: per SPEC 9.2 no manifest probes run,
+    // and the entry file's directory is the project-root fallback. A
+    // follow-up load_module must resolve under that root, not the cwd.
+    let project = TempProject::new("importfree-root");
+    project.write("celeris.toml", "");
+    project.write("sub/main.cel", "print(\"main\")\n");
+    project.write("sub/util.cel", "v = 33\n");
+    let (builder, out) = captured();
+    let mut interp = builder.build().expect("build");
+    interp.run_file(project.path("sub/main.cel")).expect("run file");
+    assert_eq!(out.text(), "main\n");
+    assert_eq!(interp.project_root().file_name().and_then(|s| s.to_str()), Some("sub"));
+    let ns = interp.load_module("util").expect("load util under entry dir root");
+    assert_eq!(interp.get_module_export(&ns, "v").expect("v"), Value::int(33));
+}
+
+#[test]
+fn repeated_run_source_is_fresh_entry_module_import_free() {
+    let (builder, out) = captured();
+    let mut interp = builder.build().expect("build");
+    interp
+        .run_source("x = 41\nfunction f() { return x }\nprint(x)\n")
+        .expect("first run");
+    assert_eq!(out.text(), "41\n");
+    assert!(interp.get_global("f").is_some());
+
+    // Second import-free run starts from a fresh entry module: the
+    // previous run's globals must not leak into it.
+    let err = interp.run_source("print(x)\n").expect_err("x must not leak across runs");
+    assert_eq!(err.kind(), "undefined");
+    assert_eq!(err.message(), "undefined variable 'x'");
+    assert!(interp.get_global("x").is_none(), "entry globals cleared per run");
+    assert!(interp.get_global("f").is_none(), "entry functions cleared per run");
+
+    // The interpreter remains usable afterwards.
+    interp.run_source("print(2)\n").expect("third run");
+    assert_eq!(out.text(), "41\n2\n");
+}
+
+#[test]
+fn repeated_run_source_is_fresh_entry_module_with_imports() {
+    let project = TempProject::new("fresh-imports");
+    project.write("util.cel", "v = 55\n");
+    let (builder, out) = captured();
+    let mut interp = builder.project_root(&project.dir).build().expect("build");
+    interp.run_source("from util import v\nprint(v)\n").expect("first run");
+    assert_eq!(out.text(), "55\n");
+    let err = interp.run_source("print(v)\n").expect_err("import binding must not leak across runs");
+    assert_eq!(err.kind(), "undefined");
+    assert_eq!(err.message(), "undefined variable 'v'");
+    assert!(interp.get_global("v").is_none());
+}
+
+#[test]
+fn bundled_std_math_default_rejects_subset_and_all_enable() {
+    assert!(
+        celeris::bundled_module_names().iter().any(|n| n == "std.math"),
+        "registry must include std.math, got {:?}",
+        celeris::bundled_module_names()
+    );
+    // Default (none): capability sandboxing rejects std.math.
+    let (builder, _out) = captured();
+    let mut interp = builder.build().expect("build");
+    let err = interp
+        .run_source("import std.math\n")
+        .expect_err("std.math must not resolve by default");
+    assert_eq!(err.kind(), "io");
+    assert!(err.message().contains("module 'std.math' not found"), "{}", err.message());
+
+    // Subset selection enables exactly std.math.
+    let (builder, out) = captured();
+    let mut interp = builder
+        .bundled_modules(celeris::BundledModules::subset(["std.math"]))
+        .build()
+        .expect("build subset");
+    interp
+        .run_source("import std.math\nprint(math.idiv(7, 2))\nprint(math.floor(2.7))\nprint(math.pi > 3.14)\n")
+        .expect("std.math subset run");
+    assert_eq!(out.text(), "3\n2\ntrue\n");
+
+    // Enable-all picks the real bundled registry up too.
+    let (builder, out) = captured();
+    let mut interp = builder.enable_all_bundled_modules().build().expect("build all");
+    interp
+        .run_source("from std.math import idiv\nprint(idiv(-7, 2))\n")
+        .expect("std.math all run");
+    assert_eq!(out.text(), "-4\n");
+}
+
+#[test]
 fn number_values_round_trip_through_call_function() {
     let mut interp = Interpreter::builder().build().expect("build");
     interp
