@@ -10,6 +10,19 @@
 //! module by name. 'call_function' calls a Levitas function value from
 //! Rust. All of this is a thin layer over the executor and the host
 //! contract in 'levitas-core'; there are no external dependencies.
+//!
+//! Async host operations (SPEC 10.6): 'InterpreterBuilder'
+//! accepts an optional host async-operation driver/reactor
+//! ('host_async_driver') used later to drive pending host
+//! operations and wake tasks. This slice is configuration only:
+//! the builder forwards the handle to the executor, which stores
+//! it untouched — no threads or background work start, and the
+//! default (no driver) runs synchronous scripts exactly as before
+//! (SPEC 13.3). The executor suspension bridge that polls pending
+//! 'HostOp's through the driver, and the first concrete user
+//! ('std.time.sleep' with a lazy timer driver), land in the next
+//! slice; until then, calling an async native value surfaces a
+//! clear "not wired yet" host error rather than fake behaviour.
 
 use levitas_core::error::RuntimeError;
 use levitas_syntax::ast::Stmt;
@@ -19,9 +32,15 @@ use std::path::{Path, PathBuf};
 
 pub use levitas_core::error::IResult;
 pub use levitas_core::host::{
-    Arity, BoxedStdio, Callback, HostContext, HostDescriptor, HostError, HostType, MethodKind,
-    NativeExport, NativeModule, NativeResult, ProcessStdio, ScriptStdio,
+    ready_host_op, Arity, AsyncHostMethodFn, AsyncNativeFn, AsyncNativeStart, BoxedHostOp,
+    BoxedStdio, Callback, HostAsyncDriver, HostContext, HostDescriptor, HostError, HostType,
+    HostValue, MethodKind, NativeExport, NativeModule, NativeResult, ProcessStdio, ReadyHostOp,
+    ScriptStdio,
 };
+/// Async poll result (SPEC 10.6); also exported as 'Poll'.
+pub use levitas_core::host::Poll;
+pub use levitas_core::host::{HostOp, HostOpContext, HostWaker, WakeHandler};
+use std::sync::Arc;
 pub use levitas_core::value::Number;
 
 /// An uncaught-error report from a run entry point (SPEC 10.6/11.1).
@@ -229,6 +248,7 @@ pub struct InterpreterBuilder {
     input: Option<Box<dyn Read>>,
     output: Option<Box<dyn Write>>,
     stdio: Option<Box<dyn ScriptStdio>>,
+    host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
 }
 
 impl Default for InterpreterBuilder {
@@ -248,6 +268,7 @@ impl InterpreterBuilder {
             input: None,
             output: None,
             stdio: None,
+            host_async_driver: None,
         }
     }
 
@@ -344,6 +365,32 @@ impl InterpreterBuilder {
         self
     }
 
+    /// Supply the host async-operation driver/reactor used to drive
+    /// pending host operations and wake tasks (SPEC 10.6 embedding
+    /// configuration; the CLI/runtime hook for e.g. a lazy timer
+    /// driver). Configuration only in this slice: the handle is
+    /// forwarded to the executor and stored; nothing is polled,
+    /// spawned, or started at build time. The default is no driver,
+    /// which is all synchronous scripts need (SPEC 13.3).
+    pub fn host_async_driver(mut self, driver: Arc<dyn HostAsyncDriver>) -> Self {
+        self.host_async_driver = Some(driver);
+        self
+    }
+
+    /// Convenience form of 'host_async_driver' taking the driver by
+    /// value instead of as an 'Arc'.
+    pub fn with_host_async_driver<D: HostAsyncDriver + 'static>(mut self, driver: D) -> Self {
+        self.host_async_driver = Some(Arc::new(driver));
+        self
+    }
+
+    /// Remove a previously supplied host async driver (back to the
+    /// default no-driver configuration).
+    pub fn clear_host_async_driver(mut self) -> Self {
+        self.host_async_driver = None;
+        self
+    }
+
     /// Build the interpreter. Fails when a selected bundled module is
     /// not in the registry, or a native/bundled registration is invalid
     /// or duplicated.
@@ -372,6 +419,7 @@ impl InterpreterBuilder {
             }
         };
         engine.set_stdio(stdio);
+        engine.set_host_async_driver(self.host_async_driver.clone());
 
         let enabled: Vec<String> = match &self.bundled {
             BundledModules::None => Vec::new(),
@@ -472,6 +520,19 @@ impl Interpreter {
 
     pub fn interpreter_id(&self) -> u64 {
         self.inner.interpreter_id()
+    }
+
+    /// The configured host async-operation driver, if any (default:
+    /// none). Surfacing the default here lets embedders/tests verify
+    /// configuration without running a script; the driver is used
+    /// by the next slice's executor bridge to drive pending
+    /// 'HostOp's.
+    pub fn host_async_driver(&self) -> Option<&Arc<dyn HostAsyncDriver>> {
+        self.inner.host_async_driver()
+    }
+
+    pub fn has_host_async_driver(&self) -> bool {
+        self.inner.has_host_async_driver()
     }
 
     pub fn project_root(&self) -> &Path {

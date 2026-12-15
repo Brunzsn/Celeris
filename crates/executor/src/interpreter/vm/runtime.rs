@@ -322,7 +322,7 @@ impl Interpreter {
             // Lazy call (SPEC 6.7): binding checks 1-3 ran while building
             // the frame; defaults and body run only when the task starts.
             let frame = self.vm_build_callee_frame(&f, args, line, None, true)?;
-            return Ok(self.vm_make_task(TaskKind::VmFrame(frame)));
+            return Ok(self.vm_make_task(TaskKind::VmFrame(frame), false));
         }
         // Synchronous VM-function call boundary safepoint (SPEC 6.7):
         // a pending unmasked request is delivered here, before the
@@ -336,7 +336,7 @@ impl Interpreter {
             // host callback invoked outside any task): run the function
             // as its own task scope so spawns attach to it and its owned
             // children drain before the call returns (SPEC 6.7).
-            let handle = self.vm_make_task(TaskKind::VmFrame(frame));
+            let handle = self.vm_make_task(TaskKind::VmFrame(frame), true);
             let key = Self::vm_task_key_of(&handle);
             self.vm_enqueue_task(key);
             return self.vm_drive_scheduler(key);
@@ -672,7 +672,7 @@ impl Interpreter {
         self.tasks.get(&key).expect("registered task runtime").clone()
     }
 
-    fn vm_register_task(&mut self, handle: Value, kind: TaskKind) -> usize {
+    fn vm_register_task(&mut self, handle: Value, kind: TaskKind, internal: bool) -> usize {
         let key = Self::vm_task_key_of(&handle);
         let runtime = TaskRuntime {
             key,
@@ -693,16 +693,20 @@ impl Interpreter {
             cancelled_during_close: false,
             close_final: None,
             init: None,
+            internal,
         };
         self.tasks.insert(key, Rc::new(RefCell::new(runtime)));
+        if !internal {
+            self.task_creations_since_sweep += 1;
+        }
         key
     }
 
-    fn vm_make_task(&mut self, kind: TaskKind) -> Value {
+    fn vm_make_task(&mut self, kind: TaskKind, internal: bool) -> Value {
         let id = self.next_task_id;
         self.next_task_id += 1;
         let handle = Value::task(id);
-        self.vm_register_task(handle.clone(), kind);
+        self.vm_register_task(handle.clone(), kind, internal);
         handle
     }
 
@@ -711,9 +715,16 @@ impl Interpreter {
     fn vm_ensure_task(&mut self, handle: &Value) -> usize {
         let key = Self::vm_task_key_of(handle);
         if key != 0 && !self.tasks.contains_key(&key) {
-            self.vm_register_task(handle.clone(), TaskKind::Orphan);
+            self.vm_register_task(handle.clone(), TaskKind::Orphan, false);
         }
         key
+    }
+
+    /// Register a task handle seen at a host/native boundary if it has
+    /// no runtime yet (used by the deep boundary scan; await/spawn go
+    /// through ``vm_ensure_task`` directly).
+    pub(crate) fn ensure_task_registered(&mut self, handle: &Value) {
+        self.vm_ensure_task(handle);
     }
 
     fn vm_enqueue_task(&mut self, key: usize) {
@@ -947,6 +958,10 @@ impl Interpreter {
                     o.children.remove(pos);
                 }
             }
+            // Prune bookkeeping for completed, observed children: the
+            // child runtime keeps its cached outcome for reachable
+            // handles, but the owner no longer needs the entry.
+            o.children.retain(|c| !(c.completed && c.unobserved_error.is_none()));
         }
     }
 
@@ -971,6 +986,8 @@ impl Interpreter {
             t.body_outcome = None;
             // Release this task's own scope bookkeeping; its cached
             // outcome stays in `t.outcome` for reachable handles.
+            // (The outcome already incorporates any unobserved child
+            // error via vm_progress_close.)
             t.children.clear();
             t.close_final = None;
             t.cancel_at_start = false;
@@ -1024,6 +1041,9 @@ impl Interpreter {
             // pending cancellation does not falsely observe it.
             self.vm_progress_close(owner_key);
         }
+        // Safepoint (SPEC 10.7): task completion may have made cycles
+        // unreachable (frames/outcomes released above).
+        self.scoped_cycle_safepoint();
     }
 
     /// Structured scope closing (SPEC 6.7): runs once the body outcome
@@ -1268,6 +1288,9 @@ impl Interpreter {
                 }
             }
         }
+        // Safepoint (SPEC 10.7): await resumption. Frames are back on
+        // the VM stack, so their registers count as external roots.
+        self.scoped_cycle_safepoint();
         let result = if let Some(adopted) = adopt_result {
             adopted
         } else {
@@ -1337,6 +1360,12 @@ impl Interpreter {
             for frame in frames {
                 self.vm_recycle_frame(frame);
             }
+        }
+        if matches!(&result, SliceResult::Suspended) {
+            // Safepoint (SPEC 10.7): await suspension. The suspended
+            // task's frames are saved in its runtime and it stays a
+            // forced root; abandoned cycles elsewhere are reclaimed.
+            self.scoped_cycle_safepoint();
         }
     }
 
@@ -1520,7 +1549,7 @@ impl Interpreter {
     /// Create the root task for a module-initialization step sequence
     /// and drive the isolate to its completion (SPEC 6.7/10.7).
     pub(in crate::interpreter) fn vm_drive_module_init(&mut self, loaded: Vec<super::super::LoadedModule>, steps: Vec<InitStep>) -> IResult<Value> {
-        let handle = self.vm_make_task(TaskKind::ModuleInit);
+        let handle = self.vm_make_task(TaskKind::ModuleInit, true);
         let key = Self::vm_task_key_of(&handle);
         {
             let runtime = self.vm_task_runtime(key);
@@ -1695,7 +1724,7 @@ impl Interpreter {
     /// Engine side of `std.task.yield_now` (SPEC 6.7): a fresh unstarted
     /// lazy task; awaiting it requeues the waiter at the ready tail.
     pub(in crate::interpreter) fn engine_task_yield_now(&mut self) -> Value {
-        self.vm_make_task(TaskKind::YieldNow)
+        self.vm_make_task(TaskKind::YieldNow, false)
     }
 
     /// Engine side of `std.task.cancel` (SPEC 6.7): record a sticky
@@ -1880,8 +1909,9 @@ impl Interpreter {
                         *slot = None;
                     }
                 }
-                if !self.live_cells.is_empty() && self.cell_creations_since_sweep >= 16 {
-                    self.collect_cell_cycles();
+                if (!self.live_cells.is_empty() || !self.tasks.is_empty())
+                    && (self.cell_creations_since_sweep >= 16 || self.task_creations_since_sweep >= 16) {
+                    self.collect_scoped_cycles();
                 }
             }
             OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
@@ -2126,7 +2156,7 @@ impl Interpreter {
                             // registers now; the frame itself (defaults
                             // prologue included) runs only at task start.
                             let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, None, false)?;
-                            let task = self.vm_make_task(TaskKind::VmFrame(frame));
+                            let task = self.vm_make_task(TaskKind::VmFrame(frame), false);
                             self.reg_set(fi, dest as u32, task);
                         } else {
                             let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, Some(dest), false)?;

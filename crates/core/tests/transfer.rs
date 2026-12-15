@@ -102,6 +102,7 @@ fn native_function(module: &str, name: &str, interpreter_id: u64) -> Value {
         name: name.to_string(),
         arity: Arity::exact(2),
         func: dummy_native_a,
+        async_func: None,
         interpreter_id,
     }))
 }
@@ -473,6 +474,7 @@ fn builtin_and_native_functions_rebind_by_identity() {
         name: "idiv".to_string(),
         arity: Arity::exact(2),
         func: dummy_native_b,
+        async_func: None,
         interpreter_id: 999,
     }));
     let resolver = RecordingNativeResolver { dest: dest_value.clone(), seen: RefCell::new(Vec::new()) };
