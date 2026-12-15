@@ -66,14 +66,19 @@ combines:
 - **A lean, predictable runtime.** Deterministic reference counting without a
   general tracing garbage collector, deterministic errors, and no hidden
   global service required to run a script.
+- **Concurrency without a global lock.** Parallel work runs in isolates with
+  private heaps and no GIL; cooperative async tasks provide structured
+  concurrency within an isolate. Explicit shared state stays opt-in (§6.7,
+  §10.7).
 - **Memory-safe and leak-free without a general GC.** The interpreter and
   native modules are written in Rust, so memory safety is enforced by
   ownership and the type system rather than by a tracing collector. Levitas
   values are reference-counted handles whose graph is acyclic except for
-  cycles that pass through `cell`; those cycles are reclaimed by a scoped
-  cell/closure collector with zero overhead for scripts that never create a
-  cell (§10.5). Leaks and dangling references are defects, not accepted costs
-  of convenience.
+  cycles that pass through shared handles (`cell`, `task`, or `channel`);
+  those cycles are reclaimed by the scoped shared-handle collector and the
+  thread-safe channel-graph collector with zero overhead for scripts that
+  never create one (§10.5, §10.7). Leaks and
+  dangling references are defects, not accepted costs of convenience.
 - **A fast, small footprint.** Levitas targets the fastest cold start and the
   lowest peak memory among mainstream dynamic scripting languages (§13).
 - **Rust-backed reach.** The standard library and native modules are written in
@@ -99,10 +104,11 @@ the standard library and tooling continue to grow under the properties in §1.3.
 3. **Memory-safe and leak-free without a general GC.** Memory safety is
    upheld by Rust ownership and validated at native boundaries; unreachable
    memory is reclaimed deterministically by reference counting. Cycles are
-   possible only through `cell` and are reclaimed by a scoped cell/closure
-   collector; scripts that never create a cell pay zero GC cost. Long-running
-   scripts and embedders must not leak runtime-managed memory or released host
-   resources.
+   possible only through shared handles (`cell`, `task`, or `channel`) and
+   are reclaimed by the scoped shared-handle collector plus the thread-safe
+   channel-graph collector for cross-isolate channels; scripts that never
+   create such handles pay zero GC cost. Long-running scripts and embedders
+   must not leak runtime-managed memory or released host resources.
 4. **Fast to start, small in memory.** Cold start and peak memory are
    first-class product features, not incidental outcomes. They are measured
    and regression-gated (§13).
@@ -114,6 +120,13 @@ the standard library and tooling continue to grow under the properties in §1.3.
    when a resource is not a plain Levitas value (§10).
 7. **All-in-one toolchain.** Checking, linting, testing, and formatting ship in
    the `lv` binary itself (§12).
+8. **Concurrent and predictable.** Isolates execute Levitas code in parallel
+   with private heaps and no GIL, while cooperative async tasks multiplex
+   within an isolate. Concurrency has explicit semantics: lazy async calls,
+   structured task ownership and nested task scopes, deterministic
+   single-isolate scheduling, persistent cooperative cancellation with
+   explicit shielding for cleanup, and explicit value transfer across isolate
+   boundaries (§6.7, §10.7).
 
 ### 1.3 Stable principles (what evolution must preserve)
 
@@ -123,7 +136,10 @@ the standard library and tooling continue to grow under the properties in §1.3.
   mutable boxes or external resources (§10.4, §10.5).
 - **Explicit shared state only.** Ordinary bindings, captures, and imports are
   value snapshots or read-only views; shared mutation requires a `cell` or a
-  host value.
+  host value. Across isolates, ordinary values are copied and `cell` values
+  become independent copies; channels and explicitly shared host values are
+  the only concurrent handles. There is no global interpreter lock and no
+  shared-heap threading of ordinary values (§6.7, §10.7).
 - **Nominal data types and runtime pattern matching.** Data modelling uses
   COW `record` product types and closed `enum` sum types with named fields,
   qualified variants, and identity-by-declaration typing; `match` is a
@@ -135,18 +151,26 @@ the standard library and tooling continue to grow under the properties in §1.3.
   audited boundaries. Scripts cannot cause use-after-free, double-free,
   dangling references, or out-of-bounds memory access, and native boundaries
   validate opaque handles before use.
-- **No general garbage collector; zero GC cost for cell-free code.** Without
-  `cell` handles, normal copy-on-write lists, maps, records, enums, bytes,
-  strings, errors, and by-value closures form a strict DAG and are freed
-  deterministically by reference counting. Every possible cycle must pass
-  through at least one `cell`, so a scoped collector traces only Cell-rooted
-  cycles (including any records, enums, containers, or closures reachable
-  from them). Normal values carry zero GC header bytes and scripts that never
-  create a cell pay zero collector cost.
-- **Leak-freedom is part of correctness.** The scoped cell/closure collector
-  reclaims unreachable Cell-rooted cycles; cycles through host callbacks or
-  embedder registrations are prevented by ownership rules (§10.4). Memory
-  growth in long-running workloads is treated as a bug and gated by tests.
+- **No general garbage collector; zero GC cost without shared handles.**
+  Without shared handles, normal copy-on-write lists, maps, records, enums,
+  bytes, strings, errors, and by-value closures form a strict DAG and are
+  freed deterministically by reference counting. Every possible cycle must
+  pass through at least one shared handle (`cell`, `task`, or `channel`), so
+  a scoped collector traces only cycles rooted at those shared handles
+  (including any records, enums, containers, closures, or queued values
+  reachable from them), and a thread-safe channel-graph collector reclaims
+  cycles that span isolate boundaries through shared channels (§10.7).
+  Normal values carry zero GC header bytes, and scripts that never create a
+  cell, task, or channel pay zero collector cost.
+- **Leak-freedom is part of correctness.** The scoped shared-handle collector
+  reclaims unreachable cell/task-rooted and isolate-local channel-rooted
+  cycles, and the channel-graph collector reclaims cross-isolate
+  channel-rooted cycles; cycles through host callbacks or embedder
+  registrations are prevented by ownership rules
+  (§10.4). Structured task scopes and bounded channels ensure tasks and
+  queued values cannot outlive their owners or grow without bound (§6.7,
+  §10.7). Memory growth in long-running workloads is treated as a bug and
+  gated by tests.
 - **Lexical scoping and static-friendly bindings.** Locals are determined per
   function, closures capture by value, and captured or imported bindings are
   read-only; caller frames are never visible.
@@ -265,6 +289,14 @@ to meet first. Each is a consequence of the principles above, not an accident:
   protocol (§10.3).
 - **Comparisons do not chain.** `1 < 2 < 3`, `a == b == c`, `a < b == c`, and
   `x in ys in zs` are syntax errors; use parentheses (§3.3).
+- **Async is explicit and lazy; parallel is isolates.** Calling an
+  `async function` returns an unstarted task; nothing runs until it is
+  `await`ed or started with `std.task.spawn`, and every task is owned by the
+  task that started it. Cancellation is cooperative and persistent; use
+  `std.task.shield` for async cleanup that must not be interrupted. There is
+  no GIL: `std.isolate.spawn` runs work in a separate isolate with its own
+  heap, and values cross isolate boundaries by copy (or explicit shared
+  handles), never by shared memory (§6.7, §10.7).
 - **NaN cannot be a map key.** A map key that is or contains NaN raises
   `cannot use NaN as a map key` (§4.8).
 - **Containers compare structurally; functions compare by identity.** Maps
@@ -276,8 +308,10 @@ to meet first. Each is a consequence of the principles above, not an accident:
 ### 1.5 Specification and implementation status
 
 This document specifies the full Levitas design; the 0.1.0 reference
-implementation implements the language semantics of §§2–11 and includes the
-register-based bytecode VM (§13.4) as its execution engine. Some
+implementation implements the non-concurrency language semantics of §§2–11
+and includes the register-based bytecode VM (§13.4) as its execution engine.
+The concurrency design (async/await, tasks, channels, isolates, and async host
+operations; §§6.7, 10.7) is specified ahead of implementation. Some
 standard-library modules and full tooling (§§10.5, 12) remain gaps listed in
 §14.4; the linter,
 test runner, and formatter exist as initial `lint`, `test`, and `fmt`
@@ -308,10 +342,10 @@ values (`char`s). Errors report `line:col`.
 These identifiers are reserved and are always keywords:
 
 ```
-import    from    as      function  if      else    while   for
-in        return  break   continue  true    false   none    and
-or        not     record  try       catch   finally throw   enum
-match     elif
+import    from    as      function  async   await   if      else
+while     for     in      return    break   continue true    false
+none      and     or      not       record  try     catch   finally
+throw     enum    match   elif
 ```
 
 Everything else matching the identifier rule is a variable/name.
@@ -508,8 +542,9 @@ statement      := fn_def
                 | expression_stmt
                 | ';' ;
 
-fn_def         := 'function' IDENT '(' param_list? ')' block ;
-;; Only when 'function' is immediately followed by IDENT.
+fn_def         := [ 'async' ] 'function' IDENT '(' param_list? ')' block ;
+;; Only when 'function' (optionally preceded by 'async') is immediately
+;; followed by IDENT.
 
 record_decl    := 'record' IDENT '{' field_list? '}' ;
 ;; Only at the top level of a program or module (not inside blocks/functions).
@@ -565,7 +600,7 @@ bit_and        := shift ( '&' shift )* ;
 shift          := term ( ( '<<' | '>>' ) term )* ;
 term           := factor ( ( '+' | '-' ) factor )* ;
 factor         := unary ( ( '*' | '/' | '%' ) unary )* ;
-unary          := ( '-' | '~' ) unary | power ;
+unary          := ( '-' | '~' | 'await' ) unary | power ;
 power          := postfix ( '**' unary )? ;     ;; right-associative
 postfix        := primary postfix_op* ;
 postfix_op     := '(' arg_list? ')'
@@ -580,10 +615,9 @@ slice          := [ expr ] ':' [ expr ] [ ':' [ expr ] ] ;
 
 primary        := NUMBER | STRING | BYTES | FSTRING | 'true' | 'false' | 'none'
                 | function_expr
-                | IDENT '=>' expr
+                | arrow_function
                 | construct_literal
                 | match_expr
-                | '(' param_list? ')' '=>' expr
                 | '(' expr ')'
                 | '[' ( expr ( ',' expr )* ','? )? ']'
                 | '{' ( expr ':' expr ( ',' expr ':' expr )* ','? )? '}'
@@ -592,7 +626,14 @@ primary        := NUMBER | STRING | BYTES | FSTRING | 'true' | 'false' | 'none'
 ;; BYTES is a bytes literal (b"..." / b'...'); FSTRING is a formatted string
 ;; literal (f"..." / f'...') (§2.6).
 
-function_expr  := 'function' IDENT? '(' param_list? ')' block ;
+function_expr  := [ 'async' ] 'function' IDENT? '(' param_list? ')' block ;
+
+arrow_function := [ 'async' ] IDENT '=>' expr
+                | [ 'async' ] '(' param_list? ')' '=>' expr ;
+;; 'async' is only valid before 'function' or an arrow lambda. 'await' is
+;; only valid at top level or inside an async function (not inside a
+;; synchronous function/lambda nested in them, and not in parameter default
+;; expressions); violations are parse errors (§6.7, §11.3).
 
 construct_literal := IDENT ( '.' IDENT )* '{' ( record_field ( ',' record_field )* ','? )? '}' ;
 record_field   := IDENT ':' expr ;
@@ -641,7 +682,8 @@ Levitas uses **newline-aware statement termination**.
   current line ends with a token that requires a right operand or continuation:
   - binary/bitwise operators: `+`, `-`, `*`, `/`, `%`, `**`, `==`, `!=`, `<`,
     `<=`, `>`, `>=`, `in`, `&`, `|`, `^`, `<<`, `>>`, `and`, `or`;
-  - prefix operator `not` (and unary `-`/`~` cannot end a complete expression);
+  - prefix operators `not` and `await` (and unary `-`/`~` cannot end a
+    complete expression);
   - assignment operators `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`;
   - `,`, `.`, `=>`, and `:` inside a map literal;
   - an opening delimiter `(`, `[`, or `{` whose closing delimiter has not yet
@@ -704,13 +746,14 @@ Levitas uses **newline-aware statement termination**.
 
 ### 3.2 Statement details
 
-- **Function definition statement** `function name(params) { body }`: recognized
-  only when `function` is followed by an identifier. Defines `name` in the
+- **Function definition statement** `function name(params) { body }` or
+  `async function name(params) { body }`: recognized only when `function` (or
+  `async function`) is followed by an identifier. Defines `name` in the
   current binding scope (innermost function frame's locals, or globals at top
   level) as a function value that captures visible locals by value.
   If `function` is not followed by an identifier in statement position, it is
   parsed as an expression statement containing a function expression (value
-  discarded unless used).
+  discarded unless used). Async function definitions obey §6.7.
 - **Record declaration statement** `record Name { field1, field2 }`: allowed
   only as a direct top-level statement of a program or module (and in the REPL
   root module); inside a function or any nested block it is a parse error
@@ -769,7 +812,8 @@ Levitas uses **newline-aware statement termination**.
   `type(e) == "error"`, `string(e)` is the message, and `e.message` (string)
   and `e.kind` (string category, e.g. `"type"`, `"index"`, `"key"`,
   `"zero_division"`, `"undefined"`, `"arity"`, `"immutable"`, `"io"`,
-  `"host"`, `"parse"`, `"value"`, `"user"`) are read-only. Error values are immutable and compare
+  `"host"`, `"parse"`, `"value"`, `"user"`, `"task"`, `"channel"`,
+  `"cancelled"`) are read-only. Error values are immutable and compare
   structurally by `(kind, message)` (§4.4).
 - **Assignment statement:** an expression parsed first; if the following token
   is an assignment operator it becomes an assignment. Allowed targets:
@@ -801,10 +845,11 @@ Levitas uses **newline-aware statement termination**.
   8. `<<`, `>>` (left-associative)
   9. `+`, `-` (left-associative)
   10. `*`, `/`, `%` (left-associative)
-  11. Unary `-` and `~` (prefix, right-recursive; `**` binds **tighter** than
-      unary on its left, so `-2 ** 2` is `-(2 ** 2) = -4`, while unary binds
-      tighter than `**` on its right, so `2 ** -1` is `2 ** (-1)`; `--x` is
-      allowed; `~` is bitwise NOT and requires an integer)
+  11. Unary `-`, `~`, and `await` (prefix, right-recursive; `**` binds
+      **tighter** than unary on its left, so `-2 ** 2` is `-(2 ** 2) = -4`, while
+      unary binds tighter than `**` on its right, so `2 ** -1` is `2 ** (-1)`;
+      `--x` is allowed; `~` is bitwise NOT and requires an integer; `await`
+      waits for a task value, §6.7)
   12. `**` (right-associative: `2 ** 3 ** 2 = 2 ** (3 ** 2) = 512`; its right
       operand is parsed as unary, so `2 ** -1` is valid)
   13. Postfix: calls, indexing/slicing, `.name` attribute access (left-to-right
@@ -813,10 +858,10 @@ Levitas uses **newline-aware statement termination**.
       match-expressions
 
   Note: there is **no unary plus** (`+5` is a parse error) and no ternary
-  `?:` operator (use `if`-expression). `not` is the only word unary operator.
-  Comparison operators do not chain: `1 < 2 < 3`, `a == b == c`, `a < b == c`,
-  and `x in ys in zs` are syntax errors; write `(a < b) == c` or combine with
-  `and`.
+  `?:` operator (use `if`-expression). `not` is the only word boolean unary
+  operator; `await` is a prefix task-wait operator. Comparison operators do
+  not chain: `1 < 2 < 3`, `a == b == c`, `a < b == c`, and `x in ys in zs` are
+  syntax errors; write `(a < b) == c` or combine with `and`.
 - **`if` expression:** `if cond { expr } elif cond { expr } else { expr }`
   (`elif` is equivalent to `else if`). Each branch contains exactly **one
   expression** (not a statement block; no semicolons). The `else` chain is
@@ -832,21 +877,29 @@ Levitas uses **newline-aware statement termination**.
   A match with no matching arm raises a catchable runtime error. `match` may
   appear wherever an expression may (`x = match ...`, `return match ...`); the
   block-header rule of §3.1 applies to its scrutinee.
-- **Function expressions:** `function [name](params) { body }`. The name is
-  optional. A named function expression binds its own name inside its call
-  frame (usable for recursion) but does **not** define that name in the
-  enclosing scope.
-- **Arrow functions (lambdas):** `x => expr` (single parameter) or
-  `(p1, p2 = default) => expr` (zero or more parameters, optional trailing
-  comma, optional default values). The body is a single expression, desugared
+- **Function expressions:** `[async] function [name](params) { body }`. The
+  name is optional. A named function expression binds its own name inside its
+  call frame (usable for recursion) but does **not** define that name in the
+  enclosing scope. An `async` function expression is an async function
+  (§6.7).
+- **Arrow functions (lambdas):** `[async] x => expr`, `[async] (p1, p2 =
+  default) => expr`, or `[async] () => expr` (zero or more parameters,
+  optional trailing comma, optional default values; `async` marks an async
+  arrow function, §6.7). The body is a single expression, desugared
   to `{ return expr }`; arrows have no block body, so a multi-statement
   callback is written as a function expression (`function() { ... }`). An
   arrow is recognized after `IDENT` immediately followed by `=>`, or when a
   parenthesized parameter list is immediately followed by `=>` (matching
   parentheses are scanned; only the matching `)` followed by `=>` triggers
-  arrow parsing). Parenthesized arrow parameters follow the parameter rules of
-  §6.3 (identifiers with optional defaults, required before defaulted, unique
-  names); the single-parameter form `x => expr` has no default.
+  arrow parsing); `async` before either form marks it async. Parenthesized
+  arrow parameters follow the parameter rules of §6.3 (identifiers with
+  optional defaults, required before defaulted, unique names); the
+  single-parameter form `x => expr` has no default.
+- **`await` expressions:** `await expr` evaluates `expr` to a task value and
+  waits for its completion (§6.7). `await` is permitted in top-level code
+  (script, module, or REPL) and inside async functions, including nested
+  blocks and expressions; it is a parse error inside a synchronous function
+  or lambda or in any parameter default expression.
 - **List literals:** `[a, b, c]`, empty `[]`, optional trailing comma.
 - **Map literals:** `{k: v, ...}`, empty `{}`, optional trailing comma. Keys
   are arbitrary expressions evaluated left-to-right; duplicate equal keys keep
@@ -918,14 +971,17 @@ Levitas uses **newline-aware statement termination**.
 | Record type | `"type"` | binding created by a `record` declaration (§4.10) | immutable value |
 | Enum | declared name, e.g. `"Shape"` | `Type.Variant { field: value, ... }` or `Type.Variant` (§4.11) | immutable value |
 | Enum type | `"type"` | binding created by an `enum` declaration (§4.11) | immutable value |
+| Task | `"task"` | result of calling an async function/async method or `std.task.scope`, `std.task.shield`, `std.isolate.spawn` (§6.7, §10.7) | shared handle (one-shot state) |
+| Channel | `"channel"` | `std.channel.channel(...)` (§10.7) | shared handle (thread-safe queue) |
 
 - Builtin functions are values (`Value::Builtin(name)`) with `type()` equal to
   `"function"`. They print as `<builtin name>`; user functions print as
   `<fn name>` (named) or `<function>` (anonymous).
 
 Additional value types: `error` (type `"error"`, §3.2), `cell` (type
-`"cell"`, §10.5), `host` (type `"host"`, §10.3), and `module` (type
-`"module"`, §9.4). Records, record types, enums, and enum types are described
+`"cell"`, §10.5), `host` (type `"host"`, §10.3), `module` (type
+`"module"`, §9.4), and the runtime shared handles `task` and `channel`
+(§6.7, §10.7). Records, record types, enums, and enum types are described
 in §§4.10–4.11 and included in the table above.
 
 **Number subtypes (Lua-style, decided):** `number` unifies exact signed 64-bit
@@ -944,8 +1000,8 @@ Only two values are falsy:
 
 Everything else is truthy, including `0`, `0.0`, `""`, `[]`, `{}`, bytes,
 records, record type values, enum values, enum type values, functions,
-builtins, errors, cells, host values, and module namespaces (Lua-like
-truthiness).
+builtins, errors, cells, host values, tasks, channels, and module namespaces
+(Lua-like truthiness).
 
 Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 `boolean()`.
@@ -971,12 +1027,15 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   needed or exposed; equality is structural.
 - Strings, error values, and enum values are completely immutable; there is no
   in-place string/error/enum mutation.
-- **Explicit shared handles:** `cell` values and `host` values are shared
-  mutable handles, not copy-on-write containers. Assigning, passing, capturing,
-  or calling `copy()` on a cell copies the handle to the same cell; `c.set(v)`
-  mutates the cell's interior and is visible through every alias (§10.5). Host
-  values follow §10.4. Copying a list or map that contains a cell/host handle
-  copies only the container; the handle still points to the same cell/resource.
+- **Explicit shared handles:** `cell`, `task`, and `channel` values and
+  `host` values are shared handles, not copy-on-write containers. Assigning,
+  passing, capturing, or calling `copy()` on a cell/task/channel copies the
+  handle to the same shared object; `c.set(v)` mutates the cell's interior and
+  is visible through every alias (§10.5), a task's state is shared by all
+  handles to it (§6.7), and a channel's queue is shared by all handles to it
+  (§10.7). Host values follow §10.4. Copying a list or map that contains a
+  cell/task/channel/host handle copies only the container; the handle still
+  points to the same shared object.
 
 ### 4.4 Equality (`==`, `!=`)
 
@@ -1012,6 +1071,12 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   list, even with identical fields.
 - `enum type`: handle identity — equal only when both refer to the same
   declaration (`Rc::ptr_eq`); `copy()` returns the same type value.
+- `task`: handle identity — equal only when both handles refer to the same
+  task; `copy()` returns the same task handle (§6.7).
+- `channel`: handle identity — equal only when both handles refer to the same
+  channel; `copy()` returns the same channel handle (§10.7).
+- `cell` and `host`: handle identity (by default for host values) as
+  described in §§10.4–10.5.
 - `error`: structurally by `(kind, message)` (§3.2).
 - `function`: **reference identity** (`Rc::ptr_eq`). Only aliases/copies of the
   exact same function value are equal; two separately evaluated function
@@ -1075,6 +1140,8 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 | record type | `<record Point>` |
 | enum value | repr form: `Shape.Circle { radius: 2 }`, `Color.Red` |
 | enum type | `<enum Shape>` |
+| task | `<task>` |
+| channel | `<channel>` |
 
 **Repr** (used inside containers and for REPL results):
 
@@ -1106,6 +1173,10 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   into the cell's contents, so cycles such as `c.set([c]); print(c)` are safe.
 - `host`: Display is declared by the host type (default `<host TYPE>`); Repr
   follows Display unless the type declares otherwise.
+- `task`: Display and Repr are always `<task>` and never descend into task
+  state or results.
+- `channel`: Display and Repr are always `<channel>` and never descend into
+  queued values.
 - `module`: `<module DOTTED_NAME>` (§9.4).
 
 ### 4.8 Maps: insertion order
@@ -1214,10 +1285,11 @@ q.x = 3            // p is still Point { x: 1, y: 2 }
   returns, storage, and closure capture copy the handle; mutation through a
   place clones the shared record (and any shared ancestors) first. Records
   hold no interior mutability and cannot create reference cycles by
-  themselves; without cells they add no GC or collector cost. A record that
-  contains a `cell` (directly or through other values) can lie on a
-  Cell-rooted cycle, so the scoped collector traces record fields like other
-  containers when they are reachable from a cell (§10.4, §10.5).
+  themselves; as ordinary values they add no GC or collector cost. A record
+  that contains a shared handle (directly or through other values) can lie on
+  a shared-handle cycle, so the scoped collector traces record fields like
+  other containers when they are reachable from a shared handle (§10.4,
+  §10.5).
 - Records are pure data. They are always truthy, are not iterable,
   indexable, or sliceable, have no length, and are not orderable (`cannot
   iterate over Point`, `cannot index ...`, `length() of ... (type Point)`,
@@ -1324,10 +1396,11 @@ s = Shape.Circle { radius: 2 }
   `cannot access '.radius' on enum Shape (match the value to extract its
   fields)` (§6.5). To change a field, construct a new enum value.
 - Records and enums hold no interior mutability and cannot create reference
-  cycles by themselves. When reachable from a `cell`, the scoped collector
-  traces record fields and enum payload fields like any other container so
-  Cell-rooted cycles passing through them are reclaimed (§10.4, §10.5);
-  cell-free records and enums add no collector work and no GC header bytes.
+  cycles by themselves. When reachable from a shared handle (`cell`, `task`,
+  or `channel`), the scoped collector traces record fields and enum payload
+  fields like any other container so cycles passing through them are reclaimed
+  (§10.4, §10.5); ordinary records and enums add no collector work and no GC
+  header bytes.
 - Enums are always truthy, are not iterable, indexable, or sliceable, have no
   length, and are not orderable (`cannot iterate over Shape`, `cannot index
   Shape.Circle { radius: 2 } (type Shape)`, `length() of ... (type Shape)`,
@@ -1738,8 +1811,8 @@ lie in `0..255`; values outside that range raise
   message, `e.message` and `e.kind` are read-only string properties. Error
   kinds are stable categories (for example `"type"`, `"index"`, `"key"`,
   `"zero_division"`, `"undefined"`, `"arity"`, `"immutable"`, `"io"`, `"host"`,
-  `"parse"`, `"value"`, `"user"`); new kinds may be added, but existing kind
-  meanings do not change.
+  `"parse"`, `"value"`, `"user"`, `"task"`, `"channel"`, `"cancelled"`);
+  new kinds may be added, but existing kind meanings do not change.
 - **Catchable:** any runtime error raised while executing a `try` body or
   function called from it — type errors, division by zero, missing key/index,
   undefined variable, use-before-assignment, arity errors, integer overflow,
@@ -1788,7 +1861,9 @@ lie in `0..255`; values outside that range raise
   are already bound. Supplying an argument (positionally or by keyword) skips
   evaluating that parameter's default. Defaults are never cached or shared
   between calls: `function f(xs = []) { ... }` creates a fresh list for each
-  call that omits `xs`.
+  call that omits `xs`. For an `async function`, call-time evaluation of
+  defaults is deferred with the body until the returned task starts (§6.7);
+  `await` is never allowed in a parameter default expression.
 - Default expressions may read earlier parameters (`function f(a, b = a + 1)`),
   the function's own name (bound at frame entry), captured outer bindings,
   module globals/imports, and builtins. Reading a later parameter, or a
@@ -1813,11 +1888,14 @@ lie in `0..255`; values outside that range raise
   `NAME() does not accept keyword arguments` (kind `"arity"`), where `NAME` is
   the built-in function or method name; native module functions raise
   `native function MODULE.NAME() does not accept keyword arguments`.
-- For a call to a user-defined function or lambda, a new frame is pushed with
-  the function's own name bound to the function value (if named) and its
-  `captured` map cloned from the function's captured snapshot. Arguments are
-  then bound as follows (argument expressions were already evaluated by the
-  caller, under evaluation order below):
+- For a call to a synchronous user-defined function or lambda, a new frame is
+  pushed with the function's own name bound to the function value (if named)
+  and its `captured` map cloned from the function's captured snapshot.
+  Arguments are then bound as follows (argument expressions were already
+  evaluated by the caller, under evaluation order below). For an async
+  function call, steps 1–3 are performed at the call site to validate and bind
+  the returned unstarted task's arguments; no frame executes, and step 4 plus
+  the body run only when the task starts (§6.7):
   1. Positional arguments bind parameters in declaration order. If there are
      more positional arguments than parameters:
      `function 'NAME' expects at most N argument(s), got M` (anonymous shown
@@ -1861,7 +1939,14 @@ lie in `0..255`; values outside that range raise
 - Calls from native code through `HostContext::call(callee, args)` and the
   embedding `call_function(value, args)` pass positional arguments only;
   omitted optional user-function parameters take their defaults normally
-  (§10.6).
+  (§10.6). Calling an `async` function through these APIs returns an
+  unstarted task value and does not execute its body.
+- **Async function calls are lazy.** Calling an async function evaluates the
+  callee and argument expressions, performs steps 1–3 of argument binding
+  immediately (arity, keyword, duplicate, and missing-required errors are
+  raised at the call site), and returns a new unstarted task value; step 4
+  (parameter defaults) and the body run only when the task is started.
+  See §6.7.
 
 ### 6.4 Scoping and closures
 
@@ -2180,6 +2265,288 @@ function eval(e) {
   Warnings do not change the exit code; the runtime error remains the actual
   guarantee for values whose shape is not statically known.
 
+### 6.7 Async functions, tasks, and structured concurrency
+
+**Async functions and lazy calls**
+
+- An async function is declared with `async function` (statement, named or
+  anonymous expression) or an `async` arrow lambda (`async x => expr`,
+  `async () => expr`, `async (a, b = 1) => expr`). It is an ordinary function
+  value (`type(f) == "function"`) with the same scoping, capture, parameter,
+  and display rules as a synchronous function, except that its body is
+  evaluated as a resumable task.
+- Calling an async function **does not execute its body immediately**. The
+  call evaluates the callee and argument expressions in the ordinary order
+  (§6.3), performs argument binding checks 1–3 (arity, keyword names,
+  duplicates, missing required parameters), and returns a new **unstarted
+  `task` value** bound to the callable and arguments. An argument-binding
+  error is raised immediately at the call site. Parameter default expressions
+  and the body execute only when the task starts.
+- `await` is permitted in the body of an async function (including nested
+  blocks, loops, `try`/`catch`/`finally`, and expressions) and in top-level
+  code of a script, module, or REPL input. It is a parse error inside a
+  synchronous function or lambda (including one nested inside an async
+  function or top-level code) and in any parameter default expression.
+- `await expr` evaluates `expr` once. The value must be a `task`
+  (`await expects a task, got TYPE`, kind `"type"`). If the task is already
+  completed, `await` returns its cached result or re-raises its cached error
+  immediately without suspending and without acting as a cancellation point.
+  Otherwise `await` suspends the current task until the target completes (see
+  ownership, cancellation, and scheduling below) and resumes with the result or
+  error.
+- A task is **one-shot**: it starts at most once and caches its completed
+  outcome (value or error). Multiple tasks may await the same task handle;
+  all receive the same result or error. Awaiting the currently running task
+  from itself raises `task cannot await itself` (kind `"task"`) instead of
+  deadlocking. Completed task results/errors are retained only as long as a
+  task handle is reachable (completed children are not retained by their
+  owner's scope record; §6.7 scope closing below).
+- Calling a synchronous function from an async function, or an async function
+  from a synchronous function, is allowed; the latter simply returns the task
+  value.
+
+**Task values and structure**
+
+- `type(t) == "task"`; tasks are truthy, display/repr as `<task>`, compare
+  by handle identity, and `copy()` returns the same task handle (§4.1, §4.4,
+  §4.7). Task state is shared across aliases. Task handles are local to their
+  isolate and are not transferable across isolate or channel boundaries
+  (§10.7).
+- A task has state **unstarted**, **running** (including suspended), or
+  **completed** (with a value or an error value). It is either started by
+  `await` (if unstarted) or explicitly started with `std.task.spawn(task)`.
+  Every task also has a sticky **pending cancellation request** state
+  (initially false) and a **shielded** state (initially false; true for tasks
+  created by `std.task.shield`; §6.7 Cancellation).
+- `std.task.spawn(task)` is a synchronous bundled function (§10.7):
+  - its argument must be a task; otherwise
+    `std.task.spawn() argument must be a task, got TYPE` (kind `"type"`);
+  - it requires an unstarted task; spawning a running task raises
+    `task has already started`, and spawning a completed task raises
+    `task has already completed` (kind `"task"`);
+  - it attaches the task as a child of the currently executing task, appends
+    it to the current isolate's ready queue, and returns the same task handle.
+    The current task continues running; spawning does not suspend it. If the
+    current task has a pending cancellation request, the newly attached child
+    records the pending request too and, unless it is shielded, completes
+    with the cancellation error when started without running defaults or body.
+- `std.task.scope(callable, args...) -> task` and
+  `std.task.shield(callable, args...) -> task` are synchronous bundled
+  functions that create explicit nested structured-scope tasks:
+  - `callable` must be a function value (user function, closure, builtin, or
+    native function); otherwise they raise
+    `std.task.scope() first argument must be callable, got TYPE` or
+    `std.task.shield() first argument must be callable, got TYPE` (kind
+    `"type"`). Extra arguments are passed positionally (keyword parameters of
+    `callable` are not accepted; wrap the call in a closure to fix keywords).
+  - Both return a new unstarted task bound to `callable` and `args`. When
+    the task starts, it invokes `callable(args...)` as its body. If the
+    invocation returns a `task` value (an async callable, or a synchronous
+    wrapper that returns a task), the invoking task awaits and adopts that
+    task as its result (starting it as an owned child if unstarted);
+    otherwise the invocation value is the task's result. The task runs as a
+    fresh structured scope and drains its own owned children before reporting
+    completion.
+  - `std.task.scope` has no special cancellation behavior. `std.task.shield`
+    creates a task that is shielded for its entire lifetime, and its owned
+    descendants inherit that shielded state (§6.7 Cancellation).
+  - Async functions and async lambdas also act as structured scopes: their
+    execution is a task with the same implicit ownership scope. Use a helper
+    async function/async lambda or `std.task.scope` for an explicit nested
+    scope inside a long-lived task; use `std.task.shield` for cancellation-
+    masked cleanup.
+- Every isolate has a **root task** that executes module initialization and
+  the entry module (or REPL input). Every task has at most one owner (the task
+  that spawned it, or the task whose `await` started an unstarted task) and an
+  ordered list of live owned children in the order they were attached. A task
+  cannot outlive its owner's completion.
+
+**Structured scope closing and unobserved errors**
+
+When a task's body finishes, any pending `finally` blocks have run as part of
+normal unwinding. Scope closing then runs before the task reports completion:
+
+- **Owner bookkeeping:** an owner tracks only its live owned children plus the
+  unobserved non-cancellation error outcomes (kind and message, in attachment
+  order) needed for scope close. Successful child results that were never
+  awaited are released when the child completes; completed child frames,
+  results, and error bookkeeping are released as soon as the child completes
+  and is no longer needed, even while the owner stays alive. A child's cached
+  outcome remains available through any task handle that is still reachable.
+- **Observation:** an owned child's non-cancellation error becomes observed
+  for scope propagation when the **owner's own `await`** of that child
+  delivers it (whether caught or not). An `await` by any other task receives
+  the same cached result/error for that waiter but does not clear the owner's
+  unobserved-error obligation. Multiple awaiters see the same cached error;
+  once the owner has observed it, it does not fail the owner at scope close.
+- **Normal completion (value):** at scope close the task waits for all live
+  owned children to complete under these rules:
+  - if an unobserved non-cancellation child error already exists, the task
+    requests cancellation of all live owned children (and their descendants)
+    immediately, waits for them to finish, and completes with the first such
+    error in child-ownership order; errors or cancellation outcomes produced
+    during this teardown do not replace it;
+  - otherwise the task waits for live children normally; if a child completes
+    with an unobserved non-cancellation error while the task is closing, the
+    task requests cancellation of the remaining live children, waits for them,
+    and completes with the earliest unobserved non-cancellation error in
+    child-ownership order (teardown errors do not replace it);
+  - if a live child itself completes with a cancellation outcome without being
+    awaited, that cancellation does not fail the owner; successful child
+    results that were never awaited are discarded. If no unobserved
+    non-cancellation error remains, the task completes with its own value.
+- **Abnormal completion (uncaught error or cancellation):** the task requests
+  cancellation of all live owned children (and their descendants), waits for
+  every child to finish, and then completes with its original error. Errors or
+  cancellation outcomes produced by children during this teardown do not
+  replace the original completion.
+- **Cancellation during scope waiting:** if cancellation is requested while a
+  normally-completing task is waiting for children, it switches to the
+  abnormal path: it cancels and waits for children and completes with the
+  cancellation error.
+- The root task's uncaught error is reported by the runner as an ordinary
+  uncaught runtime error. When the root task completes, its scope has drained:
+  no task owned by the isolate remains running.
+- Because every task body is itself a scope, a long-lived owner (for example a
+  REPL or server loop) bounds child lifetimes and unobserved-error bookkeeping
+  by running each unit of work through a nested async function/lambda,
+  `std.task.scope`, or awaiting the child handles it starts.
+
+**Cancellation**
+
+Cancellation is **cooperative, persistent (sticky), and delivered as a
+catchable error value** of kind `"cancelled"` with message
+`task cancelled`. A task that has a pending cancellation request remains
+pending until it completes; delivering or catching the error does not clear
+the request.
+
+- `std.task.cancel(task)` is a synchronous bundled function (§10.7):
+  - its argument must be a task (`std.task.cancel() argument must be a task,
+    got TYPE`, kind `"type"`);
+  - if the task is unstarted, it transitions directly to completed with the
+    cancellation error and never runs its defaults or body;
+  - if the task is running or suspended, it records a sticky pending
+    cancellation request on that task and all owned descendants (recursively);
+    requesting cancellation of a task that already has a pending request is an
+    idempotent no-op, and a call on an already completed task (or a shielded
+    task that completed normally) is an idempotent no-op returning `none`;
+  - the request propagates to descendants and is inherited by any child
+    attached while the owner's request remains pending (§6.7 Task values); a
+    child attached to a pending-cancellation owner is marked pending at
+    attachment and, unless shielded, completes cancelled when started without
+    running its defaults or body.
+- **Cancellation points and delivery:** while a task has a pending request, is
+  not shielded, and executes script code:
+  - a task is never preempted arbitrarily by the scheduler; cancellation is
+    delivered at its next **cancellation point**, which is any operation that
+    would suspend the task, an async channel operation (send/receive) before
+    it commits or registers a waiter, an async host operation before it starts
+    or while it is pending, `std.task.yield_now`, or a **synchronous VM
+    cancellation safepoint** (loop back-edge or function call boundary);
+  - awaiting an unstarted or running incomplete task delivers the cancellation
+    error before attaching/starting the target or waiting (the target is not
+    started or awaited), unless that target is shielded (see shield rule
+    below);
+  - awaiting an already-completed task is not a cancellation point;
+  - a task already suspended at an `await`, async channel operation, or
+    async host operation whose pending request is unmasked has its pending
+    operation cancelled without consuming a channel message or corrupting a
+    task result, and resumes to raise the cancellation error at that
+    await/operation;
+  - the synchronous VM cancellation safepoint exists so that a CPU-bound
+    script loop can observe cancellation promptly even without an `await`;
+    it is cancellation delivery only, never scheduling preemption, automatic
+    yielding, or reordering of the ready queue;
+  - after a cancellation error is caught, the request remains pending and each
+    subsequent unmasked cancellation point raises a fresh cancellation error.
+    A task whose body reaches normal completion after catching cancellation
+    without encountering another unmasked cancellation point completes
+    normally (cooperative cancellation loses the race), and code that wants
+    to continue after cancellation must leave the task/shield scope rather
+    than rely on swallowing the error;
+  - `try`/`catch`/`finally` work normally: caught cancellation is an error
+    value; `finally` runs on cancellation; errors in `finally` override the
+    pending cancellation as usual, and `return`/`break`/`continue` inside
+    `finally` override pending cancellation too. Async cleanup inside
+    `finally` or a `catch` handler uses `await std.task.shield(cleanup)`.
+- **Shielding:** a shield task and its owned descendants have a sticky
+  shielded state for their lifetime. Pending cancellation requests are still
+  recorded and propagated to a shielded task/descendant, but delivery is
+  masked: its cancellation points do not raise the cancellation error, its
+  pending channel/host operations are not cancelled by the request, and
+  `HostContext::check_cancelled()` returns `Ok(())` while shielded. A
+  shielded task finishes its work (and drains its scope) and reports its
+  normal result or ordinary error; pending cancellation is discarded when it
+  completes.
+  - Awaiting a shielded task is not an interrupting cancellation point for
+    the waiter: if the waiter has a pending cancellation request, it still
+    starts/awaits the shielded task and resumes normally with its result or
+    error; the waiter's own pending cancellation applies again at its next
+    cancellation point after that await. `std.task.spawn` of a shielded task
+    attaches it normally; cancellation requests on the owner are recorded on
+    the shielded child but not delivered.
+- A synchronous native call is never interrupted mid-call: cancellation is
+  observed after the call returns at the next VM safepoint/cancellation point,
+  unless the native function calls `HostContext::check_cancelled()`
+  (§10.6) and returns the resulting error. Long-running synchronous native
+  calls therefore delay cancellation and block the whole isolate; waiting
+  operations are provided as async host operations (§10.6).
+- A task suspended on an unmasked async host operation whose cancellation is
+  delivered cancels the operation: the runtime invokes the operation's
+  cancellation hook, drops the operation, and resumes the task with the
+  cancellation error once cancellation cleanup has acknowledged; host
+  operations must be cancel-safe and release resources deterministically
+  (§10.6). A request that arrives while the task is shielded does not cancel
+  the in-flight operation while the shield remains active.
+- A native call that never returns, or an infinite loop inside a shielded
+  task, can delay its own cancellation and its owner's completion
+  indefinitely; structured concurrency guarantees ordering and ownership, not
+  forcible preemption. Script loops that are not shielded are interrupted at
+  VM cancellation safepoints.
+
+**Scheduling, yielding, and determinism**
+
+- Each isolate has one cooperative, single-threaded executor. It never runs
+  two tasks in the isolate at the same time and never preempts a running task
+  at an arbitrary instruction to schedule another task. A task runs until it
+  completes, suspends at an `await`/async host operation/channel wait, calls
+  an operation that yields, or receives an unmasked cancellation error at a
+  cancellation point/VM safepoint.
+- The ready queue is **FIFO**. Starting a task (spawn or starting an unstarted
+  task by `await`), waking a task after an awaited task completes, completing
+  a channel operation that readies a waiter, and a host completion delivery
+  each append the task to the tail of the ready queue. A task is enqueued at
+  most once; stale or duplicate wakes are ignored.
+- When several awaiters wait for the same task, they are awakened in the order
+  they began waiting. When several senders/receivers wait on a channel, they
+  are serviced in FIFO waiting order, with cancelled waiters removed without
+  consuming or reordering messages (§10.7).
+- `await` of a completed task does not suspend. `await` of an unstarted task
+  attaches it as a child, starts it at the tail of the ready queue, and
+  suspends the current task; when the target completes, the waiter resumes at
+  the tail after other ready tasks. If the current task has a pending
+  unmasked cancellation request and the target is not shielded, `await` raises
+  the cancellation error before attaching or starting the target.
+  `std.task.yield_now()` is an async bundled operation that completes with
+  `none`; `await std.task.yield_now()` moves the current task to the tail
+  and lets already-ready tasks run first, unless the caller has a pending
+  unmasked cancellation request, in which case it raises the cancellation
+  error instead (a shielded caller yields and completes with `none`).
+- There is no time slicing and no automatic yield in loops. A synchronous loop
+  that never awaits or yields monopolizes its isolate's executor until it
+  finishes or observes cancellation at a VM safepoint; use
+  `await std.task.yield_now()` to cooperate or move CPU-bound work to another
+  isolate. Determinism is guaranteed for a single isolate given the same
+  external completion order: synchronous execution, ready-queue order, task
+  ownership, and channel waiter order are specified, while completion order of
+  external host operations is observed in delivery order and cross-isolate
+  execution is inherently concurrent.
+- Module top-level and entry top-level code execute in the isolate's root task;
+  top-level `await` is allowed and suspends the root task while other ready
+  tasks in that isolate may run. Module initialization remains dependency-first
+  and sequential (§9.5); top-level code never detaches a task from the root
+  scope.
+
 ---
 
 ## 7. Methods
@@ -2203,6 +2570,7 @@ imported bindings, module namespaces, and temporary values alike.
 - record type: only `copy()` (no other methods)
 - enum value: only `copy()` (no other methods, no direct field access, §4.11)
 - enum type value: only `copy()` (no other methods)
+- task: only `copy()` (no other methods; use `std.task` and `await`, §6.7)
 - list: `length()`, `index()`, `count()`, `get()`
 - bytes: `length()`, `get()`, `contains()`, `find()`, `hex()`, `decode()`,
   `to_list()`, `copy()`
@@ -2211,6 +2579,10 @@ imported bindings, module namespaces, and temporary values alike.
 - string: every string method (strings are immutable)
 - cell: `get()` (and `copy()`); host values: methods the host type marks
   read-only (§10.3)
+- channel: `send(value)` and `receive()` are **async methods** (calling them
+  returns a task value; the operation runs when the task is awaited or
+  spawned, §10.7); they act through the shared channel handle and never
+  require a mutable place
 
 **Mutating methods** either change a copy-on-write container binding in place
 or act through a shared handle:
@@ -2223,6 +2595,10 @@ or act through a shared handle:
   `set()` mutates the cell's interior through the handle, not the variable
   binding. It never requires a mutable place and works on captured, imported,
   or otherwise read-only bindings and on temporaries (§10.5).
+- channel: `close()` — **shared-handle exception:** closes the channel through
+  the shared handle, never requires a mutable place, and is idempotent; works
+  on captured, imported, or otherwise read-only bindings and temporaries
+  (§10.7).
 - host values: methods the host type marks mutating (§10.3) —
   **shared-handle exception:** like a cell, a host value is a shared handle, so
   a mutating host method mutates the underlying resource through the handle,
@@ -2255,8 +2631,9 @@ Additional rules:
 
 - `copy()` is accepted with **0 arguments on any value** (checked before
   type-specific dispatch). For ordinary values it returns a handle clone
-  (copy-on-write snapshot); for cells and host values it returns the same
-  shared handle; for module namespaces it returns the same namespace.
+  (copy-on-write snapshot); for cells, tasks, channels, and host values it
+  returns the same shared handle; for module namespaces it returns the same
+  namespace.
 - Methods are positional-only: a keyword argument in a method call
   (`recv.method(x=1)`) raises `METHOD() does not accept keyword arguments`
   (kind `"arity"`), where `METHOD` is the method name. This applies to every
@@ -2270,7 +2647,8 @@ Additional rules:
   other method yields `type has no method 'NAME'`.
 - Unknown methods on a container type yield `list has no method 'NAME'`,
   `map has no method 'NAME'`, `string has no method 'NAME'`, or
-  `bytes has no method 'NAME'`.
+  `bytes has no method 'NAME'`; tasks and channels yield
+  `task has no method 'NAME'` and `channel has no method 'NAME'`.
 - Every method checks arity; mismatches give
   `NAME() expects ARITY argument(s), got N`, where ARITY lists allowed counts
   joined by `" or "` (e.g. `pop() expects 0 or 1 argument(s), got 2`).
@@ -2619,9 +2997,10 @@ function wrap(s, width) {
   frozen export table. If a module's own functions later mutate a module-level
   container in place, copy-on-write means the frozen namespace snapshot and
   other importers keep the COW value as of module completion; internal module
-  state and imported namespaces do not stay live-linked. Cells and host values
-  embedded in an export are shared handles; their interior/resource state
-  remains visible through all aliases (§10.4, §10.5).
+  state and imported namespaces do not stay live-linked. Cells, tasks,
+  channels, and host values embedded in an export are shared handles; their
+  interior/state/resource state remains visible through all aliases (§10.4,
+  §10.5).
 
 ### 9.4 Namespace Value
 
@@ -2717,6 +3096,13 @@ executes. The order is:
   top-level and are processed during the static phase. (A future stricter mode
   could restrict library modules to declarations only, but the baseline design
   allows top-level statements.)
+- **Top-level `await`:** module top-level code executes in the isolate's root
+  task (§6.7), so `await` is allowed at module top level. It suspends the root
+  task while already-ready tasks in the isolate may run; it never causes
+  another module's body to initialize early. Module initialization remains
+  sequential in dependency-first order, and an uncaught error from a top-level
+  await aborts initialization/execution like any other runtime error in the
+  module body.
 - **Circular imports are rejected.** If resolution encounters a module that is
   currently being loaded (an in-progress ancestor in the DFS), loading fails
   with `circular import: a -> b -> a` showing the cycle using module display
@@ -2795,6 +3181,11 @@ executes. The order is:
   top-level bindings across inputs.
 - Multi-line input joining (`... ` prompt / `is_eof`) is unchanged; an import
   declaration is a complete statement once its dotted/import list is complete.
+- **Async input:** each REPL input executes as the isolate root task (§6.7), so
+  top-level `await` is allowed. Before the next prompt, the root task's scope
+  has closed and drained: every task started by the input has completed or was
+  cancelled, so tasks never leak across inputs. The root module and its
+  globals persist as before.
 
 ### 9.8 Interaction with Existing Semantics
 
@@ -2818,11 +3209,13 @@ executes. The order is:
 ## 10. Standard Library and Native Modules
 
 This section specifies the Rust-backed standard library, native modules, host
-values, cells, and the embedding API. The 0.1.0 reference interpreter implements
-the host-value, native-module, and embedding APIs (§§10.3, 10.4, 10.6) and the
-bundled `std.cell`, `std.math`, and `std.json` modules (§10.5); `std.test` and
-the planned modules at the end of §10.5 are specified design not yet implemented
-(§14.4).
+values, cells, the concurrency runtime and modules, and the embedding API. The
+0.1.0 reference interpreter implements the host-value, native-module, and
+embedding APIs (§§10.3, 10.4, 10.6) and the bundled `std.cell`, `std.math`,
+and `std.json` modules (§10.5); the concurrency runtime/modules (async host
+operations, `std.task`, `std.channel`, `std.isolate`; §10.7), `std.test`, and
+the planned modules at the end of §10.5 are specified design not yet
+implemented (§14.4).
 
 ### 10.1 Principles
 
@@ -2944,20 +3337,20 @@ API, not of this protocol.
   calling `copy()` on a host value copies the handle, not the underlying
   resource. Native methods mutate the resource and the effect is visible
   through every handle to it. Copy-on-write applies to Levitas containers only:
-  copying a list that contains a file handle copies the list, not the open
-  file.
-- **Documented exception, alongside cells.** Cells and host values are the
-  explicit shared-mutable handles in the language: aliases never observe
-  mutations of Levitas containers, but they do observe interior/resource-level
-  effects performed through shared cell or host handles. Copying a container
-  holding a cell/host handle copies only the container.
+  copying a list that contains a host handle copies the list, not the open
+  resource.
+- **Documented exception, alongside shared runtime handles.** Cells, tasks,
+  channels, and host values are explicit shared handles in the language:
+  aliases never observe mutations of Levitas containers, but they do observe
+  interior/state/resource-level effects performed through shared handles.
+  Copying a container holding a shared handle copies only the container.
 - **Resource lifecycle.** Native objects follow Rust ownership and
   deterministic drop where possible; dropping the last handle runs the Rust
   destructor and releases the resource. Host types that manage external
   resources may expose an explicit `close()` method; operations on a closed or
   invalid handle return an ordinary catchable error. No general tracing GC is
-  introduced; the scoped cell/closure collector (§10.5) treats host values as
-  opaque leaves.
+  introduced; the scoped shared-handle collector (§10.5, §10.7) treats host
+  values as opaque leaves.
 - **Leak-free ownership.** Script callbacks or closures stored inside host
   objects must not create reference-count cycles that leak. The host API
   (§10.6) stores script callbacks only through weak, scope-owned `Callback`
@@ -2965,7 +3358,9 @@ API, not of this protocol.
   host value runs the type's Rust destructor and releases the resource;
   explicit `close()` releases it earlier. Weak/scope-owned
   callback handles also guarantee host objects cannot participate in
-  uncollectable Rc cycles with closures or cells.
+  uncollectable Rc cycles with closures or cells. Task frames/results, channel
+  queues, and shared handles that can form cycles are covered by the scoped
+  collector described in §10.5 and §10.7.
 - **Stress-tested.** Long-running collection cycles, repeated host-handle
   creation and destruction, callback registration, and module initialization
   are covered by leak-regression tests (§13.5).
@@ -2997,22 +3392,77 @@ and cost nothing when unused.
     capture, and `copy()` copy the handle to the same cell; all aliases observe
     `set()` changes.
   - **Cycle collection:** every possible reference cycle in Levitas must pass
-    through at least one `cell`, because copy-on-write lists, maps, records,
-    enums, bytes, strings, errors, and by-value closures form a strict DAG
-    without cells. Scripts that never create a cell therefore pay **zero**
-    collection cost and normal values carry **zero** GC header bytes. A scoped
-    collector reclaims only Cell-rooted cycles: during a sweep it performs
-    trial-decrement across the Cell-reachable `List`/`Map`/`Record`/`Enum`/
-    `Closure`/`Cell` nodes using a temporary `HashMap<*const (), usize>` of
-    external reference counts, so intermediate containers, records, enums, and
-    closures reachable from cells (for example `b = [c]; c.set(b)`,
-    `c.set([c])`, a cell stored in a record field, or a closure stored in the
-    cell it captures) are counted correctly without adding GC headers to
-    ordinary values. Host values are opaque leaves: the cell collector does
-    not trace through them, and host objects keep script callbacks via
-    weak/scope-owned handles (§10.4) so they cannot form hidden cycles.
-  - A language-level capture sugar over cells is not committed; `std.cell` is
-    the only shared-state surface for now.
+    through at least one shared handle: a `cell`, a `task` (its frame,
+    result, or awaiter graph), or a `channel` (its queue, snapshots, or waiter
+    graph). Copy-on-write lists, maps, records, enums, bytes, strings, errors,
+    and by-value closures form a strict DAG without shared handles. Scripts
+    that never create a cell, task, or channel therefore pay **zero**
+    collection cost and normal values carry **zero** GC header bytes.
+    - The isolate-local **scoped collector** reclaims cycles rooted at cells
+      and local task handles: during a sweep it performs trial-decrement across
+      an index of reachable nodes, including live and suspended task
+      frames/results/waiters, using temporary external-reference counts, so
+      intermediate containers, records, enums, closures, and tasks reachable
+      from them (for example `b = [c]; c.set(b)`, `c.set([c])`, a cell stored
+      in a record field, a closure stored in the cell it captures, or a task
+      result holding a cell) are counted correctly without adding GC headers
+      to ordinary values. Channel handles reachable from an isolate heap are
+      opaque shared leaves to this collector and count as external references
+      to the channel graph; when the local sweep drops one, the external
+      reference is released.
+    - Cycles spanning isolate boundaries can only pass through shared
+      **channels**; they are reclaimed by the thread-safe channel-graph
+      collector specified in §10.7 (mark from channels with external
+      references through channel handles inside queued/waiting transfer
+      snapshots, sweep unmarked channels and their snapshots). Isolate-local
+      cycles and cross-isolate channel cycles share the same "no general GC,
+      no GC headers on ordinary values" discipline.
+    - Host values remain opaque leaves: neither collector traces through their
+      internal state, and host objects keep script callbacks via
+      weak/scope-owned handles (§10.4) so they cannot form hidden cycles.
+  - A language-level capture sugar over cells is not committed; `std.cell`
+    remains the only shared-state surface besides host values, tasks, and
+    channels.
+- **`std.task`** — cooperative async task control within the current isolate
+  (§6.7, §10.7):
+  - `spawn(task) -> task` starts an unstarted task as an owned child of the
+    current task and queues it on the current isolate's FIFO ready queue.
+  - `scope(callable, args...) -> task` returns a new unstarted task that runs
+    `callable(args...)` as an explicit nested structured scope, adopting a
+    returned task value as its result.
+  - `shield(callable, args...) -> task` is like `scope`, but the task and its
+    owned descendants are shielded from cancellation delivery for their
+    lifetime; requests are recorded but masked, and awaiting a shielded task
+    is not an interrupting cancellation point.
+  - `cancel(task) -> none` records persistent (sticky) cooperative cancellation
+    on a task and its owned descendants; unstarted tasks become cancelled
+    without running, and repeated requests are idempotent. Each later
+    unmasked cancellation point raises a fresh `"cancelled"` error.
+  - `yield_now()` is an async operation resolving to `none`; awaiting it lets
+    already-ready tasks in the isolate run first, unless the caller has a
+    pending unmasked cancellation request, which raises cancellation instead.
+- **`std.channel`** — bounded thread-safe communication channels (§10.7):
+  - `channel([capacity]) -> channel` creates a channel; omitted/zero capacity
+    is a rendezvous channel and a positive capacity is a bounded FIFO buffer.
+    There are no unbounded channels.
+  - Channel methods: `send(value)` (async), `receive()` (async, returns
+    `[true, value]` or `[false, none]` once closed and drained), and
+    `close()` (synchronous, idempotent).
+  - Channel handles are shared handles usable within an isolate and across
+    isolates; every send is a value-transfer boundary whose message is copied
+    into an isolate-neutral snapshot according to §10.7, even when sender and
+    receiver share an isolate (cells in a message become independent copies).
+  - Channel send/receive operations are lazy tasks like other async methods,
+    and they are the single-endpoint form of the runtime's atomic multi-wait
+    registration capability; future select/race/timeout combinators use that
+    capability rather than racing separate operation tasks (§14.2).
+- **`std.isolate`** — parallel isolate capability (§10.7):
+  - `spawn(callable, args...) -> task` creates a new isolate (fresh heap and
+    module/native state) on a lazily created OS thread, transfers the callable
+    and arguments by value, starts `callable(args...)` as the child isolate's
+    root task, and returns a task handle in the caller's isolate representing
+    its result or error. The returned task is owned by the caller's current
+    task and obeys the same structured scope, `await`, and cancellation rules.
 - **`std.test`** — test registration and assertions used by `lv test`
   (§12.5): `from std.test import test, assert, assert_eq`; tests are
   `test("name", function() { ... })` (or an expression-bodied lambda such as
@@ -3103,16 +3553,17 @@ keep their insertion or declaration order.
     its field names as keys in declaration order, recursively serializing
     field values;
   - values with no JSON form — errors, functions/builtins, record type
-    values, enum values, enum type values, bytes, cells, host values, module
-    namespaces — are errors; cells and host handles are never traversed.
-    Enums have no JSON form because JSON has no sum type: pattern-match and
-    build a map or record explicitly to serialize one. Bytes have no JSON
-    form: convert them explicitly (for example with `b.hex()` or
-    `b.decode()`) before serializing.
+    values, enum values, enum type values, bytes, cells, tasks, channels, host
+    values, module namespaces — are errors; cells, tasks, channels, and host
+    handles are never traversed. Enums have no JSON form because JSON has no
+    sum type: pattern-match and build a map or record explicitly to serialize
+    one. Bytes have no JSON form: convert them explicitly (for example with
+    `b.hex()` or `b.decode()`) before serializing.
 - **Errors:** unrepresentable values raise a catchable error of kind
   `"value"` (for example `cannot serialize NaN as JSON`, `cannot serialize
   map with non-string key as JSON`, `cannot serialize enum as JSON`,
-  `cannot serialize bytes as JSON`, `cannot serialize host as JSON`); wording
+  `cannot serialize bytes as JSON`, `cannot serialize task as JSON`,
+  `cannot serialize channel as JSON`, `cannot serialize host as JSON`); wording
   is non-contractual. Arity errors follow the uniform message of §8.
 - **Nesting limit:** values nested deeper than **256** levels are rejected
   with `JSON nesting is too deep (limit 256)` (kind `"value"`), never a stack
@@ -3157,7 +3608,13 @@ by module in later passes and added here as normative sections.
   streaming child handles can be added later.
 - `std.time` — wall-clock access (`unix`, `unix_ms`) and `sleep(ms)`, because
   the builtin `now()` is monotonic timing only; date formatting/parsing can
-  be added later.
+  be added later. `sleep(ms)` is an asynchronous bundled function returning
+  a lazy task backed by a host async timer operation (not a blocking native
+  call); awaiting it is a cancellation point and cancellation cancels the
+  timer. It is the first concrete async standard-library capability for
+  dogfooding the concurrency runtime; the CLI runtime supplies a small
+  std-only timer driver lazily so no thread runs at startup when no sleep or
+  other async host operation is pending.
 - `std.random` — random numbers from a per-interpreter RNG created by the
   module init hook (§10.6) (for example `random()`, `integer(lo, hi)`,
   `choice(list)`, `shuffle`).
@@ -3190,11 +3647,32 @@ the contract; native code never constructs or touches engine state directly.
 
 **Call contract**
 
-- **One ABI for native callables.** Every native function has the shape
-  `fn(&mut dyn HostContext, &[Value]) -> NativeResult`, where
+- **One ABI for native callables.** Every synchronous native function has the
+  shape `fn(&mut dyn HostContext, &[Value]) -> NativeResult`, where
   `NativeResult = Result<Value, HostError>`. Exported module functions and
   host-value methods use this shape; arguments and results are ordinary `Value`
-  handles, passed without deep copies (COW handles, §10.4).
+  handles, passed without deep copies (COW handles, §10.4). An async native
+  callable is declared separately in the module/host-type descriptor (§10.7):
+  calling it behaves like calling an `async function` (returns an unstarted
+  lazy `task`); when the task starts, the bridge validates arity and invokes
+  the native producer to create a host operation (`HostOp`) implementing
+  `poll(context) -> Poll<NativeResult>` and `cancel()`. The operation runs
+  on the calling isolate's thread; its waker is `Send + Sync` and may be
+  triggered from any thread to append the owning task to the ready queue. A
+  host operation must not call back into the engine from `poll`/`cancel` and
+  must not retain strong `Value` handles after the producer returns: convert
+  arguments to owned host data before returning `Pending` (or return an
+  immediately ready result). When a pending cancellation is delivered to a
+  task whose operation is being started or is pending (the task is not
+  shielded), the runtime calls `cancel`, drops the operation, and resumes the
+  task with the `"cancelled"` error; a cancellation request that arrives while
+  the task is shielded is recorded but does not cancel the in-flight
+  operation while shielding remains active. `cancel` and `Drop` must release
+  all host resources deterministically and leave no script callbacks or
+  background work referencing isolate state.
+  Synchronous native calls execute to completion without suspending; they
+  should be short and must not block waiting for other tasks or long-running
+  work (expose waiting work as an async host operation instead).
 - **Errors are values.** `HostError` carries a `kind` (a stable Levitas error
   kind such as `"io"`, `"host"`, `"type"`, or `"parse"`, §6.2) and a
   human-readable `message`. Returning `Err` raises a catchable `error` value
@@ -3217,12 +3695,22 @@ the contract; native code never constructs or touches engine state directly.
     methods, and built-in callables are positional-only. A runtime error
     raised by the callee crosses back as `HostError` with the same kind and
     message; returning it unchanged re-raises an equal error value in the
-    script.
+    script. Calling an async function through `call` returns an unstarted task
+    value and does not execute its defaults or body.
+  - `check_cancelled()` reports whether cancellation is currently deliverable
+    to the executing task: it returns `Ok(())` when no request is pending or
+    the task is shielded, and `Err(HostError)` with kind `"cancelled"` and
+    message `task cancelled` when an unmasked cancellation request is pending.
+    Long-running synchronous native functions should call it at safe points;
+    returning that error propagates it as the cancellation delivery. A native
+    call that never checks or returns cannot be interrupted mid-call (§6.7).
   - `callback(callee)` returns a `Callback`: a **weak, scope-owned handle**
     that may be stored inside host objects. It keeps no strong reference to
     the callee or the interpreter, so storing it cannot form an `Rc` cycle
     (§10.4). `invoke(&callback, args)` calls it while its interpreting scope is
     alive; after that scope or interpreter is gone it returns a catchable
+    `"host"` error. A callback is bound to the isolate/scope that created it:
+    invocation from another isolate or another thread returns a catchable
     `"host"` error. Storing a strong closure `Value` inside a host object is
     not possible through the API.
 - **Explicit, checked conversions.** Converting between `Value` and Rust types
@@ -3239,16 +3727,18 @@ the contract; native code never constructs or touches engine state directly.
 
 A host value type is declared by a descriptor built for a concrete Rust type
 `T` (for example `HostType::new::<FileHandle>("file")`) and stored behind the
-shared handle of §10.3. `T` keeps mutable state in `RefCell`/`Cell` fields
-(the runtime is single-threaded and host values are not `Send`). A descriptor
-declares:
+shared handle of §10.3. Each isolate is single-threaded; for a **local** host
+type (the default transfer policy) `T` keeps mutable state in
+`RefCell`/`Cell` fields and host values are neither `Send` nor transferable
+across isolates. A descriptor declares:
 
 - **Type name** — used as the default display `<host NAME>` and in diagnostics.
 - **Display** — a function `fn(&T) -> String`; defaults to `<host NAME>`.
-- **Methods** — name, `Arity`, classification as read-only or mutating (§7.1),
-  and the native function. Methods are looked up in the type's static
-  descriptor; mutating host methods act through the shared handle and never
-  require a mutable place (§10.3).
+- **Methods** — name, `Arity`, classification as read-only, mutating, or
+  async (§7.1, §10.7), and the native function or async host-operation
+  producer. Methods are looked up in the type's static descriptor; mutating
+  host methods act through the shared handle and never require a mutable
+  place (§10.3).
 - **Property reads** — opt-in `x.name` reads (§10.3), each declared with a
   native read function.
 - **Equality policy** — identity (same handle) by default. A value-equality
@@ -3268,15 +3758,27 @@ declares:
   `"host"` error, while a repeated `close()` is an allowed no-op returning
   `none`. A type without a close function has no explicit close; dropping the
   last handle releases it (§10.4).
+- **Transfer policy** — `Local` (default): the handle belongs to one isolate
+  and is rejected by isolate spawn, isolate results, and channel sends.
+  `Transfer`: the descriptor supplies host-provided copy/transfer logic
+  producing an independent local handle in the destination isolate (source and
+  destination do not share mutable state; transfer errors are catchable
+  `HostError`s and abort the transfer atomically). `Shared`: the resource is
+  thread-safe and accessible from multiple isolates through a shared handle;
+  the descriptor requires `Send + Sync` state with internal synchronization,
+  and script callbacks stored by the type remain bound to their originating
+  isolate (§10.7).
 
 **Reentrancy rule (required for safety).** Native code must not hold a
-`RefCell` borrow guard or comparable exclusive borrow of host-object state
-across a call into the engine (`HostContext::call`, `invoke`, or anything that
-may run script code or re-enter the same object). A script callback may
-legally call back into the same handle, and a held borrow would panic on
-double borrow. The required pattern is: borrow → copy out what is needed →
-release the borrow → perform I/O or the engine call → re-borrow → store the
-result. The rule is part of the host API contract and is covered by
+`RefCell` borrow guard, a `Mutex`/`RwLock` guard on a shared host object, or
+comparable exclusive borrow of host-object state across a call into the
+engine (`HostContext::call`, `invoke`, or anything that may run script code
+or re-enter the same object), nor return while still holding such a guard
+across a `Pending` host-operation poll. A script callback may legally call
+back into the same handle, and a held borrow would panic on double borrow or
+deadlock a shared handle. The required pattern is: borrow → copy out what is
+needed → release the borrow → perform I/O or the engine call → re-borrow →
+store the result. The rule is part of the host API contract and is covered by
 reentrancy tests in the standard library and conformance suite (§13.5).
 
 **Native module definitions**
@@ -3287,8 +3789,8 @@ application; runtime loading of dynamic libraries is not part of this design
 lists, without executing anything:
 
 - its dotted module name (for example `std.math` or `myapp.fs`);
-- exported functions (name, `Arity`, native function) and exported constant
-  values;
+- exported functions (name, `Arity`, synchronous or asynchronous native
+  callable) and exported constant values;
 - the host types it declares (their descriptors).
 
 Registration and loading rules:
@@ -3312,8 +3814,11 @@ Registration and loading rules:
   identity equality holds across them.
 - **No hidden global state.** Native modules keep state only in host values,
   `std.cell` handles, or Rust state owned by their exported function values
-  for that interpreter's lifetime. Module initialization spawns no threads and
-  starts no background work (§13.3).
+  for that isolate's lifetime. Module descriptors are immutable and shareable
+  across isolates; per-isolate state is created by the module init hook when
+  the module is materialized in each isolate. Module initialization spawns no
+  threads and starts no background work (§13.3); OS threads are created only
+  by an explicit isolate spawn.
 - **Native function values** have `type() == "function"` and display as
   `<native MODULE.NAME>` (for example `<native std.math.idiv>`).
 - **Capability scoping** follows from registration: an interpreter exposes
@@ -3330,17 +3835,30 @@ same contract:
   standard-library modules are enabled (none, a subset, or all; the CLI binary
   enables all), registers additional native modules, sets script arguments
   (`args()`, §8), provides standard I/O (used by `input`, `print`, and
-  standard-library I/O), and sets the project root for imports (§9.2).
-  Capability-based sandboxing means a script can reach only what the embedder
-  provided: with no modules enabled or registered, only builtins exist.
+  standard-library I/O), sets the project root for imports (§9.2), and
+  supplies the host async-operation driver/reactor used to drive pending host
+  operations and wake tasks. Capability-based sandboxing means a script can
+  reach only what the embedder provided: with no modules enabled or
+  registered, only builtins exist.
 - Entry points run a source string or a file as an entry module in the
-  project-root environment, or load modules by name. Running produces either
-  success or an uncaught-error report carrying the error kind, message, and
-  source location (rendered as in §11.1).
+  project-root environment, or load modules by name. Running drives the
+  isolate's root task and executor to completion (including module top-level
+  `await` and all owned child tasks) and produces either success or an
+  uncaught-error report carrying the error kind, message, and source location
+  (rendered as in §11.1). A script with no async/isolate work still runs on the
+  calling thread with no executor thread or background service.
 - `call_function(value, args)` calls a Levitas function value from Rust with
   positional arguments only (omitted optional parameters take their defaults,
   §6.3) and returns `NativeResult`; script errors cross the boundary as
-  `HostError` with their original kind and message.
+  `HostError` with their original kind and message. Calling an async function
+  returns its unstarted task value without running it; embedders that need to
+  await/drive tasks use the isolate/executor entry points supplied by the
+  runtime.
+- Isolate spawning (§10.7) uses the same interpreter configuration for child
+  isolates: enabled bundled modules, registered native module descriptors,
+  script arguments/standard I/O/project root, and host async driver. Embedders
+  may intercept isolate creation to enforce resource limits or choose the OS
+  thread policy while preserving isolate semantics.
 - Function values remember the interpreter that defined them. Calling a
   function value through any other interpreter — including after its defining
   interpreter has been dropped — returns a catchable `"host"` error and never
@@ -3348,6 +3866,354 @@ same contract:
   cause use-after-free.
 - The semantics in this section are the settled design. Exact public Rust
   type, method, and module-path names may still be refined before 1.0 (§15.4).
+
+### 10.7 Concurrency runtime, isolates, channels, and transfers
+
+The runtime provides isolates, async tasks, channels, and the script-facing
+`std.task`, `std.channel`, and `std.isolate` modules. Async/await, task
+semantics, structured ownership, cancellation, and scheduling are specified in
+§6.7; this section specifies the runtime boundary, values crossing it, the
+module APIs, and shared-handle collection. Concurrency primitives are
+implemented safely in the runtime on Rust `std` primitives (`std::thread`,
+`Arc`, `Mutex`, `Condvar`, `std::task` wakeups); the core has no external
+async-runtime dependency and requires no `unsafe` code.
+
+**Execution model and isolates**
+
+- An **isolate** is an independent interpreter state: private value heap,
+  module top-level environments, cells, host values, collector state, root
+  task, cooperative task executor, and FIFO ready queue. At most one OS thread
+  executes an isolate at any time. Multiple isolates run in parallel on
+  different threads with no global interpreter lock.
+- Ordinary values never cross isolate boundaries by reference and no atomics
+  are added to ordinary values. Values crossing a boundary are transferred by
+  the rules below; channels and `Shared` host values are explicit shared
+  handles.
+- Immutable compiled program data (module code objects, prototypes, constant
+  tables, diagnostics/source maps) is shared read-only across isolates of the
+  same program. Each isolate has its own VM, frames, module binding storage,
+  and heap.
+- **Isolates are coarse-grained parallel workers, not lightweight actor
+  processes.** The reference thread policy is: `std.isolate.spawn` lazily
+  creates one dedicated OS thread for the new live isolate; the thread is
+  joined and exits when the isolate's root task and owned descendants have
+  drained. There is no global thread pool, background scheduler, or thread
+  started at startup. Implementations may later reuse OS threads across
+  completed isolates while preserving at-most-one-thread-per-isolate, startup,
+  and observable semantics. Programs that need many concurrent waiting
+  operations use tasks within one isolate; isolate count is expected to track
+  CPU-bound parallel work, not request count. Embedders may intercept isolate
+  creation to enforce resource limits or choose the OS thread policy (§10.6).
+  If the OS thread cannot be created, `std.isolate.spawn` fails atomically
+  with a catchable error of kind `"host"` and message
+  `failed to create isolate thread`; no isolate is created and no task handle
+  is returned or attached.
+- Each isolate's executor drains only when its root task completes (including
+  structured scope closing, §6.7). Host async completions and cross-thread
+  wakeups use a thread-safe insertion queue into the owning isolate's ready
+  queue; a waker never touches ordinary values or script frames. Stale or
+  duplicate wakes are ignored.
+
+**Channels (`std.channel`)**
+
+- `channel([capacity]) -> channel` creates a new channel. The optional
+  capacity must be a non-negative exact integer: omitted or `0` creates a
+  **rendezvous** channel (a send completes only when matched by a receive);
+  positive `n` creates a **bounded** channel holding at most `n` messages
+  (send waits while the buffer is full). There are no unbounded channels;
+  backpressure is explicit and bounded. Errors at construction:
+  `channel() capacity must be a number, got TYPE` (kind `"type"`),
+  `channel() capacity must be an integer` (kind `"type"`), and
+  `channel() capacity must not be negative` (kind `"value"`).
+- A channel is a shared handle: `type(ch) == "channel"`, truthy, Display/Repr
+  `<channel>`, equality and hashing by handle identity, and `copy()` returns
+  the same handle. Channel handles may be copied freely within an isolate and
+  across isolate boundaries (including in transfer graphs and channel
+  messages): every alias refers to the same thread-safe channel. Closing does
+  not invalidate the handle; operations on a closed channel follow the rules
+  below.
+- Multiple tasks and isolates may send and receive on the same channel.
+  Messages are delivered in FIFO order of committed sends; waiting senders and
+  waiting receivers are queued FIFO and serviced in waiting order. Each send
+  value is transferred by value according to the transfer rules below into an
+  independent **isolate-neutral transfer snapshot** owned by the
+  channel/operation; sender and receiver never share ordinary mutable state or
+  cells through a channel. A receiver obtains an independent value in its own
+  isolate's heap (or an equivalent value-semantics copy in the same isolate),
+  so even a send and receive within one isolate copy cells in the message.
+- **`ch.send(value)`** is an async method. Calling it performs ordinary
+  method-call evaluation (arguments then receiver), validates arity/keyword
+  rules, and returns a lazy task holding the receiver handle and argument;
+  the send operation executes when the task starts. When executed:
+  - if the task has an unmasked pending cancellation request, it raises the
+    cancellation error before committing or enqueueing anything;
+  - if capacity is available, or a receiver is waiting for a rendezvous, the
+    send commits and the task completes with `none`; a waiting receiver
+    becomes ready at the tail of its isolate's ready queue;
+  - otherwise the task suspends in the channel's FIFO sender queue while
+    holding its transferred snapshot; when a receive frees capacity or matches
+    it, the send commits and the task resumes with `none`;
+  - if the channel is closed before commit, the task completes with a
+    catchable error of kind `"channel"` and message `send on closed channel`;
+  - if cancellation is delivered before the send commits, its waiting entry
+    is removed, the transferred snapshot is dropped, and no message is
+    enqueued; if the send already committed, completion is success and
+    cancellation is not retroactively applied. Persistent cancellation
+    continues to apply at later cancellation points after the task resumes.
+- **`ch.receive()`** is an async method. Calling it returns a lazy task; when
+  executed it waits for a message or closure:
+  - if the task has an unmasked pending cancellation request, it raises the
+    cancellation error before consuming anything;
+  - if a message is available (including a value from a waiting rendezvous
+    sender or buffered message), it yields `[true, value]` and the receive
+    task completes;
+  - if the channel is closed and no buffered message remains, it yields
+    `[false, none]`. Buffered messages are still delivered in FIFO order
+    after `close()` before the closed-and-empty result;
+  - if cancellation is delivered while waiting, the waiter is removed; no
+    message is consumed or lost, and the task resumes with the cancellation
+    error. Persistent cancellation continues to apply at later cancellation
+    points after the task resumes.
+- **`ch.close()`** is a synchronous mutating shared-handle method; it marks
+  the channel closed so no further send can commit, wakes all waiting receivers
+  with `[false, none]` if no buffered message can be delivered (after draining
+  buffered messages in order), and wakes waiting senders with `send on closed
+  channel`. Repeated `close()` is an idempotent no-op returning `none`.
+  Channel methods follow the arity/keyword rules of §7.1; unknown methods
+  yield `channel has no method 'NAME'`. Messages queued in a channel are
+  bounded by its capacity and bounded waiting senders; dropping the last
+  external handle and any pending operations, or channel-graph collection,
+  drops queued messages and releases their values deterministically.
+- **Multi-wait capability:** channel waiter registration is the runtime's
+  atomic multi-endpoint wait primitive. A task can register interest in one
+  or more channel endpoints in one atomic operation; the single-endpoint
+  `send`/`receive` methods use that primitive through their lazy operation
+  tasks. A future select/race/timeout combinator must be built on this
+  registration primitive (not by spawning and racing separate send/receive
+  tasks, because commit/cancel races could lose or reorder messages), must
+  remove losing waiters without consuming messages, and must preserve
+  deterministic FIFO waiter ordering (§14.2).
+
+**Isolates (`std.isolate`)**
+
+- `spawn(callable, args...) -> task` is a synchronous bundled function.
+  `callable` must be a function value (user function, closure, builtin, or
+  native function); otherwise it raises
+  `std.isolate.spawn() first argument must be callable, got TYPE` (kind
+  `"type"`). Extra arguments are transferred by value and passed positionally;
+  keyword parameters of `callable` are not accepted by this native entry point
+  (wrap a call with an ordinary function or closure to fix keywords).
+- `std.isolate.spawn` validates and performs the whole transfer of callable,
+  arguments, and the reachable module environments (see **Module environment
+  transfer** below) **before** creating the isolate. If any value in the
+  reachable copy is not transferable, or any included user module environment
+  contains a non-transferable value (such as an open `Local` host handle),
+  the call fails atomically with a catchable error (kind `"value"` or the
+  failing host transfer's `HostError`) and no isolate is created.
+- On success the child isolate is created and started immediately; the call
+  returns an already-running `task` handle in the caller's isolate. That task
+  is attached as an owned child of the caller's current task and follows all
+  §6.7 scope, `await`, unobserved-error, cancellation, and shielding rules.
+  Its result is the child root task's result, transferred back by value; its
+  error is the child failure (or a transfer failure) as a catchable error
+  value in the caller's isolate. `std.task.cancel` on the returned handle
+  records persistent cancellation on the child isolate's root task and all
+  its descendants; cancellation is cooperative across the isolate boundary,
+  and child shielding masks delivery as specified in §6.7.
+- The child isolate invokes `callable(args...)` in its root task. If the
+  invocation returns a `task` value — whether `callable` is an async
+  function/async arrow or a synchronous wrapper that returns a task — the
+  child root awaits and adopts that task as its result (starting it as an
+  owned child if unstarted). A normal return value is transferred as the
+  result; an uncaught error becomes the task error. Task handles remain
+  non-transferable as data (§ Value transfer); adoption happens inside the
+  child isolate before the result transfer, so a returned task handle is
+  never itself transferred back.
+- **Child isolate initial state:** the child has a fresh heap and fresh native
+  module instances. Immutable compiled program data is shared read-only. The
+  included user module environments are copied by value from the spawning
+  isolate using the module environment transfer rules below (module top-level
+  statements are not re-executed); native module imports are rebound to the
+  child's freshly initialized native module instances; cells in module
+  bindings are copied as independent local cells; user function values,
+  closure captures, and module globals are copied by value. The callable and
+  arguments are then transferred, and the callable executes in the child root
+  task.
+- The child isolate runs its own executor and root task on its own OS thread;
+  its tasks, channels, and host values are isolated according to these rules.
+  It terminates after its root scope drains; the parent's task completion wakes
+  the parent through the thread-safe ready queue. Stopping a child isolate
+  always waits for its root task scope to drain; no isolate outlives its task
+  owner.
+
+**Module environment transfer**
+
+The transfer graph for `std.isolate.spawn` consists of the callable, its
+arguments, their reachable user function/closure values, and the user module
+environments transitively required by those functions:
+
+- **Reachable modules only.** Start with the callable and arguments. Whenever
+  a user function or closure in the reachable graph is encountered, include
+  its defining module's environment, and then recursively include every user
+  module imported by an included module (the module import closure). Unrelated
+  loaded modules are not copied, not inspected for transferability, and do not
+  add cost or block spawning (a `Local` host value held only in an unrelated
+  module does not fail the spawn).
+- **Module environments copied by value.** For each included user module, its
+  top-level environment is copied without re-executing top-level statements.
+  Module globals (including cells and closures) follow the value transfer
+  rules below with memoized identity across the whole spawn graph; included
+  module namespace objects are fresh frozen namespace aliases over the
+  child's copied environments, and identity/aliasing of exported values and
+  function handles is preserved within the child.
+- **Symbolic import/export rebinding.** Import bindings and module namespace
+  references inside included module environments are not transferred as
+  namespace values. They are rebuilt by module/export identity: a user-module
+  import refers to the child's corresponding copied module environment and
+  binding/export; imports of native modules or native function values are
+  rebound to the child's freshly initialized native module instances and
+  exports; builtins and immutable compiled code remain shared read-only.
+  Module namespace values encountered explicitly as callable arguments,
+  values, closure captures, or message data remain non-transferable
+  (`cannot transfer module namespace across isolate boundary`).
+- **Failure is atomic.** Any non-transferable value reachable through the
+  callable, arguments, closure captures, or any value stored in an included
+  module environment (including module globals that are `Local` host
+  values, task handles, or namespace values used as data) aborts the whole
+  spawn before any isolate is created or any top-level state runs.
+
+**Value transfer across isolate and channel boundaries**
+
+The same transfer semantics apply to `std.isolate.spawn`
+callable/arguments/module environments/results/errors and to channel send
+values, whether sender and receiver are in the same or different isolates.
+Transfer is atomic and complete before the isolate starts or the send commits;
+failure leaves no partial isolate or queued message.
+
+- **Transfer snapshots.** Every transfer builds an isolate-neutral owned
+  **transfer snapshot**. Snapshot nodes contain no local `Rc`/`RefCell`
+  heap references and no local host handles; identity and cycles inside one
+  snapshot (through copied cells or capturing closures) are represented by
+  snapshot-local node indices, so the snapshot is acyclic as an owned Rust
+  value and drops deterministically. Channel handles and `Shared` host
+  handles inside a snapshot are strong thread-safe shared-handle references.
+  Materializing a snapshot in the destination isolate reconstructs an
+  independent local heap graph (fresh cells, preserved cycles and internal
+  identity), converts shared handles into additional destination aliases, and
+  atomically installs the result; the snapshot is then dropped. Channel
+  messages in queues or waiting sender entries are snapshots; isolate results
+  and errors cross back as snapshots as well.
+- **Ordinary values** — `none`, bool, number, string, bytes, list, map,
+  record, enum, error — are copied by value into the destination isolate's
+  heap. Copy-on-write data keeps its value semantics; no reference-counted
+  handle for ordinary values is shared between heaps. Structural equality and
+  content identity remain unchanged.
+- **Cells** — a `cell` is copied as a fresh, independent cell in the
+  destination isolate. Internal identity is preserved within one transferred
+  graph: if the same source cell is reachable through multiple paths, all
+  corresponding destination paths refer to the same new cell; cycles through
+  cells are preserved as cycles within the destination heap and are handled by
+  that isolate's scoped collector. The source cell is never aliased by the
+  destination. A snapshot that is never materialized simply drops its
+  snapshot-local nodes without leaking cycles.
+- **Functions and closures** — function values are transferred as code identity
+  in the shared program plus copied closure captures using these rules. Named
+  module functions resolve through the destination's copied module environment
+  obtained by Module environment transfer; builtins and native module
+  functions are rebound to the destination isolate's equivalents by
+  module/export identity, preserving internal aliasing. A closure whose
+  captures include non-transferable host values or task/module-namespace
+  handles fails the transfer atomically.
+- **Channels** — channel handles transfer as **shared handles**: the
+  destination receives another handle to the same thread-safe channel, not a
+  copy of its queue. Channels may appear in arguments, results, module
+  environments, and messages. A channel handle stored in a transfer snapshot
+  is an internal strong edge in the global channel graph; a channel handle
+  materialized into an isolate heap (or otherwise held by an isolate) is an
+  external reference (§ Collector and leak-freedom integration).
+- **Tasks and module namespaces** — `task` handles are isolate-local and are
+  **not transferable**: encountering one raises a catchable error of kind
+  `"value"` with message `cannot transfer task across isolate boundary`.
+  Module namespace values used as data are likewise not transferable:
+  `cannot transfer module namespace across isolate boundary`. (This does not
+  prevent functions from resolving their defining module through the
+  destination's copied module environment or import wiring from being rebuilt
+  symbolically by Module environment transfer.)
+- **Host values** — obey the descriptor's transfer policy (§10.6):
+  - `Local` (default): rejected with `cannot transfer host value across
+    isolate boundary` (kind `"value"`);
+  - `Transfer`: the host's transfer function produces an independent local
+    handle in the destination isolate; a host error aborts transfer with that
+    `HostError`'s kind and message;
+  - `Shared`: the destination receives another handle to the same thread-safe
+    shared resource; resource identity/equality follows the type's declared
+    equality policy, and the shared handle is an external/opaque leaf that never
+    creates outgoing script-value edges. Callbacks stored by shared host
+    values remain bound to their originating isolate and fail with `"host"`
+    if invoked from another isolate (§10.6).
+- **Errors** — error values copy by value (`kind` and `message`); source-line
+  metadata is not part of an error value (§3.2). An error crossing an isolate
+  boundary is a normal error value in the destination and can be caught or
+  re-thrown.
+
+**Collector and leak-freedom integration**
+
+- **Isolate-local cycles.** The scoped collector of §10.5 runs per isolate and
+  treats live and suspended task frames, registers, task results/errors,
+  awaiter lists, cells, and isolate-local heap values as roots/traversable
+  nodes. A cycle wholly inside one isolate passes through a local `cell` or
+  `task` shared handle (or both). Channel handles held by an isolate are
+  opaque shared nodes to this collector and count as external references to
+  the channel graph; when a local cycle holding a channel handle is swept, the
+  external reference is released. Owned children prune completed results/frames
+  and observed error bookkeeping as specified in §6.7, so a long-lived owner
+  does not retain completed child state.
+- **Cross-isolate cycles.** Tasks are isolate-local, cells are copied at every
+  isolate/channel boundary, local host values are rejected, and shared host
+  values are opaque leaves with no strong script-value edges (their script
+  callbacks are weak and scope-bound). Therefore any cycle spanning isolates
+  can only pass through shared **channels**: a channel queue or waiting-sender
+  snapshot contains a transfer graph that may hold channel handles, and those
+  channel handles reference other channels. Transfer snapshots themselves are
+  acyclic owned arena/index graphs, so snapshot-local copied cells and closures
+  cannot leak independently.
+- **Channel-graph collector.** Shared channels form a thread-safe global graph.
+  Each channel maintains an external reference count (handles held by isolate
+  heaps/frames/registers and in-progress roots) and internal edges (channel
+  handles stored inside queued or waiting transfer snapshots). A dedicated
+  channel-graph collector marks all channels reachable from channels with a
+  positive external reference count, following channel references through
+  queued and waiting snapshots (including channel handles nested in copied
+  cells, closures, containers, or records inside those snapshots). It then
+  sweeps unmarked channels: their queued/waiting snapshots are dropped
+  deterministically, releasing values and decrementing internal channel
+  references, cascading through the unreachable cycle and removing the
+  channels from the live registry. Creating a message snapshot adds internal
+  edges/references for its channel handles; materializing a snapshot converts
+  its channel handles to external references in the destination isolate.
+  A waiting task always holds an external handle to the channel it waits on,
+  so a channel with a live waiter is marked and never swept. Collection
+  synchronizes with channel operations using the channels' locks in a fixed
+  order and never races a mutating operation on a channel being swept; closed
+  channels with buffered messages remain alive while externally referenced.
+- **Safepoints and reclamation.** Isolate-local collection safepoints include
+  statement boundaries, await suspension and resumption, task completion, and
+  host-operation returns. Channel-graph collection runs at channel
+  close/last-external-reference release and at isolate collection safepoints;
+  it only observes thread-safe channel state and never traces isolate-local
+  plain values. Active task frames and active operations are roots and are
+  never collected; completed task results/errors and queued channel values
+  are released when their owning handles and roots become unreachable, or when
+  the channel-graph collector sweeps an unreachable channel cycle. Ordinary
+  values still carry no GC headers, and scripts that create no cell, task, or
+  channel never initialize either collector.
+- Cancelled tasks unwind deterministically (including shielded cleanup where
+  requested), dropping their frame values and cancelling unshielded host
+  operations as specified in §6.7; completed/cancelled task state and dropped
+  channel queues release their values without leaks. Long-running tests cover
+  repeated task/channel/isolate lifecycles, cancellation and shielding paths,
+  module-transfer isolation, and isolate-local and cross-isolate channel cycle
+  collection (§13.5).
 
 ---
 
@@ -3418,6 +4284,9 @@ same contract:
 - `unterminated interpolation in formatted string`
 - `duplicate parameter 'NAME'`
 - `required parameter 'NAME' cannot follow parameter 'PREV' with a default value`
+- `expected 'function' or a lambda after 'async', found ...`
+- `'await' is only allowed inside an async function or at the top level`
+- `'await' is not allowed in parameter default expressions`
 - `duplicate keyword argument 'NAME'`
 - `positional argument follows keyword argument`
 - `expected loop variable after 'for', found ...`
@@ -3539,7 +4408,7 @@ same contract:
 **Methods**
 
 - `TYPE has no method 'NAME'` (non-container receiver, or function/bool/number/none)
-- `list has no method 'NAME'` / `map has no method 'NAME'` / `string has no method 'NAME'` / `bytes has no method 'NAME'`
+- `list has no method 'NAME'` / `map has no method 'NAME'` / `string has no method 'NAME'` / `bytes has no method 'NAME'` / `task has no method 'NAME'` / `channel has no method 'NAME'`
 - `NAME() expects ARITY argument(s), got N`
 - sort-specific:
   - `sort() must be called on a list, got TYPE`
@@ -3562,6 +4431,27 @@ same contract:
   - `starts_with() argument must be a string, got TYPE`
   - `ends_with() argument must be a string, got TYPE`
   - `find() argument must be a string, got TYPE`
+
+**Concurrency**
+
+- `await expects a task, got TYPE` (kind `"type"`)
+- `task cannot await itself` (kind `"task"`)
+- `std.task.spawn() argument must be a task, got TYPE` (kind `"type"`)
+- `std.task.cancel() argument must be a task, got TYPE` (kind `"type"`)
+- `std.task.scope() first argument must be callable, got TYPE` (kind `"type"`)
+- `std.task.shield() first argument must be callable, got TYPE` (kind `"type"`)
+- `task has already started` (kind `"task"`; spawning a running task)
+- `task has already completed` (kind `"task"`; spawning a completed/unstarted-cancelled task)
+- `task cancelled` (kind `"cancelled"`; persistent cooperative cancellation error, §6.7)
+- `std.isolate.spawn() first argument must be callable, got TYPE` (kind `"type"`)
+- `failed to create isolate thread` (kind `"host"`; OS thread creation failed during isolate spawn)
+- `cannot transfer task across isolate boundary` (kind `"value"`)
+- `cannot transfer module namespace across isolate boundary` (kind `"value"`)
+- `cannot transfer host value across isolate boundary` (kind `"value"`)
+- `channel() capacity must be a number, got TYPE` (kind `"type"`)
+- `channel() capacity must be an integer` (kind `"type"`)
+- `channel() capacity must not be negative` (kind `"value"`)
+- `send on closed channel` (kind `"channel"`)
 
 **Builtins**
 
@@ -3941,16 +4831,25 @@ guarantee.
 - **Nothing heavy on the startup path.** No prelude scripts, no eagerly
   initialized native modules, no background threads or runtime services, and
   no tooling initialization unless a tooling subcommand is invoked.
+- **Lazy concurrency.** No OS thread, thread pool, task scheduler thread, or
+  host async loop is started at startup. The root task executes on the calling
+  thread; async executor state is allocated only when async operations/tasks
+  are actually used. The first OS thread is created only by
+  `std.isolate.spawn` or by backward support for an actually pending async
+  host operation (for example the CLI's lazy `std.time.sleep` timer driver);
+  never at startup and never for synchronous scripts (§6.7, §10.7).
 - **Lazy project-root discovery.** The upward `levitas.toml` manifest search
   (§9.2) runs only when a source file actually contains top-level `import` or
   `from` declarations. Single-file scripts perform zero extra filesystem
   probes.
-- **Zero cost without cells.** Scripts that never create a `std.cell` never run
-  or initialize the cell/closure cycle collector, and ordinary values carry no
-  GC header bytes (§10.5).
+- **Zero cost without shared handles.** Scripts that never create a `cell`,
+  `task`, or `channel` never run or initialize the shared-handle cycle
+  collector, and ordinary values carry no GC header bytes (§10.5, §10.7).
 - **Lean defaults.** Keep runtime dependencies small; initialize optional
   subsystems (standard library modules, regex engine, host services) lazily on
-  first use.
+  first use. The core concurrency executor, task/channel/transfer machinery,
+  and host async polling use only Rust `std` primitives and add no external
+  async runtime dependency.
 - **Cheap values.** Preserve copy-on-write so copies stay pointer copies;
   avoid eager container copies, per-call captures beyond what semantics
   require, and unnecessary allocations in hot paths.
@@ -3970,20 +4869,22 @@ the VM's observable behavior against it.
   The resolver implements function-wide locals and frame slots (including free
   variables in parameter default expressions), free-variable capture sets,
   read-only binding flags for captured/imported bindings, uninitialized-local
-  checks, `try`/`catch`/`finally` targets, and static classification of every
-  variable reference (local slot, capture index, module-global slot, import
-  slot, builtin, undefined, or dynamic fallback for REPL/host-injected
-  names). It is shared with `lv lint` (§12.4), so lint and runtime agree
-  on names and captures.
+  checks, `try`/`catch`/`finally` targets, async-function/suspend-point
+  classification (including the contexts where `await` is legal, §6.7), and
+  static classification of every variable reference (local slot, capture
+  index, module-global slot, import slot, builtin, undefined, or dynamic
+  fallback for REPL/host-injected names). It is shared with `lv lint` (§12.4),
+  so lint and runtime agree on names and captures.
 - **Compilation unit:** each module compiles to an immutable module code
   object holding a top-level function proto and child protos for function and
   lambda definitions. Compilation is a linear AST pass with no control-flow
   graph or graph-coloring register allocator: function-wide locals occupy fixed
   slot indices and expression temporaries are allocated and released with
   stack discipline. A proto carries its code words, constant pool, child proto
-  table, parameter metadata, name table, and compressed instruction-to-line
-  map. The AST is not retained for compiled script modules; the REPL compiles
-  snippets incrementally.
+  table, parameter metadata, name table, compressed instruction-to-line map,
+  and an async flag/resume-point metadata for async functions. The AST is not
+  retained for compiled script modules; the REPL compiles snippets
+  incrementally.
 - **VM architecture:** register-based. A call frame owns a heap-allocated
   register array covering its local slots and expression temporaries; there is
   no separate operand stack. Instructions are fixed-width 32-bit words with an
@@ -3991,6 +4892,19 @@ the VM's observable behavior against it.
   indices or jumps beyond the compact range. Execution uses a portable safe
   Rust dispatch loop; computed goto, guaranteed tail calls, JIT compilation,
   and executable memory are not part of the design.
+- **Async frames and tasks:** an async function compiles to resumable VM
+  frames. Calling it creates an unstarted task holding the proto, bound
+  arguments, and receiver (if any) without running defaults or body. Starting
+  the task pushes its frame; an `await` suspension saves the instruction
+  pointer, register array/frame stack, and exception-handler state in the task
+  and returns control to the isolate executor; resumption restores that state
+  and continues at the await result instruction with the value or error.
+  Loop backedges and call boundaries are synchronous cancellation safepoints
+  that test the task's sticky pending cancellation flag and raise the
+  `"cancelled"` error when unmasked; they never schedule or yield to another
+  task. Suspended/active frames are collector roots; frame values and host
+  handles are dropped deterministically on normal completion, error, or
+  cancellation. There is no second execution engine.
 - **Value and closure layout:** `Value` is a compact safe tagged value
   targeting two machine words (16 bytes on 64-bit targets): exact `i64` and
   `f64` numbers stay inline, builtins are interned compact ids, and oversized
@@ -4039,9 +4953,9 @@ the VM's observable behavior against it.
 - **Container representation:** small maps use linear scan; large maps switch
   to an auxiliary hash index while preserving insertion order. Because
   copy-on-write keys are immutable while stored, key hashes are stable; bytes
-  hash by content; cells and identity host values hash by handle identity;
-  whole-number floats in the `i64` range hash like the equal integer;
-  NaN-containing keys are rejected (§4.8).
+  hash by content; cells, tasks, channels, and identity host values hash by
+  handle identity; whole-number floats in the `i64` range hash like the equal
+  integer; NaN-containing keys are rejected (§4.8).
 - **Enums and matching:** an enum type value is a shared nominal definition
   (declaration identity by handle); an enum value is a compact handle carrying
   the type handle, a variant index, and an immutable field array, so a variant
@@ -4064,23 +4978,48 @@ the VM's observable behavior against it.
   catchable runtime error looks up the innermost covering handler in the
   current proto and unwinds frames until one is found. `finally` runs exactly
   once on every exit path — normal fallthrough, `return`, `break`, `continue`,
-  thrown error, or runtime error — using a compiler-lowered completion record;
-  a non-normal `finally` outcome overrides the pending completion, and a
-  `catch` body never catches its own errors. Handler metadata records the
-  temporary-register waterline so unwinding clears dead temporaries; frame
-  registers, locals, and host handles are deterministically dropped when a
-  frame exits. Every runtime error is catchable (§6.2).
+  thrown error, runtime error, or cooperative cancellation — using a
+  compiler-lowered completion record; a non-normal `finally` outcome overrides
+  the pending completion, and a `catch` body never catches its own errors.
+  Handler metadata, register waterlines, and handler state are preserved across
+  `await` suspends and restored on resumption; cancellation is raised as the
+  catchable `"cancelled"` error at the next unmasked cancellation point (a
+  suspending await, async channel/host operation, or synchronous VM
+  backedge/call safepoint). Cancellation is persistent: catching it does not
+  clear the task's pending request, so the next unmasked cancellation point
+  raises it again; `std.task.shield` tasks and their descendants mask delivery
+  for their lifetime, and async cleanup runs inside
+  `await std.task.shield(...)`. Unwinding clears dead
+  temporaries; frame registers, locals, and host handles are deterministically
+  dropped when a frame exits. Every runtime error is catchable (§6.2).
 - **Host calls and reentrancy:** native modules and host values run unchanged
-  through the existing host interface. Host callbacks may re-enter the VM;
-  each call runs until its own frame returns, and host errors convert to
-  catchable runtime errors at the calling instruction's line.
-- **Cells and cycle collection:** `std.cell` uses shared handles and the scoped
-  Cell-rooted collector of §10.5 (temporary trial-decrement map during sweep,
-  zero GC header bytes on ordinary values, zero cost when no cell exists). VM
-  frame registers (including temporaries), closure captures, and module
-  globals and imports are collector roots; collection safepoints occur at
-  statement boundaries and after host returns, so cell-free scripts still pay
-  only the existing cheap epoch check.
+  through the existing host interface. Synchronous host calls run to
+  completion; host callbacks may re-enter the VM, each call running until its
+  own frame returns, and host errors convert to catchable runtime errors at
+  the calling instruction's line. Async host calls create lazy tasks whose
+  `HostOp` is polled by the VM bridge on the owning isolate thread; wakers
+  enqueue the task through the thread-safe ready queue, and an unmasked
+  cancellation request calls the operation's cancel hook/drops it before
+  raising the cancellation error; requests arriving while the task is shielded
+  are recorded but do not cancel its operation (§10.6, §10.7). Native code
+  never holds a borrow/lock guard across a call into the engine or across
+  returning `Pending`.
+- **Cells, tasks, channels, and cycle collection:** `std.cell` and tasks
+  use shared handles collected by the isolate-local scoped collector of
+  §10.5/§10.7 (temporary trial-decrement map over traceable shared-handle
+  nodes during sweep, zero GC header bytes on ordinary values, zero cost when
+  no shared handle exists). Channel handles held in isolate heaps are opaque
+  external references to the global channel graph rather than local collector
+  nodes. VM frame registers (including temporaries), suspended async task
+  frames/results/waiter graphs, closure captures, and module globals and
+  imports are local collector roots; collection safepoints occur at statement
+  boundaries, await suspension/resumption, task completion, and after host
+  returns. Cycles spanning isolates pass only through shared channels and are
+  reclaimed by the thread-safe channel-graph collector over queued/waiting
+  transfer snapshots (§10.7); transfer snapshots are owned index-arena graphs
+  so snapshot-local cycles drop deterministically. Completed child frames/
+  results and observed error state are pruned when no handle retains them
+  (§6.7).
 - **Adaptive optimization:** canonical module and proto bytecode is immutable
   and is never patched in place. Type feedback and specialized execution
   (quickening/type-specialized op variants, inline caches, builtin fastcalls,
@@ -4097,9 +5036,15 @@ the VM's observable behavior against it.
   2. No regression in cold start or peak memory versus the current baseline.
   3. Materially improved compute throughput so real scripts are practical.
   4. Native modules and host values run unchanged through the same host
-     interface.
-  5. Memory safety, leak-freedom, and zero-GC-cost guarantees for cell-free
-     scripts remain intact.
+     interface (with the async/isolate extensions of §§10.6–10.7).
+  5. Memory safety, leak-freedom, and zero-GC-cost guarantees for scripts
+     without shared handles remain intact.
+  6. Cooperative scheduling order, structured task scope closing
+     (including scope-close cancellation of siblings and per-owner error
+     observation), persistent cancellation and shielding, transfer snapshots
+     and module-environment transfer, cross-isolate channel ordering, and
+     isolate-local plus cross-isolate channel cycle collection conform to
+     §§6.7 and 10.7 on conformance and leak-regression tests.
 - **No semantic shortcuts.** Optimizations may not weaken memory safety,
   copy-on-write isolation, deterministic errors, explicit type rules, or
   function-wide lexical semantics. Any proposal that trades cold start, memory,
@@ -4119,6 +5064,10 @@ the VM's observable behavior against it.
   repeated host-handle and callback lifecycles) are part of the same gate.
 - New standard-library modules, VM features, and tooling are expected to add
   benchmark cases covering their startup and memory behavior.
+- Concurrency tests cover persistent cancellation and shielding, nested
+  `std.task.scope` lifetimes, cross-isolate channel cycles, transfer
+  snapshot cycles, reachable module-environment transfer, and repeated
+  task/channel/isolate lifecycles (§6.7, §10.7).
 
 ---
 
@@ -4146,9 +5095,9 @@ The following are not expected to change as Levitas grows:
   and byte values are range-checked rather than truncated (§4.12).
 - Memory safety without a general tracing garbage collector: Rust-enforced
   safety, validated host boundaries, deterministic reference counting for
-  normal values, and a scoped collector only for Cell-rooted cycles (zero cost
-  for scripts that never create cells). Leak-free ownership for host values and
-  callbacks.
+  normal values, and a scoped collector only for cycles rooted at shared
+  handles (`cell`, `task`, `channel`; zero cost for scripts that never create
+  one). Leak-free ownership for host values and callbacks.
 - Lexical scoping with function-wide locals, by-value closure capture,
   read-only captured/imported bindings, and module-global place mutation.
 - Explicit truthiness (only `false` and `none`) and explicit type rules with no
@@ -4165,6 +5114,16 @@ The following are not expected to change as Levitas grows:
   memory (§13).
 - A single register-based bytecode execution engine whose observable
   semantics conform to the specification.
+- Concurrency architecture (implementation-provisional until the staged
+  concurrency runtime of §14.4 is built and validated): isolates with private
+  heaps execute in parallel, each isolate runs a cooperative single-threaded
+  FIFO executor, async calls are lazy, tasks are structured under owners with
+  persistent cooperative cancellation and explicit shielding, and values cross
+  isolate boundaries by value transfer (cells become independent copies;
+  channels and shared host values are the only shared concurrent handles)
+  (§6.7, §10.7).
+- Explicit channels are bounded (rendezvous or positive capacity; no unbounded
+  channel) and all cross-boundary transfer is explicit and atomic.
 - Readable word-form boolean operators and teaching-oriented diagnostics.
 
 ### 14.2 Under consideration (no commitment)
@@ -4200,6 +5159,15 @@ evaluation against §1.2 and §1.3. Appearance here is not a promise:
 - A `set` type, comprehensions, generators. If language-level generators are
   added, a generator value implements the iterator protocol of §10.3 so `for`
   and iterator consumers need no new rules.
+- Channel select (waiting on multiple channels), task race/any combinators,
+  and async timeout helpers. The v1 concurrency primitives provide explicit
+  `spawn`, `scope`, `shield`, `await`, `cancel`, and bounded channel
+  operations; channel waiter registration is the runtime's atomic multi-wait
+  primitive (§10.7). Any future select/race/timeout combinator must be built
+  on that atomic multi-endpoint registration (not by racing separate
+  send/receive tasks), must preserve cancellation safety (no lost or consumed
+  messages when waiters lose or are cancelled), and must keep deterministic
+  FIFO waiter ordering.
 - Additional `levitas.toml` tooling configuration keys beyond marking the
   project root.
 - Runtime dynamic loading of native libraries (`.dll`/`.so`/`.dylib`) as
@@ -4214,13 +5182,14 @@ These are deliberately excluded from the core language. Revisiting one
 requires an explicit spec revision; they are not merely unimplemented:
 
 - **Reference semantics for every value / shared mutable aliasing by default.**
-  Shared mutation is opt-in through \`std.cell\` and host values; ordinary
-  assignment, capture, and imports stay value-semantic or read-only.
+  Shared mutation is opt-in through \`std.cell\`, channels, and host values;
+  ordinary assignment, capture, and imports stay value-semantic or read-only,
+  and cells are copied independently across isolate boundaries.
 - **A general tracing garbage collector for ordinary values.** Normal COW
   values carry zero GC header bytes and never enter a tracing collector. A
-  scoped cycle collector exists only for cycles rooted at \`std.cell\` (every
-  possible cycle must pass through a cell); cell-free scripts pay zero cost
-  (§1.3, §10.5).
+  scoped cycle collector exists only for cycles rooted at shared handles
+  (\`cell\`, \`task\`, \`channel\`; every possible cycle must pass through one);
+  scripts that create none pay zero cost (§1.3, §10.5, §10.7).
 - **A mandatory compile or build step to run a script**, a daemon, or heavy
   runtime services on the startup path.
 - **Eager loading of the standard library or tooling** on the startup path for
@@ -4239,24 +5208,51 @@ requires an explicit spec revision; they are not merely unimplemented:
   truncation.** Strings and bytes never convert automatically; UTF-8 is the
   only core text encoding (other encodings are library concerns), and byte
   values outside 0–255 are errors (§4.12).
+- **A global interpreter lock or shared-heap threads over ordinary values.**
+  Parallelism uses isolates with private heaps and explicit value transfer;
+  there is no shared-heap threading mode for ordinary Levitas values and no
+  GIL.
+- **Automatic preemptive/time-sliced scheduling of async tasks inside one
+  isolate.** Tasks are cooperative and yield at explicit suspension points;
+  synchronous cancellation checks at VM safepoints deliver cancellation but
+  never schedule another task. CPU-bound work uses isolates or explicit
+  `await std.task.yield_now()` (§6.7).
 
 ### 14.4 Current 0.1.0 implementation status
 
-The 0.1.0 reference implementation implements the language semantics of
-§§2–11 and includes the register-based bytecode VM (§13.4) as its execution
-engine. The implemented language and runtime surface includes
+The 0.1.0 reference implementation implements the non-concurrency language
+semantics of §§2–11 and includes the register-based bytecode VM (§13.4) as its
+execution engine; the concurrency design of §§6.7 and 10.7 is specified ahead
+of implementation. The implemented language and runtime surface includes
 newline-aware parsing, function-wide locals and by-value captures, read-only
 captured/imported bindings and place semantics, exact integer/float numbers and
 bitwise operators, NaN-key rejection, bytes, formatted strings, `elif`,
 defaults and keyword arguments, records, enums, pattern matching, catchable
 errors with `try`/`catch`/`finally`/`throw`, modules and imports with
 project-root resolution, host values and native modules, the embedding API, the
-scoped Cell-rooted cycle collector with `std.cell`, and the bundled
+scoped cycle collector for `std.cell` shared-handle cycles, and the bundled
 `std.math` and `std.json` modules. Features listed under Under consideration
 (§14.2) or as non-goals (§14.3) are not implementation gaps.
 
 The following gaps remain in 0.1.0; the specification is authoritative.
 
+- **Concurrency runtime:** async/await syntax and VM frames, per-isolate task
+  executors and structured scope closing, persistent cooperative cancellation
+  and shielding, nested `std.task.scope`/`std.task.shield` tasks, bounded
+  channels with atomic multi-wait registration, isolates with transfer
+  snapshots and reachable module-environment transfer, the channel-graph
+  cycle collector, the `std.task`, `std.channel`, and `std.isolate` modules,
+  the async host-operation ABI, and `std.time.sleep` as the first concrete
+  async capability are specified design not yet implemented in 0.1.0.
+  (Specified in §§6.7, 10.6, 10.7, 13.4.) Implementation is staged:
+  (1) single-isolate async frames, tasks, structured scopes, persistent
+  cancellation/shielding, and the FIFO executor; (2) bounded channels and the
+  atomic multi-wait registration primitive; (3) isolates with transfer
+  snapshots, reachable module-environment transfer, and the channel-graph
+  collector; (4) the async host-operation ABI and `std.time.sleep` timer
+  capability. Because this runtime is unimplemented, its API and edge
+  semantics remain provisional until validated by the conformance and
+  leak-regression tests (§15.3, §15.4).
 - **Standard library:** `std.test` and the planned bundled modules (`std.fs`,
   `std.env`, `std.process`, `std.time`, `std.random`, `std.regex`) are not
   yet implemented. (Specified in §10.5, §12.5.)
@@ -4289,8 +5285,8 @@ The following gaps remain in 0.1.0; the specification is authoritative.
   1.0 is expected to freeze the language contract, standard-library surface,
   embedding API, and CLI command interface.
 - The specified language in §§2–11 is the semantic reference that conformance
-  tests and both execution engines must match; remaining implementation gaps
-  are tracked in §14.4.
+  tests and the bytecode VM must match; remaining implementation gaps are
+  tracked in §14.4.
 
 ### 15.2 Contract and reference details
 
@@ -4322,9 +5318,15 @@ cells and cycle collection, newline termination, operator chaining, NaN keys,
 map dot-calls, error handling, integers, host values, the iterator protocol,
 records, enums and pattern matching, bytes, formatted strings, `elif`, default
 and keyword parameters, the Rust host API, module root and imports,
-namespace/import mutation, test API, and formatter style) are settled and
-integrated into the relevant sections. The remaining choices are implementation
-details that do not change the language contract:
+namespace/import mutation, async/await semantics, task isolation/structured
+scopes/cancellation, channel capacity/ordering, isolate transfer rules,
+scheduler ordering, the concurrency module APIs, test API, and formatter style)
+are settled and integrated into the relevant sections. Concurrency semantics
+in §§6.7, 10.6, and 10.7 are settled as specified but remain
+implementation-provisional until the staged concurrency runtime of §14.4 is
+built and covered by conformance tests; refinements follow §15.3. The
+remaining choices are implementation details that do not change the language
+contract:
 
 - **Bytecode encoding details:** exact opcode mnemonics, operand bit layouts,
   and feedback/specialization thresholds are internal format details; they may
@@ -4332,7 +5334,11 @@ details that do not change the language contract:
 - **Remaining standard-library APIs:** exact exports and signatures of the
   planned modules `std.fs`, `std.env`, `std.process`, `std.time`,
   `std.random`, and `std.regex`, and the remaining assertion helper set in
-  `std.test` (§10.5). `std.math` and `std.json` are settled.
+  `std.test` (§10.5). `std.math`, `std.json`, and the concurrency module
+  APIs `std.task`, `std.channel`, and `std.isolate` (including their
+  settled functions/methods of §§6.7, 10.5, 10.7) are settled; exact Rust
+  trait/type names for host async operations and isolate factory hooks remain
+  implementation details of §10.6.
 - **Formatter edge cases:** layout details within the fixed canonical style
   (2-space indentation, K&R braces, 100-column target, semicolon-free
   statements) that preserve the same syntax tree and comments (§12.6).
