@@ -5,7 +5,7 @@ mod json;
 mod math;
 mod methods;
 
-pub use builtins::{call_builtin, is_builtin};
+pub use builtins::{call_builtin, call_builtin_with_stdio, is_builtin};
 pub use json::{json_module, parse_json, stringify_json, MAX_DEPTH as JSON_MAX_DEPTH};
 pub use math::math_module;
 pub use methods::call_method_on_value;
@@ -15,7 +15,14 @@ use celeris_core::NativeModule;
 /// Every bundled native module (SPEC 10.5/10.6), as descriptors only:
 /// building this list allocates no namespaces and runs no module code, so
 /// an embedder that never imports a module pays nothing for it. The CLI
-/// enables all bundled modules; embedders may register a subset.
+/// enables all bundled modules; embedders may register a subset. Future
+/// bundled modules register themselves here, and the embedding
+/// builder's enable-all/subset selection picks them up.
 pub fn bundled_modules() -> Vec<NativeModule> {
     vec![math_module(), json_module()]
+}
+
+/// Names of the bundled modules in 'bundled_modules()', in registry order.
+pub fn bundled_module_names() -> Vec<String> {
+    bundled_modules().iter().map(|m| m.name().to_string()).collect()
 }

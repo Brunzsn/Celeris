@@ -21,6 +21,11 @@ pub struct FunctionVal {
     /// back to a module global or builtin. Disjoint from captured.
     pub captured_uninitialized: HashSet<String>,
     pub module_id: usize,
+    /// Identity of the interpreter that defined this function (SPEC 10.6).
+    /// Calling the value through any other interpreter is a catchable
+    /// 'host' error. '0' means unbound (a value constructed by hand in
+    /// Rust, outside any interpreter) and is callable anywhere.
+    pub interpreter_id: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -587,6 +592,7 @@ mod tests {
             captured: HashMap::from([("x".to_string(), nan())]),
             captured_uninitialized: HashSet::new(),
             module_id: 0,
+            interpreter_id: 0,
         }));
         assert!(!contains_nan(&func));
     }

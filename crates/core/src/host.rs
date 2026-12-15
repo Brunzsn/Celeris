@@ -121,6 +121,91 @@ pub trait HostContext {
     fn callback(&mut self, callee: &Value) -> Callback;
     fn invoke(&mut self, callback: &Callback, args: &[Value]) -> NativeResult;
     fn interpreter_id(&self) -> u64;
+    /// Write text to the interpreter's configured standard output
+    /// (SPEC 10.6 embedding standard I/O). The default discards output so
+    /// minimal HostContext implementations keep working; the engine
+    /// overrides this with the configured handles.
+    fn write_stdout(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+    /// Flush the interpreter's configured standard output. Default: no-op.
+    fn flush_stdout(&mut self) -> Result<(), HostError> { Ok(()) }
+    /// Read one line (including any trailing newline) from the
+    /// interpreter's configured standard input into 'buf', returning the
+    /// number of bytes read (0 at EOF). Default: immediate EOF.
+    fn read_line(&mut self, _buf: &mut String) -> Result<usize, HostError> { Ok(0) }
+}
+
+/// Configurable standard I/O for a script run (SPEC 10.6): the handles
+/// behind the 'print' and 'input' builtins and standard-library I/O.
+/// The CLI uses the process handles; embedders may supply in-memory
+/// buffers or callbacks instead.
+pub trait ScriptStdio {
+    fn read_line(&mut self, buf: &mut String) -> Result<usize, std::io::Error>;
+    fn write(&mut self, text: &str) -> Result<(), std::io::Error>;
+    fn flush(&mut self) -> Result<(), std::io::Error>;
+}
+
+/// 'ScriptStdio' backed by the process stdin/stdout (the CLI default).
+pub struct ProcessStdio {
+    stdin: std::io::Stdin,
+    stdout: std::io::Stdout,
+}
+
+impl ProcessStdio {
+    pub fn new() -> Self {
+        ProcessStdio { stdin: std::io::stdin(), stdout: std::io::stdout() }
+    }
+}
+
+impl Default for ProcessStdio {
+    fn default() -> Self { Self::new() }
+}
+
+impl ScriptStdio for ProcessStdio {
+    fn read_line(&mut self, buf: &mut String) -> Result<usize, std::io::Error> {
+        self.stdin.read_line(buf)
+    }
+    fn write(&mut self, text: &str) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        self.stdout.write_all(text.as_bytes())
+    }
+    fn flush(&mut self) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        self.stdout.flush()
+    }
+}
+
+/// 'ScriptStdio' over caller-supplied reader/writer handles. The reader
+/// is buffered once for the lifetime of this object, so successive
+/// 'read_line' calls never lose buffered input.
+pub struct BoxedStdio {
+    input: std::io::BufReader<Box<dyn std::io::Read>>,
+    output: Box<dyn std::io::Write>,
+}
+
+impl BoxedStdio {
+    pub fn new(input: Box<dyn std::io::Read>, output: Box<dyn std::io::Write>) -> Self {
+        BoxedStdio { input: std::io::BufReader::new(input), output }
+    }
+
+    /// 'ScriptStdio' over the process stdin/stdout.
+    pub fn process() -> Self {
+        BoxedStdio::new(Box::new(std::io::stdin()), Box::new(std::io::stdout()))
+    }
+}
+
+impl ScriptStdio for BoxedStdio {
+    fn read_line(&mut self, buf: &mut String) -> Result<usize, std::io::Error> {
+        use std::io::BufRead;
+        self.input.read_line(buf)
+    }
+    fn write(&mut self, text: &str) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        self.output.write_all(text.as_bytes())
+    }
+    fn flush(&mut self) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        self.output.flush()
+    }
 }
 
 pub type CallbackScope = RefCell<HashMap<u64, Value>>;
