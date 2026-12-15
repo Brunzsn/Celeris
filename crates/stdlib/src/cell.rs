@@ -16,9 +16,3 @@ fn cell_ctor(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 pub fn std_cell_module() -> NativeModule {
     NativeModule::new("std.cell").function("cell", Arity::Exact(1), cell_ctor)
 }
-
-/// All bundled native modules shipped in the binary. The CLI enables
-/// every module returned here; unimported modules are never initialized.
-pub fn bundled_modules() -> Vec<NativeModule> {
-    vec![std_cell_module()]
-}

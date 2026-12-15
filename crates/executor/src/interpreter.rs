@@ -376,35 +376,6 @@ impl Interpreter {
         self.native_modules.insert(name, module);
         Ok(())
     }
-    /// Enable every bundled native module shipped in the binary
-    /// (SPEC 10.1/10.6; the CLI enables all). Registration is lazy:
-    /// descriptors are recorded only, namespaces are materialized on
-    /// first import, and unimported modules cost nothing. Idempotent.
-    pub fn enable_bundled_modules(&mut self) -> Result<(), String> {
-        for module in celeris_stdlib::bundled_modules() {
-            let name = module.name().to_string();
-            module.validate()?;
-            self.native_modules.entry(name).or_insert(module);
-        }
-        Ok(())
-    }
-
-    /// Lazily record a bundled module descriptor on first std.* import
-    /// attempt, so even a bare Interpreter resolves std.cell while
-    /// cell-free scripts pay nothing for the registry.
-    fn ensure_bundled_module(&mut self, dotted: &str) -> bool {
-        if self.native_modules.contains_key(dotted) {
-            return true;
-        }
-        for module in celeris_stdlib::bundled_modules() {
-            if module.name() == dotted {
-                self.native_modules.insert(dotted.to_string(), module);
-                return true;
-            }
-        }
-        false
-    }
-
     /// Track a cell handle in the live-cell registry (Weak only).
     /// Called when std.cell creates a cell, when a native/host call
     /// returns one, and when the interpreter dispatches a method on one
@@ -599,6 +570,39 @@ impl Interpreter {
         reclaimed
     }
 
+
+    /// Register a bundled native module descriptor (SPEC 10.5/10.6). This is
+    /// the internal counterpart of register_native_module for the
+    /// reserved std.* namespace: embedder-registered modules are rejected
+    /// there, bundled ones are accepted here. Registration only records
+    /// the descriptor; the module materializes lazily, once, on first
+    /// import (see load_module_graph).
+    pub fn register_bundled_module(&mut self, module: NativeModule) -> Result<(), String> {
+        let name = module.name().to_string();
+        if !name.starts_with("std.") {
+            return Err(format!("cannot register bundled module '{}': bundled modules live under 'std.'", name));
+        }
+        module.validate()?;
+        if self.native_modules.contains_key(&name) {
+            return Err(format!("cannot register native module '{}': already registered", name));
+        }
+        self.native_modules.insert(name, module);
+        Ok(())
+    }
+
+    /// Enable every bundled standard-library module (std.math, std.json, std.cell)
+    /// by registering their descriptors (SPEC 10.5/10.6). The CLI enables
+    /// all bundled modules this way; an embedder may instead register a
+    /// subset via register_bundled_module. An interpreter created with
+    /// Interpreter::new() has no bundled modules enabled, so importing
+    /// std.* is a module-not-found load error until this is called
+    /// (capability scoping, SPEC 10.2/10.6).
+    pub fn register_bundled_modules(&mut self) -> Result<(), String> {
+        for module in celeris_stdlib::bundled_modules() {
+            self.register_bundled_module(module)?;
+        }
+        Ok(())
+    }
 
     fn make_callback(&mut self, callee: &Value) -> Callback {
         let id = self.next_callback_id;
@@ -1815,7 +1819,6 @@ impl Interpreter {
                 return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
             }
             if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
-            self.ensure_bundled_module(dotted);
             let mapped = mapped_module_path(root, &segments);
             let Some(module) = self.native_modules.get(dotted).cloned() else {
                 return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));

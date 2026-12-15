@@ -120,6 +120,7 @@ fn parse(src: &str) -> Vec<celeris_core::ast::Stmt> {
 fn repl_interp(name: &str) -> (TempProject, Interpreter) {
     let project = TempProject::new(name);
     let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("register bundled modules");
     interp.register_native_module(celltest_module()).expect("register celltest module");
     interp.set_project_root(project.dir.clone());
     (project, interp)
@@ -151,6 +152,7 @@ fn entry_result(name: &str, files: &[(&str, &str)]) -> Value {
         project.write(rel, contents);
     }
     let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("register bundled modules");
     interp.run_entry_file(&project.entry()).expect("entry should run");
     run_value(&mut interp, "result")
 }
@@ -161,6 +163,7 @@ fn entry_err(name: &str, files: &[(&str, &str)]) -> String {
         project.write(rel, contents);
     }
     let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("register bundled modules");
     interp.run_entry_file(&project.entry()).expect_err("entry should fail").msg
 }
 
@@ -636,6 +639,7 @@ fn entry_file_run_collects_unreachable_cycles_at_end() {
         "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nc = cell(make_dropbox())\nh = c.get()\nc.set([c, h])\nc = none\nh = none\n",
     );
     let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("register bundled modules");
     interp.register_native_module(celltest_module()).expect("register");
     interp.run_entry_file(&project.entry()).expect("entry should run");
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
@@ -644,13 +648,24 @@ fn entry_file_run_collects_unreachable_cycles_at_end() {
 
 #[test]
 fn unimported_std_cell_costs_nothing_and_other_std_modules_stay_missing() {
-    let (_p, mut interp) = repl_interp("lazy");
+    // Capability scoping (dev #16/#17 wiring): a bare interpreter has no
+    // bundled modules enabled, so std.* imports are not-found until
+    // register_bundled_modules() is called; registration alone runs no
+    // sweep and creates no cells.
+    let project = TempProject::new("lazy");
+    let mut interp = Interpreter::new();
+    interp.set_project_root(project.dir.clone());
     assert_eq!(run_value(&mut interp, "type(print)"), Value::str("function"));
     assert_eq!(interp.cell_sweep_count(), 0);
     let e = run_err(&mut interp, "import std.math");
     assert!(e.msg.contains("module 'std.math' not found"), "{}", e.msg);
+    let e = run_err(&mut interp, "import std.cell");
+    assert!(e.msg.contains("module 'std.cell' not found"), "{}", e.msg);
     assert!(interp
         .register_native_module(NativeModule::new("std.cell"))
         .unwrap_err()
         .contains("'std' is reserved"));
+    interp.register_bundled_modules().expect("register bundled modules");
+    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(run_value(&mut interp, "from std.cell import cell\ntype(cell(1))"), Value::str("cell"));
 }

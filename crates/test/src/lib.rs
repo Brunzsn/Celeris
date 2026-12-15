@@ -59,7 +59,7 @@ pub fn run_file(path: &Path, name: String) -> TestOutcome {
         let tokens = lexer::lex(&source).map_err(|e| e.to_string())?;
         let stmts = parser::parse(tokens).map_err(|e| e.to_string())?;
         let mut interp = Interpreter::new();
-        interp.enable_bundled_modules().map_err(|e| e)?;
+        interp.register_bundled_modules().map_err(|e| e)?;
         interp.run(&stmts).map_err(|e| e.to_string())?;
         Ok(())
     })();
