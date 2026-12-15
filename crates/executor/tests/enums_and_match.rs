@@ -1,6 +1,6 @@
 //! End-to-end tests for enum declarations, enum values, construction
 //! literals, and match expressions (spec sections 4.11 and 6.6).
-//! Programs run through the lexer, parser, and tree-walking interpreter;
+//! Programs run through the lexer, parser, and interpreter;
 //! the trailing expression statement's value is the test result.
 
 use levitas_core::Value;

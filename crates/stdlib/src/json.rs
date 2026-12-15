@@ -429,7 +429,7 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
             out.push('}');
         }
         Value::Error(_) => return Err(HostError::value("cannot serialize error as JSON")),
-        Value::Function(_) | Value::NativeFunction(_) | Value::Builtin(_) => {
+        Value::NativeFunction(_) | Value::Builtin(_) => {
             return Err(HostError::value("cannot serialize function as JSON"));
         }
         Value::RecordType(_) => {
@@ -480,10 +480,9 @@ fn write_json_string(s: &str, out: &mut String) {
 mod tests {
     use super::*;
     use levitas_core::value::{
-        EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal,
+        EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, RecordTypeVal, RecordVal,
     };
     use levitas_core::{HostType, NativeFnVal};
-    use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
 
     fn map_of(pairs: Vec<(Value, Value)>) -> Value { Value::map(pairs).expect("valid map") }
@@ -943,16 +942,6 @@ mod tests {
             &Value::Builtin("print".to_string()),
             "cannot serialize function as JSON",
         );
-        let func = Value::Function(Rc::new(FunctionVal {
-            name: None,
-            params: vec![],
-            body: Rc::new(vec![]),
-            captured: HashMap::new(),
-            captured_uninitialized: HashSet::new(),
-            module_id: 0,
-            interpreter_id: 0,
-        }));
-        assert_stringify_err(&func, "cannot serialize function as JSON");
         let native = Value::NativeFunction(Rc::new(NativeFnVal {
             module: "std.json".to_string(),
             name: "parse".to_string(),

@@ -1574,7 +1574,7 @@ impl<'a> FnCompiler<'a> {
         let scrut_reg = self.alloc_temp();
         self.compile_expr(shared, scrutinee, scrut_reg)?;
         // Resolve every pattern head and build pattern descriptors before any
-        // arm is tested (matching the tree-walker's error precedence).
+        // arm is tested (matching the specified error precedence).
         let mut pat_indices = Vec::with_capacity(arms.len());
         for arm in arms {
             let desc = self.compile_match_pattern(shared, &arm.pattern, scrut_reg, line)?;

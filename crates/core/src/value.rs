@@ -1,33 +1,8 @@
-use levitas_syntax::ast::{Param, Stmt};
 use crate::host::{HostError, HostValue, NativeFnVal};
 use std::cell::{Cell as StdCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
-
-/// A function value. `captured` is a by-value snapshot (plain `HashMap` clone) of the
-/// variables visible at definition time: values inside are shared `Rc` handles, so a
-/// later mutation goes through copy-on-write and can never disturb the defining scope.
-/// There is deliberately no `RefCell` and no back-reference to the defining environment,
-/// so a value graph can never contain a cycle (no GC needed; `Rc` reclaims on drop).
-#[derive(Debug, Clone)]
-pub struct FunctionVal {
-    pub name: Option<String>,
-    pub params: Vec<Param>,
-    pub body: Rc<Vec<Stmt>>,
-    pub captured: HashMap<String, Value>,
-    /// Names whose captured value was suppressed because an outer local was
-    /// still uninitialized at definition time (SPEC 6.4). Reading such a name
-    /// in the closure raises the uninitialized-local error instead of falling
-    /// back to a module global or builtin. Disjoint from captured.
-    pub captured_uninitialized: HashSet<String>,
-    pub module_id: usize,
-    /// Identity of the interpreter that defined this function (SPEC 10.6).
-    /// Calling the value through any other interpreter is a catchable
-    /// 'host' error. '0' means unbound (a value constructed by hand in
-    /// Rust, outside any interpreter) and is callable anywhere.
-    pub interpreter_id: u64,
-}
 
 /// A compile-time bytecode closure (SPEC §13.4): compact snapshot of only
 /// the free variables the function references. `None` entries are
@@ -191,7 +166,6 @@ pub enum Value {
     /// order is what `keys()`/`values()`/`items()` and iteration expose.
     /// (Replacing an existing key keeps its original position.)
     Map(Rc<Vec<(Value, Value)>>),
-    Function(Rc<FunctionVal>),
     VmFunction(Rc<VmFunctionVal>),
     NativeFunction(Rc<NativeFnVal>),
     Host(Rc<HostValue>),
@@ -243,7 +217,7 @@ impl Value {
             Value::Bytes(_) => "bytes".to_string(),
             Value::List(_) => "list".to_string(),
             Value::Map(_) => "map".to_string(),
-            Value::Function(_) | Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_) => "function".to_string(),
+            Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_) => "function".to_string(),
             Value::Host(_) => "host".to_string(),
             Value::Cell(_) => "cell".to_string(),
             Value::Module(_) => "module".to_string(),
@@ -349,10 +323,6 @@ impl fmt::Display for Value {
             Value::Bytes(data) => write!(f, "{}", bytes_repr(data)),
             Value::List(_) | Value::Map(_) | Value::Record(_) => write!(f, "{}", self.repr()),
             Value::RecordType(typ) => write!(f, "<record {}>", typ.name),
-            Value::Function(func) => match &func.name {
-                Some(name) => write!(f, "<fn {}>", name),
-                None => write!(f, "<function>"),
-            },
             Value::VmFunction(func) => match &func.name {
                 Some(name) => write!(f, "<fn {}>", name),
                 None => write!(f, "<function>"),
@@ -403,7 +373,6 @@ impl PartialEq for Value {
             (Value::Map(a), Value::Map(b)) => {
                 a.len() == b.len() && a.iter().all(|(k, v)| matches!(map_get(b, k), Some(w) if w == v))
             }
-            (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::VmFunction(a), Value::VmFunction(b)) => Rc::ptr_eq(a, b),
             (Value::NativeFunction(a), Value::NativeFunction(b)) => Rc::ptr_eq(a, b),
             (Value::Host(a), Value::Host(b)) => Rc::ptr_eq(a, b) || a.values_equal_to(b),
@@ -602,17 +571,6 @@ mod tests {
         assert!(!contains_nan(&Value::list(vec![Value::float(1.0), raw_map(vec![(Value::str("a"), Value::float(2.0))])])));
         assert!(!contains_nan(&Value::Builtin("print".to_string())));
         assert!(!contains_nan(&Value::error("value", "x")));
-        // Functions are safe keys even if a captured value is NaN.
-        let func = Value::Function(Rc::new(FunctionVal {
-            name: None,
-            params: Vec::new(),
-            body: Rc::new(Vec::new()),
-            captured: HashMap::from([("x".to_string(), nan())]),
-            captured_uninitialized: HashSet::new(),
-            module_id: 0,
-            interpreter_id: 0,
-        }));
-        assert!(!contains_nan(&func));
     }
 
     #[test]

@@ -1,13 +1,13 @@
-use levitas_analysis::bindings::{collect_block_bindings, collect_function_locals};
+use levitas_analysis::bindings::collect_block_bindings;
 use levitas_syntax::ast::*;
 use levitas_core::error::{err_kind, IResult, RuntimeError};
-use levitas_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
+use levitas_core::ops::{compare_values, resolve_index, to_byte};
 use levitas_core::host::{
     validate_exports, Callback, CallbackScope, HostContext, HostError, NativeExport, NativeResult,
     NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value, VmFunctionVal};
-use levitas_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
+use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumVal, ModuleVal, RecordVal, Value, VmFunctionVal};
+use levitas_stdlib::call_builtin_with_stdio;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,29 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 pub mod vm;
 
-/// Execution engine selection (SPEC §13.4): the register-based bytecode VM
-/// is the default; the AST tree-walker remains available as the differential
-/// oracle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Engine {
-    Bytecode,
-    TreeWalker,
-}
-
-impl Default for Engine {
-    fn default() -> Self {
-        Engine::Bytecode
-    }
-}
-
-#[allow(non_upper_case_globals)]
-impl Engine {
-    /// Alias for the register-based bytecode engine.
-    pub const VM: Engine = Engine::Bytecode;
-    /// Aliases for the tree-walking differential oracle.
-    pub const Tree: Engine = Engine::TreeWalker;
-    pub const TreeWalking: Engine = Engine::TreeWalker;
-}
 
 static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -49,32 +26,6 @@ fn next_interpreter_id() -> u64 {
 
 fn host_err(line: usize, e: &HostError) -> RuntimeError {
     err_kind(line, e.kind(), e.message())
-}
-
-enum Flow { Normal, Break, Continue, Return(Value) }
-
-/// Convert a completed call-frame control-flow outcome into a call result
-/// (SPEC 6.2/6.3): normal falls off as none, return yields its value, and a
-/// break/continue that targets no loop in this frame is an error.
-fn flow_value_result(flow: Flow, line: usize) -> IResult<Value> {
-    match flow {
-        Flow::Normal => Ok(Value::None),
-        Flow::Return(v) => Ok(v),
-        Flow::Break => Err(err_kind(line, "value", "'break' outside a loop")),
-        Flow::Continue => Err(err_kind(line, "value", "'continue' outside a loop")),
-    }
-}
-
-struct Frame {
-    // Function-wide local slots (SPEC 6.4): every statically bound name is
-    // present from frame entry; None is an uninitialized slot.
-    locals: HashMap<String, Option<Value>>,
-    // By-value snapshot taken at `fn` definition time (clone of the visible locals).
-    captured: HashMap<String, Value>,
-    // Captured names suppressed because an outer local was uninitialized at
-    // definition time; reading one is the uninitialized-local error.
-    captured_uninitialized: HashSet<String>,
-    module_id: usize,
 }
 
 /// Arguments of a call after caller-side evaluation: positional values plus
@@ -142,10 +93,6 @@ impl ModuleEnv {
     fn global_contains(&self, name: &str) -> bool {
         self.global_get(name).is_some()
     }
-    fn global_set(&mut self, name: &str, value: Value) {
-        let idx = *self.global_index.get(name).expect("global slot allocated") ;
-        self.global_slots[idx] = Some(value);
-    }
     fn globals_clear(&mut self) {
         self.global_names.clear();
         self.global_index.clear();
@@ -203,7 +150,6 @@ enum Segment { Index(Value), Key(String) }
 pub struct Interpreter {
     id: u64,
     modules: Vec<ModuleEnv>,
-    frames: Vec<Frame>,
     script_args: Vec<String>,
     current_module: usize,
     project_root: PathBuf,
@@ -213,11 +159,6 @@ pub struct Interpreter {
     stdio: Box<dyn ScriptStdio>,
     callback_scope: Rc<CallbackScope>,
     next_callback_id: u64,
-    // Control flow (`return`/`break`/`continue`) raised inside a match
-    // block arm body, which sits in expression position: evaluation of
-    // enclosing expressions short-circuits (see eval) and the pending
-    // flow is picked up by the enclosing statement.
-    pending_flow: Option<Flow>,
     // Live-cell registry for the scoped Cell-rooted cycle collector
     // (SPEC 10.5): Weak handles only, keyed by cell allocation address.
     // Empty (and never allocated beyond the map itself) for cell-free
@@ -234,7 +175,6 @@ pub struct Interpreter {
     // container without making cell-free calls scan repeatedly.
     cell_creation_epoch_seen: u64,
     cell_sweep_count: u64,
-    engine: Engine,
     vm_protos: Vec<Rc<vm::Proto>>,
     vm_frames: Vec<vm::Frame>,
     vm_frame_pool: Vec<vm::Frame>,
@@ -248,7 +188,6 @@ impl Interpreter {
         Interpreter {
             id: next_interpreter_id(),
             modules: vec![root],
-            frames: Vec::new(),
             script_args: Vec::new(),
             current_module: 0,
             project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -258,39 +197,16 @@ impl Interpreter {
             stdio: Box::new(ProcessStdio::new()),
             callback_scope: Rc::new(RefCell::new(HashMap::new())),
             next_callback_id: 1,
-            pending_flow: None,
             live_cells: HashMap::new(),
             cell_creations_since_sweep: 0,
             cells_ever_existed: false,
             cell_creation_epoch_seen: 0,
             cell_sweep_count: 0,
-            engine: Engine::Bytecode,
             vm_protos: Vec::new(),
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
         }
     }
-
-    /// Construct an interpreter with an explicit execution engine.
-    pub fn with_engine(engine: Engine) -> Self {
-        let mut interp = Self::new();
-        interp.engine = engine;
-        interp
-    }
-
-    /// Construct the tree-walking differential oracle explicitly.
-    pub fn new_tree_walker() -> Self {
-        Self::with_engine(Engine::TreeWalker)
-    }
-
-    pub fn engine(&self) -> Engine {
-        self.engine
-    }
-
-    pub fn set_engine(&mut self, engine: Engine) {
-        self.engine = engine;
-    }
-
     pub fn set_script_args(&mut self, args: Vec<String>) { self.script_args = args; }
     pub fn set_project_root(&mut self, root: PathBuf) {
         let root = absolutize_path(&root);
@@ -367,7 +283,7 @@ impl Interpreter {
                 self.register_cell_value(value);
                 return;
             }
-            Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::Function(_) | Value::VmFunction(_) => {
+            Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::VmFunction(_) => {
                 // If no cell has ever been registered and no cell has been
                 // constructed anywhere on this thread, a container cannot
                 // contain one: keep cell-free native/host calls allocation-free.
@@ -410,11 +326,6 @@ impl Interpreter {
                 Value::EnumValue(ev) => {
                     if seen.insert(Rc::as_ptr(ev) as usize) {
                         stack.extend(ev.fields.iter().map(|(_, v)| v.clone()));
-                    }
-                }
-                Value::Function(func) => {
-                    if seen.insert(Rc::as_ptr(func) as usize) {
-                        stack.extend(func.captured.values().cloned());
                     }
                 }
                 Value::VmFunction(func) => {
@@ -676,10 +587,6 @@ impl Interpreter {
         result
     }
 
-    fn active_module_id(&self) -> usize {
-        if let Some(frame) = self.frames.last() { frame.module_id } else { self.current_module }
-    }
-
     fn module_export_value(&self, mv: &ModuleVal, name: &str, line: usize) -> IResult<Value> {
         if mv.interpreter_id != self.id {
             return Err(err_kind(line, "host", "module belongs to a different interpreter"));
@@ -711,313 +618,16 @@ impl Interpreter {
 
 
     pub fn run(&mut self, stmts: &[Stmt]) -> IResult<()> {
-        if self.engine == Engine::Bytecode {
-            let result = self.vm_run_stmts(stmts);
-            self.collect_cell_cycles();
-            return result;
-        }
-        let result = match self.exec_block(stmts) {
-            Ok(Flow::Normal) => Ok(()),
-            Ok(Flow::Break) => Err(err_kind(0, "value", "'break' outside a loop")),
-            Ok(Flow::Continue) => Err(err_kind(0, "value", "'continue' outside a loop")),
-            Ok(Flow::Return(_)) => Err(err_kind(0, "value", "'return' outside a function")),
-            Err(e) => Err(e),
-        };
+        let result = self.vm_run_stmts(stmts);
         self.collect_cell_cycles();
         result
     }
 
     /// REPL execution: returns the value of a trailing expression statement, if any.
     pub fn run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
-        if self.engine == Engine::Bytecode {
-            let value = self.vm_run_repl(stmts)?;
-            self.maybe_collect_cells();
-            return Ok(value);
-        }
-        let decls = extract_import_decls(stmts);
-        if !decls.is_empty() {
-            self.load_repl_imports(stmts, &decls)?;
-        }
-        let mut last = None;
-        for stmt in stmts {
-            if let StmtKind::Expr(expr) = &stmt.kind {
-                let value = self.eval(expr)?;
-                if let Some(flow) = self.pending_flow.take() {
-                    return Err(match flow {
-                        Flow::Break => err_kind(stmt.line, "value", "'break' outside a loop"),
-                        Flow::Continue => err_kind(stmt.line, "value", "'continue' outside a loop"),
-                        Flow::Return(_) => err_kind(stmt.line, "value", "'return' outside a function"),
-                        Flow::Normal => err_kind(stmt.line, "value", "internal error"),
-                    });
-                }
-                last = Some(value);
-            } else {
-                last = None;
-                match self.exec_stmt(stmt)? {
-                    Flow::Normal => {}
-                    Flow::Break => return Err(err_kind(stmt.line, "value", "'break' outside a loop")),
-                    Flow::Continue => return Err(err_kind(stmt.line, "value", "'continue' outside a loop")),
-                    Flow::Return(_) => return Err(err_kind(stmt.line, "value", "'return' outside a function")),
-                }
-            }
-        }
+        let value = self.vm_run_repl(stmts)?;
         self.maybe_collect_cells();
-        Ok(last)
-    }
-
-    fn lookup(&self, name: &str, line: usize) -> IResult<Value> {
-        // Lookup order (SPEC 6.4): current frame local slot (error if
-        // uninitialized), then captured snapshot, then module globals, then
-        // builtins. Caller frames are never consulted.
-        if let Some(frame) = self.frames.last() {
-            if let Some(slot) = frame.locals.get(name) {
-                return match slot {
-                    Some(v) => Ok(v.clone()),
-                    None => Err(uninitialized_error(line, name)),
-                };
-            }
-            if let Some(v) = frame.captured.get(name) { return Ok(v.clone()); }
-            if frame.captured_uninitialized.contains(name) {
-                return Err(uninitialized_error(line, name));
-            }
-        }
-        let module_id = self.active_module_id();
-        if let Some(env) = self.modules.get(module_id) {
-            if let Some(v) = env.global_get(name) { return Ok(v.clone()); }
-            if let Some(v) = env.imports.get(name) { return Ok(v.clone()); }
-        }
-        if let Some(s) = builtin_static(name) { return Ok(Value::BuiltinRef(s)); }
-        Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)))
-    }
-
-    fn root_kind(&self, name: &str) -> RootKind {
-        if let Some(frame) = self.frames.last() {
-            if let Some(slot) = frame.locals.get(name) {
-                return if slot.is_some() { RootKind::Local } else { RootKind::LocalUninitialized };
-            }
-            if frame.captured.contains_key(name) { return RootKind::Captured; }
-            if frame.captured_uninitialized.contains(name) { return RootKind::CapturedUninitialized; }
-        }
-        let module_id = self.active_module_id();
-        if let Some(env) = self.modules.get(module_id) {
-            if env.global_contains(name) { return RootKind::Global; }
-            if env.imports.contains_key(name) { return RootKind::Imported; }
-        }
-        if is_builtin(name) { return RootKind::BuiltinOnly; }
-        RootKind::Undefined
-    }
-
-    // By-value snapshot at definition time (SPEC 6.4): current captured
-    // entries plus initialized locals; any local slot shadows a same-named
-    // captured entry, and uninitialized locals suppress theirs. Globals are
-    // not copied and caller frames are never included.
-    fn snapshot_captured(&self) -> (HashMap<String, Value>, HashSet<String>) {
-        let Some(frame) = self.frames.last() else { return (HashMap::new(), HashSet::new()); };
-        let mut captured = frame.captured.clone();
-        let mut uninitialized = frame.captured_uninitialized.clone();
-        for (name, slot) in &frame.locals {
-            captured.remove(name);
-            match slot {
-                Some(v) => {
-                    captured.insert(name.clone(), v.clone());
-                    uninitialized.remove(name);
-                }
-                None => {
-                    uninitialized.insert(name.clone());
-                }
-            }
-        }
-        (captured, uninitialized)
-    }
-
-    // Bare assignment (SPEC 6.4/9.6): local slot in a function, own-module
-    // global at top level. Top-level assignment to a read-only imported
-    // binding is an error; inside a function it is a function-wide local.
-    fn assign_var(&mut self, name: &str, value: Value, line: usize) -> IResult<()> {
-        if let Some(frame) = self.frames.last_mut() {
-            frame.locals.insert(name.to_string(), Some(value));
-            return Ok(());
-        }
-        let module_id = self.current_module;
-        if self.modules[module_id].imports.contains_key(name) {
-            return Err(err_kind(line, "immutable", format!("cannot assign to imported binding '{}'", name)));
-        }
-        self.modules[module_id].ensure_global_slot(name);
-        self.modules[module_id].global_set(name, value);
-        Ok(())
-    }
-
-    fn exec_block(&mut self, stmts: &[Stmt]) -> IResult<Flow> {
-        for stmt in stmts {
-            let flow = self.exec_stmt(stmt)?;
-            if !matches!(flow, Flow::Normal) { return Ok(flow); }
-            self.maybe_collect_cells();
-        }
-        Ok(Flow::Normal)
-    }
-
-    /// Execute a try/catch/finally statement. Errors from the try body (or a
-    /// function called from it) are caught by the optional catch clause; the
-    /// catch body never catches its own errors. The finally body runs exactly
-    /// once on every exit path, and a non-normal finally outcome (return,
-    /// break, continue, or a new error) overrides the pending completion.
-    fn exec_try(
-        &mut self,
-        try_body: &[Stmt],
-        catch_binding: &Option<String>,
-        catch_body: &Option<Vec<Stmt>>,
-        finally_body: &Option<Vec<Stmt>>,
-        line: usize,
-    ) -> IResult<Flow> {
-        enum Pending {
-            Flow(Flow),
-            Error(RuntimeError),
-        }
-        let mut pending = match self.exec_block(try_body) {
-            Ok(flow) => Pending::Flow(flow),
-            Err(error) => match catch_body {
-                Some(body) => {
-                    // Binding the caught error can itself fail at module top
-                    // level (e.g. the catch name is a read-only import in the
-                    // REPL root); that failure becomes the pending error and
-                    // the finally body below still runs.
-                    let bind_error = match catch_binding {
-                        Some(name) => self.assign_var(name, error.to_value(), line).err(),
-                        None => None,
-                    };
-                    match bind_error {
-                        Some(e) => Pending::Error(e),
-                        None => match self.exec_block(body) {
-                            Ok(flow) => Pending::Flow(flow),
-                            Err(e) => Pending::Error(e),
-                        },
-                    }
-                }
-                None => Pending::Error(error),
-            },
-        };
-        if let Some(body) = finally_body {
-            match self.exec_block(body) {
-                Ok(Flow::Normal) => {}
-                Ok(flow) => pending = Pending::Flow(flow),
-                Err(e) => pending = Pending::Error(e),
-            }
-        }
-        match pending {
-            Pending::Flow(flow) => Ok(flow),
-            Pending::Error(e) => Err(e),
-        }
-    }
-
-    fn exec_stmt(&mut self, stmt: &Stmt) -> IResult<Flow> {
-        match &stmt.kind {
-            StmtKind::Expr(expr) => {
-                self.eval(expr)?;
-                Ok(self.pending_flow.take().unwrap_or(Flow::Normal))
-            }
-            StmtKind::Assign { target, op, value } => {
-                self.exec_assign(target, *op, value, stmt.line)?;
-                Ok(self.pending_flow.take().unwrap_or(Flow::Normal))
-            }
-            StmtKind::EnumDecl { name, variants } => {
-                // The declaration binds Name to a first-class enum type
-                // value in the current scope (parser keeps this top-level).
-                let decl = EnumTypeVal {
-                    name: name.clone(),
-                    variants: variants.iter().map(|v| EnumVariantVal { name: v.name.clone(), fields: v.fields.clone() }).collect(),
-                };
-                self.assign_var(name, Value::EnumType(Rc::new(decl)), stmt.line)?;
-                Ok(Flow::Normal)
-            }
-            StmtKind::If { cond, then_body, else_body } => {
-                let cond_value = self.eval(cond)?;
-                if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
-                if cond_value.truthy() { self.exec_block(then_body) } else { self.exec_block(else_body) }
-            }
-            StmtKind::While { cond, body } => {
-                loop {
-                    let cond_value = self.eval(cond)?;
-                    if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
-                    if !cond_value.truthy() { break; }
-                    match self.exec_block(body)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
-                        flow @ Flow::Return(_) => return Ok(flow),
-                    }
-                }
-                Ok(Flow::Normal)
-            }
-            StmtKind::For { pattern, iter, body } => {
-                let iter_value = self.eval(iter)?;
-                if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
-                // Iterator host values are consumed lazily, one native
-                // step per iteration, with no snapshot or prefetch
-                // (SPEC 6.1/10.3). iter_value is held for the whole loop
-                // and dropped on every exit path, releasing the iterator
-                // when it was the only handle.
-                if matches!(&iter_value, Value::Host(h) if h.descriptor().is_iterator()) {
-                    loop {
-                        let Some(item) = self.host_iterator_step(&iter_value, stmt.line)? else { break };
-                        self.bind_pattern(pattern, &item, stmt.line)?;
-                        if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
-                        match self.exec_block(body)? {
-                            Flow::Normal | Flow::Continue => {}
-                            Flow::Break => break,
-                            flow @ Flow::Return(_) => return Ok(flow),
-                        }
-                    }
-                    return Ok(Flow::Normal);
-                }
-                let items = self.iter_items(&iter_value, stmt.line)?;
-                for item in items {
-                    self.bind_pattern(pattern, &item, stmt.line)?;
-                    match self.exec_block(body)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
-                        flow @ Flow::Return(_) => return Ok(flow),
-                    }
-                }
-                Ok(Flow::Normal)
-            }
-            StmtKind::RecordDecl { name, fields } => {
-                let typ = Rc::new(RecordTypeVal { name: name.clone(), fields: fields.clone() });
-                self.assign_var(name, Value::RecordType(typ), stmt.line)?;
-                Ok(Flow::Normal)
-            }
-            StmtKind::FnDef { name, params, body } => {
-                let (captured, captured_uninitialized) = self.snapshot_captured();
-                let func = FunctionVal {
-                    name: Some(name.clone()),
-                    params: params.clone(),
-                    body: Rc::new(body.clone()),
-                    captured,
-                    captured_uninitialized,
-                    module_id: self.active_module_id(),
-                    interpreter_id: self.id,
-                };
-                self.assign_var(name, Value::Function(Rc::new(func)), stmt.line)?;
-                Ok(Flow::Normal)
-            }
-            StmtKind::Import { .. } | StmtKind::FromImport { .. } => Ok(Flow::Normal),
-            StmtKind::Return(expr) => {
-                let value = match expr { Some(e) => self.eval(e)?, None => Value::None };
-                if let Some(flow) = self.pending_flow.take() { return Ok(flow); }
-                Ok(Flow::Return(value))
-            }
-            StmtKind::Break => Ok(Flow::Break),
-            StmtKind::Continue => Ok(Flow::Continue),
-            StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
-                self.exec_try(try_body, catch_binding, catch_body, finally_body, stmt.line)
-            }
-            StmtKind::Throw(expr) => {
-                let value = self.eval(expr)?;
-                match &value {
-                    Value::Error(_) => Err(RuntimeError::from_value(&value, stmt.line).expect("error value checked above")),
-                    Value::Str(s) => Err(err_kind(stmt.line, "user", (**s).clone())),
-                    _ => Err(err_kind(stmt.line, "type", "can only throw an error or string")),
-                }
-            }
-        }
+        Ok(value)
     }
 
     fn iter_items(&self, value: &Value, line: usize) -> IResult<Vec<Value>> {
@@ -1030,415 +640,8 @@ impl Interpreter {
         }
     }
 
-    // ---- place (assignment / mutation target) handling -----------------
-
-    /// If `expr` is rooted at a variable (`a`, `a[0]`, `a.b[1]`, ...), evaluate its
-    /// index sub-expressions and return the root name plus the path segments.
-    fn place_parts(&mut self, expr: &Expr) -> IResult<Option<(String, Vec<Segment>)>> {
-        enum Raw<'a> { Index(&'a Expr), Key(String) }
-        let mut raw: Vec<Raw<'_>> = Vec::new();
-        let mut cur = expr;
-        let root = loop {
-            match &cur.kind {
-                ExprKind::Var(name) => break name.clone(),
-                ExprKind::Index(obj, idx) => { raw.push(Raw::Index(idx)); cur = obj; }
-                ExprKind::Get(obj, name) => { raw.push(Raw::Key(name.clone())); cur = obj; }
-                _ => return Ok(None),
-            }
-        };
-        raw.reverse();
-        let mut segments = Vec::with_capacity(raw.len());
-        for seg in raw {
-            segments.push(match seg {
-                Raw::Index(e) => Segment::Index(self.eval(e)?),
-                Raw::Key(k) => Segment::Key(k),
-            });
-        }
-        Ok(Some((root, segments)))
-    }
-
-    fn place_mut(&mut self, root: &str, segments: &[Segment], line: usize) -> IResult<&mut Value> {
-        // Resolve the root binding (SPEC §6.5 step 5): an initialized local
-        // or a module global is a mutable place; a captured binding is
-        // read-only; an uninitialized local is an error; a builtin-only or
-        // undefined root is not a place at all.
-        let module_id = self.active_module_id();
-        let mut cur: &mut Value = match self.root_kind(root) {
-            RootKind::Local => {
-                let frame = self.frames.last_mut().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", root)))?;
-                match frame.locals.get_mut(root) {
-                    Some(Some(v)) => v,
-                    Some(None) => return Err(uninitialized_error(line, root)),
-                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
-                }
-            }
-            RootKind::LocalUninitialized | RootKind::CapturedUninitialized => return Err(uninitialized_error(line, root)),
-            RootKind::Captured => {
-                // A captured namespace still reports the module read-only
-                // error (via descend_mut/set_final) rather than captured.
-                let is_module = matches!(self.frames.last().and_then(|f| f.captured.get(root)), Some(Value::Module(_)));
-                if !is_module { return Err(captured_mutation_error(line, root)); }
-                let frame = self.frames.last_mut().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", root)))?;
-                match frame.captured.get_mut(root) {
-                    Some(v) => v,
-                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
-                }
-            }
-            RootKind::Imported => {
-                let module_id = self.active_module_id();
-                let is_module = matches!(self.modules[module_id].imports.get(root), Some(Value::Module(_)));
-                if !is_module {
-                    return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", root)));
-                }
-                match self.modules[module_id].imports.get_mut(root) {
-                    Some(v) => v,
-                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
-                }
-            }
-            RootKind::Global => {
-                let slot = match self.modules[module_id].global_index.get(root) {
-                    Some(i) => *i,
-                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
-                };
-                match self.modules[module_id].global_slots.get_mut(slot).and_then(|v| v.as_mut()) {
-                    Some(v) => v,
-                    None => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
-                }
-            }
-            RootKind::BuiltinOnly | RootKind::Undefined => return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
-        };
-        for seg in segments {
-            cur = descend_mut(cur, seg, line)?;
-        }
-        Ok(cur)
-    }
-
-    fn read_place(&mut self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
-        let mut cur = self.lookup(root, line)?;
-        for seg in segments {
-            cur = match seg {
-                Segment::Index(v) => index_value(&cur, v, line)?,
-                Segment::Key(k) => match &cur {
-                    Value::Module(mv) => self.module_export_value(mv, k, line)?,
-                    _ => self.get_attribute_ctx(&cur, k, line)?,
-                },
-            };
-        }
-        Ok(cur)
-    }
-
-    // Read a place receiver by value with normal expression Get/Index
-    // semantics, reusing already-evaluated segments (no re-evaluation).
-    fn read_place_by_value(&mut self, root: &str, segments: &[Segment], line: usize) -> IResult<Value> {
-        let mut cur = self.lookup(root, line)?;
-        for seg in segments {
-            cur = match seg {
-                Segment::Index(v) => index_value(&cur, v, line)?,
-                Segment::Key(k) => match &cur {
-                    Value::Module(mv) => self.module_export_value(mv, k, line)?,
-                    _ => self.get_attribute_ctx(&cur, k, line)?,
-                },
-            };
-        }
-        Ok(cur)
-    }
-
-    /// Bind a destructuring pattern (a name, or a list of names, possibly nested) to a value.
-    fn bind_pattern(&mut self, pattern: &Expr, value: &Value, line: usize) -> IResult<()> {
-        match &pattern.kind {
-            ExprKind::Paren(inner) => self.bind_pattern(inner, value, line),
-            ExprKind::Var(name) => { self.assign_var(name, value.clone(), line)?; Ok(()) }
-            ExprKind::List(elems) => {
-                let items = match value {
-                    Value::List(items) => items,
-                    other => return Err(err_kind(line, "type", format!("cannot destructure {} (type {}) as a list", other.repr(), other.type_name()))),
-                };
-                if items.len() != elems.len() {
-                    return Err(err_kind(line, "value", format!("cannot destructure list of length {} into {} names", items.len(), elems.len())));
-                }
-                for (sub, item) in elems.iter().zip(items.iter()) {
-                    self.bind_pattern(sub, item, line)?;
-                }
-                Ok(())
-            }
-            _ => Err(err_kind(line, "value", "invalid destructuring pattern")),
-        }
-    }
-    fn exec_assign(&mut self, target: &Expr, op: AssignOp, value_expr: &Expr, line: usize) -> IResult<()> {
-        let new_value = self.eval(value_expr)?;
-        if self.pending_flow.is_some() { return Ok(()); }
-        if let ExprKind::List(_) = &target.kind {
-            return self.bind_pattern(target, &new_value, line);
-        }
-        if let ExprKind::Var(name) = &target.kind {
-            let computed = match op.binary() {
-                None => new_value,
-                Some(bop) => {
-                    let old = self.lookup(name, line)?;
-                    apply_binary(bop, &old, &new_value, line)?
-                }
-            };
-            self.assign_var(name, computed, line)?;
-            return Ok(());
-        }
-        let Some((root, segments)) = self.place_parts(target)? else {
-            return Err(err_kind(line, "value", "invalid assignment target"));
-        };
-        if self.pending_flow.is_some() { return Ok(()); }
-        if segments.is_empty() { return Err(err_kind(line, "value", "invalid assignment target")); }
-        // A builtin-only root is not a mutable place (SPEC 6.5), even for
-        // the read half of a compound assignment.
-        if op.binary().is_some() && self.root_kind(&root) == RootKind::BuiltinOnly {
-            return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
-        }
-        let computed = match op.binary() {
-            None => new_value,
-            Some(bop) => {
-                let old = self.read_place(&root, &segments, line)?;
-                if self.pending_flow.is_some() { return Ok(()); }
-                apply_binary(bop, &old, &new_value, line)?
-            }
-        };
-        let last = segments.len() - 1;
-        let parent = self.place_mut(&root, &segments[..last], line)?;
-        set_final(parent, &segments[last], computed, line)
-    }
-
-    // ---- evaluation -----------------------------------------------------
-
-    fn eval(&mut self, expr: &Expr) -> IResult<Value> {
-        // Once control flow is pending (from a match block arm), further
-        // evaluation is a no-op returning none; enclosing expressions
-        // bail out explicitly and statements take the pending flow.
-        if self.pending_flow.is_some() { return Ok(Value::None); }
-        self.eval_inner(expr)
-    }
-
-    fn eval_inner(&mut self, expr: &Expr) -> IResult<Value> {
-        match &expr.kind {
-            ExprKind::NoneLit => Ok(Value::None),
-            ExprKind::BoolLit(b) => Ok(Value::Bool(*b)),
-            ExprKind::NumberLit(n) => Ok(Value::Number(*n)),
-            ExprKind::StrLit(s) => Ok(Value::str(s.clone())),
-            ExprKind::BytesLit(data) => Ok(Value::bytes(data.clone())),
-            ExprKind::FormattedString(parts) => {
-                let mut out = String::new();
-                for part in parts {
-                    match part {
-                        FormattedPart::Text(s) => out.push_str(s),
-                        FormattedPart::Expr(e) => {
-                            let v = self.eval(e)?;
-                            out.push_str(&format!("{}", v));
-                        }
-                    }
-                }
-                Ok(Value::str(out))
-            },
-            ExprKind::Var(name) => self.lookup(name, expr.line),
-            ExprKind::Paren(inner) => self.eval(inner),
-            ExprKind::List(items) => {
-                let mut values = Vec::with_capacity(items.len());
-                for item in items {
-                    values.push(self.eval(item)?);
-                    if self.pending_flow.is_some() { return Ok(Value::None); }
-                }
-                Ok(Value::list(values))
-            }
-            ExprKind::Map(pairs) => {
-                let mut built: Vec<(Value, Value)> = Vec::new();
-                for (k, v) in pairs {
-                    let key = self.eval(k)?;
-                    if self.pending_flow.is_some() { return Ok(Value::None); }
-                    validate_map_key(&key, k.line)?;
-                    let value = self.eval(v)?;
-                    if self.pending_flow.is_some() { return Ok(Value::None); }
-                    map_insert(&mut built, key, value);
-                }
-                Value::map(built).map_err(|e| err_kind(expr.line, e.kind(), e.message()))
-            }
-            ExprKind::Function { name, params, body } => {
-                let (captured, captured_uninitialized) = self.snapshot_captured();
-                let func = FunctionVal {
-                    name: name.clone(),
-                    params: params.clone(),
-                    body: Rc::new(body.clone()),
-                    captured,
-                    captured_uninitialized,
-                    module_id: self.active_module_id(),
-                    interpreter_id: self.id,
-                };
-                Ok(Value::Function(Rc::new(func)))
-            }
-            ExprKind::IfExpr { cond, then_expr, else_expr } => {
-                let cond_value = self.eval(cond)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                if cond_value.truthy() { self.eval(then_expr) } else { self.eval(else_expr) }
-            }
-            ExprKind::Construct { head, fields } => self.eval_construct(head, fields, expr.line),
-            ExprKind::Match { scrutinee, arms } => self.eval_match(scrutinee, arms, expr.line),
-            ExprKind::Get(obj, name) => {
-                let base = self.eval(obj)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                match &base {
-                    Value::Module(mv) => self.module_export_value(mv, name, expr.line),
-                    Value::Host(_) => self.host_property(&base, name, expr.line),
-                    _ => get_attribute(&base, name, expr.line),
-                }
-            }
-            ExprKind::Unary(op, operand) => {
-                let v = self.eval(operand)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                Ok(apply_unary(*op, &v, expr.line)?)
-            }
-            ExprKind::Binary(op, left, right) => {
-                match op {
-                    BinaryOp::And => {
-                        let l = self.eval(left)?;
-                        if self.pending_flow.is_some() { return Ok(Value::None); }
-                        if !l.truthy() { return Ok(Value::Bool(false)); }
-                        return Ok(Value::Bool(self.eval(right)?.truthy()));
-                    }
-                    BinaryOp::Or => {
-                        let l = self.eval(left)?;
-                        if self.pending_flow.is_some() { return Ok(Value::None); }
-                        if l.truthy() { return Ok(Value::Bool(true)); }
-                        return Ok(Value::Bool(self.eval(right)?.truthy()));
-                    }
-                    _ => {
-                        let l = self.eval(left)?;
-                        if self.pending_flow.is_some() { return Ok(Value::None); }
-                        let r = self.eval(right)?;
-                        if self.pending_flow.is_some() { return Ok(Value::None); }
-                        apply_binary(*op, &l, &r, expr.line)
-                    }
-                }
-            }
-            ExprKind::Index(obj, idx) => {
-                let base = self.eval(obj)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                let key = self.eval(idx)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                index_value(&base, &key, expr.line)
-            }
-            ExprKind::Slice { object, start, stop, step } => {
-                let base = self.eval(object)?;
-                let start = match start { Some(e) => Some(self.eval(e)?), None => None };
-                let stop = match stop { Some(e) => Some(self.eval(e)?), None => None };
-                let step = match step { Some(e) => Some(self.eval(e)?), None => None };
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                index_slice(&base, start.as_ref(), stop.as_ref(), step.as_ref(), expr.line)
-            }
-            ExprKind::Call(callee, arg_exprs) => {
-                if let ExprKind::Get(receiver, name) = &callee.kind {
-                    return self.eval_method_call(receiver, name, arg_exprs, expr.line);
-                }
-                // Non-method calls: callee first, then every argument
-                // expression left-to-right in source order (SPEC §6.3).
-                let func = self.eval(callee)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                let args = self.eval_call_args(arg_exprs)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                self.call_value_with_args(&func, args, expr.line)
-            }
-        }
-    }
-
-
-    /// Construction literals (SPEC 3.3): the head is evaluated first. A
-    /// dotted head whose prefix (the path before the last segment)
-    /// evaluates to an enum type value constructs that variant; a
-    /// record-type prefix has no variants. Otherwise the whole head is
-    /// evaluated as an ordinary expression: a record type value
-    /// constructs a record, an enum type value names the missing
-    /// variant, and anything else cannot construct a record.
-    fn eval_construct(&mut self, head: &Expr, fields: &[(String, Expr)], line: usize) -> IResult<Value> {
-        if let Some(segs) = dotted_path_segments(head) {
-            if segs.len() >= 2 {
-                let variant = &segs[segs.len() - 1];
-                let prefix = self.eval_head_path(&segs[..segs.len() - 1], line)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                match &prefix {
-                    Value::EnumType(decl) => {
-                        let decl = decl.clone();
-                        return self.construct_enum_variant(&decl, variant, fields, line);
-                    }
-                    Value::RecordType(rt) => {
-                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
-                    }
-                    _ => {}
-                }
-            }
-        } else if let ExprKind::Get(prefix_obj, _) = &head.kind {
-            let prefix_val = self.eval(prefix_obj)?;
-            if self.pending_flow.is_some() { return Ok(Value::None); }
-            if let Value::RecordType(rt) = prefix_val {
-                return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
-            }
-        }
-        match self.eval(head)? {
-            Value::EnumType(decl) => {
-                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
-                Err(err_kind(line, "type", format!("enum type {} requires a variant name (write {}.{} {{ ... }})", decl.name, decl.name, first)))
-            }
-            Value::RecordType(rt) => self.construct_record_value(rt, fields, line),
-            other => Err(err_kind(line, "type", format!("cannot construct record from {} (type {})", other.repr(), other.type_name()))),
-        }
-    }
-
-    fn construct_record_value(&mut self, record_type: Rc<RecordTypeVal>, fields: &[(String, Expr)], line: usize) -> IResult<Value> {
-        // Initializers evaluate left-to-right in source order.
-        let mut evaluated: Vec<(String, Value)> = Vec::with_capacity(fields.len());
-        for (field_name, field_expr) in fields {
-            let value = self.eval(field_expr)?;
-            if self.pending_flow.is_some() { return Ok(Value::None); }
-            evaluated.push((field_name.clone(), value));
-        }
-        // Then field-name validation: duplicate/unknown in source order,
-        // then the first missing field in declaration order.
-        let mut seen: Vec<String> = Vec::new();
-        for (field_name, _) in &evaluated {
-            if seen.contains(field_name) {
-                return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", field_name, record_type.name)));
-            }
-            if !record_type.fields.iter().any(|f| f == field_name) {
-                return Err(err_kind(line, "key", format!("record {} has no field '{}'", record_type.name, field_name)));
-            }
-            seen.push(field_name.clone());
-        }
-        for declared in &record_type.fields {
-            if !seen.contains(declared) {
-                return Err(err_kind(line, "value", format!("missing field '{}' for record {}", declared, record_type.name)));
-            }
-        }
-        let mut values: Vec<Value> = Vec::with_capacity(record_type.fields.len());
-        for declared in &record_type.fields {
-            let value = evaluated.iter().find(|(name, _)| name == declared).expect("validated above").1.clone();
-            values.push(value);
-        }
-        Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })))
-    }
-
-    /// Evaluate call argument expressions left-to-right in source order,
-    /// separating positional values from keyword values.
-    fn eval_call_args(&mut self, arg_exprs: &[CallArg]) -> IResult<EvaluatedArgs> {
-        let mut evaluated = EvaluatedArgs { positional: Vec::new(), keywords: Vec::new() };
-        for arg in arg_exprs {
-            let value = self.eval(&arg.expr)?;
-            match &arg.keyword {
-                Some(name) => evaluated.keywords.push((name.clone(), value)),
-                None => evaluated.positional.push(value),
-            }
-        }
-        Ok(evaluated)
-    }
-
-    // Mutating methods of copy-on-write containers. Shared-handle values
-    // (future cells/host values) are deliberately not listed: their methods
-    // act on the shared interior through the cloned handle, even when the
-    // binding is captured.
-    // Mutating method names regardless of receiver type, used to reject
-    // mutating calls on a builtin-only root (an unbound builtin is not a
-    // mutable place, SPEC §6.5, so such a call reports the root undefined).
+    // Mutating-method classifiers shared with the VM's method dispatch
+    // (mutating calls require a mutable place, SPEC §6.5).
     fn is_mutating_method_name(method: &str) -> bool {
         matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "set" | "sort" | "reverse")
     }
@@ -1450,92 +653,6 @@ impl Interpreter {
             Value::Bytes(_) => matches!(method, "append" | "push" | "extend" | "pop" | "clear" | "reverse"),
             _ => false,
         }
-    }
-
-    fn eval_method_call(&mut self, receiver: &Expr, method: &str, arg_exprs: &[CallArg], line: usize) -> IResult<Value> {
-        // Method calls: arguments are evaluated first (left-to-right,
-        // including keyword values), then the receiver (SPEC §6.3, §7.1).
-        let args = self.eval_call_args(arg_exprs)?;
-        if self.pending_flow.is_some() { return Ok(Value::None); }
-        if method == "sort" {
-            return self.eval_sort_call(receiver, args, line);
-        }
-        // Methods are positional-only: reject keywords before the arity
-        // check (and before any dispatch/mutation), but only after the
-        // receiver has been evaluated/resolved, mirroring sort below.
-        let reject_keywords = |args: &EvaluatedArgs| -> IResult<()> {
-            if args.keywords.is_empty() {
-                Ok(())
-            } else {
-                Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)))
-            }
-        };
-        // copy() is accepted on any value by value, and enum type/value
-        // receivers are read by value too (variant reads are not places):
-        // evaluate the receiver once and dispatch on the owned value.
-        let by_value = method == "copy" || match receiver_root_name(receiver) {
-            Some(root) => matches!(self.lookup(&root, line), Ok(Value::EnumType(_) | Value::EnumValue(_))),
-            None => false,
-        };
-        if by_value {
-            let mut owned = self.eval(receiver)?;
-            if self.pending_flow.is_some() { return Ok(Value::None); }
-            self.register_cell_value(&owned);
-            reject_keywords(&args)?;
-            return call_method_on_value(&mut owned, method, &args.positional, line);
-        }
-        if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
-            if let Some((root, segments)) = self.place_parts(receiver)? {
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                let kind = self.root_kind(&root);
-                if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(method) {
-                    return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
-                }
-                let mut receiver_value = self.read_place_by_value(&root, &segments, line)?;
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                // Cells act through their shared handle (SPEC 7.1): track the
-                // handle so the collector sees it even if embedder code made it.
-                self.register_cell_value(&receiver_value);
-                if matches!(receiver_value, Value::Module(_)) && method != "copy" {
-                    return self.call_module_export_value(&receiver_value, method, args, line);
-                }
-                reject_keywords(&args)?;
-                if method != "copy" && matches!(receiver_value, Value::Host(_)) {
-                    return self.dispatch_host_method(&receiver_value, method, &args.positional, line);
-                }
-                if !Self::is_mutating_method(&receiver_value, method) {
-                    return call_method_on_value(&mut receiver_value, method, &args.positional, line);
-                }
-                if let Ok(root_value) = self.lookup(&root, line) {
-                    if let Value::Module(mv) = &root_value {
-                        if let Some(Segment::Key(k)) = segments.first() {
-                            return Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k)));
-                        }
-                    }
-                }
-                return match kind {
-                    RootKind::Captured => Err(captured_mutation_error(line, &root)),
-                    RootKind::Imported => Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", root))),
-                    RootKind::Local | RootKind::Global => {
-                        let target = self.place_mut(&root, &segments, line)?;
-                        call_method_on_value(target, method, &args.positional, line)
-                    }
-                    RootKind::LocalUninitialized | RootKind::CapturedUninitialized => Err(uninitialized_error(line, &root)),
-                    RootKind::BuiltinOnly | RootKind::Undefined => Err(err_kind(line, "undefined", format!("undefined variable '{}'", root))),
-                };
-            }
-        }
-        let mut owned = self.eval(receiver)?;
-        if self.pending_flow.is_some() { return Ok(Value::None); }
-        if matches!(owned, Value::Module(_)) && method != "copy" {
-            return self.call_module_export_value(&owned, method, args, line);
-        }
-        self.register_cell_value(&owned);
-        reject_keywords(&args)?;
-        if method != "copy" && matches!(owned, Value::Host(_)) {
-            return self.dispatch_host_method(&owned, method, &args.positional, line);
-        }
-        call_method_on_value(&mut owned, method, &args.positional, line)
     }
 
     fn call_module_export_value(&mut self, receiver: &Value, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
@@ -1584,225 +701,6 @@ impl Interpreter {
             ord.then_with(|| a.cmp(b))
         });
         Ok(order.iter().map(|i| items[*i].clone()).collect())
-    }
-
-    // list.sort(): stable, in place through a mutable place, returns none.
-    // Handled here because a user-supplied key function needs the interpreter.
-    fn eval_sort_call(&mut self, receiver: &Expr, args: EvaluatedArgs, line: usize) -> IResult<Value> {
-        // The receiver is resolved first (the caller already evaluated
-        // the argument expressions left-to-right, SPEC §6.3, and each
-        // receiver path below evaluates it exactly once): a host
-        // receiver dispatches through its type descriptor, whose static
-        // lookup and declared arity govern (SPEC §10.6); the list-sort
-        // keyword and [0, 1] arity gates apply only to non-host,
-        // non-module receivers (keywords are still rejected before the
-        // arity check on those paths, kind "arity").
-        if let ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) = receiver.kind {
-            if let Some((root, segments)) = self.place_parts(receiver)? {
-                if self.pending_flow.is_some() { return Ok(Value::None); }
-                let kind = self.root_kind(&root);
-                if kind == RootKind::BuiltinOnly {
-                    return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root)));
-                }
-                let base = self.read_place_by_value(&root, &segments, line)?;
-                if !args.keywords.is_empty() {
-                    return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
-                }
-                if matches!(base, Value::Module(_)) {
-                    return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args.positional, keywords: Vec::new() }, line);
-                }
-                if matches!(base, Value::Host(_)) {
-                    return self.dispatch_host_method(&base, "sort", &args.positional, line);
-                }
-                arity("sort()", &args.positional, &[0, 1], line)?;
-                let items: Vec<Value> = match &base {
-                    Value::List(items) => (**items).clone(),
-                    other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
-                };
-                if let Ok(root_value) = self.lookup(&root, line) {
-                    if let Value::Module(mv) = &root_value {
-                        if let Some(Segment::Key(k)) = segments.first() {
-                            return Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k)));
-                        }
-                    }
-                }
-                if kind == RootKind::Imported {
-                    return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", root)));
-                }
-                if kind == RootKind::Captured {
-                    return Err(captured_mutation_error(line, &root));
-                }
-                let sorted = self.sorted_items(&items, &args.positional, line)?;
-                let target = self.place_mut(&root, &segments, line)?;
-                *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
-                return Ok(Value::None);
-            }
-
-        }
-        let base = self.eval(receiver)?;
-        if self.pending_flow.is_some() { return Ok(Value::None); }
-        if !args.keywords.is_empty() {
-            return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
-        }
-        if matches!(base, Value::Module(_)) {
-            return self.call_module_export_value(&base, "sort", EvaluatedArgs { positional: args.positional, keywords: Vec::new() }, line);
-        }
-        if matches!(base, Value::Host(_)) {
-            return self.dispatch_host_method(&base, "sort", &args.positional, line);
-        }
-        arity("sort()", &args.positional, &[0, 1], line)?;
-        let items: Vec<Value> = match &base {
-            Value::List(items) => (**items).clone(),
-            other => return Err(err_kind(line, "type", format!("sort() must be called on a list, got {}", other.type_name()))),
-        };
-        let sorted = self.sorted_items(&items, &args.positional, line)?;
-        let mut owned = base;
-        *owned.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
-        Ok(Value::None)
-    }
-
-    /// Evaluate a dotted head path (`a.b.c`) with ordinary lookup rules:
-    /// a variable lookup followed by attribute reads.
-    fn eval_head_path(&mut self, head: &[String], line: usize) -> IResult<Value> {
-        let mut cur = self.lookup(&head[0], line)?;
-        for seg in &head[1..] {
-            // Module namespace segments read frozen exports (like the
-            // evaluator's Get arm); other values use attribute reads.
-            cur = match &cur {
-                Value::Module(mv) => self.module_export_value(mv, seg, line)?,
-                _ => get_attribute(&cur, seg, line)?,
-            };
-        }
-        Ok(cur)
-    }
-
-    fn construct_enum_variant(&mut self, decl: &Rc<EnumTypeVal>, variant_name: &str, fields: &[(String, Expr)], line: usize) -> IResult<Value> {
-        let vdecl = match decl.variant(variant_name) {
-            Some(v) => v.clone(),
-            None => return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant_name))),
-        };
-        // Field initializers evaluate left-to-right in source order,
-        // then field-name validation (shared with record construction):
-        // duplicate/unknown in source order, then missing in decl order.
-        let mut provided: Vec<(String, Value)> = Vec::new();
-        for (fname, fexpr) in fields {
-            let value = self.eval(fexpr)?;
-            if self.pending_flow.is_some() { return Ok(Value::None); }
-            provided.push((fname.clone(), value));
-        }
-        let mut seen: Vec<String> = Vec::new();
-        for (fname, _) in &provided {
-            if seen.contains(fname) {
-                return Err(err_kind(line, "value", format!("duplicate field '{}' in variant {}.{}", fname, decl.name, variant_name)));
-            }
-            if !vdecl.fields.contains(fname) {
-                return Err(err_kind(line, "type", format!("variant {}.{} has no field '{}'", decl.name, variant_name, fname)));
-            }
-            seen.push(fname.clone());
-        }
-        for f in &vdecl.fields {
-            if !provided.iter().any(|(n, _)| n == f) {
-                return Err(err_kind(line, "value", format!("missing field '{}' for variant {}.{}", f, decl.name, variant_name)));
-            }
-        }
-        // Stored in declaration order regardless of source order.
-        let ordered: Vec<(String, Value)> = vdecl.fields.iter().map(|f| {
-            let v = provided.iter().find(|(n, _)| n == f).expect("missing checked above");
-            (f.clone(), v.1.clone())
-        }).collect();
-        Ok(Value::EnumValue(Rc::new(EnumVal { enum_type: decl.clone(), variant: variant_name.to_string(), fields: ordered })))
-    }
-
-
-    fn resolve_pattern(&mut self, pattern: &Pattern, line: usize) -> IResult<ResolvedPattern> {
-        match pattern {
-            Pattern::Wildcard => Ok(ResolvedPattern::Wildcard),
-            Pattern::Binding(name) => Ok(ResolvedPattern::Binding(name.clone())),
-            Pattern::NoneLit => Ok(ResolvedPattern::Literal(Value::None)),
-            Pattern::BoolLit(b) => Ok(ResolvedPattern::Literal(Value::Bool(*b))),
-            Pattern::NumberLit(n) => Ok(ResolvedPattern::Literal(Value::Number(*n))),
-            Pattern::StrLit(s) => Ok(ResolvedPattern::Literal(Value::str(s.clone()))),
-            Pattern::BytesLit(data) => Ok(ResolvedPattern::Literal(Value::bytes(data.clone()))),
-            Pattern::Variant { head, variant, fields } => {
-                let prefix = self.eval_head_path(head, line)?;
-                let decl = match prefix {
-                    Value::EnumType(d) => d,
-                    other => return Err(err_kind(line, "type", format!("variant pattern requires an enum type value, got {} (type {})", other.repr(), other.type_name()))),
-                };
-                let vdecl = match decl.variant(variant) {
-                    Some(v) => v.clone(),
-                    None => return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant))),
-                };
-                for (fname, _) in fields {
-                    if !vdecl.fields.contains(fname) {
-                        return Err(err_kind(line, "type", format!("variant {}.{} has no field '{}'", decl.name, variant, fname)));
-                    }
-                }
-                let mut resolved_fields = Vec::with_capacity(fields.len());
-                for (fname, sub) in fields {
-                    resolved_fields.push((fname.clone(), self.resolve_pattern(sub, line)?));
-                }
-                Ok(ResolvedPattern::Variant { enum_type: decl, variant: variant.clone(), fields: resolved_fields })
-            }
-        }
-    }
-
-    fn eval_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], line: usize) -> IResult<Value> {
-        // The scrutinee is evaluated once, first.
-        let scrut = self.eval(scrutinee)?;
-        if self.pending_flow.is_some() { return Ok(Value::None); }
-        // Every variant pattern head is resolved, left to right, before
-        // any arm is tested; head errors win over a matching earlier arm.
-        let mut resolved: Vec<ResolvedPattern> = Vec::with_capacity(arms.len());
-        for arm in arms {
-            resolved.push(self.resolve_pattern(&arm.pattern, line)?);
-        }
-        for (arm, pat) in arms.iter().zip(resolved.iter()) {
-            let mut bindings: Vec<(String, Value)> = Vec::new();
-            if !match_resolved(pat, &scrut, &mut bindings) { continue; }
-            // Bindings are assigned when the pattern matches, before the
-            // guard and body; they stay assigned if the guard fails.
-            for (name, value) in bindings {
-                self.assign_var(&name, value, line)?;
-            }
-            let guard_ok = match &arm.guard {
-                None => true,
-                Some(guard) => {
-                    let gv = self.eval(guard)?;
-                    if self.pending_flow.is_some() { return Ok(Value::None); }
-                    gv.truthy()
-                }
-            };
-            if !guard_ok { continue; }
-            return match &arm.body {
-                MatchBody::Expr(e) => self.eval(e),
-                MatchBody::Block(stmts) => match self.exec_block(stmts)? {
-                    Flow::Normal => Ok(Value::None),
-                    flow => {
-                        self.pending_flow = Some(flow);
-                        Ok(Value::None)
-                    }
-                },
-            };
-        }
-        Err(err_kind(line, "value", format!("no match for value {}", scrut.repr())))
-    }
-    fn exec_top_block(&mut self, stmts: &[Stmt], entry: bool) -> IResult<()> {
-        for stmt in stmts {
-            // Entry-module top-level flow errors carry line 0, matching
-            // the plain-run rendering (SPEC 11.1 'Error: msg' form) that
-            // file mode has always produced; dependency modules keep
-            // their statement lines.
-            let flow_line = if entry { 0 } else { stmt.line };
-            match self.exec_stmt(stmt)? {
-                Flow::Normal => self.maybe_collect_cells(),
-                Flow::Break => return Err(err_kind(flow_line, "value", "'break' outside a loop")),
-                Flow::Continue => return Err(err_kind(flow_line, "value", "'continue' outside a loop")),
-                Flow::Return(_) => return Err(err_kind(flow_line, "value", "'return' outside a function")),
-            }
-        }
-        self.collect_cell_cycles();
-        Ok(())
     }
 
     fn freeze_exports(&mut self, module_id: usize) {
@@ -1860,11 +758,7 @@ impl Interpreter {
         }
         let prev = self.current_module;
         self.current_module = module_id;
-        let result = if self.engine == Engine::Bytecode {
-            self.vm_run_module(&lm.stmts, module_id, module_id == 0)
-        } else {
-            self.exec_top_block(&lm.stmts, module_id == 0)
-        };
+        let result = self.vm_run_module(&lm.stmts, module_id, module_id == 0);
         self.current_module = prev;
         result?;
         self.freeze_exports(module_id);
@@ -2070,7 +964,6 @@ impl Interpreter {
 
     fn run_entry_inner(&mut self, stmts: &[Stmt], stem: String, identity: String, canonical: Option<PathBuf>, root: PathBuf) -> IResult<()> {
         let decls = extract_import_decls(stmts);
-        self.pending_flow = None;
         self.project_root = root.clone();
         {
             let env = &mut self.modules[0];
@@ -2200,86 +1093,6 @@ impl Interpreter {
                 let f = f.clone();
                 self.call_vm_function_with_args(f, args, line)
             }
-            Value::Function(f) => {
-                let f = f.clone();
-                if f.interpreter_id != 0 && f.interpreter_id != self.id {
-                    return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
-                }
-                let display_name = f.name.clone().unwrap_or_else(|| "<function>".to_string());
-                // Function entry creates every static local slot uninitialized
-                // (SPEC §6.4); the function's own name and parameters are then
-                // initialized. Binding the own name here lets nested functions
-                // recurse without a self-reference inside the function value.
-                // Defaults are evaluated in this frame below, so later
-                // parameters and body locals read as uninitialized (SPEC §6.3).
-                let mut locals: HashMap<String, Option<Value>> = collect_function_locals(f.name.as_deref(), &f.params, &f.body).into_iter().map(|name| (name, None)).collect();
-                if let Some(name) = &f.name {
-                    locals.insert(name.clone(), Some(Value::Function(f.clone())));
-                }
-                // Argument binding (SPEC §6.3): steps 1-3 complete before any
-                // default expression is evaluated or the body runs. Caller-side
-                // argument expressions were already evaluated by the caller.
-                let mut bound: HashSet<String> = HashSet::new();
-                // Step 1: positional arguments bind leading parameters.
-                if args.positional.len() > f.params.len() {
-                    return Err(err_kind(line, "arity", format!("function '{}' expects at most {} argument(s), got {}", display_name, f.params.len(), args.positional.len())));
-                }
-                for (param, arg) in f.params.iter().zip(args.positional) {
-                    locals.insert(param.name.clone(), Some(arg));
-                    bound.insert(param.name.clone());
-                }
-                // Step 2: keyword arguments, in source order.
-                for (keyword, value) in args.keywords {
-                    if !f.params.iter().any(|p| p.name == keyword) {
-                        return Err(err_kind(line, "arity", format!("function '{}' got an unexpected keyword argument '{}'", display_name, keyword)));
-                    }
-                    if bound.contains(&keyword) {
-                        return Err(err_kind(line, "arity", format!("function '{}' got multiple values for argument '{}'", display_name, keyword)));
-                    }
-                    locals.insert(keyword.clone(), Some(value));
-                    bound.insert(keyword);
-                }
-                // Step 3: any required parameter still unbound is an error,
-                // names in declaration order.
-                let missing: Vec<String> = f.params.iter()
-                    .filter(|p| p.default.is_none() && !bound.contains(&p.name))
-                    .map(|p| format!("'{}'", p.name))
-                    .collect();
-                if !missing.is_empty() {
-                    return Err(err_kind(line, "arity", format!("function '{}' missing required argument(s): {}", display_name, missing.join(", "))));
-                }
-                let frame = Frame { locals, captured: f.captured.clone(), captured_uninitialized: f.captured_uninitialized.clone(), module_id: f.module_id };
-                self.frames.push(frame);
-                let mut defaults_result: IResult<()> = Ok(());
-                for param in &f.params {
-                    if bound.contains(&param.name) { continue; }
-                    if let Some(default) = &param.default {
-                        match self.eval(default) {
-                            Ok(value) => {
-                                // A block arm inside a default expression can raise
-                                // return/break/continue via pending_flow. It belongs
-                                // to this call frame, never to the caller's loop or
-                                // function (SPEC 6.3/6.6).
-                                if let Some(flow) = self.pending_flow.take() {
-                                    self.frames.pop();
-                                    return flow_value_result(flow, line);
-                                }
-                                if let Some(frame) = self.frames.last_mut() {
-                                    frame.locals.insert(param.name.clone(), Some(value));
-                                }
-                            }
-                            Err(e) => { defaults_result = Err(e); break; }
-                        }
-                    }
-                }
-                if let Err(e) = defaults_result {
-                    self.frames.pop();
-                    return Err(e);
-                }
-                let result = self.exec_block(&f.body);
-                self.frames.pop();
-                flow_value_result(result?, line)
-            }
             Value::NativeFunction(nf) => {
                 let nf = nf.clone();
                 if !args.keywords.is_empty() {
@@ -2347,13 +1160,6 @@ impl HostContext for EngineHostContext<'_> {
     }
 }
 
-enum ResolvedPattern {
-    Wildcard,
-    Binding(String),
-    Literal(Value),
-    Variant { enum_type: Rc<EnumTypeVal>, variant: String, fields: Vec<(String, ResolvedPattern)> },
-}
-
 /// One node of the Cell-reachable candidate graph traversed by the
 /// scoped collector (SPEC 10.5). Host values are deliberately absent:
 /// they are opaque leaves the collector never traces through.
@@ -2363,7 +1169,6 @@ enum CycleNode {
     Map(Rc<Vec<(Value, Value)>>),
     Record(Rc<RecordVal>),
     Enum(Rc<EnumVal>),
-    Function(Rc<FunctionVal>),
     VmFunction(Rc<VmFunctionVal>),
 }
 
@@ -2375,7 +1180,6 @@ impl CycleNode {
             Value::Map(rc) => Some(CycleNode::Map(rc.clone())),
             Value::Record(rc) => Some(CycleNode::Record(rc.clone())),
             Value::EnumValue(rc) => Some(CycleNode::Enum(rc.clone())),
-            Value::Function(rc) => Some(CycleNode::Function(rc.clone())),
             Value::VmFunction(rc) => Some(CycleNode::VmFunction(rc.clone())),
             _ => None,
         }
@@ -2387,7 +1191,6 @@ impl CycleNode {
             Value::Map(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::Function(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::VmFunction(rc) => Some(Rc::as_ptr(rc) as usize),
             _ => None,
         }
@@ -2399,7 +1202,6 @@ impl CycleNode {
             CycleNode::Map(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::Record(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::Enum(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::Function(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::VmFunction(rc) => Rc::as_ptr(rc) as usize,
         }
     }
@@ -2410,7 +1212,6 @@ impl CycleNode {
             CycleNode::Map(rc) => Rc::strong_count(rc),
             CycleNode::Record(rc) => Rc::strong_count(rc),
             CycleNode::Enum(rc) => Rc::strong_count(rc),
-            CycleNode::Function(rc) => Rc::strong_count(rc),
             CycleNode::VmFunction(rc) => Rc::strong_count(rc),
         }
     }
@@ -2432,9 +1233,6 @@ impl CycleNode {
             }
             CycleNode::Enum(ev) => {
                 for (_, field) in ev.fields.iter() { f(field); }
-            }
-            CycleNode::Function(func) => {
-                for value in func.captured.values() { f(value); }
             }
             CycleNode::VmFunction(func) => {
                 for value in func.captures.iter().flatten() { f(value); }
@@ -2531,29 +1329,6 @@ fn validate_import_decls(stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<()
     Ok(())
 }
 
-/// Test a resolved pattern against a value, collecting bindings in
-/// pattern order. Bindings are only assigned by the caller when the
-/// whole pattern matches.
-fn match_resolved(pattern: &ResolvedPattern, value: &Value, out: &mut Vec<(String, Value)>) -> bool {
-    match pattern {
-        ResolvedPattern::Wildcard => true,
-        ResolvedPattern::Binding(name) => {
-            out.push((name.clone(), value.clone()));
-            true
-        }
-        ResolvedPattern::Literal(lit) => lit == value,
-        ResolvedPattern::Variant { enum_type, variant, fields } => {
-            let Value::EnumValue(ev) = value else { return false };
-            if !Rc::ptr_eq(&ev.enum_type, enum_type) || ev.variant != *variant { return false; }
-            for (fname, sub) in fields {
-                let Some(fv) = ev.field_value(fname) else { return false };
-                if !match_resolved(sub, fv, out) { return false; }
-            }
-            true
-        }
-    }
-}
-
 fn enum_cannot_access(field: &str, enum_name: &str, line: usize) -> levitas_core::RuntimeError {
     err_kind(line, "immutable", format!("cannot access '.{}' on enum {} (match the value to extract its fields)", field, enum_name))
 }
@@ -2601,16 +1376,6 @@ fn dotted_path_segments(expr: &Expr) -> Option<Vec<String>> {
     if collect(expr, &mut segs) && !segs.is_empty() { Some(segs) } else { None }
 }
 
-fn receiver_root_name(expr: &Expr) -> Option<String> {
-    let mut cur = expr;
-    loop {
-        match &cur.kind {
-            ExprKind::Var(name) => return Some(name.clone()),
-            ExprKind::Index(object, _) | ExprKind::Get(object, _) => cur = object,
-            _ => return None,
-        }
-    }
-}
 fn short(v: &Value) -> String {
     let s = v.repr();
     if s.chars().count() > 40 { format!("{}...", s.chars().take(40).collect::<String>()) } else { s }

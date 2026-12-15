@@ -5,8 +5,9 @@ Version: **0.1.0** (`lv 0.1.0`)
 Status: **Living specification.** This document is the design source of truth
 for Levitas and is kept ahead of the reference implementation: design decisions
 are recorded here first, then implemented accordingly. The 0.1.0 interpreter in
-`crates/executor/` implements a subset of this specification; §14.4 tracks implementation
-status and known lags.
+`crates/executor/` implements the language semantics of §§2–11 with the
+register-based bytecode VM as its default engine; §14.4 tracks implementation
+status and the remaining standard-library and tooling gaps.
 
 Levitas is a general-purpose, dynamically typed scripting language implemented
 in Rust. It is designed to be **welcoming to people coming from high-level
@@ -80,10 +81,10 @@ combines:
 - **One toolchain.** The `lv` binary includes the runner, REPL,
   linter, test runner, and formatter (§12).
 
-Levitas 0.1.0 is intentionally a minimal core. That minimalism is the
-foundation, not the finished identity: the language is expected to grow a
-standard library, native modules, recoverable error handling, explicit shared
-state, and first-class CLI tooling while preserving the properties in §1.3.
+Levitas 0.1.0 keeps a small core, not the finished identity. The language
+includes modules, recoverable error handling, records/enums/pattern matching,
+bytes, explicit shared state, host/native modules, and the bytecode VM, while
+the standard library and tooling continue to grow under the properties in §1.3.
 
 ### 1.2 Design goals
 
@@ -106,9 +107,8 @@ state, and first-class CLI tooling while preserving the properties in §1.3.
    first-class product features, not incidental outcomes. They are measured
    and regression-gated (§13).
 5. **Fast enough for real work.** The design in §§2–11 is the semantic
-   reference; the 0.1.0 tree-walking interpreter is an implementation that will
-   be replaced by a bytecode VM without sacrificing cold start, memory, safety,
-   or semantics (§13.4).
+   reference; the register-based bytecode VM is its execution engine, without
+   sacrificing cold start, memory, safety, or semantics (§13.4).
 6. **Rust-backed ecosystem.** Scripts get native functionality through
    standard and embedder-registered native modules, with opaque host values
    when a resource is not a plain Levitas value (§10).
@@ -166,8 +166,9 @@ state, and first-class CLI tooling while preserving the properties in §1.3.
   is a single self-contained binary.
 - **Didactic diagnostics.** Error messages explain the problem and, where
   useful, the fix.
-- **Engine independence.** Moving from a tree-walking interpreter to a
-  bytecode VM must not change observable language semantics.
+- **Specification fidelity.** The bytecode VM must produce the observable
+  semantics defined in §§2–11, including diagnostics, copy-on-write behavior,
+  and memory guarantees (§13.4).
 
 ### 1.4 Coming from Python, JavaScript, Ruby, or Lua
 
@@ -275,13 +276,14 @@ to meet first. Each is a consequence of the principles above, not an accident:
 ### 1.5 Specification and implementation status
 
 This document specifies the full Levitas design; the 0.1.0 reference
-implementation lagged the specification in known ways, and now includes the
-register-based bytecode VM (§13.4) as its default execution engine with the
-AST tree-walker retained as the differential oracle. Some areas listed in
-§14.4 remain gaps; the linter, test runner, and formatter (§12) exist as
-initial `lint`, `test`, and `fmt` subcommands with a small rule/format
-subset. Where this specification and the current interpreter disagree, the
-specification is authoritative and the interpreter is to be updated.
+implementation implements the language semantics of §§2–11 and includes the
+register-based bytecode VM (§13.4) as its execution engine. Some
+standard-library modules and full tooling (§§10.5, 12) remain gaps listed in
+§14.4; the linter,
+test runner, and formatter exist as initial `lint`, `test`, and `fmt`
+subcommands with a small rule/format subset. Where this specification and the
+current interpreter disagree, the specification is authoritative and the
+interpreter is to be updated.
 
 ---
 
@@ -306,21 +308,13 @@ values (`char`s). Errors report `line:col`.
 These identifiers are reserved and are always keywords:
 
 ```
-function  if      else    while   for     in      return   break
-continue  true    false   none    and     or      not     record
-try       catch   finally throw   enum    match   elif
+import    from    as      function  if      else    while   for
+in        return  break   continue  true    false   none    and
+or        not     record  try       catch   finally throw   enum
+match     elif
 ```
 
 Everything else matching the identifier rule is a variable/name.
-
-Note: `import`, `from`, and `as` are **not** keywords in 0.1.0 (they are
-ordinary identifiers); they become reserved keywords when the module system
-(§9) is implemented. The 0.1.0 interpreter does not yet reserve `try`,
-`catch`, `finally`, `throw`, `record`, `enum`, `match`, or `elif`; the first
-four become keywords when error handling (§3.2) is implemented, `record` and
-`enum` become keywords when records and enums (§4.10, §4.11) are implemented,
-`match` becomes a keyword when pattern matching (§6.6) is implemented, and
-`elif` becomes a keyword when `elif` clauses (§3.2) are implemented.
 
 ### 2.4 Identifiers
 
@@ -477,8 +471,6 @@ Notes:
   integer numbers (§5.2); `and`, `or`, and `not` remain boolean operators.
 - Any other unrecognized character (including `@`, `#`, `$`, `?`, backtick,
   non-ASCII symbols) is `unexpected character 'X'`.
-- *Reference detail:* the 0.1.0 lexer does not yet implement the bitwise
-  operators or integer literal typing (§14.4).
 - The lexer always appends a single `Eof` token at the end of input.
 
 ### 2.8 Lex error format
@@ -566,7 +558,7 @@ and_expr       := not_expr ( 'and' not_expr )* ;
 not_expr       := 'not' not_expr | comparison ;
 comparison     := bit_or ( ( '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' ) bit_or )? ;
 ;; Non-associative: a second comparison/equality/membership operator without
-;; parentheses is a parse error (no chaining, unlike 0.1.0).
+;; parentheses is a parse error.
 bit_or         := bit_xor ( '|' bit_xor )* ;
 bit_xor        := bit_and ( '^' bit_and )* ;
 bit_and        := shift ( '&' shift )* ;
@@ -710,9 +702,6 @@ Levitas uses **newline-aware statement termination**.
   braced blocks. There is no standalone block statement: `{ ... }` in
   expression position is a map literal.
 
-*Reference detail:* the 0.1.0 interpreter is still newline-insensitive; it will
-be updated to the rules above (§14.4).
-
 ### 3.2 Statement details
 
 - **Function definition statement** `function name(params) { body }`: recognized
@@ -827,8 +816,7 @@ be updated to the rules above (§14.4).
   `?:` operator (use `if`-expression). `not` is the only word unary operator.
   Comparison operators do not chain: `1 < 2 < 3`, `a == b == c`, `a < b == c`,
   and `x in ys in zs` are syntax errors; write `(a < b) == c` or combine with
-  `and`. (0.1.0 reference detail: 0.1.0 chained equality/comparison
-  left-associatively; it will be updated to the non-associative rule.)
+  `and`.
 - **`if` expression:** `if cond { expr } elif cond { expr } else { expr }`
   (`elif` is equivalent to `else if`). Each branch contains exactly **one
   expression** (not a statement block; no semicolons). The `else` chain is
@@ -935,20 +923,17 @@ be updated to the rules above (§14.4).
   `"function"`. They print as `<builtin name>`; user functions print as
   `<fn name>` (named) or `<function>` (anonymous).
 
-Additional value types specified outside the 0.1.0 subset: `bytes` (type
-`"bytes"`, §4.12), `error` (type `"error"`, §3.2), record values (type =
-declared record name, §4.10), record type values (type `"type"`, §4.10), enum
-values (type = declared enum name, §4.11), enum type values (type `"type"`,
-§4.11), `cell` (type `"cell"`, §10.5), `host` (type `"host"`, §10.3), and
-`module` (type `"module"`, §9.4).
+Additional value types: `error` (type `"error"`, §3.2), `cell` (type
+`"cell"`, §10.5), `host` (type `"host"`, §10.3), and `module` (type
+`"module"`, §9.4). Records, record types, enums, and enum types are described
+in §§4.10–4.11 and included in the table above.
 
 **Number subtypes (Lua-style, decided):** `number` unifies exact signed 64-bit
 integers (`i64`) and IEEE-754 doubles (`f64`). `type(1)` and `type(1.0)` both
 return `"number"`. Integer/float equality and ordering are exact and never
 convert an `i64` to `f64` for comparison (§4.4, §4.5); whole-number floats in
 the `i64` range hash identically to the equal integer in map keys (§4.8).
-`/` always produces a float (§5.2). The 0.1.0 interpreter still implements
-`f64`-only numbers (§14.4).
+`/` always produces a float (§5.2).
 
 ### 4.2 Truthiness
 
@@ -1065,8 +1050,7 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   decimal point.
 - Float `0.0` (including `-0.0`) formats as `"0"`.
 - Finite floats with an integral value format without a trailing `.0`
-  (preserving 0.1.0 output compatibility: `4 / 2` is float `2.0` and prints
-  `2`; `string(1.0) == "1"`).
+  (`4 / 2` is float `2.0` and prints `2`; `string(1.0) == "1"`).
 - Other floats format with Rust's `Display` for `f64` (shortest round-trip
   decimal representation; `inf`, `-inf`, `NaN` as printed by Rust).
 
@@ -1682,9 +1666,6 @@ If it is not a number: `{what} must be a number, got TYPE`.
 lie in `0..255`; values outside that range raise
 `byte value must be in 0..255`.
 
-*Reference detail:* the 0.1.0 interpreter still has `f64`-only numbers and uses
-the old `|n| <= 2^53` safe-integer rule (§14.4).
-
 ---
 
 ## 6. Statements and Evaluation Semantics
@@ -1788,9 +1769,6 @@ the old `|n| <= 2^53` safe-integer rule (§14.4).
 - **`throw`:** `throw error_value` re-raises it unchanged; `throw "message"`
   raises a new error with kind `"user"` and that message; throwing any other
   value is a runtime error (`can only throw an error or string`).
-
-`try`/`catch`/`finally` and `throw` are specified here but not yet implemented
-in the 0.1.0 interpreter (§14.4).
 
 ### 6.3 Functions and calls
 
@@ -2473,11 +2451,9 @@ The same applies to built-in methods (§7.1) and native module functions
 ## 9. Modules and Imports
 
 This section specifies the module and import system. The 0.1.0 reference
-interpreter does not implement modules yet (§14.4); the design below is
-normative.
+interpreter implements it; the design below is normative.
 
-When implemented, `import`, `from`, and `as` become **reserved keywords**
-(in 0.1.0 they are ordinary identifiers).
+`import`, `from`, and `as` are **reserved keywords** (§2.3).
 
 ### 9.1 Syntax
 
@@ -2835,16 +2811,18 @@ executes. The order is:
   only module and no manifest discovery or module machinery runs. The specified
   core semantics (newline-aware parsing, function-wide locals, non-associative
   comparisons, NaN-key rejection, integer model, error handling) still apply to
-  single-file programs; 0.1.0 behavioral differences are temporary implementation
-  gaps listed in §14.4.
+  single-file programs.
 
 ---
 
 ## 10. Standard Library and Native Modules
 
 This section specifies the Rust-backed standard library, native modules, host
-values, cells, and the embedding API. The 0.1.0 reference interpreter does not
-implement these modules yet (§14.4); the design below is normative.
+values, cells, and the embedding API. The 0.1.0 reference interpreter implements
+the host-value, native-module, and embedding APIs (§§10.3, 10.4, 10.6) and the
+bundled `std.cell`, `std.math`, and `std.json` modules (§10.5); `std.test` and
+the planned modules at the end of §10.5 are specified design not yet implemented
+(§14.4).
 
 ### 10.1 Principles
 
@@ -3039,7 +3017,8 @@ and cost nothing when unused.
   (§12.5): `from std.test import test, assert, assert_eq`; tests are
   `test("name", function() { ... })` (or an expression-bodied lambda such as
   `test("name", () => assert_eq(1 + 1, 2))`). Available only in test runs;
-  never loaded or paid for during normal script startup.
+  never loaded or paid for during normal script startup. Not yet implemented in
+  0.1.0 (§14.4).
 
 **`std.math`**
 
@@ -3155,7 +3134,7 @@ print(data.name)                          // ada
 print(stringify(Point { x: 1, y: 2 }))    // {"x":1,"y":2}
 ```
 
-**Planned bundled modules (scope decided; APIs designed when implemented)**
+**Planned bundled modules (not yet implemented; scope decided, APIs designed when implemented)**
 
 Each module is one capability, so embedders can enable or disable it
 independently (§10.6). All are bundled into the `lv` binary and lazily
@@ -3202,13 +3181,12 @@ by module in later passes and added here as normative sections.
 
 The Rust-facing API has two consumers: native modules (bundled `std.*` modules
 and modules registered by an embedder) and applications embedding the
-interpreter. Both use one engine-independent contract, defined next to `Value`
+interpreter. Both use one shared contract, defined next to `Value`
 in `levitas-core` (a `host` module). It requires no external dependencies and
 no `unsafe` code (§1.3). Native modules depend only on `levitas-core`, never on
-engine internals (AST, frames, bytecode), so the same module code runs
-unchanged on the tree-walking interpreter and the bytecode VM (§13.4). The
-engine supplies the implementation of the contract; native code never
-constructs or touches engine state directly.
+engine internals (frames, bytecode), keeping native modules decoupled from
+VM implementation details (§13.4). The engine supplies the implementation of
+the contract; native code never constructs or touches engine state directly.
 
 **Call contract**
 
@@ -3601,7 +3579,7 @@ same contract:
 - `exit() argument must be an integer` / `exit() argument must be a number, got TYPE`
 - `NAME() expects ARITY argument(s), got N` for all fixed-arity builtins
 
-**Additional specified runtime errors (not yet emitted by the 0.1.0 interpreter):**
+**Number, map-key, binding, and module errors:**
 
 - `integer overflow` (checked integer arithmetic, unary `-` of `i64::MIN`,
   `abs(i64::MIN)`, checked exponentiation, and `std.math.idiv`/`divmod` of
@@ -3616,7 +3594,7 @@ same contract:
 - `can only throw an error or string` (§3.2, §6.2)
 - module/import read-only errors in §11.5
 
-**Additional specified lex/parse errors (not yet in 0.1.0):**
+**Additional lex/parse errors:**
 
 - `integer literal out of range` (§2.5)
 - non-associative comparison parse errors: a second comparison, equality, or
@@ -3683,7 +3661,8 @@ linting, testing, and formatting. All subcommands share the same lexer, parser,
 resolver, and diagnostics engine, and tooling adds zero startup cost to normal
 script execution (§12.7). The 0.1.0 reference implementation provides the runner
 and REPL plus initial `lint`, `test`, and `fmt` subcommands with a small
-rule/format subset (§14.4); the full interface below is the specified design.
+rule/format subset (§14.4); the full tooling interface below is the specified
+design.
 
 ### 12.1 Command model
 
@@ -3735,9 +3714,8 @@ lv version                           same as --version
   this interface.
 - *0.1.0 reference detail:* the current binary implements the invocation forms
   above, including `run`, `repl`, `lint`, `test`, `fmt`, `help`,
-  `version`, and `--root`; the tool subcommands currently provide a small
-  rule/format subset (§14.4), and wrapper arguments after the file become
-  `args()`.
+  `version`, and `--root`; the tool subcommands provide the initial subsets
+  listed in §14.4, and arguments after the script path become `args()`.
 
 ### 12.2 Running files
 
@@ -3904,8 +3882,7 @@ Started by `lv` with no arguments or by `lv repl`.
 
 This section specifies Levitas's performance goals, the 2026-12 reference
 benchmark snapshot, footprint rules, and the bytecode VM design. The VM is the
-default execution engine; the tree-walker remains available as the
-differential oracle (§13.4).
+execution engine (§13.4).
 
 ### 13.1 Performance goals
 
@@ -3948,12 +3925,13 @@ Reading of this snapshot:
 - **Memory:** Levitas has the lowest peak in six of seven workloads. The
   exception is `sieve_primes` (21.1 MiB vs Python's 16.0 MiB), which is a
   tracked memory target.
-- **Throughput:** the 0.1.0 tree-walker is currently slower than Bun on total
-  time in every workload and slower than Python in six of seven; the exception
-  is `word_frequency`, where Levitas (45.1 ms) beats Python (64.1 ms) but is
-  still slower than Bun (42.1 ms). Closing that gap is the purpose of the
-  bytecode VM (§13.4). Cold start and memory take priority over throughput in
-  every trade-off.
+- **Throughput:** this snapshot was recorded before the bytecode VM became the
+  execution engine. That baseline was slower than Bun on total time in every
+  workload and slower than Python in six of seven; the exception was
+  `word_frequency`, where Levitas (45.1 ms) beat Python (64.1 ms) but was
+  still slower than Bun (42.1 ms). Closing that throughput gap remains an
+  optimization target for the register-based bytecode VM (§13.4); cold start
+  and memory take priority over throughput in every trade-off.
 
 These numbers are a dated baseline for regression tracking, not a contractual
 guarantee.
@@ -3984,11 +3962,9 @@ guarantee.
 
 ### 13.4 Bytecode VM
 
-The runtime provides a register-based bytecode VM (default) alongside the
-original AST tree-walking interpreter (differential oracle). The specified
-semantics in §§2–11 are the semantic oracle for both engines; where the
-tree-walker diverges from this specification (§14.4), the specification is
-authoritative.
+The runtime executes programs with a register-based bytecode VM. The specified
+semantics in §§2–11 are the semantic reference, and conformance tests compare
+the VM's observable behavior against it.
 
 - **Pipeline:** lexer → parser → static resolver → bytecode compiler → VM.
   The resolver implements function-wide locals and frame slots (including free
@@ -4102,9 +4078,9 @@ authoritative.
   Cell-rooted collector of §10.5 (temporary trial-decrement map during sweep,
   zero GC header bytes on ordinary values, zero cost when no cell exists). VM
   frame registers (including temporaries), closure captures, and module
-  globals and imports are collector roots; collection safepoints mirror the
-  tree-walker at statement boundaries and after host returns, so cell-free
-  scripts still pay only the existing cheap epoch check.
+  globals and imports are collector roots; collection safepoints occur at
+  statement boundaries and after host returns, so cell-free scripts still pay
+  only the existing cheap epoch check.
 - **Adaptive optimization:** canonical module and proto bytecode is immutable
   and is never patched in place. Type feedback and specialized execution
   (quickening/type-specialized op variants, inline caches, builtin fastcalls,
@@ -4116,18 +4092,14 @@ authoritative.
   source and is never loaded as an untrusted serialized artifact, so no
   bytecode verifier runs on the startup path.
 - **Acceptance criteria:**
-  1. Identical observable semantics and diagnostics on the shared conformance
-     and differential test suites.
+  1. Observable semantics and diagnostics conform to the specification on the
+     conformance test suite.
   2. No regression in cold start or peak memory versus the current baseline.
   3. Materially improved compute throughput so real scripts are practical.
   4. Native modules and host values run unchanged through the same host
      interface.
   5. Memory safety, leak-freedom, and zero-GC-cost guarantees for cell-free
      scripts remain intact.
-  6. The tree-walking interpreter remains the differential oracle:
-     engine-selectable tests compare stdout, return values, error
-     kind/message/line, copy-on-write behavior, drop behavior, and cell
-     collection behavior.
 - **No semantic shortcuts.** Optimizations may not weaken memory safety,
   copy-on-write isolation, deterministic errors, explicit type rules, or
   function-wide lexical semantics. Any proposal that trades cold start, memory,
@@ -4154,8 +4126,8 @@ authoritative.
 
 All design sections (§§2–13) are normative; there is no core-versus-future
 split. This section records the stable commitments, candidates still under
-consideration, deliberate non-goals, and where the 0.1.0 reference
-implementation currently lags the specification.
+consideration, deliberate non-goals, and the current implementation status and
+remaining gaps of the 0.1.0 reference implementation.
 
 ### 14.1 Stable core commitments
 
@@ -4191,8 +4163,8 @@ The following are not expected to change as Levitas grows:
   unwinding and `finally` execution on every exit path.
 - Single-binary, no-build-step execution with fast cold start and small peak
   memory (§13).
-- Identical observable semantics across execution engines (tree-walker,
-  bytecode VM).
+- A single register-based bytecode execution engine whose observable
+  semantics conform to the specification.
 - Readable word-form boolean operators and teaching-oriented diagnostics.
 
 ### 14.2 Under consideration (no commitment)
@@ -4268,72 +4240,39 @@ requires an explicit spec revision; they are not merely unimplemented:
   only core text encoding (other encodings are library concerns), and byte
   values outside 0–255 are errors (§4.12).
 
-### 14.4 Current 0.1.0 implementation status and temporary differences
+### 14.4 Current 0.1.0 implementation status
 
-The 0.1.0 reference implementation is a single-file, tree-walking interpreter
-that lags this specification. Features listed under Under consideration
-(§14.2) or as non-goals (§14.3) are not implementation gaps. The following are gaps to be
-closed or temporary 0.1.0 behaviors to be replaced; the specification is
-authoritative.
+The 0.1.0 reference implementation implements the language semantics of
+§§2–11 and includes the register-based bytecode VM (§13.4) as its execution
+engine. The implemented language and runtime surface includes
+newline-aware parsing, function-wide locals and by-value captures, read-only
+captured/imported bindings and place semantics, exact integer/float numbers and
+bitwise operators, NaN-key rejection, bytes, formatted strings, `elif`,
+defaults and keyword arguments, records, enums, pattern matching, catchable
+errors with `try`/`catch`/`finally`/`throw`, modules and imports with
+project-root resolution, host values and native modules, the embedding API, the
+scoped Cell-rooted cycle collector with `std.cell`, and the bundled
+`std.math` and `std.json` modules. Features listed under Under consideration
+(§14.2) or as non-goals (§14.3) are not implementation gaps.
 
-- **Modules and project root:** no imports/packages or module resolution; every
-  program is a single file. The CLI parses `--root` for its subcommands, and
-  `lint`/`test`/`fmt` use the nearest `levitas.toml` (or `--root`) as
-  their scanning root, but there is no module loading/import system yet.
-  (Specified in §9, §12.)
-- **Standard library, native interop, and shared state:** no modules beyond the
-  builtins and methods in §§7–8 (no file I/O, math module, regex, JSON, random,
-  environment access, sleep, process spawning, `std.cell`, or `std.test`); no
-  host values, native modules, or embedding API. (Specified in §10, §12.)
-- **Errors and exceptions:** no `try`/`catch`/`finally`/`throw`, no `error`
-  values. Runtime errors abort the script; 0.1.0 still uses `none`/sentinel
-  conventions and non-catchable errors. (Specified in §3.2, §6.2.)
-- **Scoping and binding (temporary 0.1.0 behavior):** locals are currently
-  decided in runtime order (reading/mutating a global before assigning the same
-  name in a function affects the global, then the assignment shadows it);
-  captured place mutation currently mutates an ephemeral per-call copy; and
-  method dispatch currently resolves receivers through mutable places even for
-  read-only methods. The specification requires function-wide locals,
-  uninitialized-local errors, read-only captured/imported bindings, and
-  by-value read-only method dispatch (§6.4, §6.5, §7.1).
-- **Newline handling (temporary 0.1.0 behavior):** 0.1.0 is newline-insensitive
-  and parses `a` newline `(b)` as a call; the specification requires
-  newline-aware termination (§3.1).
-- **Operator chaining (temporary 0.1.0 behavior):** 0.1.0 chains comparisons
-  and equality left-associatively (`a == b == c`, `1 < 2 < 3`); the
-  specification makes them non-associative parse errors (§3.3).
-- **NaN map keys (temporary 0.1.0 behavior):** 0.1.0 accepts NaN-containing
-  map keys as unreachable phantom entries; the specification rejects them with
-  `cannot use NaN as a map key` (§4.8).
-- **Numbers (temporary 0.1.0 behavior):** 0.1.0 has only `f64` numbers and the
-  old `|n| <= 2^53` safe-integer rule, with no integer/float subtype, exact
-  mixed comparison/hashing, checked integer overflow errors, or bitwise
-  operators. The specification's Lua-style integer model (§2.5, §4.1, §4.4,
-  §5.2, §5.7) supersedes it.
-- **Records, enums, and pattern matching:** 0.1.0 has no `record` or `enum`
-  declarations, construction literals, type values, or `match`; the `record`,
-  `enum`, and `match` keywords are not reserved yet. (Specified in §§3.2, 3.3,
-  4.10, 4.11, 6.6.)
-- **Bytes:** 0.1.0 has no `bytes` type, bytes literals, `bytes()` builtin,
-  bytes methods, or binary I/O. (Specified in §2.6, §4.12, §7.7, §8.)
-- **`elif`, formatted strings, defaults, and keyword arguments:** 0.1.0 does
-  not parse `elif` clauses or `f"..."` formatted strings; functions accept
-  only exact positional arity (no default parameter values or keyword
-  arguments), and duplicate parameter names are not rejected yet. (Specified
-  in §2.6, §3.1–3.3, §6.3.)
-- **Shared-state cycle collector:** 0.1.0 has no `std.cell` and no cycle
-  collector; the specified scoped Cell-rooted collector (§10.5) costs nothing
-  when no cells are created. 0.1.0 also has no general GC or cyclic data
-  structures.
-- **Tooling:** the runner and REPL are complete for the 0.1.0 subset, and
-  initial `lint`, `test`, and `fmt` subcommands exist with a small
-  rule/format subset; deeper static resolution, lint configuration,
-  full-fidelity formatting, and `std.test` integration remain to be built.
-  (Specified in §12.)
-- **Execution engine:** the register-based bytecode VM (§13.4) is the default
-  engine; the tree-walking AST interpreter remains as the differential
-  oracle and can be selected through the embedding builder or interpreter
-  engine selection API.
+The following gaps remain in 0.1.0; the specification is authoritative.
+
+- **Standard library:** `std.test` and the planned bundled modules (`std.fs`,
+  `std.env`, `std.process`, `std.time`, `std.random`, `std.regex`) are not
+  yet implemented. (Specified in §10.5, §12.5.)
+- **Tooling:** the runner and REPL are complete. `lint` implements syntax,
+  control-flow, and undefined-variable errors plus an initial style warning
+  set (`shadowed-builtin`, `empty-block`, `float-equality`) and
+  `--deny-warnings`; import-aware diagnostics, uninitialized-local and
+  read-only-mutation checks, match exhaustiveness analysis, lint configuration,
+  and additional rules remain to be built. `test` discovers `*_test.lv` files
+  and runs each in a fresh interpreter environment with filename filtering;
+  project-root-aware test imports, `std.test` registration and assertions,
+  per-test reporting, and skip support remain to be built. `fmt` validates syntax and performs conservative
+  whitespace normalization (line endings, trailing whitespace, blank-line runs,
+  trailing newline) with in-place and `--check` modes; the full canonical
+  layout pass and comment placement rules remain to be built. (Specified in
+  §12.)
 
 ---
 
@@ -4349,9 +4288,9 @@ authoritative.
 - Patch releases fix bugs and diagnostics without intentional semantic change.
   1.0 is expected to freeze the language contract, standard-library surface,
   embedding API, and CLI command interface.
-- The specified language in §§2–11 — not the temporary 0.1.0 implementation
-  gaps in §14.4 — is the semantic reference that conformance tests and the
-  bytecode VM must match.
+- The specified language in §§2–11 is the semantic reference that conformance
+  tests and both execution engines must match; remaining implementation gaps
+  are tracked in §14.4.
 
 ### 15.2 Contract and reference details
 

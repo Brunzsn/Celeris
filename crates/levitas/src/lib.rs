@@ -14,7 +14,6 @@
 use levitas_core::error::RuntimeError;
 use levitas_syntax::ast::Stmt;
 pub use levitas_core::Value;
-pub use levitas_executor::Engine;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -230,7 +229,6 @@ pub struct InterpreterBuilder {
     input: Option<Box<dyn Read>>,
     output: Option<Box<dyn Write>>,
     stdio: Option<Box<dyn ScriptStdio>>,
-    engine: Engine,
 }
 
 impl Default for InterpreterBuilder {
@@ -250,25 +248,7 @@ impl InterpreterBuilder {
             input: None,
             output: None,
             stdio: None,
-            engine: Engine::Bytecode,
         }
-    }
-
-    /// Select the execution engine: the register bytecode VM (default) or
-    /// the AST tree-walking differential oracle.
-    pub fn engine(mut self, engine: Engine) -> Self {
-        self.engine = engine;
-        self
-    }
-
-    /// Select the tree-walking differential oracle engine.
-    pub fn tree_walker(self) -> Self {
-        self.engine(Engine::TreeWalker)
-    }
-
-    /// Select the register bytecode VM engine (the default).
-    pub fn bytecode_vm(self) -> Self {
-        self.engine(Engine::Bytecode)
     }
 
     /// Select which bundled standard-library modules are enabled:
@@ -368,7 +348,7 @@ impl InterpreterBuilder {
     /// not in the registry, or a native/bundled registration is invalid
     /// or duplicated.
     pub fn build(self) -> Result<Interpreter, BuildError> {
-        let mut engine = levitas_executor::Interpreter::with_engine(self.engine);
+        let mut engine = levitas_executor::Interpreter::new();
         if let Some(root) = &self.project_root {
             engine.set_project_root(root.clone());
         }
@@ -488,20 +468,6 @@ impl Interpreter {
         InterpreterBuilder::new()
             .build()
             .expect("default interpreter configuration is always valid")
-    }
-
-    /// An interpreter using the selected execution engine and otherwise
-    /// default configuration.
-    pub fn with_engine(engine: Engine) -> Self {
-        InterpreterBuilder::new()
-            .engine(engine)
-            .build()
-            .expect("default interpreter configuration is always valid")
-    }
-
-    /// An interpreter running the tree-walking differential oracle.
-    pub fn new_tree_walker() -> Self {
-        Self::with_engine(Engine::TreeWalker)
     }
 
     pub fn interpreter_id(&self) -> u64 {

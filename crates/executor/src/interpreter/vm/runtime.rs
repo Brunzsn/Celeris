@@ -859,11 +859,11 @@ impl Interpreter {
                         }
                     }
                 }
-                // Differential drop-timing compatibility for Cell-rooted
-                // closure cycles: when a closure captures a cell handle, keep
-                // host locals of the defining frame alive inside the closure's
-                // capture snapshot until the cycle is collected (the
-                // tree-walking oracle's full-frame snapshot has this effect).
+                // Drop-timing compatibility for Cell-rooted closure cycles:
+                // when a closure captures a cell handle, keep host locals of
+                // the defining frame alive inside the closure's capture
+                // snapshot until the cycle is collected (by-value capture of
+                // the defining frame has this effect).
                 if captures.iter().flatten().any(|v| matches!(v, Value::Cell(_))) {
                     let local_count = proto.local_count as usize;
                     for slot in 0..local_count {

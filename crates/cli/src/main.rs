@@ -102,12 +102,7 @@ fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf
     // script arguments and the project root through
     // the builder, and renders uncaught errors as in SPEC 11.1 via the
     // embedding error report.
-    let engine = match std::env::var("LEVITAS_ENGINE").ok().as_deref() {
-        Some("tree") | Some("tree-walker") | Some("treewalker") => levitas::Engine::TreeWalker,
-        _ => levitas::Engine::Bytecode,
-    };
     let mut builder = levitas::Interpreter::builder()
-        .engine(engine)
         .enable_all_bundled_modules()
         .args(script_args);
     if let Some(root) = root_override {

@@ -40,11 +40,9 @@ tooling share one front end without adding startup cost to scripts.
                     ▼               ▼              ▼
         ┌────────────────────────────────┐  ┌────────────────────────────┐
         │ levitas-executor               │  │ levitas-lint               │
-        │  bytecode VM (default)         │  │ parse_tool + analysis facts│
+        │  bytecode VM                   │  │ parse_tool + analysis facts│
         │   resolver · compiler · protos │  │ span-based diagnostics     │
         │   register frames · exceptions │  └────────────────────────────┘
-        │  tree-walker (differential     │
-        │   oracle, selectable engine)   │
         │  shared modules/host/collector │
         └───────────────┬────────────────┘
                         │ host contract
@@ -74,13 +72,12 @@ tooling share one front end without adding startup cost to scripts.
    finally completion records in frame-side try state. Calls between VM
    functions run on the frame stack; native/host callbacks may re-enter the VM
    synchronously. Statement boundaries clear dead temporaries and run the
-   same lazy Cell-rooted cycle-collector check as the tree-walker.
+   same lazy Cell-rooted cycle-collector check.
 4. **Shared runtime services** in `interpreter.rs` (module loading,
    imports/exports, host callbacks, native modules, Cell cycle collection,
-   embedding entry points) are used by both engines. Module globals live in
+   embedding entry points) are used by the VM. Module globals live in
    module-owned slots distinct from local slots; imports are separate
-   read-only bindings. The tree-walker remains selectable through
-   `Engine::TreeWalker` for differential testing.
+   read-only bindings. The bytecode VM is the sole execution engine.
 
 ## Dependency rules
 
@@ -92,13 +89,13 @@ tooling share one front end without adding startup cost to scripts.
   `parse_tool` / `lex_with_trivia` to get the same tokens plus comments and
   whitespace with spans.
 - `levitas-core` owns runtime values, copy-on-write behavior, operators,
-  errors, and the host/native-module contract. It consumes syntax AST/literal
-  types (tree-walker function values store ASTs; VM closures store proto ids
-  and compact capture snapshots) and re-exports `Number` for compatibility.
+  errors, and the host/native-module contract. It consumes syntax literal
+  types (VM closures store proto ids and compact capture snapshots) and
+  re-exports `Number` for compatibility.
 - `levitas-analysis` owns shared semantic facts and binding collection
   (`collect_function_locals`, `collect_block_bindings`, `analyze`). The
-  executor's VM compiler and the tree-walker use its binding collection; lint
-  uses its analysis facts.
+  executor's VM compiler uses its binding collection; lint uses its analysis
+  facts.
 - `levitas-fmt` depends on syntax + diagnostics only and must not depend on
   analysis, lint, or executor.
 - `levitas-lint` depends on syntax + analysis + diagnostics (+ stdlib for
