@@ -6,7 +6,7 @@ use levitas_core::host::{
     validate_exports, Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
     NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumVal, ModuleVal, RecordVal, Value, VmFunctionVal};
+use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, ChannelShared, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
 use levitas_stdlib::call_builtin_with_stdio;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -190,6 +190,9 @@ pub struct Interpreter {
     // container without making cell-free calls scan repeatedly.
     cell_creation_epoch_seen: u64,
     cell_sweep_count: u64,
+    // Task creations since the last scoped sweep (same bounded trigger
+    // policy as cells, SPEC 10.5/10.7): mere handle uses never count.
+    task_creations_since_sweep: usize,
     vm_protos: Vec<Rc<vm::Proto>>,
     vm_frames: Vec<vm::Frame>,
     vm_frame_pool: Vec<vm::Frame>,
@@ -228,6 +231,7 @@ impl Interpreter {
             cells_ever_existed: false,
             cell_creation_epoch_seen: 0,
             cell_sweep_count: 0,
+            task_creations_since_sweep: 0,
             vm_protos: Vec::new(),
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
@@ -319,6 +323,16 @@ impl Interpreter {
         }
     }
 
+    /// Track a task handle in the task registry if absent (an
+    /// already-registered handle is an O(1) map lookup and never counts
+    /// toward the sweep trigger). Runtime state lives in the registry
+    /// entry; the handle allocation itself is the key.
+    fn register_task_value(&mut self, value: &Value) {
+        if let Value::Task(_) = value {
+            self.ensure_task_registered(value);
+        }
+    }
+
     /// Deep variant used for values crossing the native boundary: track
     /// every cell in the returned graph (cycle-safe via a visited set).
     /// Only native/host boundaries take this path; ordinary script values
@@ -333,12 +347,19 @@ impl Interpreter {
                 self.register_cell_value(value);
                 return;
             }
+            Value::Task(_) => {
+                self.register_task_value(value);
+                return;
+            }
             Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::VmFunction(_) => {
                 // If no cell has ever been registered and no cell has been
                 // constructed anywhere on this thread, a container cannot
                 // contain one: keep cell-free native/host calls allocation-free.
+                // (Task handles nested in a container are registered on
+                // await/spawn if this gate skips; once any cell/task
+                // exists the scan tracks them too.)
                 let epoch = levitas_core::value::cell_creation_epoch();
-                if !self.cells_ever_existed && epoch == self.cell_creation_epoch_seen {
+                if !self.cells_ever_existed && epoch == self.cell_creation_epoch_seen && self.tasks.is_empty() {
                     return;
                 }
             }
@@ -383,6 +404,12 @@ impl Interpreter {
                         stack.extend(func.captures.iter().flatten().cloned());
                     }
                 }
+                Value::Task(_) => {
+                    // Register the runtime shell; the scoped collector
+                    // traverses the runtime frames/outcome itself.
+                    self.register_task_value(&current);
+                }
+                // Channels are opaque leaves (SPEC 10.7): never traced.
                 _ => {}
             }
         }
@@ -401,70 +428,251 @@ impl Interpreter {
         self.cell_sweep_count
     }
 
-    fn maybe_collect_cells(&mut self) {
-        if self.live_cells.is_empty() || self.cell_creations_since_sweep < 16 {
-            return;
-        }
-        self.collect_cell_cycles();
+    /// Number of tasks whose runtime is still registered. Completed
+    /// tasks whose handle is no longer referenced by any value (the
+    /// registry runtime's own handle is the only remaining strong
+    /// reference to the handle allocation) are evicted first, so this
+    /// also serves as the Weak-style eviction point for the registry:
+    /// evicting drops the runtime, its frames and its cached outcome.
+    /// A still-reachable handle (any alias anywhere) keeps the entry.
+    pub fn live_task_count(&mut self) -> usize {
+        self.prune_unreferenced_completed_tasks();
+        self.tasks.values().filter(|r| !r.try_borrow().map(|t| t.internal).unwrap_or(false)).count()
     }
 
-    /// Run the scoped Cell-rooted cycle collector now (SPEC 10.5) and
-    /// return how many unreachable cells were reclaimed.
+    /// Whether any non-internal (script-visible) task is registered.
+    /// Internal root/wrapper tasks never trigger or count as scoped
+    /// collector work, preserving the zero-cost gate for scripts that
+    /// create no cell/task/channel of their own.
+    pub(crate) fn has_user_tasks(&self) -> bool {
+        self.tasks.values().any(|r| !r.try_borrow().map(|t| t.internal).unwrap_or(false))
+    }
+
+    /// Evict completed task runtimes no handle value references any
+    /// more (SPEC 6.7: completed results live only as long as a handle
+    /// is reachable). Queued/current tasks are never evicted here.
+    fn prune_unreferenced_completed_tasks(&mut self) {
+        let mut evict: Vec<usize> = Vec::new();
+        for (key, runtime) in &self.tasks {
+            if self.current_task == Some(*key) || self.queued_tasks.contains(key) {
+                continue;
+            }
+            let Ok(t) = runtime.try_borrow() else { continue };
+            if !matches!(t.state, vm::TaskState::Completed) {
+                continue;
+            }
+            let handle_refs = match &t.handle {
+                Value::Task(rc) => Rc::strong_count(rc),
+                _ => 1,
+            };
+            // 1 == only the runtime's own handle field remains.
+            if handle_refs <= 1 {
+                evict.push(*key);
+            }
+        }
+        if evict.is_empty() {
+            return;
+        }
+        for key in &evict {
+            if let Some(runtime) = self.tasks.remove(key) {
+                clear_task_runtime(&runtime);
+            }
+        }
+        self.prune_task_bookkeeping(&evict);
+    }
+
+    /// Drop owner/waiter bookkeeping that references evicted tasks and
+    /// completed-child entries that have been observed (or succeeded):
+    /// an unobserved child error stays recorded until the owner closes
+    /// (SPEC 6.7 owner bookkeeping pruning). Crucially, an entry with
+    /// an unobserved error is retained even after its child runtime
+    /// has been evicted: the entry carries the plain kind/message
+    /// RuntimeError, so the owner still fails with the earliest such
+    /// error at scope close when no child handle remains anywhere.
+    fn prune_task_bookkeeping(&mut self, _evicted: &[usize]) {
+        let tasks_keys: HashSet<usize> = self.tasks.keys().copied().collect();
+        for runtime in self.tasks.values() {
+            if let Ok(mut t) = runtime.try_borrow_mut() {
+                t.children.retain(|c| {
+                    c.unobserved_error.is_some()
+                        || (tasks_keys.contains(&c.key)
+                            && !(c.completed && c.unobserved_error.is_none()))
+                });
+                t.waiters.retain(|w| tasks_keys.contains(w));
+            }
+        }
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        for key in self.ready_queue.drain(..) {
+            if self.tasks.contains_key(&key) {
+                queue.push_back(key);
+            }
+        }
+        self.ready_queue = queue;
+        self.queued_tasks.retain(|k| self.tasks.contains_key(k));
+    }
+
+    /// Alias naming the unified scoped sweep counter (cells + tasks).
+    pub fn scoped_sweep_count(&self) -> u64 {
+        self.cell_sweep_count
+    }
+
+    fn maybe_collect_scoped_cycles(&mut self) {
+        if self.cell_creations_since_sweep < 16 && self.task_creations_since_sweep < 16 {
+            return;
+        }
+        if self.live_cells.is_empty() && !self.has_user_tasks() {
+            return;
+        }
+        self.collect_scoped_cycles();
+    }
+
+    /// Collection safepoint (SPEC 10.7): statement boundaries (the VM's
+    /// clear-temps step), await suspension/resumption, task completion,
+    /// and host-operation returns call this. It is a no-op unless at
+    /// least 16 new cell/task creations accumulated since the last
+    /// sweep, and always a no-op for scripts with no shared handles.
+    pub(crate) fn scoped_cycle_safepoint(&mut self) {
+        self.maybe_collect_scoped_cycles();
+    }
+
+    /// Safepoint hook for the future async host bridge: call after a
+    /// host/native operation returns so abandoned cycles are reclaimed
+    /// promptly without waiting for the next statement boundary.
+    pub(crate) fn host_return_safepoint(&mut self) {
+        self.maybe_collect_scoped_cycles();
+    }
+
+    /// Run the scoped cycle collector now (SPEC 10.5/10.7) and return
+    /// how many unreachable shared handles (cells + tasks) were
+    /// reclaimed. Kept under its historical name; the sweep is unified.
+    pub fn collect_cell_cycles(&mut self) -> usize {
+        self.collect_scoped_cycles_inner().0
+    }
+
+    /// Unified scoped sweep: returns cells + user tasks reclaimed.
+    /// Internal root/wrapper tasks are evicted silently and never
+    /// counted, so historical cell-only counts are preserved.
+    pub fn collect_scoped_cycles(&mut self) -> usize {
+        let (cells, tasks) = self.collect_scoped_cycles_inner();
+        cells + tasks
+    }
+
+    /// Run the isolate-local scoped cycle collector now (SPEC
+    /// 10.5/10.7) and return how many unreachable shared handles
+    /// (cells + tasks) were reclaimed.
     ///
-    /// Trigger timing: automatically after statements once at least 16
-    /// new cell creations accumulated since the last sweep (uses of
-    /// already-known cells never count), forcibly at
-    /// the end of run/module initialization, and on demand via this
-    /// method. Sweeps never run when no cells exist.
+    /// Trigger timing: automatically at safepoints (statement
+    /// boundaries, await suspension/resumption, task completion, host
+    /// returns) once at least 16 new cell/task creations accumulated
+    /// since the last sweep (uses of already-known handles never
+    /// count), forcibly at the end of run/module initialization, and on
+    /// demand via this method. Sweeps never run when no cell/task
+    /// exists, so shared-handle-free scripts pay zero collector cost
+    /// (no sweep, no registry work, no GC headers on ordinary values).
     ///
     /// Algorithm (trial deletion over a temporary external-count map,
-    /// no GC headers on ordinary values): discover every node reachable
-    /// from live registered cells (Cell/List/Map/Record/Enum/Function;
-    /// host values are opaque leaves). For each node compute external
-    /// references as Rc::strong_count minus internal incoming edges
-    /// minus the one holder reference this sweep keeps in its map.
-    /// Nodes with external references are live roots; everything
-    /// forward-reachable from them is live. The rest is unreachable
-    /// garbage: clearing each garbage cell's interior breaks every
-    /// cycle (every cycle passes through a cell), and dropping the
-    /// sweep's holders then frees the whole unreachable graph.
-    pub fn collect_cell_cycles(&mut self) -> usize {
+    /// no GC headers on ordinary values): discover every node
+    /// reachable from live registered cells and from every registered
+    /// task runtime (Cell/List/Map/Record/Enum/Function/Task; host and
+    /// channel values are opaque leaves). A task node's value edges
+    /// are its handle, frame registers/captures/try values, unstarted
+    /// frame, cached outcome/body outcome, pending delivery and init
+    /// result; its key edges (pending-await target, waiters,
+    /// incomplete children) are traversal-only and never counted as
+    /// handle references. For each node, external references are
+    /// Rc::strong_count minus internal incoming *value* edges minus
+    /// the one holder reference this sweep keeps in its map (for a
+    /// task, strong_count of the handle allocation; the runtime's own
+    /// handle field is the self-edge). Running tasks (executing,
+    /// suspended at await, or ready-queued) and the current task are
+    /// forced live roots, as are nodes with external references
+    /// (globals, module envs/imports, captures, callback scope, active
+    /// frame registers, host values). Everything forward-reachable
+    /// from live roots is live. Garbage cells are cleared and garbage
+    /// task runtimes are emptied and evicted from the registry,
+    /// breaking every isolate-local cycle (every such cycle passes
+    /// through a cell and/or a task handle); dropping the sweep's
+    /// holders then frees the rest, releasing any channel handles
+    /// (opaque Arc leaves) contained in the garbage.
+    fn collect_scoped_cycles_inner(&mut self) -> (usize, usize) {
         self.cell_creations_since_sweep = 0;
-        if self.live_cells.is_empty() {
-            return 0;
+        self.task_creations_since_sweep = 0;
+        if self.live_cells.is_empty() && self.tasks.is_empty() {
+            return (0, 0);
         }
         self.live_cells.retain(|_, weak| weak.upgrade().is_some());
-        if self.live_cells.is_empty() {
-            return 0;
+        if self.live_cells.is_empty() && !self.has_user_tasks() {
+            // Only internal root/wrapper tasks remain: evict completed
+            // ones silently without counting a sweep (zero-cost gate).
+            self.prune_unreferenced_completed_tasks();
+            return (0, 0);
         }
         self.cell_sweep_count += 1;
+        let mut forced: HashSet<usize> = HashSet::new();
+        for (key, runtime) in &self.tasks {
+            if matches!(runtime.try_borrow().map(|t| t.state), Ok(vm::TaskState::Running)) {
+                forced.insert(*key);
+            }
+        }
+        forced.extend(self.ready_queue.iter().copied());
+        if let Some(current) = self.current_task {
+            forced.insert(current);
+        }
         let mut nodes: HashMap<usize, CycleNode> = HashMap::new();
         let mut work: Vec<usize> = Vec::new();
         {
-            let seeds: Vec<(usize, CycleNode)> = self.live_cells.iter()
+            let mut seeds: Vec<(usize, CycleNode)> = self.live_cells.iter()
                 .filter_map(|(ptr, weak)| weak.upgrade().map(|cell| (*ptr, CycleNode::Cell(cell))))
                 .collect();
+            for (key, runtime) in &self.tasks {
+                if let Ok(t) = runtime.try_borrow() {
+                    if let Value::Task(rc) = &t.handle {
+                        seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
+                    }
+                }
+            }
             for (ptr, node) in seeds {
-                nodes.insert(ptr, node);
-                work.push(ptr);
+                if nodes.insert(ptr, node).is_none() {
+                    work.push(ptr);
+                }
             }
         }
         while let Some(ptr) = work.pop() {
-            let children: Vec<CycleNode> = {
+            let (children, child_keys): (Vec<CycleNode>, Vec<usize>) = {
                 let Some(node) = nodes.get(&ptr) else { continue };
                 let mut found = Vec::new();
+                let mut keys = Vec::new();
                 node.for_each_child(&mut |value| {
-                    if let Some(child) = CycleNode::of(value) {
+                    if let Some(child) = self.cycle_node_for(value) {
                         found.push(child);
                     }
                 });
-                found
+                node.for_each_task_child_key(&mut |key| keys.push(key));
+                (found, keys)
             };
             for child in children {
                 let child_ptr = child.ptr();
                 if !nodes.contains_key(&child_ptr) {
                     nodes.insert(child_ptr, child);
                     work.push(child_ptr);
+                }
+            }
+            for key in child_keys {
+                if nodes.contains_key(&key) {
+                    continue;
+                }
+                if let Some(runtime) = self.tasks.get(&key).cloned() {
+                    let handle = {
+                        let Ok(t) = runtime.try_borrow() else { continue };
+                        match &t.handle {
+                            Value::Task(rc) => Some(rc.clone()),
+                            _ => None,
+                        }
+                    };
+                    if let Some(handle) = handle {
+                        nodes.insert(key, CycleNode::Task { handle, runtime });
+                        work.push(key);
+                    }
                 }
             }
         }
@@ -478,17 +686,15 @@ impl Interpreter {
                 }
             });
         }
-        // External reference counts: strong count minus internal incoming
-        // edges minus this sweep's single holder reference per node.
-        let mut external_counts: HashMap<usize, usize> = HashMap::new();
+        // External reference counts: strong count minus internal
+        // incoming value edges minus this sweep's holder reference.
+        // Key edges (owner/children/waiters/await target) hold no Rc,
+        // so they are deliberately excluded here.
+        let mut live: HashSet<usize> = HashSet::new();
         for (ptr, node) in &nodes {
             let internal = incoming.get(ptr).copied().unwrap_or(0);
             let external = node.strong_count().saturating_sub(internal + 1);
-            external_counts.insert(*ptr, external);
-        }
-        let mut live: HashSet<usize> = HashSet::new();
-        for (ptr, external) in &external_counts {
-            if *external > 0 {
+            if external > 0 || forced.contains(ptr) {
                 live.insert(*ptr);
             }
         }
@@ -504,6 +710,11 @@ impl Interpreter {
                         }
                     }
                 });
+                node.for_each_task_child_key(&mut |key| {
+                    if nodes.contains_key(&key) {
+                        found.push(key);
+                    }
+                });
                 found
             };
             for child_ptr in child_ptrs {
@@ -512,19 +723,65 @@ impl Interpreter {
                 }
             }
         }
-        let mut reclaimed = 0;
+        let mut cells_reclaimed = 0;
+        let mut tasks_reclaimed = 0;
+        let mut evicted_tasks: Vec<usize> = Vec::new();
         for (ptr, node) in &nodes {
-            if !live.contains(ptr) {
-                if let CycleNode::Cell(cell) = node {
-                    cell.clear();
-                    reclaimed += 1;
+            if live.contains(ptr) {
+                continue;
+            }
+            node.for_each_child(&mut |value| {
+                if let Value::Channel(ch) = value {
+                    on_scoped_channel_leaf_swept(ch.shared());
                 }
+            });
+            match node {
+                CycleNode::Cell(cell) => {
+                    cell.clear();
+                    cells_reclaimed += 1;
+                }
+                CycleNode::Task { runtime, .. } => {
+                    let internal = runtime.try_borrow().map(|t| t.internal).unwrap_or(false);
+                    clear_task_runtime(runtime);
+                    evicted_tasks.push(*ptr);
+                    if !internal {
+                        tasks_reclaimed += 1;
+                    }
+                }
+                _ => {}
             }
         }
         self.live_cells.retain(|ptr, _| nodes.contains_key(ptr) && live.contains(ptr));
-        reclaimed
+        for (ptr, node) in &nodes {
+            if live.contains(ptr) {
+                if let CycleNode::Cell(cell) = node {
+                    if !self.live_cells.contains_key(ptr) {
+                        self.live_cells.insert(*ptr, Rc::downgrade(cell));
+                        self.cells_ever_existed = true;
+                    }
+                }
+            }
+        }
+        self.tasks.retain(|key, _| live.contains(key));
+        self.prune_task_bookkeeping(&evicted_tasks);
+        (cells_reclaimed, tasks_reclaimed)
     }
 
+    /// Node for a value edge, resolving task handles through the
+    /// registry (unregistered host-made tasks are opaque leaves: they
+    /// carry no frames/outcome a cycle could pass through).
+    fn cycle_node_for(&self, value: &Value) -> Option<CycleNode> {
+        match value {
+            Value::Task(rc) => {
+                let ptr = Rc::as_ptr(rc) as usize;
+                self.tasks.get(&ptr).map(|runtime| CycleNode::Task {
+                    handle: rc.clone(),
+                    runtime: runtime.clone(),
+                })
+            }
+            _ => CycleNode::of(value),
+        }
+    }
 
     /// Register a bundled native module descriptor (SPEC 10.5/10.6). This is
     /// the internal counterpart of register_native_module for the
@@ -591,6 +848,7 @@ impl Interpreter {
         let result = host.call_method(&mut ctx, method, args).map_err(|e| host_err(line, &e));
         if let Ok(value) = &result {
             self.register_cells_deep(value);
+            self.host_return_safepoint();
             // The iterator protocol wraps each stepped value in a
             // [true, value] pair list (core host bridge), so also
             // register the payload element directly (O(1) for a cell).
@@ -614,6 +872,7 @@ impl Interpreter {
         let result = host.property(&mut ctx, name).map_err(|e| host_err(line, &e));
         if let Ok(value) = &result {
             self.register_cells_deep(value);
+            self.host_return_safepoint();
         }
         result
     }
@@ -676,7 +935,7 @@ impl Interpreter {
     /// REPL execution: returns the value of a trailing expression statement, if any.
     pub fn run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
         let value = self.vm_run_repl(stmts)?;
-        self.maybe_collect_cells();
+        self.maybe_collect_scoped_cycles();
         Ok(value)
     }
 
@@ -1166,6 +1425,7 @@ impl Interpreter {
                 let result = (nf.func)(&mut ctx, &args.positional).map_err(|e| host_err(line, &e));
                 if let Ok(value) = &result {
                     self.register_cells_deep(value);
+                    self.host_return_safepoint();
                 }
                 result
             }
@@ -1190,6 +1450,7 @@ impl HostContext for EngineHostContext<'_> {
         let result = self.interp.call_value(callee, args.to_vec(), self.line).map_err(|e| HostError::from(e));
         if let Ok(value) = &result {
             self.interp.register_cells_deep(value);
+            self.interp.host_return_safepoint();
         }
         result
     }
@@ -1200,6 +1461,7 @@ impl HostContext for EngineHostContext<'_> {
         let result = self.interp.invoke_callback(callback, args, self.line).map_err(|e| HostError::from(e));
         if let Ok(value) = &result {
             self.interp.register_cells_deep(value);
+            self.interp.host_return_safepoint();
         }
         result
     }
@@ -1236,7 +1498,44 @@ enum CycleNode {
     Record(Rc<RecordVal>),
     Enum(Rc<EnumVal>),
     VmFunction(Rc<VmFunctionVal>),
+    /// A registered task: `handle` is the shared-handle allocation
+    /// (identity/key, strong-counted for trial deletion) and `runtime`
+    /// is the scheduler state (frames/outcome/waiters) it points to.
+    Task {
+        handle: Rc<TaskVal>,
+        runtime: Rc<RefCell<vm::TaskRuntime>>,
+    },
 }
+
+/// Empty a garbage task runtime: drop suspended/unstarted frames, the
+/// unstarted frame in `kind`, cached outcomes and module-init state,
+/// and waiter/child bookkeeping. The registry entry is removed by the
+/// caller, releasing the runtime (and its handle reference) entirely.
+/// A runtime borrowed elsewhere (a running slice) is left alone; such
+/// a task is a forced root and never reaches this path in practice.
+fn clear_task_runtime(runtime: &Rc<RefCell<vm::TaskRuntime>>) {
+    if let Ok(mut t) = runtime.try_borrow_mut() {
+        t.frames.clear();
+        t.kind = vm::TaskKind::Orphan;
+        t.outcome = None;
+        t.body_outcome = None;
+        t.pending_await = None;
+        t.init = None;
+        t.waiters.clear();
+        t.children.clear();
+        t.state = vm::TaskState::Completed;
+    }
+}
+
+/// Extension hook for channel leaves in the isolate-local collector
+/// (SPEC 10.7): channels are opaque external references to the global
+/// channel graph, so this collector never traces through them. When a
+/// garbage node containing a channel handle is swept, the handle is
+/// released with the node (dropping its Arc reference); this hook is
+/// where the cross-isolate channel-graph collector will account that
+/// released local reference. It compiles against the current
+/// Arc-only ChannelShared surface (PR22) with no graph state yet.
+fn on_scoped_channel_leaf_swept(_shared: &Arc<ChannelShared>) {}
 
 impl CycleNode {
     fn of(value: &Value) -> Option<CycleNode> {
@@ -1247,6 +1546,8 @@ impl CycleNode {
             Value::Record(rc) => Some(CycleNode::Record(rc.clone())),
             Value::EnumValue(rc) => Some(CycleNode::Enum(rc.clone())),
             Value::VmFunction(rc) => Some(CycleNode::VmFunction(rc.clone())),
+            // Tasks resolve through the registry in ``cycle_node_for``;
+            // channels and host values are opaque leaves.
             _ => None,
         }
     }
@@ -1258,6 +1559,7 @@ impl CycleNode {
             Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::VmFunction(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::Task(rc) => Some(Rc::as_ptr(rc) as usize),
             _ => None,
         }
     }
@@ -1269,6 +1571,7 @@ impl CycleNode {
             CycleNode::Record(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::Enum(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::VmFunction(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::Task { handle, .. } => Rc::as_ptr(handle) as usize,
         }
     }
     fn strong_count(&self) -> usize {
@@ -1279,6 +1582,7 @@ impl CycleNode {
             CycleNode::Record(rc) => Rc::strong_count(rc),
             CycleNode::Enum(rc) => Rc::strong_count(rc),
             CycleNode::VmFunction(rc) => Rc::strong_count(rc),
+            CycleNode::Task { handle, .. } => Rc::strong_count(handle),
         }
     }
     fn for_each_child(&self, f: &mut dyn FnMut(&Value)) {
@@ -1303,7 +1607,73 @@ impl CycleNode {
             CycleNode::VmFunction(func) => {
                 for value in func.captures.iter().flatten() { f(value); }
             }
+            CycleNode::Task { runtime, .. } => {
+                let Ok(t) = runtime.try_borrow() else { return };
+                f(&t.handle);
+                for frame in &t.frames {
+                    for_each_frame_child(frame, f);
+                }
+                if let vm::TaskKind::VmFrame(frame) = &t.kind {
+                    for_each_frame_child(frame, f);
+                }
+                if let Some(Ok(value)) = &t.outcome {
+                    f(value);
+                }
+                if let Some(Ok(value)) = &t.body_outcome {
+                    f(value);
+                }
+                if let Some(p) = &t.pending_await {
+                    if let Some(Ok(value)) = &p.delivery {
+                        f(value);
+                    }
+                }
+                if let Some(init) = &t.init {
+                    f(&init.result);
+                }
+            }
         }
+    }
+    /// Traversal-only task key edges: the await target, current
+    /// waiters, and incomplete owned children. These hold no Rc (the
+    /// registry owns runtimes), so they extend liveness propagation
+    /// but never count as handle references. The owner edge is
+    /// deliberately absent: a live child must not retain its owner's
+    /// cached outcome, and completed children are pruned from the
+    /// owner's bookkeeping so they are not retained through it either.
+    fn for_each_task_child_key(&self, f: &mut dyn FnMut(usize)) {
+        if let CycleNode::Task { runtime, .. } = self {
+            let Ok(t) = runtime.try_borrow() else { return };
+            if let Some(p) = &t.pending_await {
+                f(p.target);
+            }
+            for waiter in &t.waiters {
+                f(*waiter);
+            }
+            for child in &t.children {
+                if !child.completed {
+                    f(child.key);
+                }
+            }
+        }
+    }
+}
+
+/// Values held by one VM frame: registers (locals + temporaries), the
+/// bound capture snapshot, pending try values, and the caught error.
+fn for_each_frame_child(frame: &vm::Frame, f: &mut dyn FnMut(&Value)) {
+    for value in frame.registers.iter().flatten() {
+        f(value);
+    }
+    for value in frame.captures.iter().flatten() {
+        f(value);
+    }
+    for state in &frame.try_states {
+        if let Some(value) = &state.value {
+            f(value);
+        }
+    }
+    if let Some(value) = &frame.caught_error {
+        f(value);
     }
 }
 
