@@ -2,7 +2,6 @@
 
 use celeris_core::{lexer, parser, NativeModule, Number, Value};
 use celeris_executor::Interpreter;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

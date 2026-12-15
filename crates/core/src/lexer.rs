@@ -8,6 +8,8 @@ pub enum TokenKind {
     Str(String),
     Bytes(Vec<u8>),
     FunctionKw,
+    EnumKw,
+    MatchKw,
     RecordKw,
     If,
     Elif,
@@ -110,6 +112,8 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::Bytes(_) => "bytes".to_string(),
         TokenKind::FStr(_) => "formatted string".to_string(),
         TokenKind::FunctionKw => "'function'".to_string(),
+        TokenKind::EnumKw => "'enum'".to_string(),
+        TokenKind::MatchKw => "'match'".to_string(),
         TokenKind::RecordKw => "'record'".to_string(),
         TokenKind::If => "'if'".to_string(),
         TokenKind::Elif => "'elif'".to_string(),
@@ -630,6 +634,8 @@ impl Lexer {
                 }
                 match name.as_str() {
                     "function" => TokenKind::FunctionKw,
+                    "enum" => TokenKind::EnumKw,
+                    "match" => TokenKind::MatchKw,
                     "record" => TokenKind::RecordKw,
                     "and" => TokenKind::AndKw,
                     "or" => TokenKind::OrKw,

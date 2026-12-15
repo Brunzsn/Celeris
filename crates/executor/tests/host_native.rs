@@ -1032,3 +1032,79 @@ seen
 "#);
     assert_eq!(v.repr(), "[\"io\", \"disk boom\", \"io\", \"counter boom\"]");
 }
+
+#[test]
+fn host_values_in_record_fields_methods_equality_and_map_keys() {
+    let (_p, mut interp) = repl_interp("hostrecord");
+    let v = run_value(&mut interp, r#"
+from myapp.test import make_counter, make_box
+record Holder { h, n }
+c = make_counter(5)
+p = Holder { h: c, n: 1 }
+inc_result = p.h.inc()
+p2 = Holder { h: c, n: 1 }
+p3 = Holder { h: make_counter(6), n: 1 }
+b1 = Holder { h: make_box(3), n: 2 }
+b2 = Holder { h: make_box(3), n: 2 }
+m = {}
+m[p] = "rec"
+m[b1] = "boxrec"
+seen = []
+try { bad = {Holder { h: c, n: float("NaN") }: 1} } catch e { seen = seen + [e.kind, e.message] }
+[inc_result, p.h.get(), p == p2, p == p3, b1 == b2, m[p2], m[b2], seen, string(p)]
+"#);
+    assert_eq!(
+        v.repr(),
+        "[6, 6, true, false, true, \"rec\", \"boxrec\", [\"value\", \"cannot use NaN as a map key\"], \"Holder { h: <counter 6>, n: 1 }\"]"
+    );
+}
+
+#[test]
+fn host_values_in_enum_fields_match_binding_and_equality() {
+    let (_p, mut interp) = repl_interp("hostenum");
+    let v = run_value(&mut interp, r#"
+from myapp.test import make_counter, make_box
+enum Wrap { Box { h }, Empty }
+c = make_counter(10)
+w = Wrap.Box { h: c }
+same = Wrap.Box { h: c }
+other = Wrap.Box { h: make_counter(10) }
+boxw = Wrap.Box { h: make_box(1) }
+boxw2 = Wrap.Box { h: make_box(1) }
+r = match w { Wrap.Box { h } => h.inc() Wrap.Empty => 0 }
+m = {}
+m[w] = "enumkey"
+[boxw == boxw2, w == same, w == other, r, c.get(), m[Wrap.Box { h: c }], string(w), type(w)]
+"#);
+    assert_eq!(
+        v.repr(),
+        "[true, true, false, 11, 11, \"enumkey\", \"Wrap.Box { h: <counter 11> }\", \"Wrap\"]"
+    );
+}
+
+#[test]
+fn host_iterator_stored_in_record_field_iterates_lazily_in_for() {
+    let (_p, mut interp) = repl_interp("hostiterfield");
+    let v = run_value(&mut interp, r#"
+from myapp.test import make_seq
+record Holder { it }
+p = Holder { it: make_seq([8, 9, 10]) }
+seen = []
+for x in p.it { seen = seen + [x]
+break }
+[seen, p.it.steps()]
+"#);
+    assert_eq!(v.repr(), "[[8], 1]");
+}
+
+#[test]
+fn file_module_exported_host_handle_mutates_through_namespace_and_import() {
+    let project = TempProject::new("filehost");
+    project.write("a.cel", "from myapp.test import make_counter\nshared = make_counter(20)\n");
+    project.write("main.cel", "import a\nfrom a import shared\na.shared.inc()\nresult = [shared.get(), a.shared.get(), shared == a.shared]\n");
+    let mut interp = Interpreter::new();
+    interp.register_native_module(test_module()).expect("register native");
+    interp.run_entry_file(&project.entry()).expect("entry should run");
+    let v = run_value(&mut interp, "result");
+    assert_eq!(v.repr(), "[21, 21, true]");
+}

@@ -3,6 +3,7 @@ use crate::error::{err_kind, IResult};
 use crate::value::{map_get, numbers_cmp, validate_map_key, Number, Value};
 use std::cmp::Ordering;
 
+
 pub fn arity(what: &str, args: &[Value], allowed: &[usize], line: usize) -> IResult<()> {
     if allowed.contains(&args.len()) { return Ok(()); }
     let expected = allowed.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" or ");

@@ -14,4 +14,4 @@ pub use host::{
     HostPropertyFn, HostType, HostValue, MethodKind, NativeExport, NativeFnVal, NativeModule,
     NativeResult,
 };
-pub use value::{ErrorVal, FunctionVal, ModuleVal, Number, RecordTypeVal, RecordVal, Value};
+pub use value::{EnumTypeVal, EnumVal, EnumVariantVal, ErrorVal, FunctionVal, ModuleVal, Number, RecordTypeVal, RecordVal, Value};
