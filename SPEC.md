@@ -1,14 +1,14 @@
-# Celeris Language Specification
+# Levitas Language Specification
 
-Version: **0.1.0** (`celeris 0.1.0`)
+Version: **0.1.0** (`lv 0.1.0`)
 
 Status: **Living specification.** This document is the design source of truth
-for Celeris and is kept ahead of the reference implementation: design decisions
+for Levitas and is kept ahead of the reference implementation: design decisions
 are recorded here first, then implemented accordingly. The 0.1.0 interpreter in
 `crates/executor/` implements a subset of this specification; §14.4 tracks implementation
 status and known lags.
 
-Celeris is a general-purpose, dynamically typed scripting language implemented
+Levitas is a general-purpose, dynamically typed scripting language implemented
 in Rust. It is designed to be **welcoming to people coming from high-level
 languages** while staying **fast to start, small in memory, memory-safe, and
 predictable at runtime**. Because the interpreter is written in Rust, its
@@ -17,7 +17,7 @@ standard library and third-party native modules can be backed by Rust code.
 ### How to read this document
 
 The specification is organized by topic. Every section from §2 through §13 is
-**normative design** for Celeris, whether or not the 0.1.0 interpreter already
+**normative design** for Levitas, whether or not the 0.1.0 interpreter already
 implements it; there is no separate "core" versus "future" part. Current
 implementation status is tracked separately in §14.4.
 
@@ -30,7 +30,7 @@ implementation status is tracked separately in §14.4.
 
 Terms used throughout:
 
-- **Specified / normative** — part of the Celeris design in this document,
+- **Specified / normative** — part of the Levitas design in this document,
   regardless of whether 0.1.0 implements it yet.
 - **Implementation status** — what the 0.1.0 reference interpreter actually
   implements and where it lags the specification; tracked in §14.4.
@@ -48,9 +48,9 @@ interpreter is to be updated (§14.4).
 
 ## 1. Identity, Goals, and Scope
 
-### 1.1 What Celeris is
+### 1.1 What Levitas is
 
-Celeris is a scripting language in the Python/Lua family, built for automation,
+Levitas is a scripting language in the Python/Lua family, built for automation,
 glue code, data wrangling, teaching, and embedding in Rust applications. It
 combines:
 
@@ -67,20 +67,20 @@ combines:
   global service required to run a script.
 - **Memory-safe and leak-free without a general GC.** The interpreter and
   native modules are written in Rust, so memory safety is enforced by
-  ownership and the type system rather than by a tracing collector. Celeris
+  ownership and the type system rather than by a tracing collector. Levitas
   values are reference-counted handles whose graph is acyclic except for
   cycles that pass through `cell`; those cycles are reclaimed by a scoped
   cell/closure collector with zero overhead for scripts that never create a
   cell (§10.5). Leaks and dangling references are defects, not accepted costs
   of convenience.
-- **A fast, small footprint.** Celeris targets the fastest cold start and the
+- **A fast, small footprint.** Levitas targets the fastest cold start and the
   lowest peak memory among mainstream dynamic scripting languages (§13).
 - **Rust-backed reach.** The standard library and native modules are written in
   Rust and exposed through a uniform host interface (§10).
-- **One toolchain.** The `celeris` binary includes the runner, REPL,
+- **One toolchain.** The `lv` binary includes the runner, REPL,
   linter, test runner, and formatter (§12).
 
-Celeris 0.1.0 is intentionally a minimal core. That minimalism is the
+Levitas 0.1.0 is intentionally a minimal core. That minimalism is the
 foundation, not the finished identity: the language is expected to grow a
 standard library, native modules, recoverable error handling, explicit shared
 state, and first-class CLI tooling while preserving the properties in §1.3.
@@ -111,14 +111,14 @@ state, and first-class CLI tooling while preserving the properties in §1.3.
    or semantics (§13.4).
 6. **Rust-backed ecosystem.** Scripts get native functionality through
    standard and embedder-registered native modules, with opaque host values
-   when a resource is not a plain Celeris value (§10).
+   when a resource is not a plain Levitas value (§10).
 7. **All-in-one toolchain.** Checking, linting, testing, and formatting ship in
-   the `celeris` binary itself (§12).
+   the `lv` binary itself (§12).
 
 ### 1.3 Stable principles (what evolution must preserve)
 
 - **Copy-on-write value semantics by default.** Aliases never observe each
-  other's mutations of Celeris containers. `std.cell` handles and native host
+  other's mutations of Levitas containers. `std.cell` handles and native host
   values are the explicit, documented exceptions because they represent shared
   mutable boxes or external resources (§10.4, §10.5).
 - **Explicit shared state only.** Ordinary bindings, captures, and imports are
@@ -242,7 +242,7 @@ to meet first. Each is a consequence of the principles above, not an accident:
   nested variant patterns plus optional guards. Because values are dynamically
   typed, matching is a runtime check: an unmatched value raises a catchable
   error instead of silently falling through (unlike Python), and a
-  non-exhaustive match is only a `celeris lint` warning when the possible
+  non-exhaustive match is only a `lv lint` warning when the possible
   variants are statically known. A block arm body evaluates to `none`; use a
   single-expression arm to produce a value (§4.11, §6.6).
 - **Bytes are not strings.** `bytes` (`b"..."`) is a COW sequence of octets
@@ -274,7 +274,7 @@ to meet first. Each is a consequence of the principles above, not an accident:
 
 ### 1.5 Specification and implementation status
 
-This document specifies the full Celeris design; the 0.1.0 reference
+This document specifies the full Levitas design; the 0.1.0 reference
 implementation lagged the specification in known ways, and now includes the
 register-based bytecode VM (§13.4) as its default execution engine with the
 AST tree-walker retained as the differential oracle. Some areas listed in
@@ -334,7 +334,7 @@ cannot appear in identifiers (they produce `unexpected character '…'`).
 ### 2.5 Number literals
 
 Number literals are decimal with no sign (sign is a unary operator).
-Celeris has one `number` type with exact 64-bit integer and IEEE-754 double
+Levitas has one `number` type with exact 64-bit integer and IEEE-754 double
 representations (§4.1, §4.4, §5.2):
 
 - **Integer literals** have digits `0-9` only (no decimal point, no exponent)
@@ -416,7 +416,7 @@ string; identifier `f` elsewhere remains an ordinary identifier. It evaluates
 to a `string` value by concatenating literal text with the Display formatting
 (§4.7) of each interpolated expression:
 
-```celeris
+```levitas
 name = "ada"
 print(f"Hello, {name}! {1 + 2}")   // Hello, ada! 3
 print(f"{{literal braces}}")       // {literal braces}
@@ -430,7 +430,7 @@ print(f"{{literal braces}}")       // {literal braces}
   starts an interpolation; a single `}` outside an interpolation is a parse
   error: `unmatched '}' in formatted string (use '}}' for a literal brace)`.
 - An interpolation is `{` expression `}`. The text between the braces is lexed
-  and parsed as one complete Celeris expression using the normal rules
+  and parsed as one complete Levitas expression using the normal rules
   (whitespace allowed; strings, bytes literals, nested formatted strings,
   calls, indexing, map/record/enum construction literals, `if` expressions,
   `match` expressions, and lambdas are all allowed). Matching the closing `}`
@@ -636,7 +636,7 @@ pattern_field  := IDENT ( ':' pattern )? ;
 
 ### 3.1 Statement termination and line sensitivity
 
-Celeris uses **newline-aware statement termination**.
+Levitas uses **newline-aware statement termination**.
 
 - A newline ends a statement once the preceding tokens form a complete
   statement/expression.
@@ -656,7 +656,7 @@ Celeris uses **newline-aware statement termination**.
     been reached (covered by the ignored-newlines rule).
 - **Fluent chains:** a `.name` or `.name(...)` beginning a new line continues
   the previous expression:
-  ```celeris
+  ```levitas
   s = raw
       .strip()
       .lower()
@@ -839,7 +839,7 @@ be updated to the rules above (§14.4).
   (§6.6). The scrutinee is evaluated once; arms are tested top to bottom and
   the first matching arm whose guard (if any) is truthy is selected. An arm
   body is an expression or a `{ ... }` block; a block arm evaluates to `none`
-  (blocks never produce values in Celeris — use an expression arm to produce a
+  (blocks never produce values in Levitas — use an expression arm to produce a
   value). At least one arm is required (`match requires at least one arm`).
   A match with no matching arm raises a catchable runtime error. `match` may
   appear wherever an expression may (`x = match ...`, `return match ...`); the
@@ -972,7 +972,7 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   if its handle is currently shared.
 - Assigning a variable, passing an argument, returning a value, storing into a
   container, and capturing a variable all copy the handle. Therefore:
-  ```celeris
+  ```levitas
   a = [1, 2]
   b = a
   b.append(3)      // b is [1, 2, 3]; a is still [1, 2]
@@ -1163,7 +1163,7 @@ Records are named, fixed-field data values with copy-on-write value semantics.
 They are declared at the top level and constructed with a record literal
 (§3.2, §3.3):
 
-```celeris
+```levitas
 record Point {
     x,
     y
@@ -1210,7 +1210,7 @@ q.x = 3            // p is still Point { x: 1, y: 2 }
   Point has no field 'z'`, `duplicate field 'x' in record Point`); fields are
   never defaulted and never implicitly created. Fields may be listed in any
   order; the value stores them in declaration order. A field value may be any
-  Celeris value, including `none`.
+  Levitas value, including `none`.
 - A record literal is not recognized directly at the start of a block-header
   expression (`if`/`while` condition, `for` iterable, `match` scrutinee,
   `if`-expression condition); parenthesize it there:
@@ -1260,7 +1260,7 @@ Enums (sum types) are named, tagged data values with copy-on-write value
 semantics. Like records they are declared at the top level, constructed with a
 brace literal, and are pure data:
 
-```celeris
+```levitas
 enum Shape {
     Circle { radius },
     Rect { width, height },
@@ -1318,7 +1318,7 @@ s = Shape.Circle { radius: 2 }
   Errors: `enum Name has no variant 'V'`, `missing field 'f' for variant
   Name.V`, `variant Name.V has no field 'f'`, `duplicate field 'f' in variant
   Name.V`. Fields are never defaulted and never implicitly created; a field
-  value may be any Celeris value, including `none`.
+  value may be any Levitas value, including `none`.
 - Reading a payload variant name without a construction literal
   (`f = Shape.Circle`) is an error: `variant Shape.Circle has fields;
   construct it with Shape.Circle { ... }`. Variant constructors are not
@@ -1374,7 +1374,7 @@ s = Shape.Circle { radius: 2 }
 mutable through places like `list`. It is distinct from the immutable Unicode
 `string` (§4.9):
 
-```celeris
+```levitas
 data = b"\x89PNG\r\n\x1a\n"
 print(data[0])                 // 137
 print(data[1:4])               // b"PNG"
@@ -1387,7 +1387,7 @@ print(b"\xff".decode())        // error: invalid UTF-8 at byte 0
 **Type and value semantics**
 
 - `type(b) == "bytes"`. Bytes values are always truthy. Bytes are a leaf value
-  (they contain no nested Celeris values), so they cannot participate in
+  (they contain no nested Levitas values), so they cannot participate in
   reference cycles and add no GC or collector cost (§10.4, §10.5).
 - Bytes are COW values like lists: assigning, passing, returning, storing,
   and capturing copy the handle; mutating a bytes value through a place
@@ -1471,7 +1471,7 @@ print(b"\xff".decode())        // error: invalid UTF-8 at byte 0
 **Text conversion**
 
 - `bytes(s)` encodes a string to UTF-8 bytes; this is the only string-to-bytes
-  conversion and it cannot fail because Celeris strings are sequences of
+  conversion and it cannot fail because Levitas strings are sequences of
   Unicode scalar values.
 - `b.decode()` strictly validates `b` as UTF-8 and returns a string; a byte
   sequence that is not valid UTF-8 raises a catchable error of kind `"value"`:
@@ -1913,7 +1913,7 @@ captures; top-level code uses the defining module's top-level bindings.
   uninitialized until first assigned; parameters and the function's own name are
   initialized at entry. Reading an uninitialized local raises
   `local variable 'NAME' is used before assignment`. It never falls back to a
-  captured variable, module global, or builtin. `celeris lint` reports
+  captured variable, module global, or builtin. `lv lint` reports
   definite cases (§12.4).
 - **Lookup order (`lookup`):** current call frame's local slot (error if
   uninitialized), then the current frame's `captured` snapshot; then the
@@ -2093,7 +2093,7 @@ Notes:
 its arms top to bottom and evaluates the body of the first arm whose pattern
 matches and whose optional guard is truthy:
 
-```celeris
+```levitas
 enum Expr {
     Num { value },
     Add { left, right },
@@ -2127,7 +2127,7 @@ function eval(e) {
   matches and its guard (if present) evaluates truthy under the usual
   truthiness rules (§4.2). Only the selected arm's body executes.
 - A block arm body (`{ ... }`) executes its statements and evaluates to `none`
-  — blocks never produce values in Celeris. An expression arm body yields its
+  — blocks never produce values in Levitas. An expression arm body yields its
   expression's value, which is the value of the `match`. `return`, `break`,
   and `continue` inside a block arm act on the enclosing function or loop.
 - **No match:** if no arm matches (or every matching arm's guard is falsy), the
@@ -2191,7 +2191,7 @@ function eval(e) {
 - At runtime, `match` accepts a scrutinee of any type and never requires
   patterns to be exhaustive; dynamic values are governed by the catchable
   no-match error above.
-- `celeris lint` performs best-effort static analysis (§12.4): when the
+- `lv lint` performs best-effort static analysis (§12.4): when the
   scrutinee's possible shapes are statically known (for example a freshly
   constructed enum variant, a comparison result, or a literal), it reports
   **warnings** for arms that leave some variant or value unhandled (listing
@@ -2522,15 +2522,15 @@ Rules:
 - **Project root:** imports are always resolved relative to the project root —
   never relative to the importing file and never to the current working
   directory (unless that is the root).
-  - A directory containing `celeris.toml` is a project manifest/root marker.
+  - A directory containing `levitas.toml` is a project manifest/root marker.
     When the entry file contains at least one top-level `import`/`from`
     declaration, the runtime searches upward from the entry file's directory
     (including that directory) for the nearest ancestor containing
-    `celeris.toml`; if found, that directory is the project root. This search
+    `levitas.toml`; if found, that directory is the project root. This search
     is **lazy**: a single-file program with no imports performs no
-    `celeris.toml` filesystem probes, keeping cold start free of extra stat
+    `levitas.toml` filesystem probes, keeping cold start free of extra stat
     calls (§13.3).
-  - If no manifest is found, `celeris <file.cel>` / `celeris run` uses the
+  - If no manifest is found, `lv <file.lv>` / `lv run` uses the
     directory containing the entry file as the project root.
   - Tool commands (`test`, `lint`, `fmt`) use the nearest ancestor
     manifest from the current working directory; without a manifest the
@@ -2538,18 +2538,18 @@ Rules:
   - `--root <dir>` (or the embedder's project-root setting) overrides the
     project root for any command. For the REPL the project root is the process's
     current working directory at startup unless overridden.
-  - `celeris.toml` currently only needs to exist to mark the root; optional
+  - `levitas.toml` currently only needs to exist to mark the root; optional
     tooling configuration keys in it are specified by the tooling sections
     (§12).
 - **Name → file mapping:** a dotted module name `a.b.c` maps to exactly one
   path:
 
   ```
-  <project-root>/a/b/c.cel
+  <project-root>/a/b/c.lv
   ```
 
-  Each dotted segment is an identifier; the `.cel` extension is implicit and
-  fixed. There is no search path, no `CELERIS_PATH`/environment lookup, no
+  Each dotted segment is an identifier; the `.lv` extension is implicit and
+  fixed. There is no search path, no `LEVITAS_PATH`/environment lookup, no
   extension alternatives, no package `__init__`/index file convention, and no
   filesystem probing beyond the exact mapped path.
 - **Native modules:** the top-level segment `std` is reserved for bundled
@@ -2570,8 +2570,8 @@ Rules:
 
 Example layout:
 
-```celeris
-// main.cel
+```levitas
+// main.lv
 import utils.math
 from utils.text import slugify, wrap as wrap_text
 
@@ -2580,16 +2580,16 @@ print(slugify("Hello World"))     // direct from-import binding
 print(wrap_text("hi", 20))
 ```
 
-```celeris
-// utils/math.cel
+```levitas
+// utils/math.lv
 function add(a, b) { return a + b }
 
 function _internal() { return 42 }   // private: not exported
 ```
 
-```celeris
-// utils/text.cel
-import utils.math                     // root-relative, like main.cel
+```levitas
+// utils/text.lv
+import utils.math                     // root-relative, like main.lv
 
 function slugify(s) { return s.lower().replace(" ", "-") }
 
@@ -2712,7 +2712,7 @@ executes. The order is:
    - imported binding names colliding with the module's own syntactically
      visible top-level declarations
      (`cannot bind import name 'x': already defined in this module`). Because
-     Celeris has no block scope, this scan walks top-level `if`, `while`,
+     Levitas has no block scope, this scan walks top-level `if`, `while`,
      `for`, `match`, and `try`/`catch` bodies/arms recursively (they create
      module bindings; `catch e` binds `e`, match arm patterns bind names) and
      stops at `function` bodies.
@@ -2849,10 +2849,10 @@ implement these modules yet (§14.4); the design below is normative.
 ### 10.1 Principles
 
 - **Batteries included, no install step.** Core functionality ships in the
-  single `celeris` binary. Scripts do not need a package manager for the
+  single `lv` binary. Scripts do not need a package manager for the
   standard library.
 - **Native is an implementation detail.** Scripts import native and
-  Celeris-written modules through the same `import` syntax and consume them
+  Levitas-written modules through the same `import` syntax and consume them
   through the same namespace values (§9.4).
 - **Rust-backed, narrowly exposed.** Native functionality is written in Rust
   and exposed through a small host interface rather than ad-hoc hidden
@@ -2887,7 +2887,7 @@ implement these modules yet (§14.4); the design below is normative.
 ### 10.3 Host values (opaque handles)
 
 A distinct value category represents Rust-owned resources and objects that are
-not plain Celeris data: file handles, sockets, regex objects, iterators,
+not plain Levitas data: file handles, sockets, regex objects, iterators,
 database connections, or embedder-defined objects. Its type name is
 `"host"` as specified:
 
@@ -2908,11 +2908,11 @@ A host value type declares:
   (mutates the resource through the shared handle, like `cell.set`, without
   requiring a mutable place; §7.1). Property-style reads (`x.name` without a
   call) are available only if the host type opts in.
-- **Explicit conversions** — the native API converts between Celeris values
-  and Rust types explicitly, with errors reported as ordinary catchable Celeris
+- **Explicit conversions** — the native API converts between Levitas values
+  and Rust types explicitly, with errors reported as ordinary catchable Levitas
   errors (kind `"host"`/`"io"`, §6.2) rather than implicit coercions.
 - **Safety at the boundary** — host handles are validated on every native
-  call. Operations on a closed or invalid resource return an ordinary Celeris
+  call. Operations on a closed or invalid resource return an ordinary Levitas
   error rather than causing undefined behavior. Native code must uphold the
   same memory-safety standard as the runtime; any `unsafe` FFI glue is
   encapsulated and audited.
@@ -2922,7 +2922,7 @@ property reads, equality policy, iterator opt-in, optional close) and the
 reentrancy rule are specified in §10.6.
 
 **Iterator protocol (opt-in).** A host value type may declare itself an
-*iterator*: a stateful handle over a sequence of Celeris values. An iterator
+*iterator*: a stateful handle over a sequence of Levitas values. An iterator
 host value has `type(it) == "host"`, is truthy, compares by identity, and
 `copy()` returns the handle to the same iterator; every alias shares the same
 iteration position (§10.4). It may be used as the iterable of `for` (§6.1)
@@ -2933,7 +2933,7 @@ and exposes the protocol method:
   read-only bindings and on temporaries without requiring a mutable place
   (§7.1). Each call advances the iterator by one step:
   - **element produced:** returns the 2-element list `[true, value]`. `value`
-    may be any Celeris value, including `none`.
+    may be any Levitas value, including `none`.
   - **exhausted:** returns `[false, none]`. Exhaustion is sticky: every later
     call returns `[false, none]` (unless the iterator is closed).
   - **failure:** raises an ordinary catchable error (for example kind `"io"`
@@ -2965,12 +2965,12 @@ API, not of this protocol.
 - **Handles, not deep copies.** Assigning, passing, capturing, storing, or
   calling `copy()` on a host value copies the handle, not the underlying
   resource. Native methods mutate the resource and the effect is visible
-  through every handle to it. Copy-on-write applies to Celeris containers only:
+  through every handle to it. Copy-on-write applies to Levitas containers only:
   copying a list that contains a file handle copies the list, not the open
   file.
 - **Documented exception, alongside cells.** Cells and host values are the
   explicit shared-mutable handles in the language: aliases never observe
-  mutations of Celeris containers, but they do observe interior/resource-level
+  mutations of Levitas containers, but they do observe interior/resource-level
   effects performed through shared cell or host handles. Copying a container
   holding a cell/host handle copies only the container.
 - **Resource lifecycle.** Native objects follow Rust ownership and
@@ -3018,7 +3018,7 @@ and cost nothing when unused.
     with equal contents. Assignment, parameter passing, returning, closure
     capture, and `copy()` copy the handle to the same cell; all aliases observe
     `set()` changes.
-  - **Cycle collection:** every possible reference cycle in Celeris must pass
+  - **Cycle collection:** every possible reference cycle in Levitas must pass
     through at least one `cell`, because copy-on-write lists, maps, records,
     enums, bytes, strings, errors, and by-value closures form a strict DAG
     without cells. Scripts that never create a cell therefore pay **zero**
@@ -3035,7 +3035,7 @@ and cost nothing when unused.
     weak/scope-owned handles (§10.4) so they cannot form hidden cycles.
   - A language-level capture sugar over cells is not committed; `std.cell` is
     the only shared-state surface for now.
-- **`std.test`** — test registration and assertions used by `celeris test`
+- **`std.test`** — test registration and assertions used by `lv test`
   (§12.5): `from std.test import test, assert, assert_eq`; tests are
   `test("name", function() { ... })` (or an expression-bodied lambda such as
   `test("name", () => assert_eq(1 + 1, 2))`). Available only in test runs;
@@ -3075,13 +3075,13 @@ string, got TYPE`, kind `"type"`). Accepts any RFC 8259 JSON value as the
 top-level value, with optional surrounding JSON whitespace (space, tab, LF,
 CR); trailing non-whitespace is an error.
 
-- JSON → Celeris mapping:
+- JSON → Levitas mapping:
   - `null` → `none`; `true`/`false` → bool;
   - array → list; object → map with string keys in source order;
   - string → string, with escapes `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
     `\t`, `\uXXXX` decoded. A `\u` escape pair that forms a UTF-16 surrogate
     pair decodes to the one Unicode scalar value it encodes; a lone high or
-    low surrogate is an error (Celeris strings hold scalar values). Unescaped
+    low surrogate is an error (Levitas strings hold scalar values). Unescaped
     control characters U+0000–U+001F are errors; non-ASCII characters pass
     through as-is;
   - number: a token with no fraction and no exponent (`0`, `-12`, `42`) that
@@ -3108,7 +3108,7 @@ CR); trailing non-whitespace is an error.
 with no insignificant whitespace (no spaces after `,` or `:`); object keys
 keep their insertion or declaration order.
 
-- Celeris → JSON mapping:
+- Levitas → JSON mapping:
   - `none` → `null`; bool → `true`/`false`;
   - exact integer → decimal integer token;
   - float → a JSON number token that parses back to the same `f64`: the
@@ -3147,7 +3147,7 @@ keep their insertion or declaration order.
 
 Example:
 
-```celeris
+```levitas
 from std.json import parse, stringify
 
 data = parse('{"name": "ada", "scores": [1, 2.5, null]}')
@@ -3158,7 +3158,7 @@ print(stringify(Point { x: 1, y: 2 }))    // {"x":1,"y":2}
 **Planned bundled modules (scope decided; APIs designed when implemented)**
 
 Each module is one capability, so embedders can enable or disable it
-independently (§10.6). All are bundled into the `celeris` binary and lazily
+independently (§10.6). All are bundled into the `lv` binary and lazily
 materialized on first import (§10.6); their exact exports are decided module
 by module in later passes and added here as normative sections.
 
@@ -3203,8 +3203,8 @@ by module in later passes and added here as normative sections.
 The Rust-facing API has two consumers: native modules (bundled `std.*` modules
 and modules registered by an embedder) and applications embedding the
 interpreter. Both use one engine-independent contract, defined next to `Value`
-in `celeris-core` (a `host` module). It requires no external dependencies and
-no `unsafe` code (§1.3). Native modules depend only on `celeris-core`, never on
+in `levitas-core` (a `host` module). It requires no external dependencies and
+no `unsafe` code (§1.3). Native modules depend only on `levitas-core`, never on
 engine internals (AST, frames, bytecode), so the same module code runs
 unchanged on the tree-walking interpreter and the bytecode VM (§13.4). The
 engine supplies the implementation of the contract; native code never
@@ -3217,7 +3217,7 @@ constructs or touches engine state directly.
   `NativeResult = Result<Value, HostError>`. Exported module functions and
   host-value methods use this shape; arguments and results are ordinary `Value`
   handles, passed without deep copies (COW handles, §10.4).
-- **Errors are values.** `HostError` carries a `kind` (a stable Celeris error
+- **Errors are values.** `HostError` carries a `kind` (a stable Levitas error
   kind such as `"io"`, `"host"`, `"type"`, or `"parse"`, §6.2) and a
   human-readable `message`. Returning `Err` raises a catchable `error` value
   at the script call site with that kind and message; `Ok` allocates no error.
@@ -3232,7 +3232,7 @@ constructs or touches engine state directly.
   keyword arguments are supported only by user-defined functions and lambdas
   (§6.3).
 - **`HostContext`** is the only window from native code back into the engine:
-  - `call(callee, args)` invokes a Celeris callable with positional arguments
+  - `call(callee, args)` invokes a Levitas callable with positional arguments
     only. If the callee is a user-defined function or lambda, omitted optional
     parameters receive their call-time defaults (§6.3); keyword arguments are
     not part of the native call contract, and native functions, host-value
@@ -3318,7 +3318,7 @@ Registration and loading rules:
 - **Validated at registration.** `std` and `std.*` names are reserved for
   bundled modules and rejected for embedder-registered modules (§10.2);
   duplicate module names, duplicate export names within a module, and export
-  names that are not valid Celeris identifiers (§2.4) are rejected. Exports
+  names that are not valid Levitas identifiers (§2.4) are rejected. Exports
   whose name begins with `_` are private: they do not appear in the module
   namespace, and `from ... import` reports the §11.5 privacy error.
 - **Lazy materialization.** Registration only records descriptors: it
@@ -3345,7 +3345,7 @@ Registration and loading rules:
 
 **Embedding API**
 
-The public `celeris` crate exposes the embedding API as a thin layer over the
+The public `levitas` crate exposes the embedding API as a thin layer over the
 same contract:
 
 - An interpreter is created through a builder that selects which bundled
@@ -3359,7 +3359,7 @@ same contract:
   project-root environment, or load modules by name. Running produces either
   success or an uncaught-error report carrying the error kind, message, and
   source location (rendered as in §11.1).
-- `call_function(value, args)` calls a Celeris function value from Rust with
+- `call_function(value, args)` calls a Levitas function value from Rust with
   positional arguments only (omitted optional parameters take their defaults,
   §6.3) and returns `NativeResult`; script errors cross the boundary as
   `HostError` with their original kind and message.
@@ -3678,7 +3678,7 @@ and is not rolled back):
 
 ## 12. CLI and Tooling
 
-The `celeris` binary is the single entry point for running scripts, the REPL,
+The `lv` binary is the single entry point for running scripts, the REPL,
 linting, testing, and formatting. All subcommands share the same lexer, parser,
 resolver, and diagnostics engine, and tooling adds zero startup cost to normal
 script execution (§12.7). The 0.1.0 reference implementation provides the runner
@@ -3690,40 +3690,40 @@ rule/format subset (§14.4); the full interface below is the specified design.
 Invocation forms:
 
 ```
-celeris                              start the REPL
-celeris <file.cel> [args...]         run a program (0.1.0-compatible shorthand)
-celeris run [--root DIR] [--] <file.cel> [args...]
-celeris repl [--root DIR]
-celeris lint [--root DIR] [paths...]
-celeris test [--root DIR] [paths...] [--filter PATTERN]
-celeris fmt [--root DIR] [--check] [paths...]
-celeris --help | -h                  print help
-celeris help                         same as --help
-celeris --version | -V               print celeris VERSION
-celeris version                      same as --version
+lv                                   start the REPL
+lv <file.lv> [args...]               run a program (0.1.0-compatible shorthand)
+lv run [--root DIR] [--] <file.lv> [args...]
+lv repl [--root DIR]
+lv lint [--root DIR] [paths...]
+lv test [--root DIR] [paths...] [--filter PATTERN]
+lv fmt [--root DIR] [--check] [paths...]
+lv --help | -h                       print help
+lv help                              same as --help
+lv --version | -V                    print lv VERSION
+lv version                           same as --version
 ```
 
 - A first argument matching one of the reserved subcommands (`run`, `repl`,
   `lint`, `test`, `fmt`, `help`, `version`) selects that command. A
   source file whose name collides with a subcommand is run explicitly with
-  `celeris run ./lint` (or any path containing a separator).
-- `celeris` with no arguments starts the REPL. `celeris <file.cel> [args...]`
+  `lv run ./lint` (or any path containing a separator).
+- `lv` with no arguments starts the REPL. `lv <file.lv> [args...]`
   is shorthand for `run` and remains compatible with 0.1.0.
 - `--help` / `-h` and `help` print help and exit 0; `--version` / `-V` and
-  `version` print `celeris VERSION` (for this release, `celeris 0.1.0`) and
+  `version` print `lv VERSION` (for this release, `lv 0.1.0`) and
   exit 0. Any of these combined with extra arguments prints the usage line to
   stderr and exits 2. Help lists the invocation forms; its exact wording is
   non-contractual.
 - `--root <dir>` overrides the project root for that invocation (§9.2).
   Without it, tool commands (`lint`, `test`, `fmt`) use the nearest
-  ancestor `celeris.toml` from the current working directory, falling back to
+  ancestor `levitas.toml` from the current working directory, falling back to
   the current working directory. `run` and `repl` resolve the project root as
   specified in §9.2 (manifest search is lazy and only runs for files that
   contain top-level `import`/`from` declarations).
 - `--` ends option parsing before the source file path, allowing files whose
   names start with `-`.
 - `paths...` accepts files and directories resolved from the current working
-  directory; directories are scanned recursively for `*.cel`, skipping hidden
+  directory; directories are scanned recursively for `*.lv`, skipping hidden
   directories and `target/`. When no path is given, `lint` and `fmt`
   scan the project root, and `test` scans `<project-root>/tests/` if that
   directory exists, otherwise the project root.
@@ -3756,15 +3756,15 @@ celeris version                      same as --version
 
 ### 12.3 REPL
 
-Started by `celeris` with no arguments or by `celeris repl`.
+Started by `lv` with no arguments or by `lv repl`.
 
 - Runs inside one persistent root module whose project root is the process's
   current working directory at startup unless `--root` is given (§9.7).
   Globals and function definitions persist across inputs.
-- Prints banner `celeris <version> - type 'exit' to quit, multi-line blocks are
+- Prints banner `lv <version> - type 'exit' to quit, multi-line blocks are
   joined automatically` (for 0.1.0:
-  `celeris 0.1.0 - type 'exit' to quit, multi-line blocks are joined automatically`).
-- Prompts `celeris> `; continuation prompt is `... `.
+  `lv 0.1.0 - type 'exit' to quit, multi-line blocks are joined automatically`).
+- Prompts `lv> `; continuation prompt is `... `.
 - Reads lines from stdin. EOF exits with code 0 after printing a newline.
 - Empty/whitespace-only buffered input is cleared and re-prompted. A line whose
   trimmed buffer is exactly `exit` or `quit` exits with code 0 (checked before
@@ -3820,16 +3820,16 @@ Started by `celeris` with no arguments or by `celeris repl`.
   style drift, for example unused bindings, shadowed builtins, suspicious
   float equality, or redundant conditions. Each rule has a stable identifier
   so message wording can evolve; rules can be enabled, disabled, or configured
-  in `celeris.toml` (for example under a `[lint]` table).
+  in `levitas.toml` (for example under a `[lint]` table).
 - Lint rules must not contradict the language's deliberate semantics (§1.4).
 
 ### 12.5 `test` — built-in test runner
 
-- Discovers test files by convention (`*_test.cel`; default
+- Discovers test files by convention (`*_test.lv`; default
   `<project-root>/tests/` when it exists, otherwise the project root or the
   explicit paths given), each run in an isolated module environment under §9 so
   top-level state does not leak between test files. Imports resolve from the
-  project root (§9.2), so `tests/math_test.cel` can `import utils.math`.
+  project root (§9.2), so `tests/math_test.lv` can `import utils.math`.
 - Tests are registered through `std.test` (§10.5):
   `from std.test import test, assert, assert_eq`; a test is
   `test("name", function() { ... })` (or an expression-bodied lambda such as
@@ -3841,7 +3841,7 @@ Started by `celeris` with no arguments or by `celeris repl`.
   selects tests by name.
 - Test-only functionality (`std.test`, test discovery) is never loaded during
   normal script execution; the runner adds no startup cost to
-  `celeris <file.cel>`.
+  `lv <file.lv>`.
 
 ### 12.6 `fmt` — canonical formatter
 
@@ -3880,7 +3880,7 @@ Started by `celeris` with no arguments or by `celeris repl`.
     `function f(a, b = 10) {`, `f(1, timeout = 30)`.
   - Runs of blank lines collapse to at most one; comments keep their text and
     are placed on their own line or remain at end of line.
-- `celeris fmt <paths...>` rewrites files in place; `celeris fmt --check
+- `lv fmt <paths...>` rewrites files in place; `lv fmt --check
   <paths...>` writes nothing and exits `1` if any file would change, printing
   the file names.
 - Formatting never depends on evaluation.
@@ -3902,14 +3902,14 @@ Started by `celeris` with no arguments or by `celeris repl`.
 
 ## 13. Performance, Footprint, and the Bytecode VM
 
-This section specifies Celeris's performance goals, the 2026-12 reference
+This section specifies Levitas's performance goals, the 2026-12 reference
 benchmark snapshot, footprint rules, and the bytecode VM design. The VM is the
 default execution engine; the tree-walker remains available as the
 differential oracle (§13.4).
 
 ### 13.1 Performance goals
 
-Celeris aims at the opposite end of the spectrum from heavyweight runtimes:
+Levitas aims at the opposite end of the spectrum from heavyweight runtimes:
 
 1. **Fastest cold start** among mainstream dynamic scripting languages in the
    benchmark class: process launch to completion of a no-op script.
@@ -3917,7 +3917,7 @@ Celeris aims at the opposite end of the spectrum from heavyweight runtimes:
 3. **Competitive compute throughput**, reached by moving execution to a
    bytecode VM, without giving up goals 1 and 2.
 4. **No regression without evidence.** Cold start and peak memory are
-   regression-gated by `celeris-bench` (§13.5).
+   regression-gated by `levitas-bench` (§13.5).
 5. **Memory safety and leak-freedom are non-negotiable.** No optimization, VM
    feature, or native module may introduce memory unsafety, undefined behavior,
    or leaks. "Lowest peak memory" also means flat memory over long-running
@@ -3925,14 +3925,14 @@ Celeris aims at the opposite end of the spectrum from heavyweight runtimes:
 
 ### 13.2 Reference benchmark snapshot (non-contractual)
 
-Measurement: December 2026, `celeris-bench` in `crates/bench/`. The same seven
-algorithms are implemented in Celeris, Python, and TypeScript (Bun); five timed
+Measurement: December 2026, `levitas-bench` in `crates/bench/`. The same seven
+algorithms are implemented in Levitas, Python, and TypeScript (Bun); five timed
 repetitions after two warm-up process runs; medians reported. All seven
 outputs agreed across runtimes.
 
-Cold start (no-op script, median ms): **Celeris 23.0**, Python 54.2, Bun 34.9.
+Cold start (no-op script, median ms): **Levitas 23.0**, Python 54.2, Bun 34.9.
 
-| algorithm | Python total (ms) | Bun total (ms) | Celeris total (ms) | Python peak (MiB) | Bun peak (MiB) | Celeris peak (MiB) |
+| algorithm | Python total (ms) | Bun total (ms) | Levitas total (ms) | Python peak (MiB) | Bun peak (MiB) | Levitas peak (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
 | fib_recursive | 64.7 | 40.1 | 158.1 | 13.7 | 23.5 | 7.8 |
 | grid_bfs | 105.6 | 50.3 | 555.0 | 14.0 | 31.8 | 7.9 |
@@ -3944,13 +3944,13 @@ Cold start (no-op script, median ms): **Celeris 23.0**, Python 54.2, Bun 34.9.
 
 Reading of this snapshot:
 
-- **Cold start:** Celeris is fastest (23.0 ms vs 34.9 ms Bun, 54.2 ms Python).
-- **Memory:** Celeris has the lowest peak in six of seven workloads. The
+- **Cold start:** Levitas is fastest (23.0 ms vs 34.9 ms Bun, 54.2 ms Python).
+- **Memory:** Levitas has the lowest peak in six of seven workloads. The
   exception is `sieve_primes` (21.1 MiB vs Python's 16.0 MiB), which is a
   tracked memory target.
 - **Throughput:** the 0.1.0 tree-walker is currently slower than Bun on total
   time in every workload and slower than Python in six of seven; the exception
-  is `word_frequency`, where Celeris (45.1 ms) beats Python (64.1 ms) but is
+  is `word_frequency`, where Levitas (45.1 ms) beats Python (64.1 ms) but is
   still slower than Bun (42.1 ms). Closing that gap is the purpose of the
   bytecode VM (§13.4). Cold start and memory take priority over throughput in
   every trade-off.
@@ -3963,7 +3963,7 @@ guarantee.
 - **Nothing heavy on the startup path.** No prelude scripts, no eagerly
   initialized native modules, no background threads or runtime services, and
   no tooling initialization unless a tooling subcommand is invoked.
-- **Lazy project-root discovery.** The upward `celeris.toml` manifest search
+- **Lazy project-root discovery.** The upward `levitas.toml` manifest search
   (§9.2) runs only when a source file actually contains top-level `import` or
   `from` declarations. Single-file scripts perform zero extra filesystem
   probes.
@@ -3997,7 +3997,7 @@ authoritative.
   checks, `try`/`catch`/`finally` targets, and static classification of every
   variable reference (local slot, capture index, module-global slot, import
   slot, builtin, undefined, or dynamic fallback for REPL/host-injected
-  names). It is shared with `celeris lint` (§12.4), so lint and runtime agree
+  names). It is shared with `lv lint` (§12.4), so lint and runtime agree
   on names and captures.
 - **Compilation unit:** each module compiles to an immutable module code
   object holding a top-level function proto and child protos for function and
@@ -4135,7 +4135,7 @@ authoritative.
 
 ### 13.5 Measurement and regression gate
 
-- `celeris-bench` (`crates/bench/`) is the reference harness: it compares the same
+- `levitas-bench` (`crates/bench/`) is the reference harness: it compares the same
   algorithms across runtimes, verifies identical stdout and exit status, and
   reports medians for cold start, total time, warm time, and peak memory.
 - A change that regresses cold start or peak memory beyond measurement noise
@@ -4156,7 +4156,7 @@ implementation currently lags the specification.
 
 ### 14.1 Stable core commitments
 
-The following are not expected to change as Celeris grows:
+The following are not expected to change as Levitas grows:
 
 - Copy-on-write value semantics by default for containers and bytes,
   structural equality for containers, bytes, and errors, and explicit shared
@@ -4225,7 +4225,7 @@ evaluation against §1.2 and §1.3. Appearance here is not a promise:
 - A `set` type, comprehensions, generators. If language-level generators are
   added, a generator value implements the iterator protocol of §10.3 so `for`
   and iterator consumers need no new rules.
-- Additional `celeris.toml` tooling configuration keys beyond marking the
+- Additional `levitas.toml` tooling configuration keys beyond marking the
   project root.
 - Runtime dynamic loading of native libraries (`.dll`/`.so`/`.dylib`) as
   plugins. If added, it exports the host contract of §10.6 through a versioned
@@ -4275,7 +4275,7 @@ authoritative.
 
 - **Modules and project root:** no imports/packages or module resolution; every
   program is a single file. The CLI parses `--root` for its subcommands, and
-  `lint`/`test`/`fmt` use the nearest `celeris.toml` (or `--root`) as
+  `lint`/`test`/`fmt` use the nearest `levitas.toml` (or `--root`) as
   their scanning root, but there is no module loading/import system yet.
   (Specified in §9, §12.)
 - **Standard library, native interop, and shared state:** no modules beyond the
@@ -4355,7 +4355,7 @@ authoritative.
 - **Contractual:** values and their semantics, evaluation rules, error
   conditions and exit codes, error value `kind` categories (new kinds may be
   added; existing meanings stay stable), supported syntax, module resolution,
-  `celeris.toml` root discovery behavior, and (once implemented) tool
+  `levitas.toml` root discovery behavior, and (once implemented) tool
   subcommand exit codes.
 - **Non-contractual:** exact diagnostic message wording, incidental
   implementation ordering not stated as a guarantee (for example the order in
@@ -4395,7 +4395,7 @@ details that do not change the language contract:
   (2-space indentation, K&R braces, 100-column target, semicolon-free
   statements) that preserve the same syntax tree and comments (§12.6).
 - **Lint rule catalogue:** exact rule identifiers and default severities,
-  configurable through `celeris.toml` (§12.4).
+  configurable through `levitas.toml` (§12.4).
 - **Rust host API names:** exact public type, method, and module-path names of
   the host and embedding API (§10.6) may be refined before 1.0; its semantics
   are settled.

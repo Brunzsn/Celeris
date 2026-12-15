@@ -1,10 +1,10 @@
 //! Static scope/capture analysis and the linear bytecode compiler.
 
-use celeris_analysis::bindings::collect_function_locals;
-use celeris_core::error::{err_kind, IResult};
-use celeris_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
-use celeris_stdlib::builtin_static;
-use celeris_syntax::ast::*;
+use levitas_analysis::bindings::collect_function_locals;
+use levitas_core::error::{err_kind, IResult};
+use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
+use levitas_stdlib::builtin_static;
+use levitas_syntax::ast::*;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -1836,7 +1836,7 @@ impl SharedCtx {
 /// Constant-pool equality preserves numeric subtypes: Value equality treats
 /// 2 and 2.0 as equal, but the constant pool must keep them distinct.
 fn same_constant(a: &Value, b: &Value) -> bool {
-    use celeris_core::value::Number;
+    use levitas_core::value::Number;
     match (a, b) {
         (Value::Number(Number::Int(x)), Value::Number(Number::Int(y))) => x == y,
         (Value::Number(Number::Float(x)), Value::Number(Number::Float(y))) => x.to_bits() == y.to_bits(),

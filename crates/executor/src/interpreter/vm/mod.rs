@@ -9,8 +9,8 @@ pub mod compiler;
 mod runtime;
 
 pub use bytecode::Proto;
-use celeris_core::error::RuntimeError;
-use celeris_core::value::Value;
+use levitas_core::error::RuntimeError;
+use levitas_core::value::Value;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

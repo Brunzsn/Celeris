@@ -8,10 +8,10 @@
 //! tests run in REPL chunks with the import in its own chunk first, like
 //! the existing module REPL tests.
 
-use celeris_core::NativeModule;
-use celeris_syntax::{lexer, parser};
-use celeris_executor::Interpreter;
-use celeris_stdlib::bundled_modules;
+use levitas_core::NativeModule;
+use levitas_syntax::{lexer, parser};
+use levitas_executor::Interpreter;
+use levitas_stdlib::bundled_modules;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -25,7 +25,7 @@ impl TempProject {
     fn new(name: &str) -> TempProject {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "celeris-stdmath-{}-{}-{}",
+            "levitas-stdmath-{}-{}-{}",
             std::process::id(),
             name,
             n
@@ -42,7 +42,7 @@ impl TempProject {
         std::fs::write(&path, contents).expect("write file");
     }
     fn entry(&self) -> PathBuf {
-        self.dir.join("main.cel")
+        self.dir.join("main.lv")
     }
 }
 
@@ -52,7 +52,7 @@ impl Drop for TempProject {
     }
 }
 
-fn parse(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
+fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
 }
@@ -68,7 +68,7 @@ fn bundled_interp(name: &str) -> (TempProject, Interpreter) {
     (project, interp)
 }
 
-fn run_value(interp: &mut Interpreter, src: &str) -> celeris_core::Value {
+fn run_value(interp: &mut Interpreter, src: &str) -> levitas_core::Value {
     let stmts = parse(src);
     interp
         .run_repl(&stmts)
@@ -81,14 +81,14 @@ fn run_ok(interp: &mut Interpreter, src: &str) {
     interp.run_repl(&stmts).expect("script should run");
 }
 
-fn run_err(interp: &mut Interpreter, src: &str) -> celeris_core::RuntimeError {
+fn run_err(interp: &mut Interpreter, src: &str) -> levitas_core::RuntimeError {
     let stmts = parse(src);
     interp.run_repl(&stmts).expect_err("script should fail")
 }
 
 /// Run `main` as an entry file in a fresh bundled interpreter and return
 /// the module's `result` global.
-fn entry_result(name: &str, files: &[(&str, &str)]) -> celeris_core::Value {
+fn entry_result(name: &str, files: &[(&str, &str)]) -> levitas_core::Value {
     let project = TempProject::new(name);
     for (rel, contents) in files {
         project.write(rel, contents);
@@ -111,7 +111,7 @@ fn entry_result(name: &str, files: &[(&str, &str)]) -> celeris_core::Value {
 /// The import header runs in its own REPL chunk first (existing REPL
 /// module-test pattern); the error script then runs as one chunk whose
 /// final expression is `seen`.
-fn run_errors(name: &str, header: &str, snippets: &[&str]) -> celeris_core::Value {
+fn run_errors(name: &str, header: &str, snippets: &[&str]) -> levitas_core::Value {
     let (_p, mut interp) = bundled_interp(name);
     run_ok(&mut interp, &format!("{header}\n"));
     let mut src = String::from("seen = []\n");
@@ -146,7 +146,7 @@ fn idiv_and_divmod_values_and_destructuring() {
     let v = entry_result(
         "idiv",
         &[(
-            "main.cel",
+            "main.lv",
             "from std.math import idiv, divmod\npair = divmod(-7, 2)\n[q, r] = pair\nresult = [idiv(7, 2), idiv(-7, 2), idiv(7, -2), idiv(-7, -2), idiv(7.0, 2), idiv(7, 2.0), idiv(-7.0, -2.0), idiv(6, 3), idiv(0, 5), idiv(1, 3), idiv(-1, 3), divmod(7, 2), divmod(-7, 2), divmod(7, -2), divmod(-7, -2), divmod(6, 3), divmod(0, -5), divmod(5, 0 - 9223372036854775807 - 1), divmod(0 - 9223372036854775807 - 1, 9223372036854775807), [q, r]]\n",
         )],
     );
@@ -161,7 +161,7 @@ fn floor_ceil_round_values() {
     let v = entry_result(
         "rounding",
         &[(
-            "main.cel",
+            "main.lv",
             "from std.math import floor, ceil, round\nresult = [floor(2.5), floor(-2.5), floor(2.0), floor(-2.0), floor(7), floor(-7), floor(0.5), floor(-0.5), floor(2.9), floor(-2.1), ceil(2.5), ceil(-2.5), ceil(2.0), ceil(-2.0), ceil(7), ceil(-7), ceil(0.5), ceil(-0.5), ceil(2.1), ceil(-2.9), round(2.5), round(-2.5), round(2.4), round(-2.4), round(2.6), round(-2.6), round(0.5), round(-0.5), round(0.4), round(-0.4), round(7), round(-7), round(7.0), round(-7.0), [type(floor(2.5)), type(ceil(2)), type(round(2.5))]]\n",
         )],
     );
@@ -291,7 +291,7 @@ fn no_extra_exports_and_private_names() {
 #[test]
 fn missing_from_import_and_unknown_std_module_are_not_found() {
     let project = TempProject::new("frommissing");
-    project.write("main.cel", "from std.math import nosuch\nresult = 1\n");
+    project.write("main.lv", "from std.math import nosuch\nresult = 1\n");
     let mut interp = Interpreter::new();
     interp.register_bundled_modules().expect("register bundled");
     let err = interp
@@ -319,7 +319,7 @@ fn missing_from_import_and_unknown_std_module_are_not_found() {
 #[test]
 fn bare_interpreter_without_bundled_registration_does_not_find_std_math() {
     let project = TempProject::new("bare");
-    project.write("std/math.cel", "v = 999\npi = 0\n");
+    project.write("std/math.lv", "v = 999\npi = 0\n");
     let mut interp = Interpreter::new();
     interp.set_project_root(project.dir.clone());
     let e = run_err(&mut interp, "import std.math\n");
@@ -333,7 +333,7 @@ fn bundled_registration_rules() {
     // embedder API...
     let mut interp = Interpreter::new();
     let err = interp
-        .register_native_module(celeris_stdlib::math_module())
+        .register_native_module(levitas_stdlib::math_module())
         .unwrap_err();
     assert!(err.contains("'std' is reserved"), "{err}");
     // ...bundled registration accepts std.* only, once.
@@ -357,10 +357,10 @@ fn bundled_registration_rules() {
 #[test]
 fn std_math_wins_over_std_file_in_entry_mode_and_initializes_once() {
     let project = TempProject::new("entrymode");
-    // A decoy std/math.cel file must never be consulted (SPEC 10.2).
-    project.write("std/math.cel", "v = 999\npi = 0\n");
-    project.write("a.cel", "from std.math import idiv\nmyidiv = idiv\n");
-    project.write("main.cel", "import std.math\nimport a\nfrom std.math import pi\nresult = [math.pi == pi, a.myidiv == math.idiv, math.idiv(-7, 2)]\n");
+    // A decoy std/math.lv file must never be consulted (SPEC 10.2).
+    project.write("std/math.lv", "v = 999\npi = 0\n");
+    project.write("a.lv", "from std.math import idiv\nmyidiv = idiv\n");
+    project.write("main.lv", "import std.math\nimport a\nfrom std.math import pi\nresult = [math.pi == pi, a.myidiv == math.idiv, math.idiv(-7, 2)]\n");
     let mut interp = Interpreter::new();
     interp.register_bundled_modules().expect("register bundled");
     interp

@@ -1,6 +1,6 @@
-use celeris_core::Value;
-use celeris_syntax::ast::Stmt;
-use celeris_executor::Interpreter;
+use levitas_core::Value;
+use levitas_syntax::ast::Stmt;
+use levitas_executor::Interpreter;
 use std::io::Write;
 
 /// Run the interactive REPL until EOF or `exit`/`quit`.
@@ -11,7 +11,7 @@ pub fn run(version: &str) -> i32 {
 /// Run the REPL with an explicit project root override (`--root`); without
 /// one the project root is the process working directory at startup (§9.7).
 pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
-    println!("celeris {} - type 'exit' to quit, multi-line blocks are joined automatically", version);
+    println!("lv {} - type 'exit' to quit, multi-line blocks are joined automatically", version);
     let mut interp = Interpreter::new();
     // The CLI enables all bundled modules (SPEC 10.6), including in the REPL.
     if let Err(e) = interp.register_bundled_modules() {
@@ -28,7 +28,7 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
     }
     let stdin = std::io::stdin();
     let mut buffer = String::new();
-    let mut prompt = "celeris> ";
+    let mut prompt = "lv> ";
     loop {
         print!("{}", prompt);
         let _ = std::io::stdout().flush();
@@ -47,7 +47,7 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
         buffer.push_str(&line);
         if buffer.trim().is_empty() {
             buffer.clear();
-            prompt = "celeris> ";
+            prompt = "lv> ";
             continue;
         }
         if buffer.trim() == "exit" || buffer.trim() == "quit" {
@@ -56,7 +56,7 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
         match parse_source_full(&buffer) {
             Ok(stmts) => {
                 buffer.clear();
-                prompt = "celeris> ";
+                prompt = "lv> ";
                 match interp.run_repl(&stmts) {
                     Ok(Some(value)) if !matches!(value, Value::None) => println!("{}", value.repr()),
                     Ok(_) => {}
@@ -68,7 +68,7 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
                     prompt = "... ";
                 } else {
                     buffer.clear();
-                    prompt = "celeris> ";
+                    prompt = "lv> ";
                     eprintln!("Error: {}", msg);
                 }
             }
@@ -77,7 +77,7 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
 }
 
 fn parse_source_full(source: &str) -> Result<Vec<Stmt>, (String, bool)> {
-    celeris_syntax::parse_source(source).map_err(|e| (e.to_string(), e.is_eof))
+    levitas_syntax::parse_source(source).map_err(|e| (e.to_string(), e.is_eof))
 }
 
 #[cfg(test)]

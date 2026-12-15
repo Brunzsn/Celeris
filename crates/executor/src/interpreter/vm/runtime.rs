@@ -8,14 +8,14 @@ use super::super::{
     captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
 };
-use celeris_analysis::bindings::collect_bindings;
-use celeris_core::error::{IResult, RuntimeError};
-use celeris_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
-use celeris_core::value::{
+use levitas_analysis::bindings::collect_bindings;
+use levitas_core::error::{IResult, RuntimeError};
+use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
+use levitas_core::value::{
     validate_map_key, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
-use celeris_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
-use celeris_syntax::ast::{BinaryOp, Stmt, UnaryOp};
+use levitas_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
+use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::rc::Rc;
 
 enum Step {
@@ -247,7 +247,7 @@ impl Interpreter {
         }
         let has_trailing_expr = stmts
             .last()
-            .map(|s| matches!(s.kind, celeris_syntax::ast::StmtKind::Expr(_)))
+            .map(|s| matches!(s.kind, levitas_syntax::ast::StmtKind::Expr(_)))
             .unwrap_or(false);
         let root_id = self.vm_compile_unit(stmts, 0, true, true, false)?;
         let frame = self.vm_root_frame(root_id, 0);

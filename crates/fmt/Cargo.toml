@@ -1,8 +1,8 @@
 [package]
-name = "celeris-fmt"
+name = "levitas-fmt"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-celeris-syntax.workspace = true
-celeris-diagnostics.workspace = true
+levitas-syntax.workspace = true
+levitas-diagnostics.workspace = true

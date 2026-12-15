@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use celeris_core::host::{
+use levitas_core::host::{
     Callback, HostContext, HostDescriptor, HostError, HostType, NativeModule, NativeResult,
 };
-use celeris_core::{Arity, RuntimeError, Value};
-use celeris_syntax::{lexer, parser};
-use celeris_executor::Interpreter;
+use levitas_core::{Arity, RuntimeError, Value};
+use levitas_syntax::{lexer, parser};
+use levitas_executor::Interpreter;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -165,7 +165,7 @@ struct TempProject {
 impl TempProject {
     fn new(name: &str) -> TempProject {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("celeris-cell-{}-{}-{}", std::process::id(), name, n));
+        let dir = std::env::temp_dir().join(format!("levitas-cell-{}-{}-{}", std::process::id(), name, n));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp project");
         TempProject { dir }
@@ -178,7 +178,7 @@ impl TempProject {
         std::fs::write(&path, contents).expect("write file");
     }
     fn entry(&self) -> PathBuf {
-        self.dir.join("main.cel")
+        self.dir.join("main.lv")
     }
 }
 
@@ -188,7 +188,7 @@ impl Drop for TempProject {
     }
 }
 
-fn parse(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
+fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
 }
@@ -462,8 +462,8 @@ fn imported_and_namespace_exported_cells_are_shared_and_settable() {
     let v = entry_result(
         "importedcell",
         &[
-            ("shared.cel", "from std.cell import cell\nc = cell(10)\nitems = [cell(1)]\n"),
-            ("main.cel", "from shared import c, items\nc.set(42)\nitems[0].set(43)\nresult = [c.get(), items[0].get()]\n"),
+            ("shared.lv", "from std.cell import cell\nc = cell(10)\nitems = [cell(1)]\n"),
+            ("main.lv", "from shared import c, items\nc.set(42)\nitems[0].set(43)\nresult = [c.get(), items[0].get()]\n"),
         ],
     );
     assert_eq!(v.repr(), "[42, 43]");
@@ -471,8 +471,8 @@ fn imported_and_namespace_exported_cells_are_shared_and_settable() {
     let v = entry_result(
         "nscell",
         &[
-            ("shared.cel", "from std.cell import cell\nc = cell(10)\n"),
-            ("main.cel", "import shared\nshared.c.set(77)\nresult = [shared.c.get(), type(shared.c), string(shared.c)]\n"),
+            ("shared.lv", "from std.cell import cell\nc = cell(10)\n"),
+            ("main.lv", "import shared\nshared.c.set(77)\nresult = [shared.c.get(), type(shared.c), string(shared.c)]\n"),
         ],
     );
     assert_eq!(v.repr(), "[77, \"cell\", \"<cell>\"]");
@@ -480,8 +480,8 @@ fn imported_and_namespace_exported_cells_are_shared_and_settable() {
     let msg = entry_err(
         "importedrebind",
         &[
-            ("shared.cel", "from std.cell import cell\nc = cell(10)\n"),
-            ("main.cel", "from shared import c\nc = cell(0)\nresult = 1\n"),
+            ("shared.lv", "from std.cell import cell\nc = cell(10)\n"),
+            ("main.lv", "from shared import c\nc = cell(0)\nresult = 1\n"),
         ],
     );
     // Static validation (SPEC 9.5): a top-level assignment to the imported
@@ -491,8 +491,8 @@ fn imported_and_namespace_exported_cells_are_shared_and_settable() {
     let msg = entry_err(
         "nscowmut",
         &[
-            ("shared.cel", "items = [1, 2]\n"),
-            ("main.cel", "import shared\nshared.items.append(3)\nresult = 1\n"),
+            ("shared.lv", "items = [1, 2]\n"),
+            ("main.lv", "import shared\nshared.items.append(3)\nresult = 1\n"),
         ],
     );
     assert!(msg.contains("module 'shared' is read-only: cannot mutate '.items'"), "{}", msg);
@@ -744,7 +744,7 @@ fn entry_file_run_collects_unreachable_cycles_at_end() {
     DROPS.store(0, Ordering::SeqCst);
     let project = TempProject::new("entrycollect");
     project.write(
-        "main.cel",
+        "main.lv",
         "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nc = cell(make_dropbox())\nh = c.get()\nc.set([c, h])\nc = none\nh = none\n",
     );
     let mut interp = Interpreter::new();

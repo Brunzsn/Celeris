@@ -6,8 +6,8 @@
 //! the v1 surface). Declared through the NativeModule descriptor API
 //! (SPEC 10.6); materialization is lazy (first import) in the engine.
 
-use celeris_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
-use celeris_core::value::{Number, Value};
+use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
+use levitas_core::value::{Number, Value};
 
 /// Build the `std.math` native module descriptor. Building the descriptor
 /// runs no module code and allocates no namespace; the engine materializes

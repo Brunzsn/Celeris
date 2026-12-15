@@ -1,7 +1,7 @@
-use celeris_analysis::analyze;
-use celeris_diagnostics::{Diagnostic, SourceMap};
-use celeris_stdlib::is_builtin;
-use celeris_syntax::ast::{AssignOp, BinaryOp, Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
+use levitas_analysis::analyze;
+use levitas_diagnostics::{Diagnostic, SourceMap};
+use levitas_stdlib::is_builtin;
+use levitas_syntax::ast::{AssignOp, BinaryOp, Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
 
 /// Lint one source file without executing it.
 ///
@@ -12,7 +12,7 @@ use celeris_syntax::ast::{AssignOp, BinaryOp, Expr, ExprKind, FormattedPart, Mat
 /// - `empty-block`: a function, loop, or `if` branch has an empty body
 /// - `float-equality`: an equality comparison involves a fractional literal
 pub fn lint_source(source: &str) -> Vec<Diagnostic> {
-    let parsed = match celeris_syntax::parse_tool(source) {
+    let parsed = match levitas_syntax::parse_tool(source) {
         Ok(parsed) => parsed,
         Err(e) => return vec![Diagnostic::error(Some("syntax"), e.span, e.message)],
     };
@@ -241,7 +241,7 @@ fn check_pattern_names(pattern: &Expr, map: &SourceMap<'_>, out: &mut Vec<Diagno
 
 fn is_fractional_literal(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::NumberLit(celeris_syntax::Number::Float(f)) => f.is_finite() && f.fract() != 0.0,
+        ExprKind::NumberLit(levitas_syntax::Number::Float(f)) => f.is_finite() && f.fract() != 0.0,
         _ => false,
     }
 }

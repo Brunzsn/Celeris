@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-/// Stable Celeris error kinds used by the host API (SPEC 6.2).
+/// Stable Levitas error kinds used by the host API (SPEC 6.2).
 pub const KIND_HOST: &str = "host";
 pub const KIND_IO: &str = "io";
 pub const KIND_TYPE: &str = "type";

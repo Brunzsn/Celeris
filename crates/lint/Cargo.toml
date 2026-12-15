@@ -1,10 +1,10 @@
 [package]
-name = "celeris-lint"
+name = "levitas-lint"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-celeris-syntax.workspace = true
-celeris-analysis.workspace = true
-celeris-diagnostics.workspace = true
-celeris-stdlib.workspace = true
+levitas-syntax.workspace = true
+levitas-analysis.workspace = true
+levitas-diagnostics.workspace = true
+levitas-stdlib.workspace = true

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Celeris syntax front end: source text to a typed AST, with byte spans,
+//! Levitas syntax front end: source text to a typed AST, with byte spans,
 //! tooling trivia (comments/whitespace), and a unified parse entry point.
 //!
 //! This crate is the single syntax authority for the runtime and all tools.
@@ -12,7 +12,7 @@ pub mod lexer;
 pub mod number;
 pub mod parser;
 
-pub use celeris_diagnostics::Span;
+pub use levitas_diagnostics::Span;
 pub use number::Number;
 
 use ast::Stmt;
@@ -112,7 +112,7 @@ pub fn parse_tool(source: &str) -> Result<ParsedSource, SyntaxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeris_diagnostics::{SourceMap, Span};
+    use levitas_diagnostics::{SourceMap, Span};
 
     #[test]
     fn lexer_tokens_carry_spans_and_tooling_keeps_trivia() {

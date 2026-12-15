@@ -8,14 +8,14 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-celeris = { path = "crates/celeris" }
-celeris-core = { path = "crates/core" }
-celeris-diagnostics = { path = "crates/diagnostics" }
-celeris-syntax = { path = "crates/syntax" }
-celeris-stdlib = { path = "crates/stdlib" }
-celeris-executor = { path = "crates/executor" }
-celeris-analysis = { path = "crates/analysis" }
-celeris-lint = { path = "crates/lint" }
-celeris-fmt = { path = "crates/fmt" }
-celeris-test = { path = "crates/test" }
-celeris-repl = { path = "crates/repl" }
+levitas = { path = "crates/levitas" }
+levitas-core = { path = "crates/core" }
+levitas-diagnostics = { path = "crates/diagnostics" }
+levitas-syntax = { path = "crates/syntax" }
+levitas-stdlib = { path = "crates/stdlib" }
+levitas-executor = { path = "crates/executor" }
+levitas-analysis = { path = "crates/analysis" }
+levitas-lint = { path = "crates/lint" }
+levitas-fmt = { path = "crates/fmt" }
+levitas-test = { path = "crates/test" }
+levitas-repl = { path = "crates/repl" }

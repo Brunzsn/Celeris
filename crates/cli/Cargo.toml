@@ -1,18 +1,18 @@
 [package]
-name = "celeris-cli"
+name = "levitas-cli"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "celeris"
+name = "lv"
 path = "src/main.rs"
 
 [dependencies]
-celeris.workspace = true
-celeris-core.workspace = true
-celeris-diagnostics.workspace = true
-celeris-executor.workspace = true
-celeris-lint.workspace = true
-celeris-fmt.workspace = true
-celeris-test.workspace = true
-celeris-repl.workspace = true
+levitas.workspace = true
+levitas-core.workspace = true
+levitas-diagnostics.workspace = true
+levitas-executor.workspace = true
+levitas-lint.workspace = true
+levitas-fmt.workspace = true
+levitas-test.workspace = true
+levitas-repl.workspace = true

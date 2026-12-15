@@ -1,10 +1,10 @@
-use celeris_core::Value;
-use celeris_executor::{Engine, Interpreter};
+use levitas_core::Value;
+use levitas_executor::{Engine, Interpreter};
 
 fn run_both(src: &str) -> (String, String) {
-    let tokens = celeris_syntax::lexer::lex(src).expect("lex");
-    let stmts = celeris_syntax::parser::parse(tokens).expect("parse");
-    let fmt = |res: Result<Option<Value>, celeris_core::RuntimeError>| match res {
+    let tokens = levitas_syntax::lexer::lex(src).expect("lex");
+    let stmts = levitas_syntax::parser::parse(tokens).expect("parse");
+    let fmt = |res: Result<Option<Value>, levitas_core::RuntimeError>| match res {
         Ok(Some(v)) => format!("ok:{}", v.repr()),
         Ok(None) => "ok:none".to_string(),
         Err(e) => format!("err:{}:{}:{}", e.kind, e.msg, e.line),
@@ -17,8 +17,8 @@ fn run_both(src: &str) -> (String, String) {
 }
 
 fn check(name: &str, src: &str) {
-    let toks = celeris_syntax::lexer::lex(src).unwrap_or_else(|e| panic!("lex {name}: {e:?}"));
-    celeris_syntax::parser::parse(toks).unwrap_or_else(|e| panic!("parse {name}: {e:?}"));
+    let toks = levitas_syntax::lexer::lex(src).unwrap_or_else(|e| panic!("lex {name}: {e:?}"));
+    levitas_syntax::parser::parse(toks).unwrap_or_else(|e| panic!("parse {name}: {e:?}"));
     let (vm, tw) = run_both(src);
     assert_eq!(vm, tw, "case {name}:\nvm={vm}\ntree={tw}\nsource:\n{src}");
 }

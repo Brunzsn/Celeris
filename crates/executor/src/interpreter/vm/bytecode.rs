@@ -5,8 +5,8 @@
 //! prefix followed by one raw 32-bit value word per widened operand. Jump
 //! instructions carry a signed offset in their single word.
 
-use celeris_syntax::ast::BinaryOp;
-use celeris_core::Value;
+use levitas_syntax::ast::BinaryOp;
+use levitas_core::Value;
 
 // ---- opcodes --------------------------------------------------------------
 

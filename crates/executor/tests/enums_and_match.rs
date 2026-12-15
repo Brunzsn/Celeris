@@ -3,9 +3,9 @@
 //! Programs run through the lexer, parser, and tree-walking interpreter;
 //! the trailing expression statement's value is the test result.
 
-use celeris_core::Value;
-use celeris_syntax::{lexer, parser};
-use celeris_executor::Interpreter;
+use levitas_core::Value;
+use levitas_syntax::{lexer, parser};
+use levitas_executor::Interpreter;
 
 fn run(source: &str) -> Result<Value, String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
@@ -535,7 +535,7 @@ impl TempProject {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("celeris-enum-modules-{}-{}-{}", std::process::id(), name, n));
+        let dir = std::env::temp_dir().join(format!("levitas-enum-modules-{}-{}-{}", std::process::id(), name, n));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp project");
         TempProject { dir }
@@ -545,7 +545,7 @@ impl TempProject {
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).expect("create parent"); }
         std::fs::write(&path, contents).expect("write file");
     }
-    fn entry(&self) -> std::path::PathBuf { self.dir.join("main.cel") }
+    fn entry(&self) -> std::path::PathBuf { self.dir.join("main.lv") }
 }
 
 impl Drop for TempProject {
@@ -573,40 +573,40 @@ fn entry_err(name: &str, files: &[(&str, &str)]) -> String {
 fn module_exported_enums_construct_and_match() {
     let shapes = "enum Shape { Circle { radius }, Empty }\n";
     // Construction through a module namespace (dotted head).
-    let v = entry_result("nsconstruct", &[("shapes.cel", shapes), ("main.cel", "import shapes\nresult = shapes.Shape.Circle { radius: 2 }\n")]);
+    let v = entry_result("nsconstruct", &[("shapes.lv", shapes), ("main.lv", "import shapes\nresult = shapes.Shape.Circle { radius: 2 }\n")]);
     assert_eq!(v.repr(), "Shape.Circle { radius: 2 }");
     // From-imported enum type constructs variants directly.
-    let v = entry_result("fromconstruct", &[("shapes.cel", shapes), ("main.cel", "from shapes import Shape\nresult = Shape.Empty\n")]);
+    let v = entry_result("fromconstruct", &[("shapes.lv", shapes), ("main.lv", "from shapes import Shape\nresult = Shape.Empty\n")]);
     assert_eq!(v.repr(), "Shape.Empty");
     // Variant patterns with namespace and imported heads.
-    let v = entry_result("nspattern", &[("shapes.cel", shapes), ("main.cel", "import shapes\nresult = match (shapes.Shape.Circle { radius: 7 }) { shapes.Shape.Circle { radius } => radius _ => 0 }\n")]);
+    let v = entry_result("nspattern", &[("shapes.lv", shapes), ("main.lv", "import shapes\nresult = match (shapes.Shape.Circle { radius: 7 }) { shapes.Shape.Circle { radius } => radius _ => 0 }\n")]);
     assert_eq!(v.repr(), "7");
-    let v = entry_result("frompattern", &[("shapes.cel", shapes), ("main.cel", "from shapes import Shape\nresult = match (Shape.Circle { radius: 8 }) { Shape.Circle { radius } => radius _ => 0 }\n")]);
+    let v = entry_result("frompattern", &[("shapes.lv", shapes), ("main.lv", "from shapes import Shape\nresult = match (Shape.Circle { radius: 8 }) { Shape.Circle { radius } => radius _ => 0 }\n")]);
     assert_eq!(v.repr(), "8");
     // Exported enum values keep their declaring module's nominal identity.
-    let v = entry_result("nsvalue", &[("shapes.cel", "enum Color { Red }\nc = Color.Red\n"), ("main.cel", "import shapes\nresult = [shapes.c, type(shapes.c), shapes.c == shapes.Color.Red]\n")]);
+    let v = entry_result("nsvalue", &[("shapes.lv", "enum Color { Red }\nc = Color.Red\n"), ("main.lv", "import shapes\nresult = [shapes.c, type(shapes.c), shapes.c == shapes.Color.Red]\n")]);
     assert_eq!(v.repr(), "[Color.Red, \"Color\", true]");
 }
 
 #[test]
 fn module_enum_identity_and_privacy() {
     // A same-named local declaration is a different enum type.
-    let v = entry_result("identity", &[("shapes.cel", "enum Shape { Circle { radius } }\n"), ("main.cel", "import shapes\nenum Shape { Circle { radius } }\nresult = shapes.Shape.Circle { radius: 1 } == Shape.Circle { radius: 1 }\n")]);
+    let v = entry_result("identity", &[("shapes.lv", "enum Shape { Circle { radius } }\n"), ("main.lv", "import shapes\nenum Shape { Circle { radius } }\nresult = shapes.Shape.Circle { radius: 1 } == Shape.Circle { radius: 1 }\n")]);
     assert_eq!(v.repr(), "false");
-    let v = entry_result("identitypat", &[("shapes.cel", "enum Shape { Circle { radius } }\n"), ("main.cel", "import shapes\nenum Shape { Circle { radius } }\nresult = match (shapes.Shape.Circle { radius: 1 }) { Shape.Circle { radius } => 'local' _ => 'other' }\n")]);
+    let v = entry_result("identitypat", &[("shapes.lv", "enum Shape { Circle { radius } }\n"), ("main.lv", "import shapes\nenum Shape { Circle { radius } }\nresult = match (shapes.Shape.Circle { radius: 1 }) { Shape.Circle { radius } => 'local' _ => 'other' }\n")]);
     assert_eq!(v.repr(), "\"other\"");
     // Private (_-prefixed) enum declarations are not exported.
-    let err = entry_err("privateattr", &[("shapes.cel", "enum _Hidden { A }\n"), ("main.cel", "import shapes\nresult = shapes._Hidden\n")]);
+    let err = entry_err("privateattr", &[("shapes.lv", "enum _Hidden { A }\n"), ("main.lv", "import shapes\nresult = shapes._Hidden\n")]);
     assert!(err.contains("is private"), "{}", err);
-    let err = entry_err("privatefrom", &[("shapes.cel", "enum _Hidden { A }\n"), ("main.cel", "from shapes import _Hidden\nresult = _Hidden.A\n")]);
+    let err = entry_err("privatefrom", &[("shapes.lv", "enum _Hidden { A }\n"), ("main.lv", "from shapes import _Hidden\nresult = _Hidden.A\n")]);
     assert!(err.contains("is private"), "{}", err);
     // Namespaces and imported enum bindings are read-only.
-    let err = entry_err("nsreadonly", &[("shapes.cel", "enum Shape { Empty }\n"), ("main.cel", "import shapes\nshapes.Shape = 5\n")]);
+    let err = entry_err("nsreadonly", &[("shapes.lv", "enum Shape { Empty }\n"), ("main.lv", "import shapes\nshapes.Shape = 5\n")]);
     assert!(err.contains("read-only"), "{}", err);
-    let err = entry_err("impreadonly", &[("shapes.cel", "enum Shape { Empty }\n"), ("main.cel", "from shapes import Shape\nShape = 5\n")]);
+    let err = entry_err("impreadonly", &[("shapes.lv", "enum Shape { Empty }\n"), ("main.lv", "from shapes import Shape\nShape = 5\n")]);
     assert!(err.contains("import"), "{}", err);
     // Records and enums mixed across modules.
-    let v = entry_result("mixedmod", &[("geo.cel", "record Point { x, y }\nenum E { V { p } }\n"), ("main.cel", "import geo\nresult = match (geo.E.V { p: geo.Point { x: 4, y: 5 } }) { geo.E.V { p } => p.x + p.y _ => 0 }\n")]);
+    let v = entry_result("mixedmod", &[("geo.lv", "record Point { x, y }\nenum E { V { p } }\n"), ("main.lv", "import geo\nresult = match (geo.E.V { p: geo.Point { x: 4, y: 5 } }) { geo.E.V { p } => p.x + p.y _ => 0 }\n")]);
     assert_eq!(v.repr(), "9");
 }
 

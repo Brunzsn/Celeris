@@ -20,7 +20,7 @@ impl TempProject {
     fn new(name: &str) -> TempProject {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "celeris-stdmath-cli-{}-{}-{}",
+            "levitas-stdmath-cli-{}-{}-{}",
             std::process::id(),
             name,
             n
@@ -37,7 +37,7 @@ impl TempProject {
         std::fs::write(&path, contents).expect("write file");
     }
     fn entry(&self) -> PathBuf {
-        self.dir.join("main.cel")
+        self.dir.join("main.lv")
     }
 }
 
@@ -48,14 +48,14 @@ impl Drop for TempProject {
 }
 
 fn run_cli(args: &[&str], stdin_data: Option<&str>) -> Output {
-    let exe = env!("CARGO_BIN_EXE_celeris");
+    let exe = env!("CARGO_BIN_EXE_lv");
     let mut command = Command::new(exe);
     command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn celeris");
+    let mut child = command.spawn().expect("spawn lv");
     if let Some(data) = stdin_data {
         child
             .stdin
@@ -64,7 +64,7 @@ fn run_cli(args: &[&str], stdin_data: Option<&str>) -> Output {
             .write_all(data.as_bytes())
             .expect("write stdin");
     }
-    child.wait_with_output().expect("wait celeris")
+    child.wait_with_output().expect("wait lv")
 }
 
 fn stdout(out: &Output) -> String {
@@ -78,9 +78,9 @@ fn stderr(out: &Output) -> String {
 fn cli_run_import_and_from_import_std_math_over_std_file() {
     let project = TempProject::new("run");
     // Decoy file: the std segment must resolve to the native registry.
-    project.write("std/math.cel", "v = 999\npi = 0\n");
+    project.write("std/math.lv", "v = 999\npi = 0\n");
     project.write(
-        "main.cel",
+        "main.lv",
         "import std.math\nfrom std.math import idiv, divmod, floor, ceil, round, pi, e\nprint(math.pi)\nprint(pi)\nprint(e)\nprint(idiv(-7, 2))\nprint(divmod(-7, 2))\n[q, r] = divmod(7, -2)\nprint(q)\nprint(r)\nprint(floor(2.5))\nprint(ceil(2.5))\nprint(round(-2.5))\nprint(string(math.idiv))\nprint(type(math.idiv))\nprint(string(math))\n",
     );
     let entry = project.entry();
@@ -110,7 +110,7 @@ fn cli_run_import_and_from_import_std_math_over_std_file() {
 fn cli_run_subcommand_also_enables_std_math() {
     let project = TempProject::new("runsub");
     project.write(
-        "main.cel",
+        "main.lv",
         "from std.math import round\nprint(round(2.5))\nprint(round(-2.5))\n",
     );
     let entry = project.entry();
@@ -122,7 +122,7 @@ fn cli_run_subcommand_also_enables_std_math() {
 #[test]
 fn cli_unknown_std_module_and_missing_export_are_load_errors() {
     let project = TempProject::new("unknown");
-    project.write("main.cel", "print(\"before\")\nimport std.nothere\n");
+    project.write("main.lv", "print(\"before\")\nimport std.nothere\n");
     let entry = project.entry();
     let out = run_cli(&[entry.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
@@ -134,7 +134,7 @@ fn cli_unknown_std_module_and_missing_export_are_load_errors() {
     );
 
     let project2 = TempProject::new("missingexport");
-    project2.write("main.cel", "from std.math import sin\nprint(sin(1))\n");
+    project2.write("main.lv", "from std.math import sin\nprint(sin(1))\n");
     let entry2 = project2.entry();
     let out2 = run_cli(&[entry2.to_str().expect("path")], None);
     assert_eq!(out2.status.code(), Some(1));
@@ -145,9 +145,9 @@ fn cli_unknown_std_module_and_missing_export_are_load_errors() {
     );
 
     let project3 = TempProject::new("noextra");
-    project3.write("main.cel", "import std.math\nprint(std.math.sqrt(4))\n");
+    project3.write("main.lv", "import std.math\nprint(std.math.sqrt(4))\n");
     // `std` alone is not a binding; use the namespace binding instead.
-    project3.write("main.cel", "import std.math\nprint(math.sqrt(4))\n");
+    project3.write("main.lv", "import std.math\nprint(math.sqrt(4))\n");
     let entry3 = project3.entry();
     let out3 = run_cli(&[entry3.to_str().expect("path")], None);
     assert_eq!(out3.status.code(), Some(1));

@@ -4,7 +4,7 @@
 //! destructuring / loop / catch / match-pattern bindings anywhere in the body
 //! (not descending into nested function bodies).
 
-use celeris_syntax::ast::{AssignOp, Expr, ExprKind, FormattedPart, MatchBody, Param, Pattern, Stmt, StmtKind};
+use levitas_syntax::ast::{AssignOp, Expr, ExprKind, FormattedPart, MatchBody, Param, Pattern, Stmt, StmtKind};
 use std::collections::HashSet;
 
 pub fn collect_pattern_bindings(pattern: &Expr, bound: &mut HashSet<String>) {

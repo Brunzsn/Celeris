@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-use celeris_core::host::{
+use levitas_core::host::{
     HostContext, HostDescriptor, HostError, HostType, MethodKind, NativeExport, NativeModule,
     NativeResult,
 };
-use celeris_core::{Arity, RuntimeError, Value};
-use celeris_syntax::{lexer, parser};
-use celeris_executor::Interpreter;
+use levitas_core::{Arity, RuntimeError, Value};
+use levitas_syntax::{lexer, parser};
+use levitas_executor::Interpreter;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -28,7 +28,7 @@ fn serial_lock() -> MutexGuard<'static, ()> {
 
 struct Counter {
     value: RefCell<i64>,
-    callback: RefCell<Option<celeris_core::Callback>>,
+    callback: RefCell<Option<levitas_core::Callback>>,
     fail_close: bool,
 }
 
@@ -242,7 +242,7 @@ fn dropseq_step(s: &DropSeq) -> Result<Option<Value>, HostError> {
 // ---- captured callback slot --------------------------------------------------
 
 thread_local! {
-    static CAPTURED: RefCell<Option<celeris_core::Callback>> = RefCell::new(None);
+    static CAPTURED: RefCell<Option<levitas_core::Callback>> = RefCell::new(None);
 }
 
 // ---- native functions --------------------------------------------------------
@@ -416,7 +416,7 @@ struct TempProject {
 impl TempProject {
     fn new(name: &str) -> TempProject {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("celeris-host-{}-{}-{}", std::process::id(), name, n));
+        let dir = std::env::temp_dir().join(format!("levitas-host-{}-{}-{}", std::process::id(), name, n));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp project");
         TempProject { dir }
@@ -429,7 +429,7 @@ impl TempProject {
         std::fs::write(&path, contents).expect("write file");
     }
     fn entry(&self) -> PathBuf {
-        self.dir.join("main.cel")
+        self.dir.join("main.lv")
     }
 }
 
@@ -439,7 +439,7 @@ impl Drop for TempProject {
     }
 }
 
-fn parse(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
+fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
 }
@@ -1017,7 +1017,7 @@ fn lazy_init_failure_aborts_before_importer_body_runs() {
     let touches_before = TOUCHES.load(Ordering::SeqCst);
     let fails_before = FAIL_INIT_CALLS.load(Ordering::SeqCst);
     let project = TempProject::new("initfail");
-    project.write("main.cel", "from myapp.test import touch\nimport myapp.failmod\ntouch()\nresult = 1\n");
+    project.write("main.lv", "from myapp.test import touch\nimport myapp.failmod\ntouch()\nresult = 1\n");
     let mut interp = Interpreter::new();
     interp.register_native_module(test_module()).expect("register test");
     interp.register_native_module(failing_module()).expect("register failing");
@@ -1031,9 +1031,9 @@ fn lazy_init_failure_aborts_before_importer_body_runs() {
 #[test]
 fn registry_takes_precedence_over_file_and_file_modules_still_work() {
     let project = TempProject::new("precedence");
-    project.write("myapp/test.cel", "v = 999\nfunction val() { return 999 }\n");
-    project.write("helper.cel", "function seven() { return 7 }\n");
-    project.write("main.cel", "import myapp.test\nimport helper\nresult = [test.answer, test.add(40, 2), helper.seven()]\n");
+    project.write("myapp/test.lv", "v = 999\nfunction val() { return 999 }\n");
+    project.write("helper.lv", "function seven() { return 7 }\n");
+    project.write("main.lv", "import myapp.test\nimport helper\nresult = [test.answer, test.add(40, 2), helper.seven()]\n");
     let mut interp = Interpreter::new();
     interp.register_native_module(test_module()).expect("register native");
     interp.run_entry_file(&project.entry()).expect("entry should run");
@@ -1044,14 +1044,14 @@ fn registry_takes_precedence_over_file_and_file_modules_still_work() {
 #[test]
 fn from_import_private_and_missing_native_exports_are_load_errors() {
     let project = TempProject::new("privload");
-    project.write("main.cel", "from myapp.test import _secret\nresult = 1\n");
+    project.write("main.lv", "from myapp.test import _secret\nresult = 1\n");
     let mut interp = Interpreter::new();
     interp.register_native_module(test_module()).expect("register");
     let err = interp.run_entry_file(&project.entry()).expect_err("private from-import must fail");
     assert!(err.msg.contains("name '_secret' in module 'myapp.test' is private"), "{}", err.msg);
 
     let project2 = TempProject::new("missload");
-    project2.write("main.cel", "from myapp.test import nope\nresult = 1\n");
+    project2.write("main.lv", "from myapp.test import nope\nresult = 1\n");
     let mut interp2 = Interpreter::new();
     interp2.register_native_module(test_module()).expect("register");
     let err2 = interp2.run_entry_file(&project2.entry()).expect_err("missing from-import must fail");
@@ -1259,8 +1259,8 @@ break }
 #[test]
 fn file_module_exported_host_handle_mutates_through_namespace_and_import() {
     let project = TempProject::new("filehost");
-    project.write("a.cel", "from myapp.test import make_counter\nshared = make_counter(20)\n");
-    project.write("main.cel", "import a\nfrom a import shared\na.shared.inc()\nresult = [shared.get(), a.shared.get(), shared == a.shared]\n");
+    project.write("a.lv", "from myapp.test import make_counter\nshared = make_counter(20)\n");
+    project.write("main.lv", "import a\nfrom a import shared\na.shared.inc()\nresult = [shared.get(), a.shared.get(), shared == a.shared]\n");
     let mut interp = Interpreter::new();
     interp.register_native_module(test_module()).expect("register native");
     interp.run_entry_file(&project.entry()).expect("entry should run");

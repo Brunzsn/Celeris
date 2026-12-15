@@ -1,4 +1,4 @@
-# Celeris Architecture
+# Levitas Architecture
 
 This document records the implementation architecture behind the language
 specification (`SPEC.md`). The spec defines behavior and compatibility
@@ -8,11 +8,11 @@ tooling share one front end without adding startup cost to scripts.
 ## Layers
 
 ```
-                               source text (.cel)
+                               source text (.lv)
                                       │
                                       ▼
               ┌──────────────────────────────────────────┐
-              │ celeris-syntax                           │
+              │ levitas-syntax                           │
               │  lexer: Token { kind, Span } + trivia    │
               │  parser: AST, ParseError { Span }        │
               │  number: shared numeric literal model    │
@@ -23,14 +23,14 @@ tooling share one front end without adding startup cost to scripts.
                       │ AST/literals   │ tool AST +  │ tool AST
                       ▼                │ trivia     ▼
         ┌───────────────────────┐      │  ┌───────────────────────────┐
-        │ celeris-core          │      │  │ celeris-fmt               │
+        │ levitas-core          │      │  │ levitas-fmt               │
         │ values · COW · host   │      │  │ syntax-only layout pass   │
         │ ops · runtime errors  │      │  │ (parse_tool validation;   │
         └───────────┬───────────┘      │  │  no resolver/evaluation)  │
                     │ runtime values   │  └───────────────────────────┘
                     │                  ▼
                     │        ┌───────────────────────────┐
-                    │        │ celeris-analysis          │
+                    │        │ levitas-analysis          │
                     │        │ bindings: function-wide   │
                     │        │ locals / pattern bindings │
                     │        │ analyze() facts +         │
@@ -39,7 +39,7 @@ tooling share one front end without adding startup cost to scripts.
                     │               │ facts        │ facts
                     ▼               ▼              ▼
         ┌────────────────────────────────┐  ┌────────────────────────────┐
-        │ celeris-executor               │  │ celeris-lint               │
+        │ levitas-executor               │  │ levitas-lint               │
         │  bytecode VM (default)         │  │ parse_tool + analysis facts│
         │   resolver · compiler · protos │  │ span-based diagnostics     │
         │   register frames · exceptions │  └────────────────────────────┘
@@ -50,7 +50,7 @@ tooling share one front end without adding startup cost to scripts.
                         │ host contract
                         ▼
         ┌──────────────────────────────────────────────────────────┐
-        │ celeris-stdlib                                           │
+        │ levitas-stdlib                                           │
         │ builtins · list/map/string/bytes methods · std modules   │
         └──────────────────────────────────────────────────────────┘
 ```
@@ -84,28 +84,28 @@ tooling share one front end without adding startup cost to scripts.
 
 ## Dependency rules
 
-- `celeris-diagnostics` has no dependencies; everything tool-facing uses its
+- `levitas-diagnostics` has no dependencies; everything tool-facing uses its
   byte `Span` and `SourceMap` line/column mapping.
-- `celeris-syntax` depends only on `celeris-diagnostics`. It is the single
+- `levitas-syntax` depends only on `levitas-diagnostics`. It is the single
   lexer/parser/number-literal authority. Runtime consumers call `lex` /
   `parse` / `parse_source` and pay no trivia-retention cost; tools call
   `parse_tool` / `lex_with_trivia` to get the same tokens plus comments and
   whitespace with spans.
-- `celeris-core` owns runtime values, copy-on-write behavior, operators,
+- `levitas-core` owns runtime values, copy-on-write behavior, operators,
   errors, and the host/native-module contract. It consumes syntax AST/literal
   types (tree-walker function values store ASTs; VM closures store proto ids
   and compact capture snapshots) and re-exports `Number` for compatibility.
-- `celeris-analysis` owns shared semantic facts and binding collection
+- `levitas-analysis` owns shared semantic facts and binding collection
   (`collect_function_locals`, `collect_block_bindings`, `analyze`). The
   executor's VM compiler and the tree-walker use its binding collection; lint
   uses its analysis facts.
-- `celeris-fmt` depends on syntax + diagnostics only and must not depend on
+- `levitas-fmt` depends on syntax + diagnostics only and must not depend on
   analysis, lint, or executor.
-- `celeris-lint` depends on syntax + analysis + diagnostics (+ stdlib for
+- `levitas-lint` depends on syntax + analysis + diagnostics (+ stdlib for
   builtin names). It uses tool-mode parsing so comment/trivia data is available
   for future directives, and builds diagnostics against source spans.
-- `celeris-executor`, `celeris-repl`, `celeris-test`, and the public
-  `celeris` embedding crate use syntax directly; tooling crates are only
+- `levitas-executor`, `levitas-repl`, `levitas-test`, and the public
+  `levitas` embedding crate use syntax directly; tooling crates are only
   invoked by the CLI subcommands.
 
 ## Current boundaries and next steps
@@ -116,7 +116,7 @@ for incremental feature work inside these boundaries:
 - lossless CST/Doc-IR formatter over the existing trivia/token spans;
 - parser error recovery and multiple syntax diagnostics;
 - AST node spans and the full slot/capture/def-use model shared in
-  `celeris-analysis` (the VM currently performs its own slot/capture graph
+  `levitas-analysis` (the VM currently performs its own slot/capture graph
   in the executor compiler);
 - the lint rule registry, configuration, suppression directives, and fixes
   (the `Diagnostic` label/fix fields are reserved for them).

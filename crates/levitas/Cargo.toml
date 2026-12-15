@@ -1,0 +1,10 @@
+[package]
+name = "levitas"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+levitas-core.workspace = true
+levitas-syntax.workspace = true
+levitas-executor.workspace = true
+levitas-stdlib.workspace = true

@@ -2,7 +2,7 @@
 
 //! Integration tests for the public embedding API (SPEC 10.6).
 
-use celeris::{
+use levitas::{
     Arity, BoxedStdio, Callback, ErrorReport, HostContext, HostDescriptor, HostError, HostType,
     Interpreter, InterpreterBuilder, NativeModule, NativeResult, Number, Value,
 };
@@ -22,7 +22,7 @@ impl TempProject {
     fn new(name: &str) -> TempProject {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "celeris-embed-{}-{}-{}",
+            "levitas-embed-{}-{}-{}",
             std::process::id(),
             name,
             n
@@ -226,18 +226,18 @@ fn args_are_seen_by_script() {
 #[test]
 fn run_file_discovers_project_root_and_passes_args() {
     let project = TempProject::new("runfile-root");
-    project.write("celeris.toml", "");
-    project.write("util.cel", "v = 77\n");
-    project.write("sub/main.cel", "import util\nprint(util.v)\nprint(args())\n");
+    project.write("levitas.toml", "");
+    project.write("util.lv", "v = 77\n");
+    project.write("sub/main.lv", "import util\nprint(util.v)\nprint(args())\n");
     let (builder, out) = captured();
     let mut interp = builder.args(["x"]).build().expect("build");
-    interp.run_file(project.path("sub/main.cel")).expect("run file");
+    interp.run_file(project.path("sub/main.lv")).expect("run file");
     assert_eq!(out.text(), "77\n[\"x\"]\n");
 }
 
 #[test]
 fn run_file_read_error_report() {
-    let missing = std::env::temp_dir().join("celeris-embed-definitely-missing-xyz.cel");
+    let missing = std::env::temp_dir().join("levitas-embed-definitely-missing-xyz.lv");
     let _ = std::fs::remove_file(&missing);
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
@@ -251,7 +251,7 @@ fn run_file_read_error_report() {
 #[test]
 fn project_root_setting_resolves_file_imports_from_source() {
     let project = TempProject::new("root-source");
-    project.write("util.cel", "v = 55\n");
+    project.write("util.lv", "v = 55\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp
@@ -363,7 +363,7 @@ fn bundled_subset_enables_only_named_modules() {
     let mut interp = builder
         .register_bundled_module(a)
         .register_bundled_module(b)
-        .bundled_modules(celeris::BundledModules::subset(["std.fakea"]))
+        .bundled_modules(levitas::BundledModules::subset(["std.fakea"]))
         .build()
         .expect("build");
     interp
@@ -410,7 +410,7 @@ fn bundled_unknown_subset_name_fails_build() {
     let (a, _b) = fake_bundled();
     let builder = Interpreter::builder()
         .register_bundled_module(a)
-        .bundled_modules(celeris::BundledModules::subset(["std.nope"]));
+        .bundled_modules(levitas::BundledModules::subset(["std.nope"]));
     let err = builder.build().expect_err("unknown bundled name must fail");
     assert!(err.message().contains("unknown bundled module 'std.nope'"), "{}", err.message());
     assert!(err.message().contains("std.fakea"), "{}", err.message());
@@ -421,9 +421,9 @@ fn bundled_registry_is_lazy_until_imported() {
     // A bundled module whose init hook records execution must not run
     // at build/registration time, only on first import.
     static INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn lazy_init(_ctx: &mut dyn HostContext) -> Result<Vec<celeris::NativeExport>, HostError> {
+    fn lazy_init(_ctx: &mut dyn HostContext) -> Result<Vec<levitas::NativeExport>, HostError> {
         INIT_CALLS.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![celeris::NativeExport::constant("v", Value::int(9))])
+        Ok(vec![levitas::NativeExport::constant("v", Value::int(9))])
     }
     let module = NativeModule::new("std.lazyfake").init(lazy_init);
     let (builder, out) = captured();
@@ -473,7 +473,7 @@ fn native_registration_rejects_std_and_duplicates_at_build() {
 #[test]
 fn native_registry_takes_precedence_over_filesystem() {
     let project = TempProject::new("native-first");
-    project.write("myapp/calc.cel", "answer = 999\n");
+    project.write("myapp/calc.lv", "answer = 999\n");
     let (builder, out) = captured();
     let mut interp = builder
         .project_root(&project.dir)
@@ -559,9 +559,9 @@ fn callback_invokes_while_alive_and_is_host_error_after_interpreter_dropped() {
 #[test]
 fn load_module_by_name_returns_namespace_and_exports() {
     let project = TempProject::new("loadmod");
-    project.write("base.cel", "v = 100\n");
+    project.write("base.lv", "v = 100\n");
     project.write(
-        "mod.cel",
+        "mod.lv",
         "import base\nfunction double(x) { return x * 2 + base.v }\nanswer = 21\n_priv = 1\n",
     );
     let (builder, _out) = captured();
@@ -607,7 +607,7 @@ fn load_module_native_and_missing_and_invalid() {
 #[test]
 fn load_module_initializes_once() {
     let project = TempProject::new("loadonce");
-    project.write("counted.cel", "print(\"init-counted\")\nv = 3\n");
+    project.write("counted.lv", "print(\"init-counted\")\nv = 3\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp.load_module("counted").expect("first load");
@@ -634,8 +634,8 @@ fn lex_error_report_has_path_line_column() {
 #[test]
 fn parse_error_report_file_wrapper_form() {
     let project = TempProject::new("parsefile");
-    project.write("main.cel", "x = \n");
-    let entry = project.path("main.cel");
+    project.write("main.lv", "x = \n");
+    let entry = project.path("main.lv");
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
     let err = interp.run_file(&entry).expect_err("parse must fail");
@@ -674,13 +674,13 @@ fn line_zero_runtime_error_report() {
 #[test]
 fn module_not_found_and_dependency_parse_reports() {
     let project = TempProject::new("loaderrs");
-    project.write("bad.cel", "x = \n");
+    project.write("bad.lv", "x = \n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
 
     let err = interp.run_source("import nope.mod\n").expect_err("missing module");
     assert_eq!(err.kind(), "io");
-    let expected = project.dir.join("nope").join("mod.cel");
+    let expected = project.dir.join("nope").join("mod.lv");
     assert_eq!(
         err.message(),
         format!("module 'nope.mod' not found (expected {})", expected.display())
@@ -690,8 +690,8 @@ fn module_not_found_and_dependency_parse_reports() {
         .run_source("print(\"before\")\nimport bad\n")
         .expect_err("dependency parse error");
     assert_eq!(err.kind(), "parse");
-    assert_eq!(err.path(), Some(project.path("bad.cel").display().to_string()).as_deref());
-    assert!(err.render().starts_with(&format!("{}:2:1: ", project.path("bad.cel").display())), "{}", err.render());
+    assert_eq!(err.path(), Some(project.path("bad.lv").display().to_string()).as_deref());
+    assert!(err.render().starts_with(&format!("{}:2:1: ", project.path("bad.lv").display())), "{}", err.render());
     assert_eq!(out.text(), "", "load errors abort before any user code runs");
 }
 
@@ -894,12 +894,12 @@ fn cross_interpreter_same_module_namespaces_are_host_errors() {
 #[test]
 fn load_module_after_run_file_uses_discovered_root() {
     let project = TempProject::new("load-after-run");
-    project.write("celeris.toml", "");
-    project.write("util.cel", "v = 5\n");
-    project.write("sub/main.cel", "import util\nprint(util.v)\n");
+    project.write("levitas.toml", "");
+    project.write("util.lv", "v = 5\n");
+    project.write("sub/main.lv", "import util\nprint(util.v)\n");
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
-    interp.run_file(project.path("sub/main.cel")).expect("run file");
+    interp.run_file(project.path("sub/main.lv")).expect("run file");
     assert_eq!(out.text(), "5\n");
     let ns = interp.load_module("util").expect("load util via discovered root");
     assert_eq!(interp.get_module_export(&ns, "v").expect("v"), Value::int(5));
@@ -913,12 +913,12 @@ fn import_free_run_file_sets_entry_dir_root_for_load_module() {
     // and the entry file's directory is the project-root fallback. A
     // follow-up load_module must resolve under that root, not the cwd.
     let project = TempProject::new("importfree-root");
-    project.write("celeris.toml", "");
-    project.write("sub/main.cel", "print(\"main\")\n");
-    project.write("sub/util.cel", "v = 33\n");
+    project.write("levitas.toml", "");
+    project.write("sub/main.lv", "print(\"main\")\n");
+    project.write("sub/util.lv", "v = 33\n");
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
-    interp.run_file(project.path("sub/main.cel")).expect("run file");
+    interp.run_file(project.path("sub/main.lv")).expect("run file");
     assert_eq!(out.text(), "main\n");
     assert_eq!(interp.project_root().file_name().and_then(|s| s.to_str()), Some("sub"));
     let ns = interp.load_module("util").expect("load util under entry dir root");
@@ -951,7 +951,7 @@ fn repeated_run_source_is_fresh_entry_module_import_free() {
 #[test]
 fn repeated_run_source_is_fresh_entry_module_with_imports() {
     let project = TempProject::new("fresh-imports");
-    project.write("util.cel", "v = 55\n");
+    project.write("util.lv", "v = 55\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp.run_source("from util import v\nprint(v)\n").expect("first run");
@@ -965,9 +965,9 @@ fn repeated_run_source_is_fresh_entry_module_with_imports() {
 #[test]
 fn bundled_std_math_default_rejects_subset_and_all_enable() {
     assert!(
-        celeris::bundled_module_names().iter().any(|n| n == "std.math"),
+        levitas::bundled_module_names().iter().any(|n| n == "std.math"),
         "registry must include std.math, got {:?}",
-        celeris::bundled_module_names()
+        levitas::bundled_module_names()
     );
     // Default (none): capability sandboxing rejects std.math.
     let (builder, _out) = captured();
@@ -981,7 +981,7 @@ fn bundled_std_math_default_rejects_subset_and_all_enable() {
     // Subset selection enables exactly std.math.
     let (builder, out) = captured();
     let mut interp = builder
-        .bundled_modules(celeris::BundledModules::subset(["std.math"]))
+        .bundled_modules(levitas::BundledModules::subset(["std.math"]))
         .build()
         .expect("build subset");
     interp

@@ -1,10 +1,10 @@
 //! Formatted string literals (SPEC §2.6): lexing, interpolation parsing,
 //! evaluation order, Display conversion, and exact error cases.
 
-use celeris_core::Value;
-use celeris_syntax::lexer::{lex, TokenKind};
-use celeris_syntax::parser;
-use celeris_executor::Interpreter;
+use levitas_core::Value;
+use levitas_syntax::lexer::{lex, TokenKind};
+use levitas_syntax::parser;
+use levitas_executor::Interpreter;
 
 fn run(source: &str) -> Result<Option<Value>, String> {
     let tokens = lex(source).map_err(|e| e.to_string())?;
@@ -30,14 +30,14 @@ fn eval_str(source: &str) -> String {
     }
 }
 
-fn lex_error(source: &str) -> celeris_syntax::lexer::LexError {
+fn lex_error(source: &str) -> levitas_syntax::lexer::LexError {
     match lex(source) {
         Err(e) => e,
         Ok(toks) => panic!("expected lex error from {source:?}, got tokens {toks:?}"),
     }
 }
 
-fn parse_error(source: &str) -> celeris_syntax::parser::ParseError {
+fn parse_error(source: &str) -> levitas_syntax::parser::ParseError {
     let tokens = lex(source).unwrap_or_else(|e| panic!("expected lex success for {source:?}, got {e}"));
     match parser::parse(tokens) {
         Err(e) => e,
@@ -87,7 +87,7 @@ fn literal_brace_escapes() {
 
 #[test]
 fn escapes_in_literal_text() {
-    // Celeris source contains backslash escapes; the value is decoded.
+    // Levitas source contains backslash escapes; the value is decoded.
     let got = eval_str(r##"f"a\nb\tc\rd\0e\\f\"g\'h""##);
     assert_eq!(got, "a\nb\tc\rd\0e\\f\"g'h");
 }
@@ -249,7 +249,7 @@ fn f_is_an_ordinary_identifier_elsewhere() {
 fn f_identifier_still_works_at_runtime() {
     assert_eq!(eval_str("f = 41\nf\"{f}\""), "41");
     match run_value("f = 41\nf + 1") {
-        Value::Number(n) => assert_eq!(n, celeris_core::Number::Int(42)),
+        Value::Number(n) => assert_eq!(n, levitas_core::Number::Int(42)),
         other => panic!("expected 42, got {}", other.repr()),
     }
     // f as a function name, called with a string argument.

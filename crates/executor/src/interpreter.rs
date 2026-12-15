@@ -1,13 +1,13 @@
-use celeris_analysis::bindings::{collect_block_bindings, collect_function_locals};
-use celeris_syntax::ast::*;
-use celeris_core::error::{err_kind, IResult, RuntimeError};
-use celeris_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
-use celeris_core::host::{
+use levitas_analysis::bindings::{collect_block_bindings, collect_function_locals};
+use levitas_syntax::ast::*;
+use levitas_core::error::{err_kind, IResult, RuntimeError};
+use levitas_core::ops::{apply_binary, apply_unary, arity, compare_values, index_slice, index_value, resolve_index, to_byte};
+use levitas_core::host::{
     validate_exports, Callback, CallbackScope, HostContext, HostError, NativeExport, NativeResult,
     NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value, VmFunctionVal};
-use celeris_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
+use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal, Value, VmFunctionVal};
+use levitas_stdlib::{builtin_static, call_builtin_with_stdio, call_method_on_value, is_builtin};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -371,14 +371,14 @@ impl Interpreter {
                 // If no cell has ever been registered and no cell has been
                 // constructed anywhere on this thread, a container cannot
                 // contain one: keep cell-free native/host calls allocation-free.
-                let epoch = celeris_core::value::cell_creation_epoch();
+                let epoch = levitas_core::value::cell_creation_epoch();
                 if !self.cells_ever_existed && epoch == self.cell_creation_epoch_seen {
                     return;
                 }
             }
             _ => return,
         }
-        let epoch = celeris_core::value::cell_creation_epoch();
+        let epoch = levitas_core::value::cell_creation_epoch();
         let mut seen: HashSet<usize> = HashSet::new();
         let mut stack: Vec<Value> = vec![value.clone()];
         while let Some(current) = stack.pop() {
@@ -592,7 +592,7 @@ impl Interpreter {
     /// std.* is a module-not-found load error until this is called
     /// (capability scoping, SPEC 10.2/10.6).
     pub fn register_bundled_modules(&mut self) -> Result<(), String> {
-        for module in celeris_stdlib::bundled_modules() {
+        for module in levitas_stdlib::bundled_modules() {
             self.register_bundled_module(module)?;
         }
         Ok(())
@@ -1957,7 +1957,7 @@ impl Interpreter {
                 return Err(err_kind(0, "io", format!("cannot read module '{}' ({}): {}", dotted, mapped.display(), e)));
             }
         };
-        let stmts = celeris_syntax::parse_source(&source)
+        let stmts = levitas_syntax::parse_source(&source)
             .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.message)))?;
         let id = self.modules.len();
         self.modules.push(ModuleEnv::new(dotted.to_string(), identity.clone(), Some(canonical.clone())));
@@ -2034,7 +2034,7 @@ impl Interpreter {
     pub fn run_entry_file(&mut self, path: &Path) -> IResult<()> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| err_kind(0, "io", format!("cannot read '{}': {}", path.display(), e)))?;
-        let stmts = celeris_syntax::parse_source(&source)
+        let stmts = levitas_syntax::parse_source(&source)
             .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", path.display(), e.line, e.col, e.message)))?;
         self.run_parsed_entry(path, &stmts)
     }
@@ -2048,7 +2048,7 @@ impl Interpreter {
         let root = if let Some(ov) = self.project_root_override.clone() {
             ov
         } else if decls.is_empty() {
-            // Lazy (§9.2): no celeris.toml probes for single-file programs.
+            // Lazy (§9.2): no levitas.toml probes for single-file programs.
             entry_dir.clone()
         } else {
             find_project_root_from(&entry_dir)
@@ -2471,7 +2471,7 @@ fn absolutize_path(p: &Path) -> PathBuf {
 fn find_project_root_from(start_dir: &Path) -> PathBuf {
     let mut dir = Some(start_dir);
     while let Some(d) = dir {
-        if d.join("celeris.toml").is_file() {
+        if d.join("levitas.toml").is_file() {
             return d.to_path_buf();
         }
         dir = d.parent();
@@ -2485,7 +2485,7 @@ fn mapped_module_path(root: &Path, segments: &[&str]) -> PathBuf {
         out.push(seg);
     }
     if let Some(last) = segments.last() {
-        out.push(format!("{}.cel", last));
+        out.push(format!("{}.lv", last));
     }
     out
 }
@@ -2554,7 +2554,7 @@ fn match_resolved(pattern: &ResolvedPattern, value: &Value, out: &mut Vec<(Strin
     }
 }
 
-fn enum_cannot_access(field: &str, enum_name: &str, line: usize) -> celeris_core::RuntimeError {
+fn enum_cannot_access(field: &str, enum_name: &str, line: usize) -> levitas_core::RuntimeError {
     err_kind(line, "immutable", format!("cannot access '.{}' on enum {} (match the value to extract its fields)", field, enum_name))
 }
 
@@ -2715,9 +2715,9 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeris_core::value::Number;
-    use celeris_core::RuntimeError;
-    use celeris_syntax::{lexer, parser};
+    use levitas_core::value::Number;
+    use levitas_core::RuntimeError;
+    use levitas_syntax::{lexer, parser};
 
     fn run_source(source: &str) -> IResult<Option<Value>> {
         let tokens = lexer::lex(source).map_err(|e| RuntimeError::new(0, e.to_string()))?;

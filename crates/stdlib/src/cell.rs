@@ -1,5 +1,5 @@
-use celeris_core::host::{Arity, HostContext, NativeModule, NativeResult};
-use celeris_core::Value;
+use levitas_core::host::{Arity, HostContext, NativeModule, NativeResult};
+use levitas_core::Value;
 
 /// Construct a new std.cell box: cell(initial) -> cell (SPEC 10.5).
 /// Registers the new handle with the engine (via HostContext) so the

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use celeris_diagnostics::{Severity, SourceMap};
+use levitas_diagnostics::{Severity, SourceMap};
 use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -12,7 +12,7 @@ fn main() {
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        return celeris_repl::run(VERSION);
+        return levitas_repl::run(VERSION);
     }
     match args[0].as_str() {
         "--help" | "-h" => {
@@ -29,7 +29,7 @@ fn run() -> i32 {
                 usage_error();
                 2
             } else {
-                println!("celeris {}", VERSION);
+                println!("lv {}", VERSION);
                 0
             }
         }
@@ -47,7 +47,7 @@ fn run() -> i32 {
                 usage_error();
                 2
             } else {
-                println!("celeris {}", VERSION);
+                println!("lv {}", VERSION);
                 0
             }
         }
@@ -65,22 +65,22 @@ fn run() -> i32 {
 }
 
 fn print_help() {
-    println!("celeris {} - a small interpreted language (value semantics, copy-on-write)\n", VERSION);
+    println!("lv {} - a small interpreted language (value semantics, copy-on-write)\n", VERSION);
     println!("Usage:");
-    println!("  celeris                              start the interactive REPL");
-    println!("  celeris <file.cel> [args...]         run a Celeris program");
-    println!("  celeris run [--root DIR] [--] <file.cel> [args...]");
-    println!("  celeris repl [--root DIR]");
-    println!("  celeris lint [--root DIR] [paths...]");
-    println!("  celeris test [--root DIR] [paths...] [--filter PATTERN]");
-    println!("  celeris fmt [--root DIR] [--check] [paths...]");
-    println!("  celeris --help | -h");
-    println!("  celeris --version | -V");
+    println!("  lv                                   start the interactive REPL");
+    println!("  lv <file.lv> [args...]               run a Levitas program");
+    println!("  lv run [--root DIR] [--] <file.lv> [args...]");
+    println!("  lv repl [--root DIR]");
+    println!("  lv lint [--root DIR] [paths...]");
+    println!("  lv test [--root DIR] [paths...] [--filter PATTERN]");
+    println!("  lv fmt [--root DIR] [--check] [paths...]");
+    println!("  lv --help | -h");
+    println!("  lv --version | -V");
 }
 
 fn usage_error() {
     eprintln!(
-        "usage: celeris [run|repl|lint|test|fmt] ... | celeris <file.cel> [args...] | --help | --version"
+        "usage: lv [run|repl|lint|test|fmt] ... | lv <file.lv> [args...] | --help | --version"
     );
 }
 
@@ -97,16 +97,16 @@ fn unknown_option(option: &str) -> i32 {
 }
 
 fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf>) -> i32 {
-    // The CLI is an embedder of the public 'celeris' crate: it enables
+    // The CLI is an embedder of the public 'levitas' crate: it enables
     // every bundled module (via the stdlib bundled registry), passes
     // script arguments and the project root through
     // the builder, and renders uncaught errors as in SPEC 11.1 via the
     // embedding error report.
-    let engine = match std::env::var("CELERIS_ENGINE").ok().as_deref() {
-        Some("tree") | Some("tree-walker") | Some("treewalker") => celeris::Engine::TreeWalker,
-        _ => celeris::Engine::Bytecode,
+    let engine = match std::env::var("LEVITAS_ENGINE").ok().as_deref() {
+        Some("tree") | Some("tree-walker") | Some("treewalker") => levitas::Engine::TreeWalker,
+        _ => levitas::Engine::Bytecode,
     };
-    let mut builder = celeris::Interpreter::builder()
+    let mut builder = levitas::Interpreter::builder()
         .engine(engine)
         .enable_all_bundled_modules()
         .args(script_args);
@@ -185,7 +185,7 @@ fn cmd_repl(rest: &[String]) -> i32 {
         }
         i += 1;
     }
-    celeris_repl::run_with_root(VERSION, root)
+    levitas_repl::run_with_root(VERSION, root)
 }
 
 fn resolve_root(explicit: Option<PathBuf>) -> PathBuf {
@@ -195,7 +195,7 @@ fn resolve_root(explicit: Option<PathBuf>) -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir = Some(cwd.as_path());
         while let Some(d) = dir {
-            if d.join("celeris.toml").is_file() {
+            if d.join("levitas.toml").is_file() {
                 return d.to_path_buf();
             }
             dir = d.parent();
@@ -205,7 +205,7 @@ fn resolve_root(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(".")
 }
 
-fn collect_cel_files(root: &Path, out: &mut Vec<PathBuf>) {
+fn collect_lv_files(root: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -219,8 +219,8 @@ fn collect_cel_files(root: &Path, out: &mut Vec<PathBuf>) {
             if name.starts_with('.') || name == "target" {
                 continue;
             }
-            collect_cel_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("cel") {
+            collect_lv_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("lv") {
             out.push(path);
         }
     }
@@ -241,7 +241,7 @@ fn collect_test_files(root: &Path, out: &mut Vec<PathBuf>) {
                 continue;
             }
             collect_test_files(&path, out);
-        } else if name.ends_with("_test.cel") {
+        } else if name.ends_with("_test.lv") {
             out.push(path);
         }
     }
@@ -258,7 +258,7 @@ fn gather_files(paths: &[String], root: &Path, test_only: bool) -> Result<Vec<Pa
         if test_only {
             collect_test_files(&base, &mut out);
         } else {
-            collect_cel_files(&base, &mut out);
+            collect_lv_files(&base, &mut out);
         }
     } else {
         for raw in paths {
@@ -270,7 +270,7 @@ fn gather_files(paths: &[String], root: &Path, test_only: bool) -> Result<Vec<Pa
                 if test_only {
                     collect_test_files(&path, &mut out);
                 } else {
-                    collect_cel_files(&path, &mut out);
+                    collect_lv_files(&path, &mut out);
                 }
             } else {
                 out.push(path);
@@ -326,7 +326,7 @@ fn cmd_lint(rest: &[String]) -> i32 {
             }
         };
         let source_map = SourceMap::new(&source);
-        let diagnostics = celeris_lint::lint_source(&source);
+        let diagnostics = levitas_lint::lint_source(&source);
         for diagnostic in &diagnostics {
             eprintln!("{}", diagnostic.render(&display, &source_map));
             if diagnostic.severity == Severity::Error || (deny_warnings && diagnostic.severity == Severity::Warning) {
@@ -379,7 +379,7 @@ fn cmd_test(rest: &[String]) -> i32 {
         eprintln!("error: no tests found");
         return 1;
     }
-    let report = celeris_test::run_files(&files, filter.as_deref());
+    let report = levitas_test::run_files(&files, filter.as_deref());
     for outcome in &report.outcomes {
         if outcome.passed {
             println!("ok   {}", outcome.name);
@@ -440,7 +440,7 @@ fn cmd_fmt(rest: &[String]) -> i32 {
             }
         };
         let source_map = SourceMap::new(&source);
-        match celeris_fmt::format_source(&source) {
+        match levitas_fmt::format_source(&source) {
             Ok(formatted) => {
                 if formatted != source {
                     if check_only {

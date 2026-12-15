@@ -1,4 +1,4 @@
-use celeris_syntax::ast::{AssignOp, Expr, ExprKind, FormattedPart, MatchBody, Param, Pattern, Stmt, StmtKind};
+use levitas_syntax::ast::{AssignOp, Expr, ExprKind, FormattedPart, MatchBody, Param, Pattern, Stmt, StmtKind};
 use std::collections::HashSet;
 
 pub mod bindings;
@@ -271,7 +271,7 @@ fn check_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeris_syntax::{lexer, parser};
+    use levitas_syntax::{lexer, parser};
 
     fn analyze(source: &str) -> Vec<UndefinedVar> {
         let tokens = lexer::lex(source).expect("lex");

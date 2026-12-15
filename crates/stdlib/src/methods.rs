@@ -1,6 +1,6 @@
-use celeris_core::error::{err_kind, IResult};
-use celeris_core::ops::{arity, bytes_find_arg, resolve_index, to_byte, to_i64};
-use celeris_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, Value};
+use levitas_core::error::{err_kind, IResult};
+use levitas_core::ops::{arity, bytes_find_arg, resolve_index, to_byte, to_i64};
+use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, Value};
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     if method == "copy" {

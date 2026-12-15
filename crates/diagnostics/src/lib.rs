@@ -316,11 +316,11 @@ mod tests {
         let map = SourceMap::new(source);
         let diag = Diagnostic::warning(Some("demo"), Span::new(0, 1), "example");
         assert_eq!(
-            diag.render("main.cel", &map),
-            "main.cel:1:1: warning[demo]: example"
+            diag.render("main.lv", &map),
+            "main.lv:1:1: warning[demo]: example"
         );
         let err = Diagnostic::error(None, Span::point(6), "boom");
-        assert_eq!(err.render("main.cel", &map), "main.cel:2:1: error: boom");
+        assert_eq!(err.render("main.lv", &map), "main.lv:2:1: error: boom");
         let diag = diag
             .with_label(Label::new(Span::new(0, 1), "here"))
             .with_fix(Fix::new("replace", vec![TextEdit::replace(Span::new(0, 1), "y")]));

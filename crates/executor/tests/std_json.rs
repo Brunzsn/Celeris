@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
 //! Integration tests for the bundled std.json native module (SPEC 10.5),
-//! run as Celeris source through the interpreter with bundled modules
+//! run as Levitas source through the interpreter with bundled modules
 //! enabled (the CLI does the same; see the CLI end-to-end tests).
 
-use celeris_core::{
+use levitas_core::{
     Arity, HostContext, HostError, HostType, NativeModule, NativeResult, Value,
 };
-use celeris_syntax::{lexer, parser};
-use celeris_executor::Interpreter;
+use levitas_syntax::{lexer, parser};
+use levitas_executor::Interpreter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,7 +22,7 @@ impl TempProject {
     fn new(name: &str) -> TempProject {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "celeris-std-json-{}-{}-{}",
+            "levitas-std-json-{}-{}-{}",
             std::process::id(),
             name,
             n
@@ -39,7 +39,7 @@ impl TempProject {
         std::fs::write(&path, contents).expect("write file");
     }
     fn entry(&self) -> PathBuf {
-        self.dir.join("main.cel")
+        self.dir.join("main.lv")
     }
 }
 
@@ -49,7 +49,7 @@ impl Drop for TempProject {
     }
 }
 
-fn parse(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
+fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
 }
@@ -74,7 +74,7 @@ fn run(name: &str, src: &str) -> Value {
         .expect("expected result value")
 }
 
-fn run_err(name: &str, src: &str) -> celeris_core::RuntimeError {
+fn run_err(name: &str, src: &str) -> levitas_core::RuntimeError {
     let (_p, mut interp) = interp(name);
     interp
         .run_repl(&parse(src))
@@ -421,12 +421,12 @@ fn std_json_is_not_available_without_bundled_registration() {
 fn std_resolution_precedes_filesystem_and_initializes_once() {
     let project = TempProject::new("precedence-once");
     project.write(
-        "std/json.cel",
+        "std/json.lv",
         "v = 999\nfunction parse(t) { return 999 }\n",
     );
-    project.write("other.cel", "import std.json\nfunction get_parse() { return json.parse }\nfunction get_ns() { return json }\n");
+    project.write("other.lv", "import std.json\nfunction get_parse() { return json.parse }\nfunction get_ns() { return json }\n");
     project.write(
-        "main.cel",
+        "main.lv",
         "import std.json\nimport other\nfrom std.json import stringify\nresult = [json.parse == other.get_parse(), json == other.get_ns(), stringify(json.parse(\"[3]\")), other.get_ns()]\n",
     );
     let mut interp = Interpreter::new();

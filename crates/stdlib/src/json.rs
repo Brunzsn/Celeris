@@ -1,9 +1,9 @@
 //! Bundled native module std.json (SPEC 10.5): strict RFC 8259 JSON
 //! parsing (parse) and compact serialization (stringify) over core
-//! Celeris values. Hand-written; no external dependencies.
+//! Levitas values. Hand-written; no external dependencies.
 
-use celeris_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
-use celeris_core::value::{Number, Value, map_insert};
+use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
+use levitas_core::value::{Number, Value, map_insert};
 
 /// Maximum nesting of arrays/objects (SPEC 10.5).
 pub const MAX_DEPTH: usize = 256;
@@ -479,10 +479,10 @@ fn write_json_string(s: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeris_core::value::{
+    use levitas_core::value::{
         EnumTypeVal, EnumVal, EnumVariantVal, FunctionVal, ModuleVal, RecordTypeVal, RecordVal,
     };
-    use celeris_core::{HostType, NativeFnVal};
+    use levitas_core::{HostType, NativeFnVal};
     use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
 
@@ -1072,10 +1072,10 @@ mod tests {
         fn call(&mut self, _callee: &Value, _args: &[Value]) -> NativeResult {
             Err(HostError::host("no calls in tests"))
         }
-        fn callback(&mut self, _callee: &Value) -> celeris_core::Callback {
+        fn callback(&mut self, _callee: &Value) -> levitas_core::Callback {
             panic!("no callbacks in tests")
         }
-        fn invoke(&mut self, _callback: &celeris_core::Callback, _args: &[Value]) -> NativeResult {
+        fn invoke(&mut self, _callback: &levitas_core::Callback, _args: &[Value]) -> NativeResult {
             Err(HostError::host("no invocations in tests"))
         }
         fn interpreter_id(&self) -> u64 {
@@ -1104,7 +1104,7 @@ mod tests {
         assert_eq!(names, ["parse", "stringify"]);
         for export in module.exports() {
             match export {
-                celeris_core::NativeExport::Function { arity, .. } => {
+                levitas_core::NativeExport::Function { arity, .. } => {
                     assert_eq!(*arity, Arity::exact(1))
                 }
                 other => panic!("expected function export, got {:?}", other),

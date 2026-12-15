@@ -3,17 +3,17 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 fn write_source(name: &str, source: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("celeris_errors_{}_{}.cel", std::process::id(), name));
+    let path = std::env::temp_dir().join(format!("levitas_errors_{}_{}.lv", std::process::id(), name));
     std::fs::write(&path, source).expect("write temp source");
     path
 }
 
 fn run_source(name: &str, source: &str) -> (PathBuf, Output) {
     let path = write_source(name, source);
-    let output = Command::new(env!("CARGO_BIN_EXE_celeris"))
+    let output = Command::new(env!("CARGO_BIN_EXE_lv"))
         .arg(&path)
         .output()
-        .expect("run celeris");
+        .expect("run lv");
     (path, output)
 }
 
@@ -88,7 +88,7 @@ fn exit_is_not_caught_and_finally_does_not_run() {
 
 #[test]
 fn repl_prints_message_without_line_and_continues_after_error() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_celeris"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lv"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -108,7 +108,7 @@ fn repl_prints_message_without_line_and_continues_after_error() {
 
 #[test]
 fn repl_runs_multiline_try_catch() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_celeris"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lv"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

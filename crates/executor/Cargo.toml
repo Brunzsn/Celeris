@@ -1,10 +1,10 @@
 [package]
-name = "celeris-executor"
+name = "levitas-executor"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-celeris-core.workspace = true
-celeris-syntax.workspace = true
-celeris-analysis.workspace = true
-celeris-stdlib.workspace = true
+levitas-core.workspace = true
+levitas-syntax.workspace = true
+levitas-analysis.workspace = true
+levitas-stdlib.workspace = true

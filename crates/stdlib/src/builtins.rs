@@ -1,7 +1,7 @@
-use celeris_core::error::{err_kind, IResult};
-use celeris_core::ops::{arity, compare_values, expect_number, to_byte, to_i64};
-use celeris_core::value::{Number, Value};
-use celeris_core::host::{ProcessStdio, ScriptStdio};
+use levitas_core::error::{err_kind, IResult};
+use levitas_core::ops::{arity, compare_values, expect_number, to_byte, to_i64};
+use levitas_core::value::{Number, Value};
+use levitas_core::host::{ProcessStdio, ScriptStdio};
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 use std::time::Instant;

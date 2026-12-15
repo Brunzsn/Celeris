@@ -1,5 +1,5 @@
 use crate::number::Number;
-use celeris_diagnostics::Span;
+use levitas_diagnostics::Span;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]

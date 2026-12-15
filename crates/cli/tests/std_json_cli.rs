@@ -18,7 +18,7 @@ impl TempProject {
     fn new(name: &str) -> TempProject {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "celeris-std-json-cli-{}-{}-{}",
+            "levitas-std-json-cli-{}-{}-{}",
             std::process::id(),
             name,
             n
@@ -35,7 +35,7 @@ impl TempProject {
         std::fs::write(&path, contents).expect("write file");
     }
     fn entry(&self) -> PathBuf {
-        self.dir.join("main.cel")
+        self.dir.join("main.lv")
     }
 }
 
@@ -46,13 +46,13 @@ impl Drop for TempProject {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_celeris"))
+    Command::new(env!("CARGO_BIN_EXE_lv"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("run celeris")
+        .expect("run lv")
 }
 
 fn stdout(out: &Output) -> String {
@@ -65,13 +65,13 @@ fn stderr(out: &Output) -> String {
 #[test]
 fn cli_both_import_forms_spec_example_and_native_precedence() {
     let project = TempProject::new("forms");
-    // A filesystem std/json.cel decoy must lose to the bundled module.
+    // A filesystem std/json.lv decoy must lose to the bundled module.
     project.write(
-        "std/json.cel",
+        "std/json.lv",
         "function parse(t) { return 999 }\nfunction stringify(v) { return \"decoy\" }\n",
     );
     project.write(
-        "main.cel",
+        "main.lv",
         "import std.json\nfrom std.json import parse, stringify\nrecord Point { x, y }\ndata = parse('{\"name\": \"ada\", \"scores\": [1, 2.5, null]}')\nprint(data.name)\nprint(data.scores)\nprint(json.parse(\"true\"))\nprint(stringify(Point { x: 1, y: 2 }))\nprint(string(json))\n",
     );
     let out = run_cli(&[project.entry().to_str().expect("path")]);
@@ -92,7 +92,7 @@ fn cli_both_import_forms_spec_example_and_native_precedence() {
 fn cli_try_catch_exposes_error_kinds() {
     let project = TempProject::new("trycatch");
     project.write(
-        "main.cel",
+        "main.lv",
         "from std.json import parse, stringify\ntry { parse(\"[1,\") } catch e { print(e.kind); print(e.message) }\ntry { parse(42) } catch e { print(e.kind) }\ntry { stringify(b\"x\") } catch e { print(e.kind) }\ntry { parse() } catch e { print(e.kind + \": \" + e.message) }\ntry { stringify(v = 1) } catch e { print(e.kind + \": \" + e.message) }\nprint(\"done\")\n",
     );
     let out = run_cli(&[project.entry().to_str().expect("path")]);
@@ -120,7 +120,7 @@ fn cli_try_catch_exposes_error_kinds() {
 fn cli_uncaught_parse_error_exits_1_with_position() {
     let project = TempProject::new("uncaught");
     project.write(
-        "main.cel",
+        "main.lv",
         "from std.json import parse\nx = parse(\"{bad\")\nprint(x)\n",
     );
     let out = run_cli(&[project.entry().to_str().expect("path")]);
@@ -135,7 +135,7 @@ fn cli_uncaught_parse_error_exits_1_with_position() {
 fn cli_deep_nesting_is_catchable_never_a_crash() {
     let project = TempProject::new("deep");
     project.write(
-        "main.cel",
+        "main.lv",
         "from std.json import parse, stringify\ns = \"\"\nfor i in range(300) { s = s + \"[\" }\ntry { parse(s) } catch e { print(e.kind + \": \" + e.message) }\nv = 0\nfor i in range(257) { v = [v] }\ntry { stringify(v) } catch e { print(e.kind + \": \" + e.message) }\nprint(\"done\")\n",
     );
     let out = run_cli(&[project.entry().to_str().expect("path")]);
@@ -158,7 +158,7 @@ fn cli_deep_nesting_is_catchable_never_a_crash() {
 fn cli_run_subcommand_enables_bundled_modules() {
     let project = TempProject::new("run-subcommand");
     project.write(
-        "main.cel",
+        "main.lv",
         "import std.json as js\nprint(js.stringify(js.parse(\"[1,2.0,null]\")))\n",
     );
     let out = run_cli(&["run", project.entry().to_str().expect("path")]);
@@ -167,23 +167,23 @@ fn cli_run_subcommand_enables_bundled_modules() {
 }
 
 fn run_cli_stdin(args: &[&str], stdin_data: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_celeris"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lv"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn celeris");
+        .expect("spawn lv");
     {
         let stdin = child.stdin.as_mut().expect("repl stdin");
         stdin.write_all(stdin_data.as_bytes()).expect("write stdin");
     }
-    child.wait_with_output().expect("wait celeris")
+    child.wait_with_output().expect("wait lv")
 }
 
 #[test]
 fn repl_noarg_and_subcommand_import_std_json_both_forms() {
-    // Both REPL entry points (`celeris` with no args and `celeris repl`)
+    // Both REPL entry points (`lv` with no args and `lv repl`)
     // must expose bundled std.json (SPEC 10.6: the CLI enables all).
     let input = "from std.json import parse, stringify\nprint(parse(\"[1, 2.5]\"))\nimport std.json\nprint(json.stringify({\"a\": 1}))\nprint(parse == json.parse)\nprint(stringify(parse(\"{\\\"x\\\": 1}\")))\nexit\n";
     let project = TempProject::new("repl-json");

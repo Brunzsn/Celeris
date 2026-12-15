@@ -1,6 +1,6 @@
-use celeris_diagnostics::Diagnostic;
+use levitas_diagnostics::Diagnostic;
 
-/// Format one Celeris source file.
+/// Format one Levitas source file.
 ///
 /// Formatting is a pure syntax consumer: it validates through the tooling
 /// parse path (which retains trivia for the future full-fidelity CST
@@ -11,7 +11,7 @@ use celeris_diagnostics::Diagnostic;
 /// of blank lines, and ensures a single trailing newline. Canonical layout
 /// over the lossless syntax tree is incremental future work.
 pub fn format_source(source: &str) -> Result<String, Diagnostic> {
-    celeris_syntax::parse_tool(source)
+    levitas_syntax::parse_tool(source)
         .map_err(|e| Diagnostic::error(Some("syntax"), e.span, e.message))?;
     Ok(normalize(source))
 }

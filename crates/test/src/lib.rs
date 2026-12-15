@@ -1,4 +1,4 @@
-use celeris_executor::Interpreter;
+use levitas_executor::Interpreter;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -55,7 +55,7 @@ pub fn run_file(path: &Path, name: String) -> TestOutcome {
     let result = (|| -> Result<(), String> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
-        let stmts = celeris_syntax::parse_source(&source).map_err(|e| e.to_string())?;
+        let stmts = levitas_syntax::parse_source(&source).map_err(|e| e.to_string())?;
         let mut interp = Interpreter::new();
         interp.register_bundled_modules().map_err(|e| e)?;
         interp.run(&stmts).map_err(|e| e.to_string())?;

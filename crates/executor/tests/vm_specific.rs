@@ -1,9 +1,9 @@
-use celeris_core::Value;
-use celeris_executor::{Engine, Interpreter};
+use levitas_core::Value;
+use levitas_executor::{Engine, Interpreter};
 
-fn parsed(src: &str) -> Vec<celeris_syntax::ast::Stmt> {
-    let toks = celeris_syntax::lexer::lex(src).expect("lex");
-    celeris_syntax::parser::parse(toks).expect("parse")
+fn parsed(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
+    let toks = levitas_syntax::lexer::lex(src).expect("lex");
+    levitas_syntax::parser::parse(toks).expect("parse")
 }
 
 #[test]

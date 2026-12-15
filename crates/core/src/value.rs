@@ -1,4 +1,4 @@
-use celeris_syntax::ast::{Param, Stmt};
+use levitas_syntax::ast::{Param, Stmt};
 use crate::host::{HostError, HostValue, NativeFnVal};
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -71,7 +71,7 @@ pub struct RecordVal {
 
 // The number model lives with the syntax layer's literal representation and is
 // re-exported here for the runtime value model.
-pub use celeris_syntax::number::{float_to_i64, format_number, numbers_cmp, numbers_eq, Number};
+pub use levitas_syntax::number::{float_to_i64, format_number, numbers_cmp, numbers_eq, Number};
 
 /// Immutable first-class error payload: a stable kind category plus a message.
 #[derive(Debug, Clone, PartialEq, Eq)]

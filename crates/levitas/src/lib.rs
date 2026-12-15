@@ -1,29 +1,29 @@
 #![forbid(unsafe_code)]
 
-//! Public embedding API for the Celeris interpreter (SPEC 10.6).
+//! Public embedding API for the Levitas interpreter (SPEC 10.6).
 //!
 //! An interpreter is created through 'InterpreterBuilder', which selects
 //! bundled standard-library modules (none by default, a subset, or all),
 //! registers additional native modules, sets script arguments ('args()'),
 //! provides standard I/O for 'print'/'input', and sets the project root
 //! for imports. Entry points run a source string or a file, or load a
-//! module by name. 'call_function' calls a Celeris function value from
+//! module by name. 'call_function' calls a Levitas function value from
 //! Rust. All of this is a thin layer over the executor and the host
-//! contract in 'celeris-core'; there are no external dependencies.
+//! contract in 'levitas-core'; there are no external dependencies.
 
-use celeris_core::error::RuntimeError;
-use celeris_syntax::ast::Stmt;
-pub use celeris_core::Value;
-pub use celeris_executor::Engine;
+use levitas_core::error::RuntimeError;
+use levitas_syntax::ast::Stmt;
+pub use levitas_core::Value;
+pub use levitas_executor::Engine;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub use celeris_core::error::IResult;
-pub use celeris_core::host::{
+pub use levitas_core::error::IResult;
+pub use levitas_core::host::{
     Arity, BoxedStdio, Callback, HostContext, HostDescriptor, HostError, HostType, MethodKind,
     NativeExport, NativeModule, NativeResult, ProcessStdio, ScriptStdio,
 };
-pub use celeris_core::value::Number;
+pub use levitas_core::value::Number;
 
 /// An uncaught-error report from a run entry point (SPEC 10.6/11.1).
 /// Carries the error 'kind', 'message', and source location. Display
@@ -163,7 +163,7 @@ fn split_parse_prefix(msg: &str) -> Option<(String, usize, usize, String)> {
 
 /// Which bundled standard-library modules a builder enables
 /// (SPEC 10.5/10.6). The bundled registry is extensible: modules
-/// register themselves in 'celeris_stdlib::bundled_modules()', and
+/// register themselves in 'levitas_stdlib::bundled_modules()', and
 /// 'All' enables every module currently in the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BundledModules {
@@ -210,12 +210,12 @@ impl From<String> for BuildError {
 /// runtime. Registration is lazy: nothing is materialized until a
 /// module is both enabled on a builder and imported by a script.
 pub fn bundled_modules() -> Vec<NativeModule> {
-    celeris_stdlib::bundled_modules()
+    levitas_stdlib::bundled_modules()
 }
 
 /// Names of the bundled modules available for selection.
 pub fn bundled_module_names() -> Vec<String> {
-    celeris_stdlib::bundled_module_names()
+    levitas_stdlib::bundled_module_names()
 }
 
 /// Builder for an embedding 'Interpreter' (SPEC 10.6). Capability-based
@@ -368,7 +368,7 @@ impl InterpreterBuilder {
     /// not in the registry, or a native/bundled registration is invalid
     /// or duplicated.
     pub fn build(self) -> Result<Interpreter, BuildError> {
-        let mut engine = celeris_executor::Interpreter::with_engine(self.engine);
+        let mut engine = levitas_executor::Interpreter::with_engine(self.engine);
         if let Some(root) = &self.project_root {
             engine.set_project_root(root.clone());
         }
@@ -445,7 +445,7 @@ impl InterpreterBuilder {
 }
 
 fn parse_with_report(source: &str, display: &str) -> Result<Vec<Stmt>, ErrorReport> {
-    celeris_syntax::parse_source(source).map_err(|e| ErrorReport {
+    levitas_syntax::parse_source(source).map_err(|e| ErrorReport {
         kind: "parse".to_string(),
         message: e.message,
         line: e.line,
@@ -459,7 +459,7 @@ fn parse_with_report(source: &str, display: &str) -> Result<Vec<Stmt>, ErrorRepo
 /// particular function values) remember its identity; see
 /// 'call_function'.
 pub struct Interpreter {
-    inner: celeris_executor::Interpreter,
+    inner: levitas_executor::Interpreter,
 }
 
 impl std::fmt::Debug for Interpreter {
@@ -573,7 +573,7 @@ impl Interpreter {
             .map_err(ErrorReport::from_runtime)
     }
 
-    /// Call a Celeris function value from Rust with positional
+    /// Call a Levitas function value from Rust with positional
     /// arguments only (SPEC 10.6). Omitted optional parameters take
     /// their defaults; script errors cross the boundary as 'HostError'
     /// with their original kind and message. Calling a value defined
@@ -591,13 +591,13 @@ mod tests {
     #[test]
     fn split_parse_prefix_plain_and_windows_paths() {
         let (path, line, col, msg) =
-            split_parse_prefix("/tmp/proj/bad.cel:2:1: expected expression, found ...").unwrap();
-        assert_eq!(path, "/tmp/proj/bad.cel");
+            split_parse_prefix("/tmp/proj/bad.lv:2:1: expected expression, found ...").unwrap();
+        assert_eq!(path, "/tmp/proj/bad.lv");
         assert_eq!((line, col), (2, 1));
         assert_eq!(msg, "expected expression, found ...");
         let (path, line, col, msg) =
-            split_parse_prefix(r"C:\proj\bad.cel:12:3: expected ')'").unwrap();
-        assert_eq!(path, r"C:\proj\bad.cel");
+            split_parse_prefix(r"C:\proj\bad.lv:12:3: expected ')'").unwrap();
+        assert_eq!(path, r"C:\proj\bad.lv");
         assert_eq!((line, col), (12, 3));
         assert_eq!(msg, "expected ')'");
         assert!(split_parse_prefix("module 'a.b' not found (expected x)").is_none());
@@ -606,8 +606,8 @@ mod tests {
 
     #[test]
     fn render_matches_spec_11_1_forms() {
-        let parse = ErrorReport::new("parse", "expected expression", 3, 5, Some("main.cel".into()));
-        assert_eq!(parse.render(), "main.cel:3:5: expected expression");
+        let parse = ErrorReport::new("parse", "expected expression", 3, 5, Some("main.lv".into()));
+        assert_eq!(parse.render(), "main.lv:3:5: expected expression");
         let runtime = ErrorReport::new("zero_division", "division by zero", 2, 0, None);
         assert_eq!(runtime.render(), "Error: line 2: division by zero");
         let line_zero = ErrorReport::new("value", "'return' outside a function", 0, 0, None);

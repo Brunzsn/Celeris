@@ -1,8 +1,8 @@
 [package]
-name = "celeris-bench"
+name = "levitas-bench"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "celeris-bench"
+name = "levitas-bench"
 path = "src/main.rs"

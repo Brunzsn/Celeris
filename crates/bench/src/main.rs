@@ -1,5 +1,5 @@
-//! celeris-bench: median cold-start / runtime / peak-memory comparison
-//! of the same algorithms implemented in Python, Bun (TypeScript) and Celeris.
+//! levitas-bench: median cold-start / runtime / peak-memory comparison
+//! of the same algorithms implemented in Python, Bun (TypeScript) and Levitas.
 //!
 //! Method: `--warmup` untimed end-to-end runs first (hot OS/loader caches),
 //! then `--runs` timed fresh-process repetitions; reported end-to-end and
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 enum Runtime {
     Python,
     Bun,
-    Celeris,
+    Levitas,
 }
 
 impl Runtime {
@@ -29,19 +29,19 @@ impl Runtime {
         match self {
             Runtime::Python => "Python",
             Runtime::Bun => "Bun",
-            Runtime::Celeris => "Celeris",
+            Runtime::Levitas => "Levitas",
         }
     }
     fn ext(self) -> &'static str {
         match self {
             Runtime::Python => "py",
             Runtime::Bun => "ts",
-            Runtime::Celeris => "cel",
+            Runtime::Levitas => "lv",
         }
     }
     fn command(self, exe: &Path, script: &Path, extra: &[&str]) -> (PathBuf, Vec<PathBuf>) {
         let mut args: Vec<PathBuf> = match self {
-            Runtime::Python | Runtime::Celeris => vec![script.to_path_buf()],
+            Runtime::Python | Runtime::Levitas => vec![script.to_path_buf()],
             Runtime::Bun => vec![PathBuf::from("run"), script.to_path_buf()],
         };
         args.extend(extra.iter().map(PathBuf::from));
@@ -59,14 +59,14 @@ struct Config {
     bench_dir: Option<PathBuf>,
     python: Option<PathBuf>,
     bun: Option<PathBuf>,
-    celeris: Option<PathBuf>,
+    lv: Option<PathBuf>,
     list: bool,
 }
 
 const USAGE: &str = "\
-celeris-bench — median cold-start / time / peak-memory benchmark
+levitas-bench — median cold-start / time / peak-memory benchmark
 
-Usage: celeris-bench [OPTIONS]
+Usage: levitas-bench [OPTIONS]
 
 Options:
   --runs <n>         timed end-to-end repetitions per algorithm (default 5)
@@ -77,14 +77,14 @@ Options:
   --list             list detected runtimes and algorithms, then exit
   --python <path>    Python executable (default: python / python3 from PATH)
   --bun <path>       Bun executable (default: bun from PATH)
-  --celeris <path>   Celeris executable (default: repo target/release,
+  --lv <path>        Levitas executable (default: repo target/release,
                      then target/debug, then PATH)
   --bench-dir <path> directory containing algorithms/ and coldstart/
   -h, --help         show this help
 
 Examples:
-  cargo run --release -p celeris-bench
-  cargo run --release -p celeris-bench -- --runs 9 --filter sieve
+  cargo run --release -p levitas-bench
+  cargo run --release -p levitas-bench -- --runs 9 --filter sieve
 ";
 
 fn main() {
@@ -146,7 +146,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
             "--list" => config.list = true,
             "--python" => config.python = Some(PathBuf::from(take_value("--python", &mut i)?)),
             "--bun" => config.bun = Some(PathBuf::from(take_value("--bun", &mut i)?)),
-            "--celeris" => config.celeris = Some(PathBuf::from(take_value("--celeris", &mut i)?)),
+            "--lv" => config.lv = Some(PathBuf::from(take_value("--lv", &mut i)?)),
             "--bench-dir" => config.bench_dir = Some(PathBuf::from(take_value("--bench-dir", &mut i)?)),
             other => return Err(format!("unknown argument '{}'", other)),
         }
@@ -165,7 +165,7 @@ fn execute(config: &Config) -> Result<i32, String> {
     let runtimes: Vec<(Runtime, PathBuf)> = [
         (Runtime::Python, resolve_python(config)),
         (Runtime::Bun, resolve_bun(config)),
-        (Runtime::Celeris, resolve_celeris(config, &bench_dir)),
+        (Runtime::Levitas, resolve_lv(config, &bench_dir)),
     ]
     .into_iter()
     .filter_map(|(kind, exe)| exe.map(|p| (kind, p)))
@@ -180,7 +180,7 @@ fn execute(config: &Config) -> Result<i32, String> {
     for (kind, exe) in &runtimes {
         println!("{:<10}: {}", kind.label(), display_path(exe));
     }
-    for kind in [Runtime::Python, Runtime::Bun, Runtime::Celeris] {
+    for kind in [Runtime::Python, Runtime::Bun, Runtime::Levitas] {
         if !runtimes.iter().any(|(k, _)| *k == kind) {
             println!("{:<10}: not found, skipped", kind.label());
         }
@@ -190,7 +190,7 @@ fn execute(config: &Config) -> Result<i32, String> {
         return Ok(0);
     }
     if runtimes.is_empty() {
-        return Err("no runtimes found (python / bun / celeris)".to_string());
+        return Err("no runtimes found (python / bun / lv)".to_string());
     }
 
     // Cold start: median process spawn-to-exit time of a no-op script.
@@ -368,7 +368,7 @@ fn discover_algorithms(bench_dir: &Path, filter: Option<&str>) -> Result<Vec<Str
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ["py", "ts", "cel"].contains(&ext) {
+        if ["py", "ts", "lv"].contains(&ext) {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 if filter.map(|f| stem.contains(f)).unwrap_or(true) {
                     names.insert(stem.to_string());
@@ -458,11 +458,11 @@ fn display_path(path: &Path) -> String {
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
 
-fn resolve_celeris(config: &Config, bench_dir: &Path) -> Option<PathBuf> {
-    if let Some(p) = &config.celeris {
+fn resolve_lv(config: &Config, bench_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = &config.lv {
         return Some(p.clone());
     }
-    let exe_name = if cfg!(windows) { "celeris.exe" } else { "celeris" };
+    let exe_name = if cfg!(windows) { "lv.exe" } else { "lv" };
     let mut candidates: Vec<PathBuf> = Vec::new();
     for dir in bench_dir.ancestors() {
         candidates.push(dir.join("target").join("release").join(exe_name));
@@ -471,7 +471,7 @@ fn resolve_celeris(config: &Config, bench_dir: &Path) -> Option<PathBuf> {
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(found);
     }
-    let p = PathBuf::from("celeris");
+    let p = PathBuf::from("lv");
     if probe(&p) { Some(p) } else { None }
 }
 

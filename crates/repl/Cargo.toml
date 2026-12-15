@@ -1,9 +1,9 @@
 [package]
-name = "celeris-repl"
+name = "levitas-repl"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-celeris-core.workspace = true
-celeris-syntax.workspace = true
-celeris-executor.workspace = true
+levitas-core.workspace = true
+levitas-syntax.workspace = true
+levitas-executor.workspace = true

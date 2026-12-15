@@ -1,6 +1,6 @@
-use celeris_core::{RuntimeError, Value};
-use celeris_syntax::{lexer, parser};
-use celeris_executor::Interpreter;
+use levitas_core::{RuntimeError, Value};
+use levitas_syntax::{lexer, parser};
+use levitas_executor::Interpreter;
 
 fn run_source(source: &str) -> Result<Option<Value>, RuntimeError> {
     let tokens = lexer::lex(source).map_err(|e| RuntimeError::new(0, e.to_string()))?;

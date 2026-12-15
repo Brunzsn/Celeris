@@ -12,7 +12,7 @@ pub use json::{json_module, parse_json, stringify_json, MAX_DEPTH as JSON_MAX_DE
 pub use math::math_module;
 pub use methods::call_method_on_value;
 
-use celeris_core::NativeModule;
+use levitas_core::NativeModule;
 
 /// Every bundled native module (SPEC 10.5/10.6), as descriptors only:
 /// building this list allocates no namespaces and runs no module code, so
