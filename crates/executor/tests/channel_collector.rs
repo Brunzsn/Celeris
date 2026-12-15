@@ -10,7 +10,7 @@
 //! native injection creates real channels in the script heap; guest
 //! std.channel operations are intentionally not used here.
 
-use levitas_core::host::{HostContext, NativeModule, NativeResult};
+use levitas_core::host::{HostContext, HostError, NativeModule, NativeResult};
 use levitas_core::{Arity, ChannelGraph, ChannelShared, TransferSnapshot, Value};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
@@ -32,6 +32,37 @@ fn make_channel_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult 
     Ok(Value::channel_with_shared(shared))
 }
 
+/// Returns a bare `cell(channel)`: exercises the epoch-gated bare-cell
+/// interior scan on the native-return path (the wrapper inside the
+/// cell must be tracked even though the return root is a cell).
+fn make_boxed_channel_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    let id = COUNTER.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+    let shared = Arc::new(ChannelShared::new_with_capacity(id, 1));
+    CREATED.lock().unwrap_or_else(|e| e.into_inner()).push(shared.clone());
+    Ok(Value::cell(Value::channel_with_shared(shared)))
+}
+
+/// Stores a *fresh, untracked* wrapper for the first created channel
+/// inside the given cell (plus the cell itself): the wrapper was
+/// never noted/adopted by any interpreter, so its garbage death must
+/// never decrement the channel's external count.
+fn wrap_existing_in_cell_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let shared = CREATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .cloned()
+        .ok_or_else(|| HostError::value("no channel created yet"))?;
+    let untracked = Value::channel_with_shared(shared);
+    match &args[0] {
+        Value::Cell(cell) => {
+            cell.set(Value::list(vec![args[0].clone(), untracked]));
+            Ok(Value::None)
+        }
+        other => Err(HostError::value(format!("expected cell, got {}", other.type_name()))),
+    }
+}
+
 fn swept_count_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     let created = CREATED.lock().unwrap_or_else(|e| e.into_inner());
     Ok(Value::int(created.iter().filter(|c| c.is_swept()).count() as i64))
@@ -40,6 +71,8 @@ fn swept_count_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
 fn ccoll_module() -> NativeModule {
     NativeModule::new("myapp.ccoll")
         .function("make_channel", Arity::Exact(0), make_channel_fn)
+        .function("make_boxed_channel", Arity::Exact(0), make_boxed_channel_fn)
+        .function("wrap_existing_in_cell", Arity::Exact(1), wrap_existing_in_cell_fn)
         .function("swept_count", Arity::Exact(0), swept_count_fn)
 }
 
@@ -314,4 +347,78 @@ xs.append(4)
     assert_eq!(interp.channel_graph().registered_count(), 0);
     assert_eq!(interp.scoped_sweep_count(), 0);
     assert_eq!(created_len(), 0);
+}
+
+#[test]
+fn native_bare_cell_channel_is_tracked_and_released() {
+    let _guard = serial_lock();
+    reset_created();
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from myapp.ccoll import make_boxed_channel
+boxed = make_boxed_channel()
+boxed = none
+"#);
+    let shared = created_at(0);
+    assert_eq!(shared.external_ref_count(), 1, "creation charge");
+    // The cell died plainly with its global, taking the tracked
+    // wrapper with it. Counting live channels prunes dead wrappers
+    // (releasing the charge and sweeping), which is what proves the
+    // bare-cell interior was tracked: an untracked wrapper would
+    // leave the external count at 1 forever.
+    assert_eq!(interp.live_channel_count(), 0, "dead interior wrapper pruned");
+    interp.collect_scoped_cycles();
+    assert_eq!(shared.external_ref_count(), 0);
+    assert!(shared.is_swept());
+    assert_eq!(interp.live_channel_count(), 0);
+}
+
+#[test]
+fn untracked_wrapper_in_garbage_does_not_release_external() {
+    let _guard = serial_lock();
+    reset_created();
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from std.cell import cell
+from myapp.ccoll import make_channel, wrap_existing_in_cell
+c = cell(none)
+ch = make_channel()
+keep = ch
+wrap_existing_in_cell(c)
+c = none
+ch = none
+"#);
+    let shared = created_at(0);
+    assert_eq!(shared.external_ref_count(), 1, "only the tracked creation charge");
+    assert!(interp.collect_scoped_cycles() >= 1, "cell cycle reclaimed");
+    // The garbage held only an untracked wrapper for this channel:
+    // releasing it would steal `keep`'s tracked reference.
+    assert_eq!(shared.external_ref_count(), 1, "untracked garbage wrapper must not decrement");
+    assert!(!shared.is_swept(), "still held by keep");
+
+    run_ok(&mut interp, "keep = none\n");
+    assert_eq!(interp.live_channel_count(), 0, "tracked wrapper pruned on death");
+    assert_eq!(shared.external_ref_count(), 0);
+    assert!(shared.is_swept());
+}
+
+#[test]
+fn interpreter_drop_releases_tracked_externals_and_sweeps() {
+    let _guard = serial_lock();
+    reset_created();
+    let shared = {
+        let mut interp = repl_interp();
+        run_ok(&mut interp, r#"
+from myapp.ccoll import make_channel
+ch = make_channel()
+"#);
+        let shared = created_at(0);
+        assert_eq!(shared.external_ref_count(), 1);
+        assert_eq!(interp.live_channel_count(), 1);
+        assert!(!shared.is_swept());
+        shared
+        // interp drops here without an explicit collect_channel_graph
+    };
+    assert_eq!(shared.external_ref_count(), 0, "Drop released the tracked wrapper");
+    assert!(shared.is_swept(), "Drop swept the graph");
 }

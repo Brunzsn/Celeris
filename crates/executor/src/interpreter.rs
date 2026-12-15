@@ -237,6 +237,15 @@ struct TrackedChannel {
     wrappers: HashMap<usize, Weak<ChannelVal>>,
 }
 
+/// One isolate's interpreter state (SPEC 10.7).
+///
+/// Dropping an interpreter releases every still-tracked channel
+/// wrapper's counted external reference exactly once and runs a
+/// guarded sweep of its channel graph (see the `Drop` impl), so
+/// abandoning an isolate cannot strand channel-graph counts.
+/// Prefer an explicit `collect_channel_graph()` before drop when
+/// the sweep report or wakeup timing matters; values retained by
+/// the embedder after drop do not keep channels alive.
 pub struct Interpreter {
     id: u64,
     modules: Vec<ModuleEnv>,
@@ -321,6 +330,46 @@ pub struct Interpreter {
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
+
+/// Isolate teardown for channel-graph accounting (SPEC 10.7):
+/// release each still-tracked wrapper's one counted external
+/// reference (untracking the whole registry first, so no
+/// double-release is possible), then sweep the shared graph if
+/// any channel reached zero. This is the backstop for embedders
+/// that drop an interpreter without an explicit
+/// `collect_channel_graph()`; explicit collection before drop
+/// remains the preferred path (it reports what was swept and
+/// keeps wakeups out of teardown). Soundness: releases lock one
+/// channel state at a time and the sweep follows the core fixed
+/// lock order, with only the initialized graph touched (a
+/// channel-free interpreter never initializes one here). The
+/// sweep is wrapped in `catch_unwind` so waker/user code woken
+/// by it can never abort an in-progress unwind; counters are
+/// already settled before the sweep runs.
+impl Drop for Interpreter {
+    fn drop(&mut self) {
+        if self.live_channels.is_empty() {
+            return;
+        }
+        let tracked = std::mem::take(&mut self.live_channels);
+        let mut any_zero = false;
+        for (_, entry) in tracked {
+            for _ in 0..entry.wrappers.len() {
+                if entry.shared.release_external_ref().reached_zero {
+                    any_zero = true;
+                }
+            }
+        }
+        if any_zero {
+            if let Some(graph) = self.channel_graph.get() {
+                let graph = graph.clone();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    graph.sweep_unreachable();
+                }));
+            }
+        }
+    }
+}
 
 impl Interpreter {
     pub fn new() -> Self {
@@ -629,16 +678,26 @@ impl Interpreter {
     /// (see `on_scoped_channel_leaf_swept`), untracking it so the
     /// plain-drop prune can never release it a second time. Returns
     /// whether the channel reached external zero.
+    ///
+    /// Only a wrapper this isolate actually tracked is released:
+    /// an untracked wrapper (never noted/adopted here, so its
+    /// external charge was never counted for this isolate) must
+    /// never decrement the shared counter — doing so could steal
+    /// the creating/other isolate wrapper's reference and sweep a
+    /// channel that is still held. Legitimate wrappers reach here
+    /// only through tracked entries (boundary note/adopt scans,
+    /// including bare-cell interiors).
     fn release_swept_channel_wrapper(&mut self, shared_key: usize, wrap_key: usize, shared: &Arc<ChannelShared>) -> bool {
+        let mut removed = false;
         let mut remove_entry = false;
         if let Some(tracked) = self.live_channels.get_mut(&shared_key) {
-            tracked.wrappers.remove(&wrap_key);
-            remove_entry = tracked.wrappers.is_empty();
+            removed = tracked.wrappers.remove(&wrap_key).is_some();
+            remove_entry = removed && tracked.wrappers.is_empty();
         }
         if remove_entry {
             self.live_channels.remove(&shared_key);
         }
-        shared.release_external_ref().reached_zero
+        removed && shared.release_external_ref().reached_zero
     }
 
     /// Number of distinct channels with at least one live wrapper in
@@ -662,6 +721,18 @@ impl Interpreter {
     /// are never traced here. Safe to call at any safepoint; a
     /// channel-free isolate pays only the empty-registry check in
     /// the prune plus one empty live-list scan in the sweep.
+    ///
+    /// # Drop precondition
+    /// Call this (or a due scoped collect) before dropping the
+    /// interpreter while it shares a channel graph with other
+    /// isolates, so releases and the sweep happen at a controlled
+    /// safepoint. The `Drop` impl is the backstop — it releases
+    /// every still-tracked wrapper exactly once and sweeps — but
+    /// explicit collection is preferred: it returns the sweep
+    /// report and keeps waker wakeups out of teardown. Values
+    /// retained by the embedder after drop do not keep channels
+    /// alive; charge a fresh external (`add_external_ref` +
+    /// `note_channel_value` in a live isolate) to retain one.
     pub fn collect_channel_graph(&mut self) -> ChannelGraphSweepReport {
         self.prune_dead_channel_wrappers();
         self.graph_handle().sweep_unreachable()
@@ -697,7 +768,24 @@ impl Interpreter {
         match value {
             Value::Cell(_) => {
                 self.register_cell_value(value);
-                return;
+                // Bare-cell roots fall through to the scan loop when
+                // an interior channel/task could be hidden inside:
+                // forced adoption (transfer destinations) always
+                // scans, and ordinary native/host returns scan when
+                // channels exist here or a channel was constructed/
+                // materialized on this thread since the last scan
+                // (epoch gate mirrors the container gate below; the
+                // seen-set in the loop handles self-cycles). Without
+                // this, `cell(ch)` roots would never be tracked or
+                // adopt-charged and their external reference would
+                // leak or be stolen by the source isolate's release.
+                let scan_interior = force
+                    || self.channels_ever_existed
+                    || !self.tasks.is_empty()
+                    || levitas_core::value::channel_creation_epoch() != self.channel_creation_epoch_seen;
+                if !scan_interior {
+                    return;
+                }
             }
             Value::Task(_) => {
                 self.register_task_value(value);

@@ -10,13 +10,13 @@ use levitas_core::host::{
     AsyncNativeStart, HostContext, HostDescriptor, HostError, HostType, NativeExport,
     NativeModule, NativeResult,
 };
-use levitas_core::{Arity, HostError as CoreHostError, Value};
+use levitas_core::{Arity, ChannelShared, HostError as CoreHostError, Value};
 use levitas_executor::{FreshInterpreterTransfer, Interpreter, PreparedModuleTransfer};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 static BOOT_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -96,6 +96,26 @@ fn counter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
         .read_only_method("get", Arity::Exact(0), counter_get)
         .property("value", counter_value_prop)
         .build()
+}
+
+// Channel probe: creates one real channel per call, remembered here
+// so tests can assert the exact external-reference counts in source
+// and destination isolates.
+static CHANPROBE_CREATED: Mutex<Vec<Arc<ChannelShared>>> = Mutex::new(Vec::new());
+
+fn make_probe_channel_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    let shared = Arc::new(ChannelShared::new_with_capacity(4242, 1));
+    CHANPROBE_CREATED.lock().unwrap_or_else(|e| e.into_inner()).push(shared.clone());
+    Ok(Value::channel_with_shared(shared))
+}
+
+fn chanprobe_module() -> NativeModule {
+    NativeModule::new("myapp.chanprobe")
+        .function("make_channel", Arity::Exact(0), make_probe_channel_fn)
+}
+
+fn chanprobe_created(index: usize) -> Arc<ChannelShared> {
+    CHANPROBE_CREATED.lock().unwrap_or_else(|e| e.into_inner())[index].clone()
 }
 
 fn hosts_module() -> NativeModule {
@@ -612,4 +632,65 @@ fn callable_validation_task_rejection_program_check_and_builtin() {
         dest_call(&mut fresh, &[Value::list(vec![Value::int(1), Value::int(2)])]),
         Value::int(2)
     );
+}
+
+/// SPEC 10.7 blocker regression: a channel reachable only inside a
+/// bare cell (module global and spawn arg are both `cell(ch)`) must
+/// be adopt-charged and registered in the destination. Before the
+/// bare-cell interior scan, the destination never charged it, so
+/// the source release drove the external count to zero and a live
+/// destination channel was swept prematurely.
+#[test]
+fn cell_wrapped_channel_is_adopt_charged_in_destination() {
+    let _serial = serial_lock();
+    CHANPROBE_CREATED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let (_project, source) = run_project(
+        "cell-channel",
+        &[(
+            "main.lv",
+            "from std.cell import cell\nfrom myapp.chanprobe import make_channel\nboxed = cell(make_channel())\nfunction probe(arg) { return [arg == boxed, type(boxed.get())] }\n",
+        )],
+        |i| {
+            i.register_bundled_modules().expect("bundled modules");
+            i.register_native_module(chanprobe_module()).expect("chanprobe");
+        },
+    );
+    let shared = chanprobe_created(0);
+    assert_eq!(shared.external_ref_count(), 1, "source creation charge only");
+
+    let probe = global(&source, "probe");
+    let source_boxed = global(&source, "boxed");
+    let prepared = source
+        .prepare_module_transfer(&probe, &[source_boxed.clone()])
+        .expect("prepare probe");
+    let mut dest = Interpreter::new();
+    dest.register_bundled_modules().expect("bundled in dest");
+    dest.register_native_module(chanprobe_module()).expect("chanprobe in dest");
+    dest.share_compiled_program_from(&source).expect("share program");
+    let materialized = prepared.materialize_into(&mut dest).expect("materialize into dest");
+
+    // Destination adopted exactly one charge (creation 1 + dest 1)
+    // and registered the channel in its graph, even though every
+    // root (global and arg) reaches it only through a bare cell.
+    assert_eq!(shared.external_ref_count(), 2, "source + destination charges");
+    assert_eq!(dest.live_channel_count(), 1);
+    assert_eq!(dest.channel_graph().registered_count(), 1);
+    assert!(dest.channel_graph().is_reachable(&shared));
+
+    let (callable, args) = materialized.into_parts();
+    assert_eq!(call(&mut dest, &callable, &args).repr(), "[true, \"channel\"]");
+
+    // Releasing the source side (drop its arg clone, then the whole
+    // source isolate, whose Drop releases its tracked creation
+    // charge) must not sweep the live destination channel.
+    drop(source_boxed);
+    drop(probe);
+    drop(source);
+    assert_eq!(shared.external_ref_count(), 1, "destination charge remains");
+    assert!(!shared.is_swept(), "destination channel swept prematurely");
+
+    // Dropping the destination releases its charge and sweeps.
+    drop(dest);
+    assert_eq!(shared.external_ref_count(), 0);
+    assert!(shared.is_swept());
 }

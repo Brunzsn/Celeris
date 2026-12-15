@@ -27,6 +27,7 @@ use levitas_core::transfer::{
     VmFunctionIdentity,
 };
 use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value, VmFunctionVal};
+use levitas_core::ChannelGraph;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -350,6 +351,11 @@ pub(crate) struct IsolateChildConfig {
     host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
     stdio: Option<Arc<std::sync::Mutex<Box<dyn levitas_core::host::ScriptStdio + Send>>>>,
     isolate_spawner: Option<Arc<dyn IsolateSpawner>>,
+    /// The parent's thread-safe channel graph (SPEC 10.7): child
+    /// isolates register adopted channels in the same registry so
+    /// cross-isolate channel cycles mark/sweep against one graph
+    /// no matter which isolate releases the last external reference.
+    channel_graph: Arc<ChannelGraph>,
 }
 
 impl Interpreter {
@@ -366,6 +372,7 @@ impl Interpreter {
             host_async_driver: self.host_async_driver.clone(),
             stdio: self.stdio.shared_arc(),
             isolate_spawner: self.isolate_spawner.clone(),
+            channel_graph: self.channel_graph(),
         }
     }
 
@@ -384,6 +391,7 @@ impl Interpreter {
         }
         dest.set_host_async_driver(config.host_async_driver);
         dest.set_isolate_spawner(config.isolate_spawner);
+        dest.set_channel_graph(config.channel_graph);
         for shared in config.native_modules {
             let module = shared.into_native_module();
             if module.name().starts_with("std.") {
@@ -447,7 +455,14 @@ impl Interpreter {
                 ExternalOutcome::Value(snapshot) => {
                     match self.materialize_isolate_result(&snapshot, &event.reverse_modules) {
                         Ok(value) => {
-                            self.register_cells_deep(&value);
+                            // Charged adoption (SPEC 10.7): result
+                            // snapshots were never internal-registered,
+                            // so each materialized channel wrapper in
+                            // the parent is charged one external
+                            // reference here — released when it dies in
+                            // this heap, independent of the child's own
+                            // wrapper charge released at child exit.
+                            self.adopt_values_deep(&value);
                             Ok(value)
                         }
                         Err(e) => Err(err_kind(0, e.kind(), e.message())),
