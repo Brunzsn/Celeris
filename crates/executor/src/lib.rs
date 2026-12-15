@@ -8,3 +8,6 @@ pub use interpreter::vm;
 pub use interpreter::module_transfer::{
     FreshInterpreterTransfer, MaterializedModuleTransfer, PreparedModuleTransfer,
 };
+pub use interpreter::isolates::{
+    DedicatedThreadIsolateSpawner, IsolateJoinHandle, IsolateSpawner,
+};

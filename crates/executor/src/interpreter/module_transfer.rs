@@ -164,6 +164,7 @@ impl MaterializedModuleTransfer {
     pub fn into_parts(self) -> (Value, Vec<Value>) {
         (self.callable, self.args)
     }
+    pub(crate) fn module_map(&self) -> &HashMap<usize, usize> { &self.module_map }
     pub fn dest_module_id(&self, source_id: usize) -> Option<usize> {
         self.module_map.get(&source_id).copied()
     }
@@ -326,28 +327,36 @@ impl PreparedModuleTransfer {
         for entry in &self.modules {
             let dest_id = module_map[&entry.source_id];
             for imp in &entry.imports {
-                let value = if let Some(native_name) = &imp.native_name {
+                let (value, dep_dest_id) = if let Some(native_name) = &imp.native_name {
                     let nid = native_map.get(native_name).copied().ok_or_else(|| {
                         HostError::host(format!("native module '{}' was not materialized in the destination", native_name))
                     })?;
-                    match &imp.export {
+                    let v = match &imp.export {
                         None => dest.namespace_value(nid),
                         Some(export) => dest.modules[nid].exports.get(export).cloned().ok_or_else(|| {
                             HostError::host(format!("native module '{}' has no export '{}' in the destination isolate", native_name, export))
                         })?,
-                    }
+                    };
+                    (v, nid)
                 } else {
                     let did = module_map.get(&imp.dep).copied().ok_or_else(|| {
                         HostError::host("imported module is missing from the transfer graph")
                     })?;
-                    match &imp.export {
+                    let v = match &imp.export {
                         None => dest.namespace_value(did),
                         Some(export) => dest.modules[did].exports.get(export).cloned().ok_or_else(|| {
                             HostError::host(format!("module holding binding '{}' has no export '{}' in the destination isolate", imp.binding, export))
                         })?,
-                    }
+                    };
+                    (v, did)
                 };
                 dest.modules[dest_id].imports.insert(imp.binding.clone(), value);
+                // Preserve symbolic sources in the destination so a
+                // nested spawn from this isolate can re-transfer the
+                // same module graph (SPEC 10.7 nested isolates).
+                dest.modules[dest_id]
+                    .import_sources
+                    .insert(imp.binding.clone(), (dep_dest_id, imp.export.clone()));
             }
             dest.modules[dest_id].initialized = true;
             namespaces.insert(entry.source_id, dest.namespace_value(dest_id));
