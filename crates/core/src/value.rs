@@ -686,6 +686,346 @@ pub fn bytes_repr(data: &[u8]) -> String {
     out
 }
 
+/// Map sizes at or below this keep the original linear `map_get` scan:
+/// at most 256 key comparisons, cheaper than hashing every key on both
+/// sides and sorting an index. Larger maps use `maps_equal_indexed`
+/// (falling back to the same linear scan when a key is not indexable).
+const MAP_EQ_LINEAR_THRESHOLD: usize = 16;
+
+fn eq_hash_add(seed: &mut u64, word: u64) {
+    // boost::hash_combine-style mixing of one word into the seed.
+    *seed ^= word
+        .wrapping_add(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(*seed << 6)
+        .wrapping_add(*seed >> 2);
+}
+
+fn eq_hash_finish(mut seed: u64) -> u64 {
+    // MurmurHash3 fmix64 finalizer: spreads sequential seeds (small
+    // integer keys, raw pointers) across the full u64 range so distinct
+    // keys do not pile into one index bucket.
+    seed ^= seed >> 33;
+    seed = seed.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    seed ^= seed >> 33;
+    seed = seed.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    seed ^= seed >> 33;
+    seed
+}
+
+fn eq_hash_bytes(bytes: &[u8]) -> u64 {
+    // FNV-1a over the content, length folded in by the caller-visible mix.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+fn number_equality_hash(number: Number) -> Option<u64> {
+    // Canonical numeric hash compatible with `numbers_eq`: an integral
+    // float in i64 range (including -0.0, which converts to 0) hashes
+    // exactly like the equal `Int`; every other non-NaN float hashes by
+    // its bits, and equal floats (`a == b` on f64, -0.0/0.0 already
+    // handled above) have identical bits. NaN is unequal to everything,
+    // including itself, so it is not indexable.
+    const TAG_INT: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+    const TAG_FLOAT: u64 = 0x27_22_0a_95_51_7c_c1_b7;
+    match number {
+        Number::Int(i) => {
+            let mut seed = TAG_INT;
+            eq_hash_add(&mut seed, i as u64);
+            Some(eq_hash_finish(seed))
+        }
+        Number::Float(f) => {
+            if f.is_nan() {
+                None
+            } else if let Some(i) = float_to_i64(f) {
+                let mut seed = TAG_INT;
+                eq_hash_add(&mut seed, i as u64);
+                Some(eq_hash_finish(seed))
+            } else {
+                let mut seed = TAG_FLOAT;
+                eq_hash_add(&mut seed, f.to_bits());
+                Some(eq_hash_finish(seed))
+            }
+        }
+    }
+}
+
+/// Hash compatible with `Value` equality, or `None` when no such hash is
+/// provable for this value. Contract for `Some`: whenever two values
+/// compare equal under `PartialEq` *in either direction*, their hashes
+/// are equal. Callers still verify candidates with the real `==`, so
+/// hash collisions (including deliberate int/float canonicalization)
+/// can only cost time, never change the result. `None` propagates out
+/// of containers, so any key containing a non-indexable part is
+/// non-indexable as a whole — except inside identity leaves (cell,
+/// task, channel, functions), whose equality never descends into the
+/// interior, exactly as `contains_nan` treats cells/tasks/channels.
+///
+/// Non-indexable cases, and why:
+/// - Host values: equality is `Rc::ptr_eq` or the descriptor's
+///   `values_equal_to`, which also fires for distinct handles wrapping
+///   the same shared resource and otherwise runs author-supplied eq
+///   code paired with (but not proven consistent by) a hash function.
+///   No hash provably agrees with every host descriptor.
+/// - NaN numbers (above), hence any list/record/enum/map key
+///   containing one in a compared position.
+/// - Maps with duplicate keys: raw-map equality is asymmetric there
+///   (`[(1, a), (1, a)]` equals `[(1, a), (2, b)]` but not vice versa,
+///   because later entries only ever match the *first* entry for their
+///   key while the length still counts shadowed entries), so no
+///   order-insensitive hash of the entries is consistent for all
+///   equal pairs. A map hashes only when it is *normalized* — no two
+///   entries have equal keys (checked in either direction among
+///   same-hash entries) — in which case equal normalized maps are
+///   permutations of the same key/value pairs and the wrapping sum of
+///   per-entry hashes is order-insensitive and consistent.
+///
+/// Identity leaves hash by allocation identity, which is live for the
+/// whole comparison (both operands are borrowed): `Rc` pointer for
+/// functions/types/cells/tasks, the shared `Arc` pointer for channels
+/// (rematerialized handles of one channel must hash alike), record /
+/// enum type `Rc` pointers for records/enums. Modules hash by exactly
+/// their equality fields (`interpreter_id`, `identity`), errors by
+/// kind+message, and `Builtin`/`BuiltinRef` share one tag so the
+/// cross-variant equality hashes alike.
+fn value_equality_hash(value: &Value) -> Option<u64> {
+    const TAG_NONE: u64 = 0x01;
+    const TAG_BOOL: u64 = 0x02;
+    const TAG_NUMBER: u64 = 0x03;
+    const TAG_STR: u64 = 0x04;
+    const TAG_BYTES: u64 = 0x05;
+    const TAG_LIST: u64 = 0x06;
+    const TAG_MAP: u64 = 0x07;
+    const TAG_MAP_ENTRY: u64 = 0x08;
+    const TAG_VM_FUNCTION: u64 = 0x09;
+    const TAG_NATIVE_FUNCTION: u64 = 0x0a;
+    const TAG_BUILTIN: u64 = 0x0b;
+    const TAG_ENUM_TYPE: u64 = 0x0c;
+    const TAG_MODULE: u64 = 0x0d;
+    const TAG_RECORD_TYPE: u64 = 0x0e;
+    const TAG_RECORD: u64 = 0x0f;
+    const TAG_ENUM_VALUE: u64 = 0x10;
+    const TAG_ERROR: u64 = 0x11;
+    const TAG_CELL: u64 = 0x12;
+    const TAG_TASK: u64 = 0x13;
+    const TAG_CHANNEL: u64 = 0x14;
+    match value {
+        Value::None => {
+            let mut seed = TAG_NONE;
+            eq_hash_add(&mut seed, 0);
+            Some(eq_hash_finish(seed))
+        }
+        Value::Bool(b) => {
+            let mut seed = TAG_BOOL;
+            eq_hash_add(&mut seed, u64::from(*b));
+            Some(eq_hash_finish(seed))
+        }
+        Value::Number(n) => {
+            let mut seed = TAG_NUMBER;
+            eq_hash_add(&mut seed, number_equality_hash(*n)?);
+            Some(eq_hash_finish(seed))
+        }
+        Value::Str(s) => {
+            let mut seed = TAG_STR;
+            eq_hash_add(&mut seed, eq_hash_bytes(s.as_bytes()));
+            Some(eq_hash_finish(seed))
+        }
+        Value::Bytes(data) => {
+            let mut seed = TAG_BYTES;
+            eq_hash_add(&mut seed, eq_hash_bytes(data));
+            Some(eq_hash_finish(seed))
+        }
+        Value::List(items) => {
+            let mut seed = TAG_LIST;
+            eq_hash_add(&mut seed, items.len() as u64);
+            for item in items.iter() {
+                eq_hash_add(&mut seed, value_equality_hash(item)?);
+            }
+            Some(eq_hash_finish(seed))
+        }
+        Value::Map(pairs) => {
+            let mut entry_hashes: Vec<u64> = Vec::with_capacity(pairs.len());
+            let mut key_hashes: Vec<(u64, usize)> = Vec::with_capacity(pairs.len());
+            for (index, (k, v)) in pairs.iter().enumerate() {
+                let key_hash = value_equality_hash(k)?;
+                let value_hash = value_equality_hash(v)?;
+                let mut entry_seed = TAG_MAP_ENTRY;
+                eq_hash_add(&mut entry_seed, key_hash);
+                eq_hash_add(&mut entry_seed, value_hash);
+                entry_hashes.push(eq_hash_finish(entry_seed));
+                key_hashes.push((key_hash, index));
+            }
+            // Normalized check: equal keys hash alike, so duplicates are
+            // adjacent after sorting by key hash; verify with real ==
+            // (both directions, conservatively) inside each hash group.
+            key_hashes.sort_unstable();
+            let mut group_start = 0;
+            while group_start < key_hashes.len() {
+                let mut group_end = group_start + 1;
+                while group_end < key_hashes.len()
+                    && key_hashes[group_end].0 == key_hashes[group_start].0
+                {
+                    group_end += 1;
+                }
+                for earlier_index in group_start..group_end {
+                    for later_index in (earlier_index + 1)..group_end {
+                        let earlier = &pairs[key_hashes[earlier_index].1].0;
+                        let later = &pairs[key_hashes[later_index].1].0;
+                        if earlier == later || later == earlier {
+                            return None;
+                        }
+                    }
+                }
+                group_start = group_end;
+            }
+            let entry_sum = entry_hashes
+                .iter()
+                .fold(0u64, |sum, &hash| sum.wrapping_add(hash));
+            let mut seed = TAG_MAP;
+            eq_hash_add(&mut seed, pairs.len() as u64);
+            eq_hash_add(&mut seed, entry_sum);
+            Some(eq_hash_finish(seed))
+        }
+        Value::VmFunction(func) => {
+            let mut seed = TAG_VM_FUNCTION;
+            eq_hash_add(&mut seed, Rc::as_ptr(func) as usize as u64);
+            Some(eq_hash_finish(seed))
+        }
+        Value::NativeFunction(func) => {
+            let mut seed = TAG_NATIVE_FUNCTION;
+            eq_hash_add(&mut seed, Rc::as_ptr(func) as usize as u64);
+            Some(eq_hash_finish(seed))
+        }
+        Value::Host(_) => None,
+        Value::Builtin(name) => {
+            let mut seed = TAG_BUILTIN;
+            eq_hash_add(&mut seed, eq_hash_bytes(name.as_bytes()));
+            Some(eq_hash_finish(seed))
+        }
+        Value::BuiltinRef(name) => {
+            let mut seed = TAG_BUILTIN;
+            eq_hash_add(&mut seed, eq_hash_bytes(name.as_bytes()));
+            Some(eq_hash_finish(seed))
+        }
+        Value::EnumType(typ) => {
+            let mut seed = TAG_ENUM_TYPE;
+            eq_hash_add(&mut seed, Rc::as_ptr(typ) as usize as u64);
+            Some(eq_hash_finish(seed))
+        }
+        Value::Module(module) => {
+            let mut seed = TAG_MODULE;
+            eq_hash_add(&mut seed, module.interpreter_id);
+            eq_hash_add(&mut seed, eq_hash_bytes(module.identity.as_bytes()));
+            Some(eq_hash_finish(seed))
+        }
+        Value::RecordType(typ) => {
+            let mut seed = TAG_RECORD_TYPE;
+            eq_hash_add(&mut seed, Rc::as_ptr(typ) as usize as u64);
+            Some(eq_hash_finish(seed))
+        }
+        Value::Record(record) => {
+            let mut seed = TAG_RECORD;
+            eq_hash_add(&mut seed, Rc::as_ptr(&record.typ) as usize as u64);
+            eq_hash_add(&mut seed, record.fields.len() as u64);
+            for field in record.fields.iter() {
+                eq_hash_add(&mut seed, value_equality_hash(field)?);
+            }
+            Some(eq_hash_finish(seed))
+        }
+        Value::EnumValue(enum_value) => {
+            let mut seed = TAG_ENUM_VALUE;
+            eq_hash_add(&mut seed, Rc::as_ptr(&enum_value.enum_type) as usize as u64);
+            eq_hash_add(&mut seed, eq_hash_bytes(enum_value.variant.as_bytes()));
+            eq_hash_add(&mut seed, enum_value.fields.len() as u64);
+            for (name, field) in enum_value.fields.iter() {
+                eq_hash_add(&mut seed, eq_hash_bytes(name.as_bytes()));
+                eq_hash_add(&mut seed, value_equality_hash(field)?);
+            }
+            Some(eq_hash_finish(seed))
+        }
+        Value::Error(payload) => {
+            let mut seed = TAG_ERROR;
+            eq_hash_add(&mut seed, eq_hash_bytes(payload.kind.as_bytes()));
+            eq_hash_add(&mut seed, eq_hash_bytes(payload.message.as_bytes()));
+            Some(eq_hash_finish(seed))
+        }
+        Value::Cell(cell) => {
+            let mut seed = TAG_CELL;
+            eq_hash_add(&mut seed, Rc::as_ptr(cell) as usize as u64);
+            Some(eq_hash_finish(seed))
+        }
+        Value::Task(task) => {
+            let mut seed = TAG_TASK;
+            eq_hash_add(&mut seed, Rc::as_ptr(task) as usize as u64);
+            Some(eq_hash_finish(seed))
+        }
+        Value::Channel(channel) => {
+            let mut seed = TAG_CHANNEL;
+            eq_hash_add(&mut seed, Arc::as_ptr(channel.shared()) as usize as u64);
+            Some(eq_hash_finish(seed))
+        }
+    }
+}
+
+/// The original map equality, kept verbatim for small maps and as the
+/// fallback whenever any key is not indexable. This is the semantic
+/// reference: equal lengths, and every entry of `a` matching the value
+/// of the *first* entry of `b` whose key equals it (`b_key == a_key`,
+/// the direction `map_get` tests).
+fn maps_equal_linear(a: &[(Value, Value)], b: &[(Value, Value)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| matches!(map_get(b, k), Some(w) if w == v))
+}
+
+/// Indexed map equality: sort one temporary `(key_hash, b_index)` index
+/// for `b` (O(N log N)), then each entry of `a` binary-searches its
+/// hash range instead of scanning all of `b`. Returns `None` — caller
+/// falls back to `maps_equal_linear` — when any key on either side is
+/// not indexable per `value_equality_hash`, so the fast path only ever
+/// runs when hash-consistency makes it exact:
+/// - any `b` entry whose key equals an `a` key (in the `map_get`
+///   direction) lies in that key's hash range, in ascending `b` order;
+/// - the first entry in the range with `b_key == a_key` is therefore
+///   exactly `map_get(b, a_key)` (hash-collision non-matches are
+///   skipped by the real `==`, later duplicates never consulted);
+/// - only that first match's value is compared, mirroring the linear
+///   scan, including for duplicate keys in `b` or `a`.
+fn maps_equal_indexed(a: &[(Value, Value)], b: &[(Value, Value)]) -> Option<bool> {
+    if a.len() != b.len() {
+        return Some(false);
+    }
+    let mut a_hashes: Vec<u64> = Vec::with_capacity(a.len());
+    for (key, _) in a.iter() {
+        a_hashes.push(value_equality_hash(key)?);
+    }
+    let mut indexed: Vec<(u64, usize)> = Vec::with_capacity(b.len());
+    for (index, (key, _)) in b.iter().enumerate() {
+        indexed.push((value_equality_hash(key)?, index));
+    }
+    indexed.sort_unstable();
+    for ((key, value), hash) in a.iter().zip(a_hashes.iter()) {
+        let lo = indexed.partition_point(|&(entry_hash, _)| entry_hash < *hash);
+        let hi = indexed.partition_point(|&(entry_hash, _)| entry_hash <= *hash);
+        let mut first_match: Option<&Value> = None;
+        for &(_, index) in &indexed[lo..hi] {
+            let (b_key, b_value) = &b[index];
+            if b_key == key {
+                first_match = Some(b_value);
+                break;
+            }
+        }
+        match first_match {
+            Some(matched) if matched == value => {}
+            _ => return Some(false),
+        }
+    }
+    Some(true)
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Value) -> bool {
         match (self, other) {
@@ -697,8 +1037,14 @@ impl PartialEq for Value {
             (Value::List(a), Value::List(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
             }
-            (Value::Map(a), Value::Map(b)) => {
-                a.len() == b.len() && a.iter().all(|(k, v)| matches!(map_get(b, k), Some(w) if w == v))
+(Value::Map(a), Value::Map(b)) => {
+                if a.len() != b.len() {
+                    false
+                } else if a.len() <= MAP_EQ_LINEAR_THRESHOLD {
+                    maps_equal_linear(a, b)
+                } else {
+                    maps_equal_indexed(a, b).unwrap_or_else(|| maps_equal_linear(a, b))
+                }
             }
             (Value::VmFunction(a), Value::VmFunction(b)) => Rc::ptr_eq(a, b),
             (Value::NativeFunction(a), Value::NativeFunction(b)) => Rc::ptr_eq(a, b),
@@ -803,6 +1149,20 @@ mod tests {
     use std::cmp::Ordering;
 
     fn raw_map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
+
+    /// Append 24 distinct pad entries so the resulting map exceeds
+    /// `MAP_EQ_LINEAR_THRESHOLD` and exercises the indexed equality
+    /// path; both sides of a comparison get identical pads.
+    fn padded_pairs(mut pairs: Vec<(Value, Value)>) -> Vec<(Value, Value)> {
+        for i in 0..24 {
+            pairs.push((Value::str(format!("pad{i}")), Value::int(i)));
+        }
+        pairs
+    }
+
+    fn padded_map(pairs: Vec<(Value, Value)>) -> Value {
+        raw_map(padded_pairs(pairs))
+    }
 
     #[test]
     fn format_number_exact_and_float_cases() {
@@ -1268,6 +1628,765 @@ mod tests {
         }
         assert_eq!(v.repr(), expected);
         assert_eq!(format!("{}", v), expected);
+    }
+
+    #[test]
+    fn map_equality_order_insensitive_length_and_value_mismatch() {
+        // Small (linear-path) maps: equality ignores pair order, but each
+        // map keeps its own stored order for repr and iteration.
+        let a = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::str("k"), Value::int(2)),
+        ]);
+        let b = raw_map(vec![
+            (Value::str("k"), Value::int(2)),
+            (Value::int(1), Value::str("a")),
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(b, a);
+        assert_eq!(a.repr(), "{1: \"a\", \"k\": 2}");
+        assert_eq!(b.repr(), "{\"k\": 2, 1: \"a\"}");
+        let a_keys: Vec<Value> = a
+            .map_pairs()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        assert_eq!(a_keys, vec![Value::int(1), Value::str("k")]);
+
+        // Indexed-path maps, permuted on one side.
+        let forward: Vec<(Value, Value)> = (0..32)
+            .map(|i| (Value::int(i), Value::int(i * 10)))
+            .collect();
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        let (fa, fb) = (raw_map(forward), raw_map(reversed));
+        assert_eq!(fa, fb);
+        assert_eq!(fb, fa);
+        assert_eq!(
+            maps_equal_indexed(fa.map_pairs().unwrap(), fb.map_pairs().unwrap()),
+            Some(true)
+        );
+
+        // Length mismatch, differing value, and missing key all fail in
+        // both directions.
+        let shorter = raw_map((0..24).map(|i| (Value::int(i), Value::int(i))).collect());
+        let longer = raw_map((0..25).map(|i| (Value::int(i), Value::int(i))).collect());
+        assert_ne!(shorter, longer);
+        assert_ne!(longer, shorter);
+
+        let mut differing = padded_pairs(vec![(Value::str("special"), Value::int(1))]);
+        differing[3].1 = Value::int(-1);
+        let differing = raw_map(differing);
+        let plain = padded_map(vec![(Value::str("special"), Value::int(1))]);
+        assert_ne!(plain, differing);
+        assert_ne!(differing, plain);
+
+        let mut missing = padded_pairs(vec![(Value::str("special"), Value::int(1))]);
+        missing[3].0 = Value::str("absent-instead");
+        let missing = raw_map(missing);
+        assert_ne!(plain, missing);
+        assert_ne!(missing, plain);
+    }
+
+    #[test]
+    fn map_equality_mixed_numeric_keys_and_values() {
+        let a = padded_map(vec![
+            (Value::int(1), Value::str("one")),
+            (Value::int(2), Value::float(2.0)),
+            (Value::float(-0.0), Value::str("zero")),
+            (Value::int(i64::MIN), Value::str("min")),
+            (Value::float(1.5), Value::str("half")),
+            (Value::float(f64::INFINITY), Value::str("inf")),
+            (Value::float(f64::NEG_INFINITY), Value::str("-inf")),
+        ]);
+        let b = padded_map(vec![
+            (Value::float(1.0), Value::str("one")),
+            (Value::float(2.0), Value::int(2)),
+            (Value::int(0), Value::str("zero")),
+            (Value::float(-9223372036854775808.0), Value::str("min")),
+            (Value::float(1.5), Value::str("half")),
+            (Value::float(f64::INFINITY), Value::str("inf")),
+            (Value::float(f64::NEG_INFINITY), Value::str("-inf")),
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(b, a);
+        assert_eq!(
+            maps_equal_indexed(a.map_pairs().unwrap(), b.map_pairs().unwrap()),
+            Some(true)
+        );
+
+        // Exact mixed comparison: 9007199254740993 (int) is not
+        // 9007199254740992.0 (float), i64::MAX is not 9223372036854775808.0,
+        // and 1 is not 1.5 — as keys and as values.
+        for (x, y) in [
+            (
+                Value::int(9007199254740993),
+                Value::float(9007199254740992.0),
+            ),
+            (Value::int(i64::MAX), Value::float(9223372036854775808.0)),
+            (Value::int(1), Value::float(1.5)),
+        ] {
+            let ka = padded_map(vec![(x.clone(), Value::str("v"))]);
+            let kb = padded_map(vec![(y.clone(), Value::str("v"))]);
+            assert_ne!(ka, kb, "keys must differ");
+            assert_ne!(kb, ka);
+            let va = padded_map(vec![(Value::str("k"), x)]);
+            let vb = padded_map(vec![(Value::str("k"), y)]);
+            assert_ne!(va, vb, "values must differ");
+            assert_ne!(vb, va);
+        }
+    }
+
+    #[test]
+    fn map_equality_nan_never_matches_but_cell_interior_is_opaque() {
+        // NaN keys (raw maps; checked construction rejects them) match
+        // nothing, not even an identical NaN key or the map itself.
+        let a = padded_map(vec![(nan(), Value::str("v"))]);
+        let b = padded_map(vec![(nan(), Value::str("v"))]);
+        assert_ne!(a, b);
+        assert_ne!(b, a);
+        assert_ne!(a, a.clone());
+        assert_eq!(
+            maps_equal_indexed(a.map_pairs().unwrap(), b.map_pairs().unwrap()),
+            None
+        );
+
+        // NaN values are unequal to NaN and to numbers alike.
+        let a = padded_map(vec![(Value::str("k"), nan())]);
+        let b = padded_map(vec![(Value::str("k"), nan())]);
+        let c = padded_map(vec![(Value::str("k"), Value::float(1.0))]);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+
+        // A list key containing NaN never matches, even itself cloned.
+        let key_a = Value::list(vec![Value::int(1), nan()]);
+        let key_b = Value::list(vec![Value::int(1), nan()]);
+        let a = padded_map(vec![(key_a.clone(), Value::str("v"))]);
+        let b = padded_map(vec![(key_b, Value::str("v"))]);
+        assert_ne!(a, b);
+        assert_ne!(a, padded_map(vec![(key_a, Value::str("v"))]));
+
+        // A cell holding NaN is safe by identity (never descended into):
+        // the same cell matches, a fresh cell does not.
+        let cell = Value::cell(nan());
+        let a = padded_map(vec![(cell.clone(), Value::str("v"))]);
+        let b = padded_map(vec![(cell.clone(), Value::str("v"))]);
+        let other = padded_map(vec![(Value::cell(nan()), Value::str("v"))]);
+        assert_eq!(a, b);
+        assert_ne!(a, other);
+    }
+
+    #[test]
+    fn map_equality_duplicate_keys_use_first_match_only() {
+        // Both maps have 20 entries (> threshold, indexed path), with a
+        // duplicated key 1 whose second values differ. In a == b every
+        // a-entry matches b's FIRST entry for key 1, so the differing
+        // shadowed b-entry is never consulted; b == a instead compares
+        // b's (1, "second") against a's first (1, "first") and fails.
+        let fillers: Vec<(Value, Value)> = (0..18)
+            .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+            .collect();
+        let mut a_pairs = vec![
+            (Value::int(1), Value::str("first")),
+            (Value::int(1), Value::str("first")),
+        ];
+        a_pairs.extend(fillers.clone());
+        let mut b_pairs = vec![
+            (Value::int(1), Value::str("first")),
+            (Value::int(1), Value::str("second")),
+        ];
+        b_pairs.extend(fillers.clone());
+        let a = raw_map(a_pairs);
+        let b = raw_map(b_pairs);
+        assert_eq!(
+            map_get(b.map_pairs().unwrap(), &Value::int(1)),
+            Some(&Value::str("first"))
+        );
+        assert_eq!(a, b, "a entries only ever see b's first entry for key 1");
+        assert_ne!(
+            b, a,
+            "b's second entry must compare against a's first entry for key 1"
+        );
+        assert_eq!(
+            maps_equal_indexed(a.map_pairs().unwrap(), b.map_pairs().unwrap()),
+            Some(true)
+        );
+        assert_eq!(
+            maps_equal_indexed(b.map_pairs().unwrap(), a.map_pairs().unwrap()),
+            Some(false)
+        );
+
+        // When the first entry itself differs, both directions fail.
+        let mut c_pairs = vec![
+            (Value::int(1), Value::str("second")),
+            (Value::int(1), Value::str("first")),
+        ];
+        c_pairs.extend(fillers);
+        let c = raw_map(c_pairs);
+        assert_ne!(b, c);
+        assert_ne!(c, b);
+    }
+
+    #[test]
+    fn map_equality_record_enum_list_bytes_and_scalar_keys() {
+        // Records: equality needs the same type allocation (Rc identity),
+        // then field-wise equality (mixed numeric fields included).
+        let point_typ = Rc::new(RecordTypeVal {
+            name: "Point".to_string(),
+            fields: vec!["x".to_string(), "y".to_string()],
+        });
+        let record = |typ: &Rc<RecordTypeVal>, x: Value, y: Value| {
+            Value::Record(Rc::new(RecordVal {
+                typ: typ.clone(),
+                fields: vec![x, y],
+            }))
+        };
+        let r1 = record(&point_typ, Value::int(1), Value::float(2.0));
+        let r2 = record(&point_typ, Value::float(1.0), Value::int(2));
+        assert_eq!(
+            padded_map(vec![(r1.clone(), Value::str("p"))]),
+            padded_map(vec![(r2, Value::str("p"))])
+        );
+        let other_typ = Rc::new(RecordTypeVal {
+            name: "Point".to_string(),
+            fields: vec!["x".to_string(), "y".to_string()],
+        });
+        let r_other = record(&other_typ, Value::int(1), Value::float(2.0));
+        assert_ne!(
+            padded_map(vec![(r1.clone(), Value::str("p"))]),
+            padded_map(vec![(r_other, Value::str("p"))]),
+            "same name/fields but a different type allocation must differ"
+        );
+        let r_diff = record(&point_typ, Value::int(1), Value::float(3.0));
+        assert_ne!(
+            padded_map(vec![(r1.clone(), Value::str("p"))]),
+            padded_map(vec![(r_diff, Value::str("p"))])
+        );
+
+        // Enums: same enum-type allocation, variant, and named fields.
+        let shape_typ = Rc::new(EnumTypeVal {
+            name: "Shape".to_string(),
+            variants: vec![EnumVariantVal {
+                name: "Rect".to_string(),
+                fields: vec!["w".to_string(), "h".to_string()],
+            }],
+        });
+        let enum_val = |typ: &Rc<EnumTypeVal>, variant: &str, w: Value, h: Value| {
+            Value::EnumValue(Rc::new(EnumVal {
+                enum_type: typ.clone(),
+                variant: variant.to_string(),
+                fields: vec![("w".to_string(), w), ("h".to_string(), h)],
+            }))
+        };
+        let e1 = enum_val(&shape_typ, "Rect", Value::int(1), Value::float(2.0));
+        let e2 = enum_val(&shape_typ, "Rect", Value::float(1.0), Value::int(2));
+        assert_eq!(
+            padded_map(vec![(e1.clone(), Value::int(9))]),
+            padded_map(vec![(e2, Value::int(9))])
+        );
+        let e_variant = enum_val(&shape_typ, "Circle", Value::int(1), Value::float(2.0));
+        assert_ne!(
+            padded_map(vec![(e1.clone(), Value::int(9))]),
+            padded_map(vec![(e_variant, Value::int(9))])
+        );
+        let shape_typ2 = Rc::new(EnumTypeVal {
+            name: "Shape".to_string(),
+            variants: vec![EnumVariantVal {
+                name: "Rect".to_string(),
+                fields: vec!["w".to_string(), "h".to_string()],
+            }],
+        });
+        let e_other_typ = enum_val(&shape_typ2, "Rect", Value::int(1), Value::float(2.0));
+        assert_ne!(
+            padded_map(vec![(e1, Value::int(9))]),
+            padded_map(vec![(e_other_typ, Value::int(9))])
+        );
+
+        // Lists as keys: element-wise, mixed numeric elements included.
+        let list_key = |second: Value| {
+            Value::list(vec![
+                Value::int(1),
+                second,
+                Value::list(vec![Value::int(3)]),
+            ])
+        };
+        assert_eq!(
+            padded_map(vec![(list_key(Value::str("a")), Value::None)]),
+            padded_map(vec![(
+                Value::list(vec![
+                    Value::float(1.0),
+                    Value::str("a"),
+                    Value::list(vec![Value::float(3.0)])
+                ]),
+                Value::None
+            )])
+        );
+        assert_ne!(
+            padded_map(vec![(list_key(Value::str("a")), Value::None)]),
+            padded_map(vec![(list_key(Value::str("b")), Value::None)])
+        );
+        assert_ne!(
+            padded_map(vec![(list_key(Value::str("a")), Value::None)]),
+            padded_map(vec![(
+                Value::list(vec![Value::int(1), Value::str("a")]),
+                Value::None
+            )])
+        );
+
+        // Bytes by content; bytes never equal the same bytes as a string.
+        assert_eq!(
+            padded_map(vec![(Value::bytes(vec![1, 2, 255]), Value::int(1))]),
+            padded_map(vec![(Value::bytes(vec![1, 2, 255]), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::bytes(vec![1, 2, 255]), Value::int(1))]),
+            padded_map(vec![(Value::bytes(vec![1, 2, 254]), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::bytes(vec![97]), Value::int(1))]),
+            padded_map(vec![(Value::str("a"), Value::int(1))])
+        );
+
+        // Bool/none keys are their own variants: true != 1, none != false.
+        assert_eq!(
+            padded_map(vec![
+                (Value::Bool(true), Value::int(1)),
+                (Value::None, Value::int(2))
+            ]),
+            padded_map(vec![
+                (Value::None, Value::int(2)),
+                (Value::Bool(true), Value::int(1))
+            ])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::Bool(true), Value::int(1))]),
+            padded_map(vec![(Value::int(1), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::None, Value::int(1))]),
+            padded_map(vec![(Value::Bool(false), Value::int(1))])
+        );
+    }
+
+    #[test]
+    fn map_equality_identity_cross_variant_and_module_keys() {
+        // Builtin vs BuiltinRef compare by name across variants.
+        assert_eq!(
+            padded_map(vec![(Value::Builtin("print".to_string()), Value::int(1))]),
+            padded_map(vec![(Value::BuiltinRef("print"), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::BuiltinRef("print"), Value::int(1))]),
+            padded_map(vec![(Value::BuiltinRef("println"), Value::int(1))])
+        );
+
+        // Errors by kind+message content.
+        assert_eq!(
+            padded_map(vec![(Value::error("value", "boom"), Value::int(1))]),
+            padded_map(vec![(Value::error("value", "boom"), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::error("value", "boom"), Value::int(1))]),
+            padded_map(vec![(Value::error("value", "other"), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::error("value", "boom"), Value::int(1))]),
+            padded_map(vec![(Value::error("io", "boom"), Value::int(1))])
+        );
+
+        // Modules by (interpreter_id, identity) only: id/display differ freely.
+        let module = |id: usize, display: &str, identity: &str, interp: u64| {
+            Value::Module(Rc::new(ModuleVal {
+                id,
+                display: display.to_string(),
+                identity: identity.to_string(),
+                interpreter_id: interp,
+            }))
+        };
+        assert_eq!(
+            padded_map(vec![(module(1, "alpha", "mod.alpha", 7), Value::int(1))]),
+            padded_map(vec![(module(99, "renamed", "mod.alpha", 7), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(module(1, "alpha", "mod.alpha", 7), Value::int(1))]),
+            padded_map(vec![(module(1, "alpha", "mod.alpha", 8), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(module(1, "alpha", "mod.alpha", 7), Value::int(1))]),
+            padded_map(vec![(module(1, "alpha", "mod.beta", 7), Value::int(1))])
+        );
+
+        // Type values by allocation identity, not by name.
+        let record_type = || {
+            Value::RecordType(Rc::new(RecordTypeVal {
+                name: "Point".to_string(),
+                fields: vec!["x".to_string()],
+            }))
+        };
+        let shared_type = record_type();
+        assert_eq!(
+            padded_map(vec![(shared_type.clone(), Value::int(1))]),
+            padded_map(vec![(shared_type, Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(record_type(), Value::int(1))]),
+            padded_map(vec![(record_type(), Value::int(1))])
+        );
+
+        // Functions by allocation identity, even with identical contents.
+        let vm_function = || {
+            Value::VmFunction(Rc::new(VmFunctionVal {
+                name: Some("f".to_string()),
+                proto_id: 0,
+                captures: Rc::from(vec![]),
+                module_id: 0,
+                module_identity: None,
+                interpreter_id: 0,
+            }))
+        };
+        let shared_fn = vm_function();
+        assert_eq!(
+            padded_map(vec![(shared_fn.clone(), Value::int(1))]),
+            padded_map(vec![(shared_fn, Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(vm_function(), Value::int(1))]),
+            padded_map(vec![(vm_function(), Value::int(1))])
+        );
+
+        // Cells and tasks by allocation, never by interior or id label.
+        let cell = Value::cell(Value::int(1));
+        assert_eq!(
+            padded_map(vec![(cell.clone(), Value::int(1))]),
+            padded_map(vec![(cell, Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::cell(Value::int(1)), Value::int(1))]),
+            padded_map(vec![(Value::cell(Value::int(1)), Value::int(1))])
+        );
+        let task = Value::task(7);
+        assert_eq!(
+            padded_map(vec![(task.clone(), Value::int(1))]),
+            padded_map(vec![(task, Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::task(7), Value::int(1))]),
+            padded_map(vec![(Value::task(7), Value::int(1))])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::task(7), Value::int(1))]),
+            padded_map(vec![(Value::channel(7), Value::int(1))])
+        );
+
+        // Channels by shared-core identity: a rematerialized handle (new
+        // Rc wrapper, same Arc) matches; a fresh channel with the same
+        // id does not.
+        let channel = Value::channel(7);
+        let rematerialized =
+            Value::channel_with_shared(channel.as_channel_shared().expect("channel core"));
+        assert_eq!(
+            padded_map(vec![(channel.clone(), Value::str("q"))]),
+            padded_map(vec![(rematerialized, Value::str("q"))])
+        );
+        assert_eq!(
+            value_equality_hash(&channel),
+            value_equality_hash(&Value::channel_with_shared(
+                channel.as_channel_shared().unwrap()
+            ))
+        );
+        assert_ne!(
+            padded_map(vec![(channel, Value::str("q"))]),
+            padded_map(vec![(Value::channel(7), Value::str("q"))])
+        );
+    }
+
+    #[test]
+    fn map_equality_nested_maps_and_duplicate_inner_maps() {
+        let inner_a = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::str("k"), Value::float(2.0)),
+        ]);
+        let inner_b = raw_map(vec![
+            (Value::str("k"), Value::int(2)),
+            (Value::float(1.0), Value::str("a")),
+        ]);
+        assert_eq!(inner_a, inner_b);
+
+        // Normalized nested maps as keys hash order-insensitively.
+        let outer_a = padded_map(vec![(inner_a.clone(), Value::int(1))]);
+        let outer_b = padded_map(vec![(inner_b.clone(), Value::int(1))]);
+        assert_eq!(outer_a, outer_b);
+        assert_eq!(
+            maps_equal_indexed(outer_a.map_pairs().unwrap(), outer_b.map_pairs().unwrap()),
+            Some(true)
+        );
+
+        // Nested maps inside list/record values compare by the same rules.
+        assert_eq!(
+            padded_map(vec![(Value::str("k"), Value::list(vec![inner_a.clone()]))]),
+            padded_map(vec![(Value::str("k"), Value::list(vec![inner_b.clone()]))])
+        );
+        let box_typ = Rc::new(RecordTypeVal {
+            name: "Box".to_string(),
+            fields: vec!["m".to_string()],
+        });
+        let record_with = |inner: Value| {
+            Value::Record(Rc::new(RecordVal {
+                typ: box_typ.clone(),
+                fields: vec![inner],
+            }))
+        };
+        assert_eq!(
+            padded_map(vec![(Value::str("k"), record_with(inner_a.clone()))]),
+            padded_map(vec![(Value::str("k"), record_with(inner_b.clone()))])
+        );
+
+        // Duplicate-key inner maps: equality is asymmetric (see the
+        // hash contract). [(1,a),(1,a)] == [(1,a),(2,b)] because every
+        // left entry matches the right map's first entry for key 1, but
+        // the converse fails on the unmatched key 2. As outer KEYS the
+        // lookup direction is b_key == a_key, preserving the asymmetry;
+        // these keys are not indexable, so the exact linear scan decides.
+        let inner_dup = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::int(1), Value::str("a")),
+        ]);
+        let inner_wide = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::int(2), Value::str("b")),
+        ]);
+        assert_eq!(inner_dup, inner_wide);
+        assert_ne!(inner_wide, inner_dup);
+        let outer_wide_key = padded_map(vec![(inner_wide.clone(), Value::int(1))]);
+        let outer_dup_key = padded_map(vec![(inner_dup.clone(), Value::int(1))]);
+        assert_eq!(outer_wide_key, outer_dup_key);
+        assert_ne!(outer_dup_key, outer_wide_key);
+        assert_eq!(
+            maps_equal_indexed(
+                outer_wide_key.map_pairs().unwrap(),
+                outer_dup_key.map_pairs().unwrap()
+            ),
+            None,
+            "duplicate inner map keys must fall back to the linear scan"
+        );
+
+        // A shadowed NaN entry: the clean map equals the shadow map, not
+        // vice versa, again preserved through outer-key lookup direction.
+        let inner_shadow_nan = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::int(1), nan()),
+        ]);
+        let inner_clean = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::int(1), Value::str("a")),
+        ]);
+        assert_eq!(inner_clean, inner_shadow_nan);
+        assert_ne!(inner_shadow_nan, inner_clean);
+        let outer_shadow = padded_map(vec![(inner_shadow_nan, Value::int(1))]);
+        let outer_clean = padded_map(vec![(inner_clean, Value::int(1))]);
+        assert_eq!(outer_shadow, outer_clean);
+        assert_ne!(outer_clean, outer_shadow);
+
+        // As map VALUES the comparison is also right == left: the
+        // matched other-side value must equal this side's value.
+        assert_eq!(
+            padded_map(vec![(Value::str("k"), inner_wide.clone())]),
+            padded_map(vec![(Value::str("k"), inner_dup.clone())])
+        );
+        assert_ne!(
+            padded_map(vec![(Value::str("k"), inner_dup)]),
+            padded_map(vec![(Value::str("k"), inner_wide)])
+        );
+    }
+
+    #[test]
+    fn map_equality_host_keys_use_descriptor_equality() {
+        use crate::host::HostType;
+
+        struct EqBox {
+            v: i64,
+        }
+        fn eq_box_eq(a: &EqBox, b: &EqBox) -> bool {
+            a.v == b.v
+        }
+        fn eq_box_hash(b: &EqBox) -> u64 {
+            b.v as u64
+        }
+
+        let descriptor = HostType::<EqBox>::new("eqbox")
+            .value_equality(eq_box_eq, eq_box_hash)
+            .build()
+            .expect("eqbox descriptor");
+        let a_host = descriptor.wrap(EqBox { v: 3 }).expect("wrap a");
+        let b_host = descriptor.wrap(EqBox { v: 3 }).expect("wrap b");
+        let c_host = descriptor.wrap(EqBox { v: 4 }).expect("wrap c");
+        assert_eq!(a_host, b_host);
+        assert_ne!(a_host, c_host);
+        // Host keys are never indexed (descriptor eq / shared-resource
+        // identity cannot be hashed provably); padded maps above the
+        // threshold still compare exactly via the linear fallback.
+        assert_eq!(value_equality_hash(&a_host), None);
+        let map_a = padded_map(vec![(a_host.clone(), Value::str("x"))]);
+        let map_b = padded_map(vec![(b_host, Value::str("x"))]);
+        let map_c = padded_map(vec![(c_host, Value::str("x"))]);
+        assert_eq!(map_a, map_b);
+        assert_eq!(map_b, map_a);
+        assert_ne!(map_a, map_c);
+        assert_eq!(
+            maps_equal_indexed(map_a.map_pairs().unwrap(), map_b.map_pairs().unwrap()),
+            None
+        );
+        assert_ne!(map_a, padded_map(vec![(Value::str("x"), Value::str("x"))]));
+
+        // Shared-resource identity without any declared value equality:
+        // two handles to the same shared resource are equal keys, a
+        // distinct resource is not.
+        struct SharedBox {
+            _v: i64,
+        }
+        let shared_descriptor = HostType::<SharedBox>::new("sharedbox")
+            .shared()
+            .build()
+            .expect("shared descriptor");
+        let handle = shared_descriptor
+            .make_shared_handle(SharedBox { _v: 1 })
+            .expect("shared handle");
+        let h1 = handle.to_value();
+        let h2 = handle.clone().to_value();
+        assert_eq!(h1, h2);
+        let other_handle = shared_descriptor
+            .make_shared_handle(SharedBox { _v: 1 })
+            .expect("other shared handle");
+        let map_h1 = padded_map(vec![(h1, Value::int(5))]);
+        let map_h2 = padded_map(vec![(h2, Value::int(5))]);
+        let map_other = padded_map(vec![(other_handle.to_value(), Value::int(5))]);
+        assert_eq!(map_h1, map_h2);
+        assert_ne!(map_h1, map_other);
+    }
+
+    #[test]
+    fn value_equality_hash_contract_per_variant() {
+        // Equal values (including cross-subtype and cross-variant equal
+        // pairs) hash alike; provably unhashable values return None.
+        assert_eq!(
+            value_equality_hash(&Value::int(1)),
+            value_equality_hash(&Value::float(1.0))
+        );
+        assert_eq!(
+            value_equality_hash(&Value::float(-0.0)),
+            value_equality_hash(&Value::int(0))
+        );
+        assert_eq!(
+            value_equality_hash(&Value::float(-0.0)),
+            value_equality_hash(&Value::float(0.0))
+        );
+        assert_eq!(
+            value_equality_hash(&Value::int(i64::MIN)),
+            value_equality_hash(&Value::float(-9223372036854775808.0))
+        );
+        assert_eq!(value_equality_hash(&nan()), None);
+        assert_eq!(value_equality_hash(&Value::list(vec![nan()])), None);
+        assert_eq!(
+            value_equality_hash(&Value::Builtin("print".to_string())),
+            value_equality_hash(&Value::BuiltinRef("print"))
+        );
+        assert_eq!(
+            value_equality_hash(&Value::None),
+            value_equality_hash(&Value::None)
+        );
+        assert_ne!(
+            value_equality_hash(&Value::Bool(true)),
+            value_equality_hash(&Value::int(1))
+        );
+
+        // A cell is hashed by identity: interior NaN does not matter and
+        // clones agree.
+        let cell = Value::cell(nan());
+        assert_eq!(
+            value_equality_hash(&cell),
+            value_equality_hash(&cell.clone())
+        );
+
+        // Normalized maps hash order-insensitively; duplicate-key maps
+        // and maps containing host/NaN parts do not hash.
+        let m1 = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::str("k"), Value::int(2)),
+        ]);
+        let m2 = raw_map(vec![
+            (Value::str("k"), Value::float(2.0)),
+            (Value::float(1.0), Value::str("a")),
+        ]);
+        assert_eq!(value_equality_hash(&m1), value_equality_hash(&m2));
+        let dup = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::float(1.0), Value::str("a")),
+        ]);
+        assert_eq!(value_equality_hash(&dup), None);
+        let with_nan_value = raw_map(vec![(Value::str("k"), nan())]);
+        assert_eq!(value_equality_hash(&with_nan_value), None);
+    }
+
+    #[test]
+    fn map_equality_scaling_is_not_quadratic() {
+        use std::time::{Duration, Instant};
+        const SMALL: usize = 512;
+        const LARGE: usize = 4096;
+        // Distinct string keys, reversed on one side: the former linear
+        // map_get per entry scanned ~N keys per lookup (O(N^2)).
+        let build = |n: usize| {
+            let a = raw_map(
+                (0..n)
+                    .map(|i| (Value::str(format!("key{i}")), Value::int(i as i64)))
+                    .collect(),
+            );
+            let mut b_pairs: Vec<(Value, Value)> = (0..n)
+                .map(|i| (Value::str(format!("key{i}")), Value::int(i as i64)))
+                .collect();
+            b_pairs.reverse();
+            (a, raw_map(b_pairs))
+        };
+        let (small_a, small_b) = build(SMALL);
+        let (large_a, large_b) = build(LARGE);
+        assert_eq!(small_a, small_b);
+        assert_eq!(large_a, large_b);
+        // The indexed path is what runs here (not the linear fallback).
+        assert_eq!(
+            maps_equal_indexed(large_a.map_pairs().unwrap(), large_b.map_pairs().unwrap()),
+            Some(true)
+        );
+        let best = |a: &Value, b: &Value, reps: usize| {
+            let mut best = Duration::MAX;
+            for _ in 0..reps {
+                let started = Instant::now();
+                assert_eq!(a, b);
+                best = best.min(started.elapsed());
+            }
+            best
+        };
+        // Warm up, then best-of-many timings (minimum is robust to
+        // scheduler pauses). Octupling N must not multiply per-entry
+        // cost the way a quadratic scan does (~8x); sort-based indexing
+        // predicts roughly the log-factor growth only (~1.3x), and the
+        // bound leaves generous slack over that.
+        let _ = best(&small_a, &small_b, 3);
+        let _ = best(&large_a, &large_b, 3);
+        let small_best = best(&small_a, &small_b, 21);
+        let large_best = best(&large_a, &large_b, 21);
+        let small_per_entry = small_best / SMALL as u32;
+        let large_per_entry = large_best / LARGE as u32;
+        eprintln!(
+            "map equality: N={SMALL} best={small_best:?} ({small_per_entry:?}/entry), N={LARGE} best={large_best:?} ({large_per_entry:?}/entry)"
+        );
+        assert!(
+            large_per_entry <= small_per_entry * 4,
+            "per-entry map equality cost grew superlinearly: N={SMALL} {small_per_entry:?}/entry vs N={LARGE} {large_per_entry:?}/entry (expected ~linear/log-linear)"
+        );
+        assert!(
+            large_best < Duration::from_secs(2),
+            "large map equality must stay fast, took {large_best:?}"
+        );
     }
 
     #[test]
