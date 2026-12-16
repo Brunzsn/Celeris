@@ -1,0 +1,40 @@
+from std.fs import basename
+from std.json import parse
+from std.math import floor
+
+record Config {
+  name,
+  workers,
+  retries,
+}
+
+function parse_config(text) {
+  data = parse(text)
+  return Config {
+    name: data["name"],
+    workers: max(1, integer(data["workers"])),
+    retries: max(0, integer(data["retries"])),
+  }
+}
+
+function checksum(values) {
+  total = 0
+  for [index, value] in enumerate(values) {
+    total += value * (index + 1)
+  }
+  return total
+}
+
+function main() {
+  config = parse_config('{"name": "levitas", "workers": 4, "retries": 3}')
+  words = config.name.split()
+  weights = []
+  for n in [4, 9, 16] {
+    weights.append(floor(n / 2))
+  }
+  score = checksum(weights) + length(words)
+  path = "/etc/levitas/config.json"
+  print(f"{config.name} {config.workers} {config.retries} {score} {basename(path)}")
+}
+
+main()

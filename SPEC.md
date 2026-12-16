@@ -4834,7 +4834,10 @@ execution engine (§13.4).
 Levitas aims at the opposite end of the spectrum from heavyweight runtimes:
 
 1. **Fastest cold start** among mainstream dynamic scripting languages in the
-   benchmark class: process launch to completion of a no-op script.
+   benchmark class: process launch to the first printed line after typical
+   initial setup (standard-library imports, constants, helper and type
+   definitions, and config parsing), measured as time to first print rather
+   than process exit—not an empty script and not a bare `print`.
 2. **Lowest peak memory** in that class across real workloads.
 3. **Competitive compute throughput**, reached by moving execution to a
    bytecode VM, without giving up goals 1 and 2.
@@ -4852,7 +4855,9 @@ algorithms are implemented in Levitas, Python, and TypeScript (Bun); five timed
 repetitions after two warm-up process runs; medians reported. All seven
 outputs agreed across runtimes.
 
-Cold start (no-op script, median ms): **Levitas 23.0**, Python 54.2, Bun 34.9.
+Cold start (historical no-op-script baseline, median ms; predates the
+realistic startup-script metric in §13.1): **Levitas 23.0**, Python 54.2,
+Bun 34.9.
 
 | algorithm | Python total (ms) | Bun total (ms) | Levitas total (ms) | Python peak (MiB) | Bun peak (MiB) | Levitas peak (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -4866,7 +4871,8 @@ Cold start (no-op script, median ms): **Levitas 23.0**, Python 54.2, Bun 34.9.
 
 Reading of this snapshot:
 
-- **Cold start:** Levitas is fastest (23.0 ms vs 34.9 ms Bun, 54.2 ms Python).
+- **Cold start:** in the historical no-op baseline, Levitas was fastest (23.0 ms
+  vs 34.9 ms Bun, 54.2 ms Python).
 - **Memory:** Levitas has the lowest peak in six of seven workloads. The
   exception is `sieve_primes` (21.1 MiB vs Python's 16.0 MiB), which is a
   tracked memory target.
@@ -5109,8 +5115,10 @@ the VM's observable behavior against it.
 
 - `lang-bench` (`lang-bench/`) is the cross-language reference harness: it
   compares the same algorithms across runtimes, verifies identical stdout and
-  exit status, and reports medians for cold start, total time, warm time, and
-  peak memory. The internal criterion suite `levitas-bench` (`crates/bench/`)
+  exit status, and reports medians for cold start (process spawn to first
+  printed line of each runtime's realistic `coldstart/startup.*` script, after
+  typical initial setup), total time, warm time, and peak memory. The internal
+  criterion suite `levitas-bench` (`crates/bench/`)
   covers front-end, core value/operator, VM opcode/path, standard-library, and
   host-interop microbenchmarks for targeted optimization work.
 - A change that regresses cold start or peak memory beyond measurement noise

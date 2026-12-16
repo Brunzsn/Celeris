@@ -1,6 +1,13 @@
 //! lang-bench: median cold-start / runtime / peak-memory comparison
 //! of the same algorithms implemented in Python, Bun (TypeScript) and Levitas.
 //!
+//! Cold start is measured separately on each runtime's `coldstart/startup.*`
+//! script: median time from process spawn to the first printed line, after
+//! typical initial setup (standard-library imports, constants, helper and
+//! type definitions, and parsing a small config). It is a time-to-first-print
+//! metric, not process exit time, and the startup script does real work before
+//! printing rather than being empty or a bare print.
+//!
 //! Method: `--warmup` untimed end-to-end runs first (hot OS/loader caches),
 //! then `--runs` timed fresh-process repetitions; reported end-to-end and
 //! peak-memory numbers are medians across those repetitions. Separately,
@@ -174,6 +181,7 @@ fn execute(config: &Config) -> Result<i32, String> {
     println!("bench dir : {}", display_path(&bench_dir));
     println!("runs      : {} timed end-to-end repetitions (medians reported)", config.runs);
     println!("warmup    : {} untimed process runs per algorithm/runtime before timing", config.warmup);
+    println!("cold      : median spawn-to-first-print time of coldstart/startup.<ext> after typical setup");
     if config.warm {
         println!("warm      : {} in-process warm run(s) per algorithm/runtime (script-internal median)", config.warm_runs);
     }
@@ -193,10 +201,19 @@ fn execute(config: &Config) -> Result<i32, String> {
         return Err("no runtimes found (python / bun / lv)".to_string());
     }
 
-    // Cold start: median process spawn-to-exit time of a no-op script.
+    // Cold start: median process spawn-to-first-print time of a startup
+    // script that performs typical initial setup before printing.
     let mut cold_start: HashMap<Runtime, Option<f64>> = HashMap::new();
+    let mut startup_outputs: BTreeSet<String> = BTreeSet::new();
+    let mut startup_failed = false;
     for (kind, exe) in &runtimes {
-        let script = bench_dir.join("coldstart").join(format!("noop.{}", kind.ext()));
+        let script = bench_dir.join("coldstart").join(format!("startup.{}", kind.ext()));
+        if !script.is_file() {
+            startup_failed = true;
+            eprintln!("error: missing cold-start script {}", display_path(&script));
+            cold_start.insert(*kind, None);
+            continue;
+        }
         // Warm the OS loader/caches first; "cold" here means a fresh
         // interpreter process, not a cold operating-system cache.
         for _ in 0..config.warmup {
@@ -205,12 +222,35 @@ fn execute(config: &Config) -> Result<i32, String> {
         let mut samples = Vec::new();
         for _ in 0..config.runs {
             match run_once(kind, exe, &script, &[]) {
-                Ok(sample) if sample.success => samples.push(sample.duration_ms),
-                Ok(_) => eprintln!("warning: {} cold-start run failed", kind.label()),
-                Err(e) => eprintln!("warning: {} cold-start: {}", kind.label(), e),
+                Ok(sample) if sample.success => {
+                    startup_outputs.insert(sample.stdout.trim().to_string());
+                    match sample.first_output_ms {
+                        Some(first_ms) => samples.push(first_ms),
+                        None => {
+                            startup_failed = true;
+                            eprintln!("error: {} cold-start script produced no stdout", kind.label());
+                        }
+                    }
+                }
+                Ok(sample) => {
+                    startup_failed = true;
+                    eprintln!("error: {} cold-start run failed: {}", kind.label(), sample.stderr.trim());
+                }
+                Err(e) => {
+                    startup_failed = true;
+                    eprintln!("error: {} cold-start: {}", kind.label(), e);
+                }
             }
         }
+        if samples.is_empty() {
+            startup_failed = true;
+            eprintln!("error: {} cold-start produced no successful timed samples", kind.label());
+        }
         cold_start.insert(*kind, median(samples));
+    }
+    if startup_outputs.len() > 1 {
+        startup_failed = true;
+        eprintln!("error: cold-start outputs disagree across runtimes: {:?}", startup_outputs);
     }
 
     println!();
@@ -332,6 +372,9 @@ fn execute(config: &Config) -> Result<i32, String> {
     println!();
     if failures > 0 {
         println!("FAILED: {}/{} algorithms had errors or mismatched output", failures, algorithms.len());
+        Ok(1)
+    } else if startup_failed {
+        println!("FAILED: cold-start benchmark had errors or mismatched output");
         Ok(1)
     } else {
         println!("OK: {}/{} algorithms agree across all runtimes", verified, algorithms.len());
@@ -477,6 +520,7 @@ fn resolve_lv(config: &Config, bench_dir: &Path) -> Option<PathBuf> {
 
 struct Sample {
     duration_ms: f64,
+    first_output_ms: Option<f64>,
     peak_mb: Option<f64>,
     stdout: String,
     stderr: String,
@@ -495,6 +539,17 @@ fn run_once(kind: &Runtime, exe: &Path, script: &Path, extra: &[&str]) -> Result
     let start = Instant::now();
     let mut child: Child = command.spawn().map_err(|e| format!("failed to start {}: {}", program.display(), e))?;
 
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("failed to capture stdout for {}", program.display()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("failed to capture stderr for {}", program.display()))?;
+    let stdout_reader = std::thread::spawn(move || read_stdout(stdout_pipe, start));
+    let stderr_reader = std::thread::spawn(move || read_to_string_lossy(stderr_pipe));
+
     let mut peak_mb: Option<f64> = None;
     let status = loop {
         if let Some(peak) = peak_memory_mb(&child) {
@@ -506,23 +561,57 @@ fn run_once(kind: &Runtime, exe: &Path, script: &Path, extra: &[&str]) -> Result
             Err(e) => return Err(format!("waiting for {} failed: {}", program.display(), e)),
         }
     };
+    let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut stdout);
-    }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
+    let (stdout, first_output_ms) = stdout_reader
+        .join()
+        .map_err(|_| format!("stdout reader for {} panicked", program.display()))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| format!("stderr reader for {} panicked", program.display()))?;
 
     Ok(Sample {
-        duration_ms: start.elapsed().as_secs_f64() * 1000.0,
+        duration_ms,
+        first_output_ms,
         peak_mb,
         stdout,
         stderr,
         success: status.success(),
     })
+}
+
+fn read_stdout(mut stream: impl Read, start: Instant) -> (String, Option<f64>) {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut first_output_ms = None;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&chunk[..n]);
+                if first_output_ms.is_none() && chunk[..n].contains(&b'\n') {
+                    first_output_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&data).into_owned(), first_output_ms)
+}
+
+fn read_to_string_lossy(mut stream: impl Read) -> String {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
 }
 
 fn median(mut values: Vec<f64>) -> Option<f64> {
