@@ -1,0 +1,13 @@
+from std.isolate import spawn
+function make_adder(k) {
+  return x => x + k
+}
+async function main() {
+  s = 0
+  for i in range(4) {
+    add = make_adder(i)
+    s += await spawn(add, 10)
+  }
+  return s
+}
+await main()

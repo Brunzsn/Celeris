@@ -1,0 +1,8 @@
+from std.time import sleep
+async function main() {
+  for i in range(500) {
+    await sleep(0)
+  }
+  return 0
+}
+await main()

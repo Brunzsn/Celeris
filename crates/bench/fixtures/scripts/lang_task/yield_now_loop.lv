@@ -1,0 +1,10 @@
+from std.task import yield_now
+async function main() {
+  s = 0
+  for i in range(500) {
+    await yield_now()
+    s += i
+  }
+  return s
+}
+await main()

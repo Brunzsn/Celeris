@@ -1,0 +1,41 @@
+import std.fs as fs
+function fs_root() {
+  dir = fs.cwd()
+  for i in range(6) {
+    here = fs.join(dir, "fixtures", "fs")
+    if fs.exists(here) {
+      return here
+    }
+    repo = fs.join(dir, "crates", "bench", "fixtures", "fs")
+    if fs.exists(repo) {
+      return repo
+    }
+    dir = fs.dirname(dir)
+  }
+  return ""
+}
+function run() {
+  base = fs.join(fs_root(), "_bench_dir")
+  fs.mkdir_all(base)
+  a = fs.join(base, "a.txt")
+  b = fs.join(base, "b.txt")
+  if fs.exists(a) {
+    fs.remove(a)
+  }
+  if fs.exists(b) {
+    fs.remove(b)
+  }
+  s = 0
+  for i in range(100) {
+    fs.write_text(a, "x")
+    fs.rename(a, b)
+    entries = fs.list_dir(base)
+    if length(entries) == 1 {
+      s += 1
+    }
+    fs.remove(b)
+  }
+  fs.remove(base)
+  return s
+}
+run()

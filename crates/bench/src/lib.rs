@@ -5,7 +5,7 @@
 pub mod cases;
 pub mod host;
 
-use levitas_core::host::BoxedStdio;
+use levitas_core::host::{HostAsyncDriver, LazyTimerDriver, ScriptStdio};
 use levitas_executor::Interpreter;
 use levitas_syntax::ast::Stmt;
 use std::io;
@@ -45,11 +45,15 @@ function f{i}(a, b = 1, c = 2) {{
   shape = Shape.Circle {{ radius: total }}
   return total + length(xs) + length(m) + length(text) + length(data) + length(slice) + point.x + length(type(shape))
 }}
+async function af{i}(x) {{
+  y = await x
+  return y + {i}
+}}
 "#
         ));
     }
     if repetitions > 0 {
-        source.push_str("value = f0(1)\n");
+        source.push_str("value = f0(1)\nfuture = af0(value)\nsettled = await future\n");
     }
     source
 }
@@ -99,6 +103,11 @@ function demo(a, b) {
 }
 tree = Expr.Add { left: Expr.Num { value: 1 }, right: Expr.Neg { operand: Expr.Num { value: 2 } } }
 result = [eval_expr(tree), classify(5), demo(1, 2)]
+async function later(x) {
+  return await x
+}
+async_id = async x => await x
+top = await later(1)
 "#,
     );
     Sources {
@@ -116,8 +125,31 @@ pub fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
 }
 
+/// Thread-safe silent stdio: EOF input and discarded stdout/stderr. Being
+/// `Send` lets benchmark scripts spawn child isolates that inherit it.
+struct SinkStdio;
+
+impl ScriptStdio for SinkStdio {
+    fn read_line(&mut self, _buf: &mut String) -> io::Result<usize> {
+        Ok(0)
+    }
+    fn write(&mut self, _text: &str) -> io::Result<()> {
+        Ok(())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn write_stderr(&mut self, _text: &str) -> io::Result<()> {
+        Ok(())
+    }
+    fn flush_stderr(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Fresh interpreter configured like the CLI (bundled modules enabled, the
-/// benchmark host module registered, and quiet in-memory stdio).
+/// benchmark host module registered, quiet thread-safe stdio, and a lazy
+/// std timer driver for `std.time.sleep`).
 ///
 /// Constructing this is intentionally outside the timed routine in script
 /// benchmarks; the script loop itself is what is measured.
@@ -129,7 +161,10 @@ pub fn quiet_interpreter(root: Option<&str>) -> Interpreter {
     interp
         .register_native_module(host::bench_host_module())
         .expect("bench.host must register");
-    interp.set_stdio(Box::new(BoxedStdio::new(Box::new(io::empty()), Box::new(io::sink()))));
+    interp.set_stdio_send(Box::new(SinkStdio));
+    let driver: std::sync::Arc<dyn HostAsyncDriver> =
+        std::sync::Arc::new(LazyTimerDriver::new());
+    interp.set_host_async_driver(Some(driver));
     if let Some(rel) = root {
         interp.set_project_root(fixtures_dir().join(rel));
     }

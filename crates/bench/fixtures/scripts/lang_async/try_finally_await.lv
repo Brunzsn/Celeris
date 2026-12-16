@@ -1,0 +1,17 @@
+async function step() {
+  return 1
+}
+async function main() {
+  s = 0
+  for i in range(300) {
+    try {
+      s += await step()
+    } catch e {
+      s = -1
+    } finally {
+      s += await step()
+    }
+  }
+  return s
+}
+await main()

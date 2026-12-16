@@ -1,0 +1,2 @@
+from std.time import sleep
+await sleep(1)

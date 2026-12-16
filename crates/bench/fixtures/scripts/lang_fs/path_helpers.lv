@@ -1,0 +1,13 @@
+import std.fs as fs
+function run() {
+  s = 0
+  for i in range(3000) {
+    p = fs.join("root", "dir", "file.txt")
+    a = fs.basename(p)
+    b = fs.dirname(p)
+    c = fs.extension(p)
+    s += length(a) + length(b) + length(c)
+  }
+  return s
+}
+run()

@@ -1,0 +1,13 @@
+from std.channel import channel
+async function main() {
+  ch = channel(16)
+  payload = [1, 2, [3, 4], {"a": 5, "b": [6, 7]}]
+  s = 0
+  for i in range(400) {
+    await ch.send(payload)
+    pair = await ch.receive()
+    s += pair[1][0]
+  }
+  return s
+}
+await main()

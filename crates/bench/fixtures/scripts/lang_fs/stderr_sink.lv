@@ -1,0 +1,8 @@
+import std.fs as fs
+function run() {
+  for i in range(1000) {
+    fs.stderr("bench", i)
+  }
+  return 0
+}
+run()

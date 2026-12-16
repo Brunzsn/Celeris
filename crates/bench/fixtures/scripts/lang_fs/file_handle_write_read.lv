@@ -1,0 +1,31 @@
+import std.fs as fs
+function fs_root() {
+  dir = fs.cwd()
+  for i in range(6) {
+    here = fs.join(dir, "fixtures", "fs")
+    if fs.exists(here) {
+      return here
+    }
+    repo = fs.join(dir, "crates", "bench", "fixtures", "fs")
+    if fs.exists(repo) {
+      return repo
+    }
+    dir = fs.dirname(dir)
+  }
+  return ""
+}
+function run() {
+  path = fs.join(fs_root(), "_bench_handle.txt")
+  s = 0
+  for i in range(100) {
+    f = fs.open(path, "w")
+    f.write_text("alpha\nbeta\n")
+    f.close()
+    g = fs.open(path, "r")
+    s += length(g.read_text())
+    g.close()
+  }
+  fs.remove(path)
+  return s
+}
+run()

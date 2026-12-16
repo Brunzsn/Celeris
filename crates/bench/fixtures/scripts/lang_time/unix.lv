@@ -1,0 +1,9 @@
+from std.time import unix
+function run() {
+  s = 0
+  for i in range(5000) {
+    s += unix()
+  }
+  return s
+}
+run()

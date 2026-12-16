@@ -1,0 +1,28 @@
+import std.fs as fs
+function fs_root() {
+  dir = fs.cwd()
+  for i in range(6) {
+    here = fs.join(dir, "fixtures", "fs")
+    if fs.exists(here) {
+      return here
+    }
+    repo = fs.join(dir, "crates", "bench", "fixtures", "fs")
+    if fs.exists(repo) {
+      return repo
+    }
+    dir = fs.dirname(dir)
+  }
+  return ""
+}
+function run() {
+  path = fs.join(fs_root(), "_bench_binary.bin")
+  s = 0
+  for i in range(50) {
+    fs.write_bytes(path, bytes([0, 1, 2, 3]))
+    fs.append_bytes(path, bytes([4, 5]))
+    s += length(fs.read_bytes(path))
+  }
+  fs.remove(path)
+  return s
+}
+run()

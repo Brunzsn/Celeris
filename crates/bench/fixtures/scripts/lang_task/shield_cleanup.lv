@@ -1,0 +1,28 @@
+from std.task import cancel, shield, spawn, yield_now
+async function cleanup() {
+  await yield_now()
+}
+async function victim() {
+  try {
+    await yield_now()
+    await yield_now()
+  } finally {
+    await shield(cleanup)
+  }
+}
+async function main() {
+  caught = 0
+  for i in range(100) {
+    t = victim()
+    spawn(t)
+    await yield_now()
+    cancel(t)
+    try {
+      await t
+    } catch e {
+      caught += 1
+    }
+  }
+  return caught
+}
+await main()

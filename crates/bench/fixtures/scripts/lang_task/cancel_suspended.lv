@@ -1,0 +1,24 @@
+from std.task import cancel, spawn, yield_now
+async function victim() {
+  await yield_now()
+  await yield_now()
+  return 1
+}
+async function main() {
+  caught = 0
+  for i in range(100) {
+    t = victim()
+    spawn(t)
+    await yield_now()
+    cancel(t)
+    try {
+      await t
+    } catch e {
+      if e.kind == "cancelled" {
+        caught += 1
+      }
+    }
+  }
+  return caught
+}
+await main()

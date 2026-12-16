@@ -82,5 +82,51 @@ pub fn cases() -> Vec<ScriptCase> {
         script_case!("lang_host", "host_callback"),
         script_case!("lang_host", "host_callback_closure"),
         script_case!("lang_host", "host_error_catch"),
+        // ---- async / await ------------------------------------------------
+        // Task suspension and cycle-collector traversal make exact
+        // allocation bytes/reallocation counts order-dependent across runs,
+        // so these cases time the runtime but stay out of the allocation
+        // report.
+        timing_only_script_case!("lang_async", "await_chain"),
+        timing_only_script_case!("lang_async", "async_arrow"),
+        timing_only_script_case!("lang_async", "try_finally_await"),
+        // ---- std.task -----------------------------------------------------
+        timing_only_script_case!("lang_task", "spawn_await_many"),
+        script_case!("lang_task", "yield_now_loop"),
+        timing_only_script_case!("lang_task", "scope_nested"),
+        timing_only_script_case!("lang_task", "shield_masked_cancel"),
+        timing_only_script_case!("lang_task", "cancel_suspended"),
+        timing_only_script_case!("lang_task", "shield_cleanup"),
+        // ---- std.channel --------------------------------------------------
+        timing_only_script_case!("lang_channel", "buffered_roundtrip"),
+        timing_only_script_case!("lang_channel", "rendezvous_stream"),
+        timing_only_script_case!("lang_channel", "bounded_backpressure"),
+        timing_only_script_case!("lang_channel", "transfer_nested"),
+        timing_only_script_case!("lang_channel", "close_drain"),
+        timing_only_script_case!("lang_channel", "cycle_create_and_sweep"),
+        // ---- std.isolate --------------------------------------------------
+        script_case!("lang_isolate", "spawn_basic"),
+        project_script_case!("lang_isolate", "spawn_module_function"),
+        script_case!("lang_isolate", "spawn_transfer_closure"),
+        script_case!("lang_isolate", "spawn_channel_handle"),
+        script_case!("lang_isolate", "spawn_channel_messages"),
+        // ---- std.time -----------------------------------------------------
+        script_case!("lang_time", "unix"),
+        script_case!("lang_time", "unix_ms"),
+        timing_only_script_case!("lang_time", "sleep_zero"),
+        timing_only_script_case!("lang_time", "sleep_once"),
+        timing_only_script_case!("lang_time", "cancel_sleep"),
+        // ---- std.fs -------------------------------------------------------
+        script_case!("lang_fs", "path_helpers"),
+        script_case!("lang_fs", "stderr_sink"),
+        script_case!("lang_fs", "read_text"),
+        script_case!("lang_fs", "read_bytes"),
+        script_case!("lang_fs", "write_text"),
+        script_case!("lang_fs", "binary_roundtrip"),
+        script_case!("lang_fs", "file_handle_write_read"),
+        script_case!("lang_fs", "lines_iter"),
+        script_case!("lang_fs", "chunks_iter"),
+        script_case!("lang_fs", "list_dir"),
+        script_case!("lang_fs", "dir_ops"),
     ]
 }

@@ -1,0 +1,33 @@
+from std.channel import channel
+from std.task import yield_now
+async function main() {
+  s = 0
+  for round in range(100) {
+    ch = channel(4)
+    for i in range(4) {
+      await ch.send(i)
+    }
+    ch.close()
+    ch.close()
+    got = 0
+    while true {
+      pair = await ch.receive()
+      if not pair[0] {
+        break
+      }
+      got += 1
+    }
+    err = ""
+    try {
+      await ch.send(9)
+    } catch e {
+      err = e.kind
+    }
+    if err == "channel" {
+      s += got
+    }
+    await yield_now()
+  }
+  return s
+}
+await main()

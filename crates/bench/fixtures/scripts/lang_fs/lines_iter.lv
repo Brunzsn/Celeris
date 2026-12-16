@@ -1,0 +1,27 @@
+import std.fs as fs
+function fs_root() {
+  dir = fs.cwd()
+  for i in range(6) {
+    here = fs.join(dir, "fixtures", "fs")
+    if fs.exists(here) {
+      return here
+    }
+    repo = fs.join(dir, "crates", "bench", "fixtures", "fs")
+    if fs.exists(repo) {
+      return repo
+    }
+    dir = fs.dirname(dir)
+  }
+  return ""
+}
+function run() {
+  path = fs.join(fs_root(), "sample.txt")
+  s = 0
+  for i in range(30) {
+    for line in fs.lines(path) {
+      s += length(line)
+    }
+  }
+  return s
+}
+run()

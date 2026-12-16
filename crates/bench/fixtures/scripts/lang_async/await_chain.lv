@@ -1,0 +1,11 @@
+async function inc(x) {
+  return x + 1
+}
+async function main() {
+  s = 0
+  for i in range(1000) {
+    s = await inc(s)
+  }
+  return s
+}
+await main()

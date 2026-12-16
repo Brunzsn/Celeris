@@ -18,6 +18,25 @@ macro_rules! script_case {
     };
 }
 
+/// Like `script_case!`, but marked timing-only: excluded from the exact
+/// allocation report because its allocation ordering/count is not stable
+/// across runs (for example async task suspension/collector traversal).
+macro_rules! timing_only_script_case {
+    ($group:literal, $name:literal) => {
+        $crate::cases::timing_case(
+            $group,
+            $name,
+            include_str!(concat!(
+                "../../fixtures/scripts/",
+                $group,
+                "/",
+                $name,
+                ".lv"
+            )),
+        )
+    };
+}
+
 /// Like `script_case!`, but runs in the fixture project under `fixtures/project`.
 macro_rules! project_script_case {
     ($group:literal, $name:literal) => {
@@ -52,6 +71,10 @@ pub struct ScriptCase {
     pub source: &'static str,
     /// Optional fixture project root relative to `fixtures/`.
     pub root: Option<&'static str>,
+    /// Whether the allocation report can compare this script's exact
+    /// allocation counts across runs. Scripts whose allocation timing/order
+    /// varies with scheduler or hash-map iteration are timing-only.
+    pub allocations: bool,
 }
 
 pub(crate) fn case(group: &'static str, name: &'static str, source: &'static str) -> ScriptCase {
@@ -60,6 +83,18 @@ pub(crate) fn case(group: &'static str, name: &'static str, source: &'static str
         name,
         source,
         root: None,
+        allocations: true,
+    }
+}
+
+pub(crate) fn timing_case(
+    group: &'static str,
+    name: &'static str,
+    source: &'static str,
+) -> ScriptCase {
+    ScriptCase {
+        allocations: false,
+        ..case(group, name, source)
     }
 }
 
@@ -73,6 +108,7 @@ pub(crate) fn project_case(
         name,
         source,
         root: Some("project"),
+        allocations: true,
     }
 }
 

@@ -1,0 +1,20 @@
+from std.task import spawn
+async function work(x) {
+  return x * 2
+}
+async function main() {
+  s = 0
+  for round in range(10) {
+    tasks = []
+    for i in range(8) {
+      t = work(i)
+      spawn(t)
+      tasks.append(t)
+    }
+    for t in tasks {
+      s += await t
+    }
+  }
+  return s
+}
+await main()

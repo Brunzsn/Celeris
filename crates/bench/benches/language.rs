@@ -8,7 +8,7 @@ use levitas_core::value::{
     contains_nan, map_get, map_insert, numbers_cmp, numbers_eq, EnumTypeVal, EnumVal,
     EnumVariantVal, RecordTypeVal, RecordVal,
 };
-use levitas_core::{Number, Value};
+use levitas_core::{Number, TransferSnapshot, Value};
 use levitas_executor::vm::compiler::{compile_program, ModuleContext, RootOptions};
 use levitas_stdlib::{call_builtin, call_method_on_value, is_builtin, parse_json, stringify_json};
 use levitas_syntax::ast::{BinaryOp, UnaryOp};
@@ -191,6 +191,8 @@ fn core_value_benches(c: &mut Criterion) {
     let record = record_point_value();
     let enum_value = enum_shape_value();
     let cell = Value::cell(Value::int(1));
+    let task = Value::task(1);
+    let channel = Value::channel_with_capacity(2, 4);
 
     let values: Vec<(&str, Value)> = vec![
         ("none", Value::None),
@@ -205,6 +207,8 @@ fn core_value_benches(c: &mut Criterion) {
         ("record", record.clone()),
         ("enum", enum_value.clone()),
         ("cell", cell.clone()),
+        ("task", task.clone()),
+        ("channel", channel.clone()),
     ];
 
     let mut group = c.benchmark_group("core_clone");
@@ -228,11 +232,16 @@ fn core_value_benches(c: &mut Criterion) {
     group.bench_function("bytes_64_repr", |b| b.iter(|| black_box(bytes.repr())));
     group.bench_function("record_repr", |b| b.iter(|| black_box(record.repr())));
     group.bench_function("enum_repr", |b| b.iter(|| black_box(enum_value.repr())));
+    group.bench_function("task_repr", |b| b.iter(|| black_box(task.repr())));
+    group.bench_function("channel_repr", |b| b.iter(|| black_box(channel.repr())));
     group.bench_function("type_name_list", |b| {
         b.iter(|| black_box(list.type_name()))
     });
     group.bench_function("type_name_record", |b| {
         b.iter(|| black_box(record.type_name()))
+    });
+    group.bench_function("type_name_channel", |b| {
+        b.iter(|| black_box(channel.type_name()))
     });
     group.finish();
 
@@ -263,6 +272,49 @@ fn core_value_benches(c: &mut Criterion) {
     group.bench_function("cell_identity", |b| {
         let c = cell.clone();
         b.iter(|| black_box(cell == c))
+    });
+    group.bench_function("task_identity", |b| {
+        let t = task.clone();
+        b.iter(|| black_box(task == t))
+    });
+    group.bench_function("channel_identity", |b| {
+        let c = channel.clone();
+        b.iter(|| black_box(channel == c))
+    });
+    group.finish();
+}
+
+fn core_transfer_benches(c: &mut Criterion) {
+    let flat = Value::list((0..32).map(Value::int).collect());
+    let nested = Value::list(
+        (0..8)
+            .map(|i| {
+                Value::map(vec![
+                    (Value::str("id"), Value::int(i)),
+                    (
+                        Value::str("values"),
+                        Value::list(vec![Value::int(i), Value::int(i + 1)]),
+                    ),
+                ])
+                .expect("map")
+            })
+            .collect(),
+    );
+    let flat_snapshot = TransferSnapshot::from_value(&flat).expect("flat snapshot");
+    let nested_snapshot = TransferSnapshot::from_value(&nested).expect("nested snapshot");
+
+    let mut group = c.benchmark_group("core_transfer");
+    group.bench_function("snapshot_list_32", |b| {
+        b.iter(|| black_box(TransferSnapshot::from_value(&flat).expect("snapshot")))
+    });
+    group.bench_function("materialize_list_32", |b| {
+        b.iter(|| black_box(flat_snapshot.materialize_default().expect("materialize")))
+    });
+    group.bench_function("snapshot_nested_8", |b| {
+        b.iter(|| black_box(TransferSnapshot::from_value(&nested).expect("snapshot")))
+    });
+    group.bench_function("materialize_nested_8", |b| {
+        b.iter(|| black_box(nested_snapshot.materialize_default().expect("materialize")))
     });
     group.finish();
 }
@@ -680,7 +732,7 @@ fn startup_benches(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = criterion_config();
-    targets = frontend_benches, core_value_benches, core_ops_benches, core_stdlib_benches,
-        script_benches, startup_benches,
+    targets = frontend_benches, core_value_benches, core_ops_benches, core_transfer_benches,
+        core_stdlib_benches, script_benches, startup_benches,
 }
 criterion_main!(benches);

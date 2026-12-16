@@ -10,32 +10,36 @@ cargo bench -p levitas-bench                  # full suite
 cargo bench -p levitas-bench -- lang_lists    # filter by group/name
 cargo bench -p levitas-bench -- --list        # list all benchmarks
 cargo bench -p levitas-bench -- --test        # quick correctness pass
-cargo test -p levitas-bench                   # smoke-check every script
 ```
 
 Suite layout:
 
 - `frontend_*`: lexer (runtime/tool/trivia), parser, static analysis, and
-  bytecode compilation over generated small/medium/large sources.
+  bytecode compilation over generated small/medium/large sources, including
+  async functions, async arrows, and top-level `await`.
 - `core_*`: direct `levitas-core` value clone/equality/repr, operator,
-  comparison, indexing/slicing, linear-map lookup/insert, number formatting,
-  JSON, and direct builtin/method dispatch costs.
+  comparison, indexing/slicing, linear-map lookup/insert, transfer snapshot
+  build/materialize, number formatting, JSON, and direct builtin/method
+  dispatch costs.
 - `lang_*`: end-to-end Levitas scripts covering literals, arithmetic,
   bitwise, comparisons, logic, variables/scoping, control flow, calls,
   closures, lists, maps, strings, bytes, records, enums, pattern matching,
-  exceptions, builtins, `std.math`, `std.json`, `std.cell`, modules, and
-  host interop. Each script loops internally so parsing/compilation and
-  interpreter setup stay small relative to the measured op. Script bodies live
-  in `fixtures/scripts/<group>/<name>.lv` and are embedded with `include_str!`
-  by the case list in `src/cases/`; module cases use the fixture project under
-  `fixtures/project/`. The smoke tests fail if a fixture is unreferenced or a
-  case is missing its fixture.
+  exceptions, builtins, `std.math`, `std.json`, `std.cell`, `std.task`
+  and async/await, `std.channel`, `std.isolate`, `std.time`, `std.fs`,
+  modules, and host interop. Each script loops internally so
+  parsing/compilation and interpreter setup stay small relative to the
+  measured op. Script bodies live in `fixtures/scripts/<group>/<name>.lv` and
+  are embedded with `include_str!` by the case list in `src/cases/`; module
+  and isolate module-transfer cases use the fixture project under
+  `fixtures/project/`, and filesystem cases read fixtures under `fixtures/fs/`.
 - `startup`: interpreter construction, bundled-module descriptor creation,
   and empty-source run paths.
 - `allocations`: counting-allocator report over direct core operations and
-  all language scripts (allocations, bytes, reallocations, deallocations per
-  iteration), written to `target/criterion/allocations.md` and
-  `allocations.json` (or `$CRITERION_HOME`).
+  deterministic language scripts (allocations, bytes, reallocations,
+  deallocations per iteration), written to `target/criterion/allocations.md`
+  and `allocations.json` (or `$CRITERION_HOME`). Async/channel suspension
+  scripts whose exact allocation counts vary with cycle-collector traversal
+  order are timing-only in `language` and excluded here.
 
 Criterion is configured with a short warm-up/measurement window for the large
 suite; override it on the command line (for example `--warm-up-time 3

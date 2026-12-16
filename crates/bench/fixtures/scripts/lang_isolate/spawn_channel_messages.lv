@@ -1,0 +1,20 @@
+from std.channel import channel
+from std.isolate import spawn
+async function worker(ch) {
+  for i in range(8) {
+    await ch.send(i)
+  }
+  return 8
+}
+async function main() {
+  ch = channel(8)
+  t = spawn(worker, ch)
+  r = await t
+  s = 0
+  for i in range(8) {
+    pair = await ch.receive()
+    s += pair[1]
+  }
+  return s + r
+}
+await main()

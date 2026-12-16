@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use levitas_bench::{parse_program, quiet_interpreter, script_cases};
 use levitas_core::ops::{apply_binary, index_slice};
 use levitas_core::value::map_insert;
-use levitas_core::Value;
+use levitas_core::{TransferSnapshot, Value};
 use levitas_stdlib::{call_builtin, call_method_on_value, parse_json, stringify_json};
 use levitas_syntax::ast::BinaryOp;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats, StatsAlloc};
@@ -65,7 +65,7 @@ where
 
 fn script_allocations(rows: &mut Vec<Row>) {
     let iterations = 3u64;
-    for case in script_cases() {
+    for case in script_cases().into_iter().filter(|case| case.allocations) {
         let stmts = parse_program(case.source);
         let name = format!("{}/{}", case.group, case.name);
         {
@@ -162,6 +162,43 @@ fn core_allocations(rows: &mut Vec<Row>) {
     let json_value = parse_json(small_json).unwrap();
     measure(rows, "core/json_stringify_small", 1000, || {
         let _ = black_box(stringify_json(&json_value).unwrap());
+    });
+    let task = Value::task(1);
+    measure(rows, "core/clone_task", 1000, || {
+        let _ = black_box(task.clone());
+    });
+    let channel = Value::channel_with_capacity(1, 4);
+    measure(rows, "core/clone_channel", 1000, || {
+        let _ = black_box(channel.clone());
+    });
+    let transfer_flat = Value::list((0..32).map(Value::int).collect());
+    measure(rows, "core/transfer_snapshot_list_32", 1000, || {
+        let _ = black_box(TransferSnapshot::from_value(&transfer_flat).unwrap());
+    });
+    let transfer_flat_snapshot = TransferSnapshot::from_value(&transfer_flat).unwrap();
+    measure(rows, "core/transfer_materialize_list_32", 1000, || {
+        let _ = black_box(transfer_flat_snapshot.materialize_default().unwrap());
+    });
+    let transfer_nested = Value::list(
+        (0..8)
+            .map(|i| {
+                Value::map(vec![
+                    (Value::str("id"), Value::int(i)),
+                    (
+                        Value::str("values"),
+                        Value::list(vec![Value::int(i), Value::int(i + 1)]),
+                    ),
+                ])
+                .unwrap()
+            })
+            .collect(),
+    );
+    measure(rows, "core/transfer_snapshot_nested_8", 500, || {
+        let _ = black_box(TransferSnapshot::from_value(&transfer_nested).unwrap());
+    });
+    let transfer_nested_snapshot = TransferSnapshot::from_value(&transfer_nested).unwrap();
+    measure(rows, "core/transfer_materialize_nested_8", 500, || {
+        let _ = black_box(transfer_nested_snapshot.materialize_default().unwrap());
     });
 }
 

@@ -1,0 +1,12 @@
+from std.channel import channel
+from std.isolate import spawn
+async function read_plus(ch, x) {
+  pair = await ch.receive()
+  return pair[1] + x
+}
+async function main() {
+  ch = channel(1)
+  await ch.send(5)
+  return await spawn(read_plus, ch, 10)
+}
+await main()

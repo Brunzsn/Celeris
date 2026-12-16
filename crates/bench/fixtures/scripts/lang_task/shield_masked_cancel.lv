@@ -1,0 +1,15 @@
+from std.task import cancel, shield, yield_now
+async function work(x) {
+  await yield_now()
+  return x + 1
+}
+async function main() {
+  s = 0
+  for i in range(200) {
+    t = shield(work, i)
+    cancel(t)
+    s += await t
+  }
+  return s
+}
+await main()

@@ -1,0 +1,29 @@
+import std.fs as fs
+function fs_root() {
+  dir = fs.cwd()
+  for i in range(6) {
+    here = fs.join(dir, "fixtures", "fs")
+    if fs.exists(here) {
+      return here
+    }
+    repo = fs.join(dir, "crates", "bench", "fixtures", "fs")
+    if fs.exists(repo) {
+      return repo
+    }
+    dir = fs.dirname(dir)
+  }
+  return ""
+}
+function run() {
+  path = fs.join(fs_root(), "_bench_write.txt")
+  s = 0
+  for i in range(100) {
+    fs.write_text(path, "benchmark payload line\n")
+    if fs.exists(path) {
+      s += 1
+    }
+  }
+  fs.remove(path)
+  return s
+}
+run()

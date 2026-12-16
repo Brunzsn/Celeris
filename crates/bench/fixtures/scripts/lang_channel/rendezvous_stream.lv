@@ -1,0 +1,24 @@
+from std.channel import channel
+from std.task import spawn
+ch = channel()
+async function produce(n) {
+  for i in range(n) {
+    await ch.send(i)
+  }
+  ch.close()
+}
+async function main() {
+  p = produce(100)
+  spawn(p)
+  s = 0
+  while true {
+    pair = await ch.receive()
+    if not pair[0] {
+      break
+    }
+    s += pair[1]
+  }
+  await p
+  return s
+}
+await main()

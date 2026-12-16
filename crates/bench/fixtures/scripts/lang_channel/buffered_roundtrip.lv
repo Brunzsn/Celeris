@@ -1,0 +1,12 @@
+from std.channel import channel
+async function main() {
+  ch = channel(64)
+  s = 0
+  for i in range(1000) {
+    await ch.send(i)
+    pair = await ch.receive()
+    s += pair[1]
+  }
+  return s
+}
+await main()

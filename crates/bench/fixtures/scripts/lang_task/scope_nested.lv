@@ -1,0 +1,15 @@
+from std.task import scope
+async function leaf(x) {
+  return x + 1
+}
+function wrapper(x) {
+  return scope(leaf, x)
+}
+async function main() {
+  s = 0
+  for i in range(200) {
+    s += await scope(wrapper, i)
+  }
+  return s
+}
+await main()

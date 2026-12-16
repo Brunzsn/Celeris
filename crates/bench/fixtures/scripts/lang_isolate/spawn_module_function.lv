@@ -1,0 +1,10 @@
+from std.isolate import spawn
+from util import triple
+async function main() {
+  s = 0
+  for i in range(4) {
+    s += await spawn(triple, i + 1)
+  }
+  return s
+}
+await main()
