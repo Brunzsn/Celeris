@@ -1098,8 +1098,18 @@ pub struct HostDescriptor {
     name: String,
     type_id: TypeId,
     display: Option<ErasedDisplayFn>,
+    // Declaration order, kept for order-preserving introspection
+    // (method_names/async_method_names/Debug). Hot lookup goes
+    // through the indexes below, never a scan of these vectors.
     methods: Vec<ErasedMethod>,
     properties: Vec<ErasedProperty>,
+    // Name -> position in methods, built once in HostType::build
+    // (build rejects duplicates, so positions are unique). Behind an
+    // Arc so cloning a descriptor (shared-handle bridge) shares the
+    // index instead of deep-cloning every key.
+    method_index: Arc<HashMap<String, usize>>,
+    // Name -> position in properties; same discipline as method_index.
+    property_index: Arc<HashMap<String, usize>>,
     eq: Option<ErasedEqFn>,
     hash: Option<ErasedHashFn>,
     step: Option<ErasedStepFn>,
@@ -1126,8 +1136,16 @@ impl HostDescriptor {
     pub fn is_iterator(&self) -> bool { self.step.is_some() }
     pub fn has_close(&self) -> bool { self.close.is_some() }
     pub fn has_value_equality(&self) -> bool { self.eq.is_some() }
+    // Indexed method lookup returning a reference (no String clone
+    // on the hot path); None when undeclared.
+    fn method_entry(&self, name: &str) -> Option<&ErasedMethod> {
+        self.method_index.get(name).map(|&i| &self.methods[i])
+    }
+    fn property_entry(&self, name: &str) -> Option<&ErasedProperty> {
+        self.property_index.get(name).map(|&i| &self.properties[i])
+    }
     pub fn method(&self, name: &str) -> Option<HostMethodInfo> {
-        self.methods.iter().find(|m| m.name == name).map(|m| HostMethodInfo {
+        self.method_entry(name).map(|m| HostMethodInfo {
             name: m.name.clone(),
             arity: m.arity,
             kind: m.kind,
@@ -1139,7 +1157,7 @@ impl HostDescriptor {
     /// Method classification by name (`Async` for async producers),
     /// or `None` when the descriptor declares no such method.
     pub fn method_kind(&self, name: &str) -> Option<MethodKind> {
-        self.methods.iter().find(|m| m.name == name).map(|m| m.kind)
+        self.method_entry(name).map(|m| m.kind)
     }
     pub fn is_async_method(&self, name: &str) -> bool {
         self.method_kind(name) == Some(MethodKind::Async)
@@ -1413,7 +1431,7 @@ impl HostValue {
                 None => Ok(Value::list(vec![Value::Bool(false), Value::None])),
             };
         }
-        let Some(m) = desc.methods.iter().find(|m| m.name == method) else {
+        let Some(m) = desc.method_entry(method) else {
             return Err(HostError::type_error(format!("host has no method '{}'", method)));
         };
         m.arity.check(method, args.len())?;
@@ -1445,7 +1463,7 @@ impl HostValue {
     /// unstarted lazy task; the producer is NOT invoked here.
     pub fn check_async_method_call(&self, method: &str, arg_count: usize) -> Result<(), HostError> {
         let desc = &self.descriptor;
-        let Some(m) = desc.methods.iter().find(|m| m.name == method) else {
+        let Some(m) = desc.method_entry(method) else {
             return Err(HostError::type_error(format!("host has no method '{}'", method)));
         };
         m.arity.check(method, arg_count)?;
@@ -1459,6 +1477,34 @@ impl HostValue {
             )));
         }
         Ok(())
+    }
+    /// Single-lookup async classification + validation for executor
+    /// bridges (SPEC 10.6): returns Ok(true) only when the method is
+    /// declared async and passes the same arity-then-closed checks as
+    /// check_async_method_call. Returns Ok(false) for missing or
+    /// non-async methods without arity/closed errors, so synchronous
+    /// dispatch (call_method) remains authoritative for those cases:
+    /// overall error kind/message and validation order at the call
+    /// site are unchanged, while an async call site now does one
+    /// indexed lookup instead of is_async_method plus
+    /// check_async_method_call.
+    pub fn check_async_method_call_if_async(
+        &self,
+        method: &str,
+        arg_count: usize,
+    ) -> Result<bool, HostError> {
+        let desc = &self.descriptor;
+        let Some(m) = desc.method_entry(method) else {
+            return Ok(false);
+        };
+        if !m.kind.is_async() {
+            return Ok(false);
+        }
+        m.arity.check(method, arg_count)?;
+        if self.is_closed() {
+            return Err(self.closed_error());
+        }
+        Ok(true)
     }
     /// Start an async host method (SPEC 10.6): the executor bridge
     /// entry point, invoked at task start. Arity is checked here (the
@@ -1474,7 +1520,7 @@ impl HostValue {
         args: &[Value],
     ) -> Result<AsyncNativeStart, HostError> {
         let desc = &self.descriptor;
-        let Some(m) = desc.methods.iter().find(|m| m.name == method) else {
+        let Some(m) = desc.method_entry(method) else {
             return Err(HostError::type_error(format!("host has no method '{}'", method)));
         };
         m.arity.check(method, args.len())?;
@@ -1497,13 +1543,13 @@ impl HostValue {
     }
     pub fn property(&self, ctx: &mut dyn HostContext, name: &str) -> NativeResult {
         if self.is_closed() { return Err(self.closed_error()); }
-        match self.descriptor.properties.iter().find(|p| p.name == name) {
+        match self.descriptor.property_entry(name) {
             Some(p) => (p.func)(ctx, self.state_any()),
             None => Err(HostError::type_error(format!("host has no attribute '{}' (methods must be called)", name))),
         }
     }
     pub fn has_property(&self, name: &str) -> bool {
-        self.descriptor.properties.iter().any(|p| p.name == name)
+        self.descriptor.property_entry(name).is_some()
     }
     pub fn step(&self) -> Result<Option<Value>, HostError> {
         if self.is_closed() { return Err(self.closed_error()); }
@@ -1681,7 +1727,7 @@ impl<T: 'static> HostType<T> {
                 }
             })),
         }));
-        let properties = self.properties.into_iter().map(|(name, f)| ErasedProperty {
+        let properties: Vec<ErasedProperty> = self.properties.into_iter().map(|(name, f)| ErasedProperty {
             name,
             func: Arc::new(move |ctx: &mut dyn HostContext, state: &dyn Any| {
                 match state.downcast_ref::<T>() {
@@ -1723,12 +1769,23 @@ impl<T: 'static> HostType<T> {
         let restore = self.restore.map(|f| {
             Arc::new(move |payload: &dyn Any| f(payload).map(|t| Box::new(t) as Box<dyn Any>)) as ErasedRestoreFn
         });
+        // Indexes are built once here; duplicate names were rejected
+        // above, so each name maps to exactly its vector position.
+        // The vectors above stay in declaration order for introspection.
+        let method_index: Arc<HashMap<String, usize>> = Arc::new(
+            methods.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect(),
+        );
+        let property_index: Arc<HashMap<String, usize>> = Arc::new(
+            properties.iter().enumerate().map(|(i, p)| (p.name.clone(), i)).collect(),
+        );
         Ok(Rc::new(HostDescriptor {
             name: self.name,
             type_id: TypeId::of::<T>(),
             display,
             methods,
             properties,
+            method_index,
+            property_index,
             eq,
             hash,
             step,
@@ -2086,5 +2143,160 @@ mod tests {
         assert!(ctx.check_cancelled().is_ok());
         assert!(ctx.task_cancel(&Value::task(1)).is_err());
         assert!(ctx.task_scope(&Value::None, &[], false).is_err());
+    }
+
+    struct ManyState {
+        value: i64,
+    }
+    fn many_sync(_ctx: &mut dyn HostContext, s: &ManyState, _args: &[Value]) -> NativeResult {
+        Ok(Value::int(s.value))
+    }
+    fn many_async(
+        _ctx: &mut dyn HostContext,
+        s: &ManyState,
+        _args: &[Value],
+    ) -> Result<AsyncNativeStart, HostError> {
+        Ok(AsyncNativeStart::ready(Value::int(s.value + 1)))
+    }
+    fn many_prop(_ctx: &mut dyn HostContext, s: &ManyState) -> NativeResult {
+        Ok(Value::int(s.value))
+    }
+    fn many_close(_s: &ManyState) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    #[test]
+    fn host_descriptor_indexed_lookup_scales_and_preserves_order_and_errors() {
+        // Acceptance (#67): lookup cost must be independent of the
+        // total method/property count. Deterministic structural
+        // proof: every name maps directly to its vector position in
+        // the index built at build() time, including the last of 512
+        // methods / 256 properties, so dispatch never scans by count.
+        const SYNC: usize = 256;
+        const ASYNC: usize = 256;
+        const PROPS: usize = 256;
+        let mut builder = HostType::<ManyState>::new("many");
+        for i in 0..SYNC {
+            builder = builder.read_only_method(format!("m{i:04}"), Arity::exact(0), many_sync);
+        }
+        for i in 0..ASYNC {
+            builder = builder.async_method(format!("a{i:04}"), Arity::exact(0), many_async);
+        }
+        for i in 0..PROPS {
+            builder = builder.property(format!("p{i:04}"), many_prop);
+        }
+        let desc = builder.close(many_close).build().expect("descriptor");
+
+        assert_eq!(desc.method_index.len(), SYNC + ASYNC);
+        assert_eq!(desc.property_index.len(), PROPS);
+        for i in 0..SYNC {
+            let name = format!("m{i:04}");
+            assert_eq!(desc.method_index.get(&name), Some(&i), "{name}");
+            assert_eq!(desc.methods[i].name, name);
+        }
+        for i in 0..ASYNC {
+            let name = format!("a{i:04}");
+            assert_eq!(desc.method_index.get(&name), Some(&(SYNC + i)), "{name}");
+            assert_eq!(desc.methods[SYNC + i].name, name);
+        }
+        let last_async = format!("a{:04}", ASYNC - 1);
+        assert_eq!(desc.method_index.get(&last_async), Some(&(SYNC + ASYNC - 1)));
+        for i in 0..PROPS {
+            let name = format!("p{i:04}");
+            assert_eq!(desc.property_index.get(&name), Some(&i), "{name}");
+        }
+        // Cloning a descriptor shares the index instead of rebuilding it.
+        let cloned = desc.clone();
+        assert!(Arc::ptr_eq(&desc.method_index, &cloned.method_index));
+        assert!(Arc::ptr_eq(&desc.property_index, &cloned.property_index));
+
+        // Introspection order is the declaration order (vectors kept).
+        let expected_methods: Vec<String> = (0..SYNC)
+            .map(|i| format!("m{i:04}"))
+            .chain((0..ASYNC).map(|i| format!("a{i:04}")))
+            .collect();
+        assert_eq!(desc.method_names(), expected_methods);
+        let expected_async: Vec<String> = (0..ASYNC).map(|i| format!("a{i:04}")).collect();
+        assert_eq!(desc.async_method_names(), expected_async);
+
+        // Classification through the index, first and last entries.
+        assert_eq!(desc.method_kind("m0000"), Some(MethodKind::ReadOnly));
+        assert_eq!(desc.method_kind(&last_async), Some(MethodKind::Async));
+        assert_eq!(desc.method_kind("nope"), None);
+        assert!(desc.is_async_method(&last_async));
+        assert!(!desc.is_async_method("m0000"));
+        assert!(!desc.is_async_method("nope"));
+        let info = desc.method(&last_async).expect("last async info");
+        assert_eq!(info.name, last_async);
+        assert_eq!(info.arity, Arity::exact(0));
+        assert_eq!(info.kind, MethodKind::Async);
+        assert!(desc.method("nope").is_none());
+
+        let value = desc.wrap(ManyState { value: 7 }).expect("wrap");
+        let host = match &value {
+            Value::Host(h) => h.clone(),
+            other => panic!("expected host, got {}", other.type_name()),
+        };
+        let mut ctx = MinimalCtx;
+
+        // Hot dispatch uses references: first and last sync methods.
+        assert_eq!(host.call_method(&mut ctx, "m0000", &[]).expect("first"), Value::int(7));
+        let last_sync = format!("m{:04}", SYNC - 1);
+        assert_eq!(host.call_method(&mut ctx, &last_sync, &[]).expect("last sync"), Value::int(7));
+        assert!(host.has_property("p0000"));
+        assert!(host.has_property(&format!("p{:04}", PROPS - 1)));
+        assert!(!host.has_property("nope"));
+        assert_eq!(host.property(&mut ctx, &format!("p{:04}", PROPS - 1)).expect("last prop"), Value::int(7));
+
+        // Exact errors on the indexed paths.
+        let e = host.call_method(&mut ctx, "nope", &[]).unwrap_err();
+        assert_eq!(e.kind(), "type");
+        assert_eq!(e.message(), "host has no method 'nope'");
+        let e = host.call_method(&mut ctx, &last_sync, &[Value::int(1)]).unwrap_err();
+        assert_eq!(e.kind(), "arity");
+        assert_eq!(e.message(), format!("{last_sync}() expects 0 argument(s), got 1"));
+        let e = host.property(&mut ctx, "nope").unwrap_err();
+        assert_eq!(e.kind(), "type");
+        assert_eq!(e.message(), "host has no attribute 'nope' (methods must be called)");
+
+        // Async paths: one indexed lookup per entry point.
+        let e = host.call_method(&mut ctx, &last_async, &[]).unwrap_err();
+        assert_eq!(e.kind(), "host");
+        assert!(e.message().contains("cannot be called synchronously"), "{}", e.message());
+        assert!(host.check_async_method_call(&last_async, 0).is_ok());
+        assert_eq!(host.check_async_method_call_if_async(&last_async, 0), Ok(true));
+        assert_eq!(host.check_async_method_call_if_async("m0000", 0), Ok(false));
+        assert_eq!(host.check_async_method_call_if_async("nope", 99), Ok(false));
+        let e = host.check_async_method_call_if_async(&last_async, 1).unwrap_err();
+        assert_eq!(e.kind(), "arity");
+        let e = host.check_async_method_call("m0000", 0).unwrap_err();
+        assert_eq!(e.kind(), "host");
+        assert!(e.message().contains("is not async"), "{}", e.message());
+        match host.start_async_method(&mut ctx, &last_async, &[]).expect("start last async") {
+            AsyncNativeStart::Ready(r) => assert_eq!(r.expect("ready value"), Value::int(8)),
+            _ => panic!("expected ready async start"),
+        }
+        let e = host.start_async_method(&mut ctx, "m0000", &[]).unwrap_err();
+        assert!(e.message().contains("is not async"), "{}", e.message());
+
+        // Validation order after close: arity before closed (sync and
+        // async), closed before property/missing-attribute, and the
+        // single-lookup async classifier leaves sync dispatch to
+        // call_method (Ok(false), no closed error of its own).
+        assert_eq!(host.call_method(&mut ctx, "close", &[]).expect("close"), Value::None);
+        let e = host.call_method(&mut ctx, &last_sync, &[Value::int(1)]).unwrap_err();
+        assert_eq!(e.kind(), "arity");
+        let e = host.call_method(&mut ctx, &last_sync, &[]).unwrap_err();
+        assert_eq!(e.kind(), "host");
+        assert_eq!(e.message(), "host value of type 'many' is closed");
+        let e = host.start_async_method(&mut ctx, &last_async, &[Value::int(1)]).unwrap_err();
+        assert_eq!(e.kind(), "arity");
+        let e = host.start_async_method(&mut ctx, &last_async, &[]).unwrap_err();
+        assert_eq!(e.message(), "host value of type 'many' is closed");
+        let e = host.property(&mut ctx, "nope").unwrap_err();
+        assert_eq!(e.message(), "host value of type 'many' is closed");
+        assert_eq!(host.check_async_method_call_if_async("m0000", 0), Ok(false));
+        let e = host.check_async_method_call_if_async(&last_async, 0).unwrap_err();
+        assert_eq!(e.message(), "host value of type 'many' is closed");
     }
 }
