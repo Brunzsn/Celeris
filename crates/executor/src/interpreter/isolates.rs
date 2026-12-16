@@ -980,11 +980,11 @@ impl TransferResolver for ReturnResolver {
                 HostError::host("returned function refers to a module outside the transfer graph")
             })?;
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.clone(),
+            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
             proto_id: identity.proto_id,
             captures: Rc::from(captures),
             module_id,
-            module_identity: identity.module_identity.clone(),
+            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: self.dest_interpreter_id,
         })))
     }

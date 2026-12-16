@@ -136,7 +136,11 @@ enum RootKind {
 
 struct ModuleEnv {
     display: String,
-    identity: String,
+    /// Interned once per module environment so every closure defined
+    /// in this module clones an Rc bump for VmFunctionVal.module_identity
+    /// instead of a fresh String (#99). Module cache keys and transfer
+    /// snapshots still carry plain String copies.
+    identity: Rc<str>,
     #[allow(dead_code)]
     canonical: Option<PathBuf>,
     /// Module-owned global storage (SPEC §13.4): each statically known global
@@ -157,7 +161,7 @@ struct ModuleEnv {
 }
 
 impl ModuleEnv {
-    fn new(display: String, identity: String, canonical: Option<PathBuf>) -> Self {
+    fn new(display: String, identity: Rc<str>, canonical: Option<PathBuf>) -> Self {
         ModuleEnv {
             display,
             identity,
@@ -549,7 +553,7 @@ impl Drop for Interpreter {
 
 impl Interpreter {
     pub fn new() -> Self {
-        let root = ModuleEnv::new("main".to_string(), "repl:root".to_string(), None);
+        let root = ModuleEnv::new("main".to_string(), Rc::from("repl:root"), None);
         Interpreter {
             id: next_interpreter_id(),
             modules: vec![root],
@@ -1126,7 +1130,7 @@ impl Interpreter {
             .modules
             .iter()
             .enumerate()
-            .filter(|(_, env)| env.identity == identity)
+            .filter(|(_, env)| &*env.identity == identity)
             .map(|(id, _)| id);
         let first = matches.next()?;
         if first == 0 {
@@ -2269,7 +2273,7 @@ impl Interpreter {
             return Err(err_kind(line, "host", "module belongs to a different interpreter"));
         }
         if let Some(env) = self.modules.get(mv.id) {
-            if env.identity != mv.identity {
+            if &*env.identity != mv.identity.as_str() {
                 return Err(err_kind(line, "host", "module belongs to a different interpreter"));
             }
             if let Some(v) = env.exports.get(name) { return Ok(v.clone()); }
@@ -2288,7 +2292,7 @@ impl Interpreter {
         Value::Module(Rc::new(ModuleVal {
             id: module_id,
             display: env.display.clone(),
-            identity: env.identity.clone(),
+            identity: env.identity.to_string(),
             interpreter_id: self.id,
         }))
     }
@@ -2489,7 +2493,7 @@ impl Interpreter {
                 self.register_cells_deep(value);
             }
             let id = self.modules.len();
-            let mut env = ModuleEnv::new(dotted.to_string(), identity.clone(), None);
+            let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), None);
             env.imports = HashMap::new();
             env.exports = exports.into_iter().filter(|(name, _)| !name.starts_with('_')).collect();
             env.initialized = true;
@@ -2527,7 +2531,7 @@ impl Interpreter {
         let stmts = levitas_syntax::parse_source(&source)
             .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.message)))?;
         let id = self.modules.len();
-        self.modules.push(ModuleEnv::new(dotted.to_string(), identity.clone(), Some(canonical.clone())));
+        self.modules.push(ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), Some(canonical.clone())));
         let pos = loaded.len();
         loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
         let decls = extract_import_decls(&loaded[pos].stmts);
@@ -2654,7 +2658,7 @@ impl Interpreter {
         {
             let env = &mut self.modules[0];
             env.display = stem.clone();
-            env.identity = identity.clone();
+            env.identity = Rc::from(identity.as_str());
             env.canonical = canonical;
             env.globals_clear();
             env.imports.clear();
@@ -3051,11 +3055,11 @@ impl TransferResolver for ChannelTransferResolver {
             return Err(HostError::host("channel message function refers to a module outside the transfer graph"));
         };
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.clone(),
+            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
             proto_id: identity.proto_id,
             captures: Rc::from(captures),
             module_id,
-            module_identity: identity.module_identity.clone(),
+            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: self.dest_interpreter_id,
         })))
     }
@@ -6007,7 +6011,7 @@ p
         }
         let mut interp = Interpreter::new();
         for i in 1..=BASE {
-            interp.modules.push(ModuleEnv::new(format!("m{i}"), format!("test:{i}"), None));
+            interp.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str()), None));
         }
         let mut loaded: Vec<LoadedModule> = Vec::with_capacity(COUNT + 2);
         for dep in (1..=COUNT).rev() {
@@ -6060,7 +6064,7 @@ p
     fn evict_uninitialized_from_module_cache_keeps_initialized_and_root() {
         let mut interp = Interpreter::new();
         for i in 1..=3 {
-            interp.modules.push(ModuleEnv::new(format!("m{i}"), format!("test:{i}"), None));
+            interp.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str()), None));
         }
         interp.modules[2].initialized = true;
         interp.module_cache.insert("repl:root".to_string(), 0);

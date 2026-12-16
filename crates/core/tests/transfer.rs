@@ -49,7 +49,7 @@ fn vm_function(
     captures: Vec<Option<Value>>,
 ) -> Value {
     Value::VmFunction(Rc::new(VmFunctionVal {
-        name: name.map(|n| n.to_string()),
+        name: name.map(Rc::from),
         proto_id,
         captures: Rc::from(captures),
         module_id,
@@ -526,10 +526,10 @@ struct MappingVmIdentityResolver;
 impl TransferResolver for MappingVmIdentityResolver {
     fn vm_function_identity(&self, func: &VmFunctionVal) -> Result<VmFunctionIdentity, HostError> {
         Ok(VmFunctionIdentity {
-            name: func.name.clone(),
+            name: func.name.as_ref().map(|name| (**name).to_string()),
             proto_id: func.proto_id + 1000,
             module_id: func.module_id,
-            module_identity: func.module_identity.clone(),
+            module_identity: func.module_identity.as_ref().map(|identity| (**identity).to_string()),
             source_interpreter_id: func.interpreter_id,
         })
     }

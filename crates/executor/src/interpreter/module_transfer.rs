@@ -292,7 +292,7 @@ impl PreparedModuleTransfer {
         let mut module_map: HashMap<usize, usize> = HashMap::new();
         for entry in &self.modules {
             let dest_id = dest.modules.len();
-            let mut env = ModuleEnv::new(entry.display.clone(), entry.identity.clone(), entry.canonical.clone());
+            let mut env = ModuleEnv::new(entry.display.clone(), Rc::from(entry.identity.as_str()), entry.canonical.clone());
             for name in &entry.global_names {
                 env.ensure_global_slot(name);
             }
@@ -471,11 +471,11 @@ impl TransferResolver for DestResolver<'_> {
             return Ok(Some(existing.clone()));
         }
         let value = Value::VmFunction(Rc::new(VmFunctionVal {
-            name: Some(name.clone()),
+            name: Some(Rc::from(name.as_str())),
             proto_id: identity.proto_id,
             captures: Rc::from(Vec::<Option<Value>>::new()),
             module_id: dest_module,
-            module_identity: identity.module_identity.clone(),
+            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: self.dest_interpreter_id,
         }));
         self.canonical.borrow_mut().insert(key, value.clone());
@@ -491,11 +491,11 @@ impl TransferResolver for DestResolver<'_> {
             HostError::host("transfer snapshot function refers to a module outside the transfer graph")
         })?;
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.clone(),
+            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
             proto_id: identity.proto_id,
             captures: Rc::from(captures),
             module_id: dest_module,
-            module_identity: identity.module_identity.clone(),
+            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: self.dest_interpreter_id,
         })))
     }
@@ -770,7 +770,8 @@ impl Interpreter {
             modules.push(ModuleEntry {
                 source_id,
                 display: env.display.clone(),
-                identity: env.identity.clone(),
+                // ModuleEntry stays plain String (PreparedModuleTransfer is Send to a child thread); convert the shared Rc<str> once per spawn here.
+                identity: env.identity.to_string(),
                 canonical: env.canonical.clone(),
                 global_names: env.global_names.clone(),
                 global_roots,
@@ -956,7 +957,7 @@ impl Interpreter {
             self.register_cells_deep(value);
         }
         let id = self.modules.len();
-        let mut env = ModuleEnv::new(dotted.to_string(), identity.clone(), None);
+        let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), None);
         env.exports = exports
             .into_iter()
             .filter(|(name, _)| !name.starts_with('_'))

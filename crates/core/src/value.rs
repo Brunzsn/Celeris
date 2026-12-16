@@ -14,7 +14,11 @@ use std::sync::Arc;
 /// the defining-interpreter identity enforces host-boundary ownership.
 #[derive(Debug, Clone)]
 pub struct VmFunctionVal {
-    pub name: Option<String>,
+    /// Function name shared with the defining proto (Rc<str> interned
+    /// once per proto at compile time): cloning a closure bumps this
+    /// refcount instead of allocating a fresh String per closure
+    /// (#99). Transfer snapshots still carry plain String copies.
+    pub name: Option<Rc<str>>,
     pub proto_id: usize,
     pub captures: Rc<[Option<Value>]>,
     pub module_id: usize,
@@ -24,7 +28,10 @@ pub struct VmFunctionVal {
     /// the destination's copy of the same module without a per-spawn
     /// interpreter-id alias registry (SPEC 10.7 module environment
     /// transfer / symbolic import rebinding).
-    pub module_identity: Option<String>,
+    /// Shared with the defining ModuleEnv (Rc<str> interned once per
+    /// module environment): cloning a closure bumps this refcount
+    /// instead of allocating a fresh String per closure (#99).
+    pub module_identity: Option<Rc<str>>,
     pub interpreter_id: u64,
 }
 
@@ -3006,7 +3013,7 @@ mod tests {
         // Functions by allocation identity, even with identical contents.
         let vm_function = || {
             Value::VmFunction(Rc::new(VmFunctionVal {
-                name: Some("f".to_string()),
+                name: Some(Rc::from("f")),
                 proto_id: 0,
                 captures: Rc::from(vec![]),
                 module_id: 0,
