@@ -3,7 +3,7 @@
 
 use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
-use super::{channel_task_waker, ChannelWait, ChildEntry, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TryState};
+use super::{channel_task_waker, ChannelWait, ChildEntry, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
 use super::super::{
     call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
@@ -857,7 +857,7 @@ impl Interpreter {
             frames: Vec::new(),
             owner: None,
             children: Vec::new(),
-            waiters: Vec::new(),
+            waiters: TaskWaiters::new(),
             outcome: None,
             pending_await: None,
             channel_wait: None,
@@ -1032,7 +1032,7 @@ impl Interpreter {
             return false;
         }
         if let Some(runtime) = self.tasks.get(&target_key) {
-            runtime.borrow_mut().waiters.retain(|w| *w != key);
+            runtime.borrow_mut().waiters.remove(key);
         }
         if let Some(runtime) = self.tasks.get(&key) {
             let mut t = runtime.borrow_mut();
@@ -1401,6 +1401,7 @@ impl Interpreter {
                 }
             }
         }
+        let waiters = waiters.into_ordered_vec();
         for waiter in &waiters {
             let mut wake = false;
             if let Some(runtime) = self.tasks.get(waiter).cloned() {
@@ -2101,9 +2102,7 @@ impl Interpreter {
         {
             let runtime = self.vm_task_runtime(target_key);
             let mut t = runtime.borrow_mut();
-            if !t.waiters.contains(&key) {
-                t.waiters.push(key);
-            }
+            t.waiters.register(key);
         }
         {
             let runtime = self.vm_task_runtime(key);
@@ -2377,9 +2376,7 @@ impl Interpreter {
                 {
                     let runtime = self.vm_task_runtime(target_key);
                     let mut t = runtime.borrow_mut();
-                    if !t.waiters.contains(&current_key) {
-                        t.waiters.push(current_key);
-                    }
+                    t.waiters.register(current_key);
                 }
                 {
                     let runtime = self.vm_task_runtime(current_key);

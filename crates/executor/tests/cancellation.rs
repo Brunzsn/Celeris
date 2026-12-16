@@ -1851,6 +1851,67 @@ r = await main_cancelled()
 }
 
 #[test]
+fn cancelled_middle_waiter_removed_and_survivors_wake_fifo_53() {
+    // #53: cancelling a waiter suspended on an incomplete blocker
+    // unlinks exactly that waiter (middle of the registration order);
+    // the survivors keep their relative order and wake FIFO when the
+    // blocker later completes, while the cancelled waiter raises at
+    // its await and never receives the blocker's outcome.
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.task import spawn, cancel, yield_now
+from std.channel import channel
+log = []
+gate = channel()
+ready = channel(3)
+bholder = none
+async function blocker() {
+    got = await gate.receive()
+    return 9
+}
+async function waiter(name, t) {
+    await ready.send(name)
+    try {
+        v = await t
+        log.append(name + ":" + string(v))
+        return name + "-done"
+    } catch e {
+        log.append(name + ":" + e.kind)
+        return name + "-cancelled"
+    }
+}
+async function main() {
+    bholder = blocker()
+    spawn(bholder)
+    w1 = waiter("w1", bholder)
+    spawn(w1)
+    w2 = waiter("w2", bholder)
+    spawn(w2)
+    w3 = waiter("w3", bholder)
+    spawn(w3)
+    s1 = await ready.receive()
+    s2 = await ready.receive()
+    s3 = await ready.receive()
+    cancel(w2)
+    await yield_now()
+    await gate.send(9)
+    r1 = await w1
+    r2 = await w2
+    r3 = await w3
+    return [[s1[1], s2[1], s3[1]], [r1, r2, r3], log]
+}
+await main()
+"##,
+    );
+    assert_eq!(
+        v,
+        r##"[["w1", "w2", "w3"], ["w1-done", "w2-cancelled", "w3-done"], ["w2:cancelled", "w1:9", "w3:9"]]"##
+    );
+}
+
+#[test]
 fn non_owner_completed_await_does_not_clear_then_owner_observes() {
     // Explicit §6.7 observation across both delivery paths: a
     // non-owner awaiting the *completed* cached error receives it

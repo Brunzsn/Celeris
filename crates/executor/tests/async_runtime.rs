@@ -356,6 +356,100 @@ await main()
 }
 
 #[test]
+fn many_waiters_on_one_blocker_wake_fifo_53() {
+    // #53 scaling: W tasks await one incomplete blocker. Each
+    // registration is hash membership + tail append (no scan of the
+    // existing waiters), and completion drains the waiters in
+    // registration order. Each waiter also awaits the same target a
+    // second time (the completed-cached path) without disturbing
+    // that order. Deterministic structural size, no timing assert.
+    const W: usize = 2000;
+    let mut src = String::from(
+        r#"
+from std.task import spawn, yield_now
+log = []
+async function blocker() {
+    await yield_now()
+    await yield_now()
+    return 7
+}
+async function waiter(t, i) {
+    v = await t
+    v2 = await t
+    log.append(i)
+    return v + v2 + i
+}
+async function main() {
+    shared = blocker()
+    spawn(shared)
+    handles = []
+    for i in range("#,
+    );
+    src.push_str(&W.to_string());
+    src.push_str(
+        r#") {
+        handles.append(spawn(waiter(shared, i)))
+    }
+    total = 0
+    for h in handles {
+        total += await h
+    }
+    return [total, log]
+}
+await main()
+"#,
+    );
+    let mut interp = repl_interp();
+    let v = eval_repr(&mut interp, &src);
+    let expected_log = (0..W).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let expected_total: i64 = (0..W as i64).sum::<i64>() + 14 * W as i64;
+    assert_eq!(v, format!("[{expected_total}, [{expected_log}]]"));
+}
+
+#[test]
+fn scope_adoption_and_await_waiters_share_one_blocker_53() {
+    // #53: the adoption registration path (scope wrapper adopting the
+    // shared task) and the plain await path register on the same
+    // incomplete target; one completion wakes both, in registration
+    // order, with the same cached outcome.
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn, scope, yield_now
+log = []
+async function blocker() {
+    await yield_now()
+    await yield_now()
+    return 7
+}
+function passthrough(t) { return t }
+async function waiter(name, t) {
+    v = await t
+    log.append(name)
+    return v
+}
+async function main() {
+    shared = blocker()
+    spawn(shared)
+    a = waiter("a", shared)
+    spawn(a)
+    s = scope(passthrough, shared)
+    spawn(s)
+    b = waiter("b", shared)
+    spawn(b)
+    ra = await a
+    rs = await s
+    rb = await b
+    return [ra, rs, rb, log]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[7, 7, 7, [\"a\", \"b\"]]");
+}
+
+#[test]
 fn spawn_returns_same_handle_continues_parent_and_checks_state() {
     let mut interp = repl_interp();
     let v = eval_repr(
