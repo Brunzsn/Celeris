@@ -126,3 +126,76 @@ fn vm_regression_programs() {
         check(name, src, expected);
     }
 }
+#[test]
+fn iteration_snapshots_and_range_loops() {
+    // COW-handle snapshots: mutating the source container during iteration
+    // must not change the already-captured snapshot items.
+    check(
+        "for_list_snapshot_mutation",
+        "xs=[1,2,3]\nr=[]\nfor x in xs { r.append(x)\n xs.append(9)\n xs[0]=0 }\n[r,xs]",
+        "ok:[[1, 2, 3], [0, 2, 3, 9, 9, 9]]",
+    );
+    check(
+        "for_map_snapshot_insert",
+        "m={\"a\":1}\nr=[]\nfor k in m { r.append(k)\n m[\"b\"]=2 }\n[r,m]",
+        "ok:[[\"a\"], {\"a\": 1, \"b\": 2}]",
+    );
+    check(
+        "for_bytes_snapshot_mutation",
+        "b=b\"ab\"\nr=[]\nfor v in b { r.append(v)\n b.append(65) }\n[r,b]",
+        "ok:[[97, 98], b\"abAA\"]",
+    );
+
+    // Counted range-loop lowering preserves range() validation, values,
+    // negative steps, empty loops, shadowing fallback, and loop control.
+    check(
+        "for_range_basic",
+        "r=[]\nfor i in range(3) { r.append(i) }\nr",
+        "ok:[0, 1, 2]",
+    );
+    check(
+        "for_range_negative_step",
+        "r=[]\nfor i in range(5,0,-2) { r.append(i) }\nr",
+        "ok:[5, 3, 1]",
+    );
+    check(
+        "for_range_empty_retains_binding",
+        "i=9\nr=[]\nfor i in range(3,1) { r.append(i) }\n[r,i]",
+        "ok:[[], 9]",
+    );
+    check(
+        "for_range_global_binding",
+        "i=99\ns=0\nfor i in range(4) { s += i }\n[s,i]",
+        "ok:[6, 3]",
+    );
+    check(
+        "for_range_break_continue",
+        "r=[]\nfor i in range(5) { if i == 3 { break }\n if i == 1 { continue }\n r.append(i) }\nr",
+        "ok:[0, 2]",
+    );
+    check(
+        "for_range_shadowed_global",
+        "range=(n) => [7,8]\nr=[]\nfor i in range(2) { r.append(i) }\nr",
+        "ok:[7, 8]",
+    );
+    check(
+        "for_range_shadowed_local",
+        "function f(){ range=(n) => [7,8]\n r=[]\n for i in range(2) { r.append(i) }\n return r }\nf()",
+        "ok:[7, 8]",
+    );
+    check(
+        "for_range_keyword_falls_back",
+        "function f(){ try { for i in range(stop=3) { } } catch e { return [e.kind, e.message] } }\nf()",
+        "ok:[\"arity\", \"range() does not accept keyword arguments\"]",
+    );
+    check(
+        "for_range_zero_step_error",
+        "function f(){ try { for i in range(3,2,0) { } } catch e { return [e.kind, e.message] } }\nf()",
+        "ok:[\"value\", \"range() step must not be zero\"]",
+    );
+    check(
+        "for_range_arg_error",
+        "function f(){ try { for i in range(\"x\") { } } catch e { return [e.kind, e.message] } }\nf()",
+        "ok:[\"type\", \"range() argument must be a number, got string\"]",
+    );
+}

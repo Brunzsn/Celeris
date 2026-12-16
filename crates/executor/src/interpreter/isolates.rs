@@ -449,6 +449,7 @@ impl Interpreter {
         // child root task is created).
         let Some(root_key) = self.external_root_key else { return };
         self.external_cancel_applied = true;
+        self.cancel_safepoints_active = true;
         let shielded_unstarted = self
             .tasks
             .get(&root_key)
@@ -813,6 +814,7 @@ fn run_child_isolate_inner(
         .collect();
     child.external_queue = child_queue;
     child.external_cancel = Some(signal);
+    child.cancel_safepoints_active = true;
     let prepared_result = prepared.materialize_into(&mut child);
     let transfer = match prepared_result {
         Ok(transfer) => transfer,
@@ -845,6 +847,9 @@ fn run_child_isolate_inner(
             let mut t = runtime.borrow_mut();
             t.shielded = initial_shielded;
             t.pending_cancelled = initial_masked_pending;
+            if initial_masked_pending {
+                child.cancel_safepoints_active = true;
+            }
         }
     }
     child.vm_enqueue_task(root_key);

@@ -342,6 +342,10 @@ pub struct Interpreter {
     next_channel_id: u64,
     channel_wakes: OnceLock<Arc<vm::ChannelWakeQueue>>,
     vm_protos: Vec<Rc<vm::Proto>>,
+    /// Shared empty captures slice reused by frames and capture-free
+    /// closures so frame recycling/closure creation does not allocate a
+    /// fresh empty `Rc` every time.
+    empty_captures: Rc<[Option<Value>]>,
     /// Cached immutable program snapshot shared read-only by every
     /// child isolate spawned from this program (SPEC 10.7). Rebuilt
     /// only when the compiled program table grows; child isolates
@@ -365,6 +369,11 @@ pub struct Interpreter {
     current_task: Option<usize>,
     active_slice_base: Option<usize>,
     driving: bool,
+    /// Fast safepoint gate: true once any task has recorded a sticky
+    /// cancellation request or this isolate has an external cancellation
+    /// signal. While false, `vm_check_safepoint` can return without
+    /// touching the task map (the common no-cancellation path).
+    cancel_safepoints_active: bool,
     next_task_id: u64,
     /// Deterministic VM work counters; only compiled in with `vm-counters`.
     #[cfg(feature = "vm-counters")]
@@ -447,6 +456,7 @@ impl Interpreter {
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
             vm_protos: Vec::new(),
+            empty_captures: Rc::from(Vec::<Option<Value>>::new()),
             shared_program_cache: None,
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
@@ -458,6 +468,7 @@ impl Interpreter {
             current_task: None,
             active_slice_base: None,
             driving: false,
+            cancel_safepoints_active: false,
             next_task_id: 1,
             #[cfg(feature = "vm-counters")]
             exec_counters: vm::ExecCounters::default(),
@@ -1207,6 +1218,7 @@ impl Interpreter {
         self.cell_sweep_count
     }
 
+    #[inline]
     fn maybe_collect_scoped_cycles(&mut self) {
         if self.cell_creations_since_sweep < 16 && self.task_creations_since_sweep < 16 && self.channel_creations_since_sweep < 16 {
             return;
@@ -1225,6 +1237,7 @@ impl Interpreter {
     /// shared handles. A due sweep also prunes plainly-dead channel
     /// wrappers and runs the guarded channel-graph sweep when a
     /// release reaches external zero (SPEC 10.7 safepoints).
+    #[inline]
     pub(crate) fn scoped_cycle_safepoint(&mut self) {
         self.maybe_collect_scoped_cycles();
     }
@@ -1728,16 +1741,6 @@ impl Interpreter {
         Ok(value)
     }
 
-    fn iter_items(&self, value: &Value, line: usize) -> IResult<Vec<Value>> {
-        match value {
-            Value::List(items) => Ok(items.iter().cloned().collect()),
-            Value::Map(pairs) => Ok(pairs.iter().map(|(k, _)| k.clone()).collect()),
-            Value::Str(s) => Ok(s.chars().map(|c| Value::str(c.to_string())).collect()),
-            Value::Bytes(data) => Ok(data.iter().map(|b| Value::int(i64::from(*b))).collect()),
-            other => Err(err_kind(line, "type", format!("cannot iterate over {}", other.type_name()))),
-        }
-    }
-
     // Mutating-method classifiers shared with the VM's method dispatch
     // (mutating calls require a mutable place, SPEC §6.5).
     fn is_mutating_method_name(method: &str) -> bool {
@@ -2215,34 +2218,44 @@ impl Interpreter {
                 self.call_vm_function_with_args(f, args, line)
             }
             Value::NativeFunction(nf) => {
-                let nf = nf.clone();
                 if !args.keywords.is_empty() {
                     return Err(err_kind(line, "arity", format!("native function {}() does not accept keyword arguments", nf.qualified_name())));
                 }
-                if nf.interpreter_id != 0 && nf.interpreter_id != self.id {
-                    return Err(err_kind(line, "host", format!("cannot call native function {} from a different interpreter", nf.qualified_name())));
-                }
-                nf.arity.check(&nf.name, args.positional.len()).map_err(|e| host_err(line, &e))?;
-                if nf.is_async() {
-                    // Lazy async native call (SPEC 10.6): callee/args
-                    // were already evaluated in ordinary order and
-                    // arity/keyword checks ran above at the call site;
-                    // the producer runs only when the returned task
-                    // starts.
-                    return Ok(self.engine_make_async_native_task(nf.clone(), args.positional.clone(), line));
-                }
-                let mut ctx = self.host_context(line);
-                let result = (nf.func)(&mut ctx, &args.positional).map_err(|e| host_err(line, &e));
-                if let Ok(value) = &result {
-                    self.register_cells_deep(value);
-                    self.host_return_safepoint();
-                }
-                result
+                self.call_native_function_slice(nf, &args.positional, line)
             }
             Value::Builtin(name) => self.call_builtin_value(name.as_str(), args, line),
             Value::BuiltinRef(name) => self.call_builtin_value(name, args, line),
             other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
+    }
+
+    /// Positional-only native call path used by OP_CALL's small-argument
+    /// fast path so ordinary native calls do not materialize a Vec first.
+    fn call_native_function_slice(
+        &mut self,
+        nf: &Rc<levitas_core::host::NativeFnVal>,
+        args: &[Value],
+        line: usize,
+    ) -> IResult<Value> {
+        let nf = nf.clone();
+        if nf.interpreter_id != 0 && nf.interpreter_id != self.id {
+            return Err(err_kind(line, "host", format!("cannot call native function {} from a different interpreter", nf.qualified_name())));
+        }
+        nf.arity.check(&nf.name, args.len()).map_err(|e| host_err(line, &e))?;
+        if nf.is_async() {
+            // Lazy async native call (SPEC 10.6): callee/args were
+            // already evaluated in ordinary order and arity/keyword
+            // checks ran above at the call site; the producer runs
+            // only when the returned task starts.
+            return Ok(self.engine_make_async_native_task(nf.clone(), args.to_vec(), line));
+        }
+        let mut ctx = self.host_context(line);
+        let result = (nf.func)(&mut ctx, args).map_err(|e| host_err(line, &e));
+        if let Ok(value) = &result {
+            self.register_cells_deep(value);
+            self.host_return_safepoint();
+        }
+        result
     }
 }
 
