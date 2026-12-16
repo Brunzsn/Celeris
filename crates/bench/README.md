@@ -42,9 +42,11 @@ suite; override it on the command line (for example `--warm-up-time 3
 --measurement-time 10 --sample-size 50`) when tracking a specific
 optimization.
 
-The GitHub Actions workflow `.github/workflows/bench.yml` runs on pull requests
-comparing the PR's target base ref (input) against the PR's own head ref
-(candidate). It can also be run manually with explicit `input_ref` and
-`output_ref` values. Results are written as a delta comparison to the job
-summary (including deterministic allocation count deltas) and uploaded as an
-artifact.
+The GitHub Actions workflow `.github/workflows/bench.yml` is run manually via
+`workflow_dispatch` and is not triggered automatically on pull requests. It
+can run the full suite or a selected section (`all`, `frontend`, `core`,
+`lang`, `startup`, or `allocations`), and can either compare an explicit
+`input_ref` against `output_ref` or benchmark a single ref (`output_ref`,
+defaulting to the current ref). Results are written to the job summary and
+uploaded as an artifact: a delta comparison in compare mode, or a single-ref
+timing and allocation report in single mode.

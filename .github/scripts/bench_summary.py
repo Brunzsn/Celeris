@@ -208,6 +208,72 @@ def allocation_section(
     return lines
 
 
+def single_allocation_section(allocations: dict[str, dict]) -> list[str]:
+    if not allocations:
+        return []
+    lines: list[str] = ["## Allocations", ""]
+    lines.append(
+        f"- {len(allocations)} benchmarks tracked (per iteration, counting allocator)"
+    )
+    lines.append("")
+    lines.append("<details>")
+    lines.append(f"<summary>All allocation counts ({len(allocations)})</summary>")
+    lines.append("")
+    lines.append("| Benchmark | Allocations | Bytes | Reallocations | Deallocations |")
+    lines.append("|---|---:|---:|---:|---:|")
+    ordered = sorted(
+        allocations.items(),
+        key=lambda item: (-item[1]["bytes"], -item[1]["allocations"], item[0]),
+    )
+    for bench_id, row in ordered:
+        lines.append(
+            f"| `{bench_id}` | {fmt_count(row['allocations'])} | "
+            f"{fmt_count(row['bytes'])} | {fmt_count(row['reallocations'])} | "
+            f"{fmt_count(row['deallocations'])} |"
+        )
+    lines.append("")
+    lines.append("</details>")
+    lines.append("")
+    return lines
+
+
+def build_single_markdown(
+    output_results: dict[str, Result],
+    output_allocs: dict[str, dict],
+    output_label: str,
+    section_text: str,
+    filter_text: str,
+) -> str:
+    lines: list[str] = []
+    lines.append("# Levitas benchmark results")
+    lines.append("")
+    lines.append(f"- **Ref:** `{output_label}`")
+    if section_text:
+        lines.append(f"- **Section:** `{section_text}`")
+    if filter_text:
+        lines.append(f"- **Filter:** `{filter_text}`")
+    lines.append(f"- **Summary:** {len(output_results)} benchmarks measured")
+    lines.append("")
+
+    if not output_results:
+        lines.append("No benchmark timing results were found.")
+        lines.append("")
+    else:
+        lines.append("<details>")
+        lines.append(f"<summary>All benchmark timings ({len(output_results)})</summary>")
+        lines.append("")
+        lines.append("| Benchmark | Mean |")
+        lines.append("|---|---:|")
+        for bench_id in sorted(output_results):
+            lines.append(f"| `{bench_id}` | {fmt_time(output_results[bench_id].mean_ns)} |")
+        lines.append("")
+        lines.append("</details>")
+        lines.append("")
+
+    lines.extend(single_allocation_section(output_allocs))
+    return "\n".join(lines)
+
+
 def build_markdown(
     input_results: dict[str, Result],
     output_results: dict[str, Result],
@@ -217,6 +283,7 @@ def build_markdown(
     output_label: str,
     filter_text: str,
     threshold: float,
+    section_text: str = "",
 ) -> str:
     all_ids = sorted(set(input_results) | set(output_results))
     rows = []
@@ -254,6 +321,8 @@ def build_markdown(
     lines.append("")
     lines.append(f"- **Input (baseline):** `{input_label}`")
     lines.append(f"- **Output (candidate):** `{output_label}`")
+    if section_text:
+        lines.append(f"- **Section:** `{section_text}`")
     if filter_text:
         lines.append(f"- **Filter:** `{filter_text}`")
     lines.append(
@@ -330,29 +399,43 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, help="Criterion output directory for the input ref")
+    parser.add_argument(
+        "--input",
+        help="Criterion output directory for the input ref (omit for single-ref results)",
+    )
     parser.add_argument("--output", required=True, help="Criterion output directory for the output ref")
     parser.add_argument("--input-label", default="input")
     parser.add_argument("--output-label", default="output")
+    parser.add_argument("--section", default="")
     parser.add_argument("--filter", default="")
     parser.add_argument("--threshold", type=float, default=5.0, help="Delta percent treated as noise")
     parser.add_argument("--markdown", help="Write markdown to this file")
     args = parser.parse_args()
 
-    input_results = load_results(Path(args.input))
     output_results = load_results(Path(args.output))
-    input_allocs = load_allocations(Path(args.input))
     output_allocs = load_allocations(Path(args.output))
-    markdown = build_markdown(
-        input_results,
-        output_results,
-        input_allocs,
-        output_allocs,
-        args.input_label,
-        args.output_label,
-        args.filter,
-        args.threshold,
-    )
+    if args.input:
+        input_results = load_results(Path(args.input))
+        input_allocs = load_allocations(Path(args.input))
+        markdown = build_markdown(
+            input_results,
+            output_results,
+            input_allocs,
+            output_allocs,
+            args.input_label,
+            args.output_label,
+            args.filter,
+            args.threshold,
+            args.section,
+        )
+    else:
+        markdown = build_single_markdown(
+            output_results,
+            output_allocs,
+            args.output_label,
+            args.section,
+            args.filter,
+        )
     if args.markdown:
         Path(args.markdown).write_text(markdown, encoding="utf-8")
     else:

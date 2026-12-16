@@ -1,28 +1,47 @@
 name: Bench
 
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
       input_ref:
-        description: "Input (baseline) git ref to benchmark"
+        description: "Input (baseline) git ref to benchmark (used when compare is 'compare')"
         required: true
         type: string
         default: "dev"
       output_ref:
-        description: "Output (candidate) git ref to compare against input (defaults to current ref)"
+        description: "Output (candidate) git ref to benchmark (defaults to current ref; the only ref when compare is 'single')"
         required: false
         type: string
         default: ""
+      section:
+        description: "Benchmark section to run"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - frontend
+          - core
+          - lang
+          - startup
+          - allocations
+      compare:
+        description: "Compare input ref against output ref, or benchmark only one ref"
+        required: true
+        type: choice
+        default: compare
+        options:
+          - compare
+          - single
       filter:
-        description: "Optional criterion benchmark filter (regex)"
+        description: "Optional criterion benchmark filter (regex) to narrow within the selected section"
         required: false
         type: string
         default: ""
 
 concurrency:
-  group: bench-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: bench-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   criterion:
@@ -31,9 +50,6 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      INPUT_REF: ${{ inputs.input_ref }}
-      OUTPUT_REF: ${{ inputs.output_ref }}
-      FILTER: ${{ inputs.filter }}
     steps:
       - name: Checkout workflow scripts
         uses: actions/checkout@v7
@@ -41,44 +57,103 @@ jobs:
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: false
 
-      - name: Resolve refs
-        id: refs
+      - name: Resolve refs and benchmark selection
+        id: setup
         shell: bash
         env:
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_REF: ${{ inputs.input_ref }}
+          OUTPUT_REF: ${{ inputs.output_ref }}
+          SECTION: ${{ inputs.section }}
+          COMPARE: ${{ inputs.compare }}
+          FILTER: ${{ inputs.filter }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            input_ref="$PR_BASE_REF"
-            output_ref="$PR_HEAD_REF"
-            input_checkout_ref="$PR_BASE_SHA"
-            output_checkout_ref="refs/pull/$PR_NUMBER/head"
-          else
+          compare="${COMPARE:-compare}"
+          section="${SECTION:-all}"
+          wanted_filter="${FILTER:-}"
+          if [ "$compare" = "single" ]; then
+            input_ref=""
+            input_checkout_ref=""
+            output_ref="${OUTPUT_REF:-${GITHUB_REF_NAME}}"
+            output_checkout_ref="$output_ref"
+          elif [ "$compare" = "compare" ]; then
             input_ref="${INPUT_REF:-dev}"
             output_ref="${OUTPUT_REF:-${GITHUB_REF_NAME}}"
             input_checkout_ref="$input_ref"
             output_checkout_ref="$output_ref"
+          else
+            echo "Unknown compare mode: $compare" >&2
+            exit 1
           fi
+
+          run_language=true
+          run_allocations=true
+          section_filter=""
+          case "$section" in
+            all) ;;
+            frontend)
+              section_filter="^frontend_"
+              run_allocations=false
+              ;;
+            core)
+              section_filter="^core_"
+              run_allocations=false
+              ;;
+            lang)
+              section_filter="^lang_"
+              run_allocations=false
+              ;;
+            startup)
+              section_filter="^startup/"
+              run_allocations=false
+              ;;
+            allocations)
+              run_language=false
+              ;;
+            *)
+              echo "Unknown section: $section" >&2
+              exit 1
+              ;;
+          esac
+
+          bench_filter="$wanted_filter"
+          if [ -n "$section_filter" ]; then
+            if [ -n "$wanted_filter" ]; then
+              bench_filter="(?:${section_filter}).*(?:${wanted_filter})"
+            else
+              bench_filter="$section_filter"
+            fi
+          fi
+
+          echo "compare=$compare" >> "$GITHUB_OUTPUT"
+          echo "section=$section" >> "$GITHUB_OUTPUT"
           echo "input_ref=$input_ref" >> "$GITHUB_OUTPUT"
           echo "output_ref=$output_ref" >> "$GITHUB_OUTPUT"
           echo "input_checkout_ref=$input_checkout_ref" >> "$GITHUB_OUTPUT"
           echo "output_checkout_ref=$output_checkout_ref" >> "$GITHUB_OUTPUT"
-          echo "Input ref: $input_ref ($input_checkout_ref)"
-          echo "Output ref: $output_ref ($output_checkout_ref)"
+          echo "run_language=$run_language" >> "$GITHUB_OUTPUT"
+          echo "run_allocations=$run_allocations" >> "$GITHUB_OUTPUT"
+          echo "bench_filter=$bench_filter" >> "$GITHUB_OUTPUT"
+
+          if [ "$compare" = "single" ]; then
+            echo "Mode: single ref ($output_ref)"
+          else
+            echo "Mode: compare ($input_ref -> $output_ref)"
+          fi
+          echo "Section: $section (language=$run_language, allocations=$run_allocations)"
+          echo "Criterion filter: ${bench_filter:-<none>}"
 
       - name: Checkout input ref
+        if: steps.setup.outputs.compare == 'compare'
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.refs.outputs.input_checkout_ref }}
+          ref: ${{ steps.setup.outputs.input_checkout_ref }}
           path: input
           fetch-depth: 1
 
       - name: Checkout output ref
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.refs.outputs.output_checkout_ref }}
+          ref: ${{ steps.setup.outputs.output_checkout_ref }}
           path: output
           fetch-depth: 1
 
@@ -93,36 +168,42 @@ jobs:
             output -> ../target
 
       - name: Benchmark input ref
+        if: steps.setup.outputs.compare == 'compare' && steps.setup.outputs.run_language == 'true'
         working-directory: input
         env:
           CRITERION_HOME: ${{ github.workspace }}/bench-results/input
+          BENCH_FILTER: ${{ steps.setup.outputs.bench_filter }}
         shell: bash
         run: |
           args=(bench -p levitas-bench --bench language --locked -- --noplot)
-          if [ -n "$FILTER" ]; then
-            args+=("$FILTER")
+          if [ -n "$BENCH_FILTER" ]; then
+            args+=("$BENCH_FILTER")
           fi
           cargo "${args[@]}"
 
       - name: Allocation report input ref
+        if: steps.setup.outputs.compare == 'compare' && steps.setup.outputs.run_allocations == 'true'
         working-directory: input
         env:
           CRITERION_HOME: ${{ github.workspace }}/bench-results/input
         run: cargo bench -p levitas-bench --bench allocations --locked
 
       - name: Benchmark output ref
+        if: steps.setup.outputs.run_language == 'true'
         working-directory: output
         env:
           CRITERION_HOME: ${{ github.workspace }}/bench-results/output
+          BENCH_FILTER: ${{ steps.setup.outputs.bench_filter }}
         shell: bash
         run: |
           args=(bench -p levitas-bench --bench language --locked -- --noplot)
-          if [ -n "$FILTER" ]; then
-            args+=("$FILTER")
+          if [ -n "$BENCH_FILTER" ]; then
+            args+=("$BENCH_FILTER")
           fi
           cargo "${args[@]}"
 
       - name: Allocation report output ref
+        if: steps.setup.outputs.run_allocations == 'true'
         working-directory: output
         env:
           CRITERION_HOME: ${{ github.workspace }}/bench-results/output
@@ -132,25 +213,35 @@ jobs:
         if: always()
         shell: bash
         env:
-          INPUT_LABEL_REF: ${{ steps.refs.outputs.input_ref }}
-          OUTPUT_LABEL_REF: ${{ steps.refs.outputs.output_ref }}
+          COMPARE: ${{ steps.setup.outputs.compare }}
+          SECTION: ${{ steps.setup.outputs.section }}
+          FILTER: ${{ inputs.filter }}
+          INPUT_LABEL_REF: ${{ steps.setup.outputs.input_ref }}
+          OUTPUT_LABEL_REF: ${{ steps.setup.outputs.output_ref }}
         run: |
-          input_sha="$(git -C input rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
           output_sha="$(git -C output rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
-          python3 .github/scripts/bench_summary.py \
-            --input "$GITHUB_WORKSPACE/bench-results/input" \
-            --output "$GITHUB_WORKSPACE/bench-results/output" \
-            --input-label "$INPUT_LABEL_REF @ $input_sha" \
-            --output-label "$OUTPUT_LABEL_REF @ $output_sha" \
-            --filter "$FILTER" \
+          summary_args=(
+            --output "$GITHUB_WORKSPACE/bench-results/output"
+            --output-label "$OUTPUT_LABEL_REF @ $output_sha"
+            --section "$SECTION"
+            --filter "$FILTER"
             --markdown "$GITHUB_WORKSPACE/bench-summary.md"
+          )
+          if [ "$COMPARE" = "compare" ]; then
+            input_sha="$(git -C input rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+            summary_args+=(
+              --input "$GITHUB_WORKSPACE/bench-results/input"
+              --input-label "$INPUT_LABEL_REF @ $input_sha"
+            )
+          fi
+          python3 .github/scripts/bench_summary.py "${summary_args[@]}"
           cat "$GITHUB_WORKSPACE/bench-summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bench-compare-results
+          name: bench-results
           path: |
             bench-results
             bench-summary.md
