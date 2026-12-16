@@ -6,6 +6,7 @@
 
 use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
 use levitas_core::value::{Number, Value};
+use std::fmt::Write as _;
 
 /// Maximum nesting of arrays/objects (SPEC 10.5).
 pub const MAX_DEPTH: usize = 256;
@@ -56,7 +57,12 @@ pub fn parse_json(text: &str) -> Result<Value, HostError> {
 /// Serialize a core value to compact JSON text (SPEC 10.5). Unrepresentable
 /// values raise kind "value"; cells/host handles are never traversed.
 pub fn stringify_json(value: &Value) -> Result<String, HostError> {
-    let mut out = String::new();
+    // Pre-sized from an allocation-free estimate walk (see
+    // estimated_len): the estimate is an upper bound on the exact
+    // output length for every successfully serialized value, so the
+    // writer below never grows the buffer (0 reallocations) and
+    // allocates no per-number or per-escape temporaries.
+    let mut out = String::with_capacity(estimated_len(value, 0));
     write_value(value, 0, &mut out)?;
     Ok(out)
 }
@@ -482,6 +488,115 @@ fn nesting_value_err() -> HostError {
     HostError::value(format!("JSON nesting is too deep (limit {})", MAX_DEPTH))
 }
 
+// Exact serialized length of a JSON string literal for s, quotes
+// included: 2 + one output byte per input byte, plus 1 extra byte
+// for each '"' or backslash (2-byte escapes), plus 1 for each
+// short-escape control (\b \f \n \r \t, 2 bytes) and 5 for
+// each remaining control < 0x20 (\u00XX, 6 bytes). All other
+// bytes — including DEL (0x7F) and every byte of a multi-byte
+// UTF-8 sequence — are copied verbatim by the writer, so this is
+// exact, not an estimate.
+fn estimated_string_len(s: &str) -> usize {
+    let mut extra = 0usize;
+    for &b in s.as_bytes() {
+        match b {
+            b'"' | b'\\' => extra = extra.saturating_add(1),
+            0x08 | 0x0C | b'\n' | b'\r' | b'\t' => extra = extra.saturating_add(1),
+            0x00..=0x1F => extra = extra.saturating_add(5),
+            _ => {}
+        }
+    }
+    2usize.saturating_add(s.len()).saturating_add(extra)
+}
+
+// Upper bound on the JSON output length of value at writer depth,
+// computed by an allocation-free walk that mirrors write_value
+// node for node (same containers, same separators, same record
+// zip, same depth cut-off) so a successful serialization always
+// fits the pre-sized buffer with no growth reallocations:
+//
+// - strings: exact (see estimated_string_len);
+// - ints: 20 (the length of i64::MIN's decimal form, the longest);
+// - floats: 26 — a finite f64's {:?} shortest form is at most
+//   24 chars (sign + 17 significant digits with decimal point +
+//   'e' + exponent sign + 3 exponent digits; the fixed form is
+//   shorter), plus 2 for the possible ".0" suffix;
+// - bool/null: exact ("true" 4, "false" 5, "null" 4);
+// - list/map/record: exact punctuation — 2 brackets, one ',' per
+//   entry past the first, one ':' per map/record entry — plus the
+//   recursive bounds of the entries the writer visits (map keys
+//   only when they are strings, record field names from the same
+//   typ.fields() zip).
+//
+// The walk never fails or panics: at the writer's nesting cut-off
+// (depth + 1 > MAX_DEPTH, where write_value errors) it stops
+// instead of recursing, and for values the writer rejects
+// (unsupported kinds, non-string map keys — which the writer never
+// recurses into — NaN/infinity reals) it returns an arbitrary
+// bound (0 here, or the fixed number allowance above). That is
+// sound because on every error path the output buffer is
+// discarded unreturned, so its capacity is irrelevant; only
+// successful serializations must fit, and for those this bound
+// is provable. All arithmetic saturates so absurd shapes cannot
+// panic the walk.
+fn estimated_len(value: &Value, depth: usize) -> usize {
+    match value {
+        Value::None => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(Number::Int(_)) => 20,
+        Value::Number(Number::Float(_)) => 26,
+        Value::Str(s) => estimated_string_len(s),
+        Value::List(items) => {
+            if depth + 1 > MAX_DEPTH {
+                return 0;
+            }
+            let mut total = 2usize.saturating_add(items.len().saturating_sub(1));
+            for item in items.iter() {
+                total = total.saturating_add(estimated_len(item, depth + 1));
+            }
+            total
+        }
+        Value::Map(pairs) => {
+            if depth + 1 > MAX_DEPTH {
+                return 0;
+            }
+            let mut total = 2usize.saturating_add(pairs.len().saturating_sub(1));
+            for (key, val) in pairs.iter() {
+                // ':' separator; a non-string key contributes 0 (the
+                // writer errors on it before writing this entry).
+                total = total.saturating_add(1);
+                if let Value::Str(key) = key {
+                    total = total.saturating_add(estimated_string_len(key));
+                }
+                total = total.saturating_add(estimated_len(val, depth + 1));
+            }
+            total
+        }
+        Value::Record(rec) => {
+            if depth + 1 > MAX_DEPTH {
+                return 0;
+            }
+            // Same zip as the writer: pairs are the shorter of the
+            // declared fields and the stored values.
+            let pair_count = rec.typ.fields().len().min(rec.fields.len());
+            let mut total = 2usize.saturating_add(pair_count.saturating_sub(1));
+            for (field, val) in rec.typ.fields().iter().zip(rec.fields.iter()) {
+                total = total.saturating_add(1);
+                total = total.saturating_add(estimated_string_len(field));
+                total = total.saturating_add(estimated_len(val, depth + 1));
+            }
+            total
+        }
+        _ => 0,
+    }
+}
+
 // The fallback arm is currently unreachable (every variant above is
 // explicit); it keeps any future value kind (e.g. a cell handle, which
 // per SPEC 10.5 also has no JSON form and is never traversed) an error
@@ -491,7 +606,11 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
     match value {
         Value::None => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(Number::Int(i)) => out.push_str(&i.to_string()),
+        Value::Number(Number::Int(i)) => {
+            // fmt::Write for String appends the integer via core's
+            // stack-buffered Display: no temporary String per number.
+            write!(out, "{i}").expect("writing a number into a String cannot fail");
+        }
         Value::Number(Number::Float(f)) => {
             if f.is_nan() {
                 return Err(HostError::value("cannot serialize NaN as JSON"));
@@ -499,7 +618,19 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
             if f.is_infinite() {
                 return Err(HostError::value("cannot serialize infinity as JSON"));
             }
-            out.push_str(&format_float(*f));
+            // Former format_float appended ".0" iff the {:?} text
+            // contained none of '.', 'e', 'E'. Writing Debug
+            // straight into out and scanning only the just-written
+            // segment reproduces that byte-for-byte (including the
+            // check's exact byte set) with no temporary String.
+            let start = out.len();
+            write!(out, "{:?}", f).expect("writing a number into a String cannot fail");
+            if !out[start..]
+                .bytes()
+                .any(|b| matches!(b, b'.' | b'e' | b'E'))
+            {
+                out.push_str(".0");
+            }
         }
         Value::Str(s) => write_json_string(s, out),
         Value::List(items) => {
@@ -574,37 +705,86 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
     Ok(())
 }
 
-fn format_float(f: f64) -> String {
-    let text = format!("{:?}", f);
-    if text.contains('.') || text.contains('e') || text.contains('E') {
-        text
-    } else {
-        format!("{}.0", text)
-    }
-}
-
+// Segment-based JSON string writer: plain ranges between special
+// bytes are copied verbatim with one push_str (memcpy), so
+// multi-byte UTF-8 needs no decoding (special bytes are ASCII
+// and can never occur inside a multi-byte sequence, keeping every
+// slice on a char boundary). Escapes match the former char loop
+// byte-for-byte: quote/backslash and the short forms \b \f \n
+// \r \t are 2 bytes written directly; any other control < 0x20
+// becomes \u00XX via two lowercase hex nibble pushes — no
+// format! temporary String. DEL (0x7F) and all other bytes pass
+// through verbatim inside the plain segments.
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                out.push_str(&s[seg_start..i]);
+                out.push_str("\\\"");
+                i += 1;
+                seg_start = i;
+            }
+            b'\\' => {
+                out.push_str(&s[seg_start..i]);
+                out.push_str("\\\\");
+                i += 1;
+                seg_start = i;
+            }
+            0x08 => {
+                out.push_str(&s[seg_start..i]);
+                out.push_str("\\b");
+                i += 1;
+                seg_start = i;
+            }
+            0x0C => {
+                out.push_str(&s[seg_start..i]);
+                out.push_str("\\f");
+                i += 1;
+                seg_start = i;
+            }
+            b'\n' => {
+                out.push_str(&s[seg_start..i]);
+                out.push_str("\\n");
+                i += 1;
+                seg_start = i;
+            }
+            b'\r' => {
+                out.push_str(&s[seg_start..i]);
+                out.push_str("\\r");
+                i += 1;
+                seg_start = i;
+            }
+            b'\t' => {
+                out.push_str(&s[seg_start..i]);
+                out.push_str("\\t");
+                i += 1;
+                seg_start = i;
+            }
+            b if b < 0x20 => {
+                out.push_str(&s[seg_start..i]);
+                out.push_str("\\u00");
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+                i += 1;
+                seg_start = i;
+            }
+            _ => i += 1,
         }
     }
+    out.push_str(&s[seg_start..]);
     out.push('"');
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use levitas_core::value::{
-        EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, RecordTypeVal, RecordVal,
+        Captures, EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, RecordTypeVal, RecordVal,
+        VmFunctionVal,
     };
     use levitas_core::{HostType, NativeFnVal};
     use std::rc::Rc;
@@ -1365,6 +1545,70 @@ mod tests {
     }
 
     #[test]
+    fn stringify_float_segment_and_int_boundaries() {
+        assert_eq!(stringify_ok(&Value::int(-1)), "-1");
+        assert_eq!(stringify_ok(&Value::float(1.0)), "1.0");
+        assert_eq!(stringify_ok(&Value::float(1e20)), "1e20");
+        assert_eq!(
+            stringify_ok(&Value::float(f64::MAX)),
+            "1.7976931348623157e308"
+        );
+        assert_eq!(
+            stringify_ok(&Value::float(f64::MIN)),
+            "-1.7976931348623157e308"
+        );
+        // The ".0" decision scans only the just-written float
+        // segment: '.'/'e' in preceding strings must not leak in.
+        let v = Value::list(vec![
+            Value::str("e.x"),
+            Value::float(1.0),
+            Value::float(1e20),
+            Value::float(2.0),
+            Value::str("y"),
+        ]);
+        assert_eq!(stringify_ok(&v), r#"["e.x",1.0,1e20,2.0,"y"]"#);
+    }
+
+    #[test]
+    fn stringify_mixed_escapes_and_unicode() {
+        // Quote, backslash, a non-short control, DEL, 2-byte and
+        // 4-byte UTF-8, and a short escape in one string: plain
+        // segments (including multi-byte sequences) pass through.
+        let input = "a\"b\\\u{0001}\u{007F}\u{00E9}\u{1F600}\n";
+        let mut expected = String::from("\"a\\\"b\\\\");
+        expected.push_str("\\u0001");
+        expected.push('\u{007F}');
+        expected.push('\u{00E9}');
+        expected.push('\u{1F600}');
+        expected.push_str("\\n\"");
+        assert_eq!(stringify_ok(&Value::str(input)), expected);
+    }
+
+    #[test]
+    fn stringify_unrepresentable_vm_function_builtin_ref_and_cell() {
+        // These kinds fall through write_value's explicit arms to
+        // the generic arm, which names them via type_name().
+        let vm_fn = Value::VmFunction(Rc::new(VmFunctionVal {
+            name: Some(Rc::from("f")),
+            proto_id: 0,
+            captures: Captures::Empty,
+            module_id: 0,
+            module_identity: None,
+            interpreter_id: 0,
+        }));
+        assert_stringify_err(&vm_fn, "cannot serialize function as JSON");
+        assert_stringify_err(
+            &Value::BuiltinRef("print"),
+            "cannot serialize function as JSON",
+        );
+        assert_stringify_err(&Value::cell(Value::int(1)), "cannot serialize cell as JSON");
+        assert_stringify_err(
+            &Value::list(vec![Value::cell(Value::int(1))]),
+            "cannot serialize cell as JSON",
+        );
+    }
+
+    #[test]
     fn stringify_record_as_object_in_declaration_order() {
         let typ = Rc::new(RecordTypeVal::new("Point", vec!["y".to_string(), "x".to_string()]));
         let point = Value::Record(Rc::new(RecordVal {
@@ -1389,6 +1633,27 @@ mod tests {
             fields: vec![Value::bytes(vec![1]), Value::int(1)],
         }));
         assert_stringify_err(&bad, "cannot serialize bytes as JSON");
+    }
+
+    #[test]
+    fn stringify_record_zip_truncates_to_shorter_side() {
+        // write_value zips declared fields with stored values; the
+        // size estimator mirrors that zip, so a mismatched record
+        // serializes exactly the truncated pairs (base behavior).
+        let typ = Rc::new(RecordTypeVal::new(
+            "Pair",
+            vec!["x".to_string(), "y".to_string()],
+        ));
+        let short = Value::Record(Rc::new(RecordVal {
+            typ: typ.clone(),
+            fields: vec![Value::int(1)],
+        }));
+        assert_eq!(stringify_ok(&short), r#"{"x":1}"#);
+        let long = Value::Record(Rc::new(RecordVal {
+            typ,
+            fields: vec![Value::int(1), Value::int(2), Value::int(3)],
+        }));
+        assert_eq!(stringify_ok(&long), r#"{"x":1,"y":2}"#);
     }
 
     #[test]
