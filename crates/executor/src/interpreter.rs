@@ -471,6 +471,13 @@ pub struct Interpreter {
     shared_program_cache: Option<(usize, Arc<Vec<vm::SharedProto>>)>,
     vm_frames: Vec<vm::Frame>,
     vm_frame_pool: Vec<vm::Frame>,
+    /// Sum of `registers.capacity()` over the frames currently in
+    /// `vm_frame_pool`; maintained on every pool push/pop so retention
+    /// decisions are O(1) (#97).
+    vm_frame_pool_register_slots: usize,
+    /// Sum of retained Vec-buffer bytes (registers + bound_params +
+    /// try_states capacities) over the pooled frames (#97).
+    vm_frame_pool_retained_bytes: usize,
     // Single-isolate task runtime (SPEC 6.7): every task handle this
     // interpreter creates registers one runtime here, keyed by the
     // TaskVal allocation address (identity is the allocation). The
@@ -592,6 +599,8 @@ impl Interpreter {
             shared_program_cache: None,
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
+            vm_frame_pool_register_slots: 0,
+            vm_frame_pool_retained_bytes: 0,
             tasks: HashMap::new(),
             ready_queue: std::collections::VecDeque::new(),
             queued_tasks: HashSet::new(),

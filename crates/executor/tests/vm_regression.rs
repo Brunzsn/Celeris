@@ -261,3 +261,16 @@ fn iteration_snapshots_and_range_loops() {
         "ok:[\"type\", \"range() argument must be a number, got string\"]",
     );
 }
+
+#[test]
+fn deep_recursion_reuses_pooled_frames() {
+    // #97: depth-200 mutual recursion exceeds the old 16-frame pool
+    // cap; repeated chains (both parities), keyword/default binding,
+    // and try/finally recursion on pooled frames must all stay exact
+    // (no stale registers, bound_params, or try_states).
+    check(
+        "deep_mutual_recursion_pool_reuse",
+        "function even(n) { if n == 0 { return true } return odd(n - 1) }\nfunction odd(n) { if n == 0 { return false } return even(n - 1) }\nfunction count(n, acc=100) { if n == 0 { return acc } return count(n - 1, acc=acc + 1) }\nfunction down(n) { try { if n == 0 { return 0 } return down(n - 1) + 1 } finally { } }\ns = 0\nt = 0\nfor i in range(20) { if even(200) { s += 1 } }\nfor i in range(20) { if even(199) { t += 1 } }\n[s, t, count(3), count(3, acc=7), count(0), down(200)]",
+        "ok:[20, 0, 103, 10, 100, 200]",
+    );
+}

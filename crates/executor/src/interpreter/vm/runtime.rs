@@ -245,6 +245,48 @@ fn vm_param_position(
     }
 }
 
+/// Retained frame-pool budget (#97): a recycled frame is kept for
+/// reuse only while the pool stays within *all three* bounds below,
+/// replacing the previous flat 16-frame cap that forced every deeper
+/// recursive frame to allocate fresh register/bound-param Vecs on the
+/// next call chain.
+///
+/// - `VM_FRAME_POOL_MAX_FRAMES` bounds the number of pooled `Frame`
+///   structs themselves (and the pool Vec's capacity).
+/// - `VM_FRAME_POOL_MAX_REGISTER_SLOTS` bounds the summed
+///   `registers.capacity()` of pooled frames, so deep-but-narrow
+///   recursion (e.g. 200 frames x ~10 registers) is fully retained
+///   while a frame with a huge register window is never retained.
+/// - `VM_FRAME_POOL_MAX_RETAINED_BYTES` bounds the summed capacities
+///   of *all three* retained Vec buffers (registers, bound_params,
+///   try_states) in bytes, so capacities kept alive by pooling cannot
+///   grow retained memory without limit regardless of which Vec a
+///   large frame used.
+///
+/// Worst-case retained memory per interpreter is therefore the byte
+/// budget plus O(max frames) frame structs / pool Vec capacity --
+/// bounded and stable across repeated runs, never growing with the
+/// number of runs.
+const VM_FRAME_POOL_MAX_FRAMES: usize = 512;
+const VM_FRAME_POOL_MAX_REGISTER_SLOTS: usize = 8_192;
+const VM_FRAME_POOL_MAX_RETAINED_BYTES: usize = 256 * 1024;
+
+/// Retained Vec-buffer bytes of one pooled frame: the capacities that
+/// stay allocated while the frame sits in the pool.
+fn vm_frame_pool_retained_bytes(frame: &Frame) -> usize {
+    frame
+        .registers
+        .capacity()
+        .saturating_mul(std::mem::size_of::<Option<Value>>())
+        .saturating_add(frame.bound_params.capacity())
+        .saturating_add(
+            frame
+                .try_states
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TryState>()),
+        )
+}
+
 impl Interpreter {
     // ---- compilation / entry points ---------------------------------------
 
@@ -304,8 +346,25 @@ impl Interpreter {
         frame.call_line = 0;
         frame.ip = 0;
         frame.last_ip = 0;
-        if self.vm_frame_pool.len() < 16 {
-            self.vm_frame_pool.push(frame);
+        // Retain the cleared frame for reuse only within the pooled
+        // budgets (#97): register slots and retained bytes account for
+        // the Vec capacities that stay allocated in the pool, and the
+        // frame-count ceiling bounds the pooled Frame structs. A frame
+        // that alone exceeds a budget (e.g. a huge register window) is
+        // dropped here; its buffers are freed, exactly as frames beyond
+        // the old 16-frame cap were.
+        if self.vm_frame_pool.len() < VM_FRAME_POOL_MAX_FRAMES {
+            let register_slots = frame.registers.capacity();
+            let retained_bytes = vm_frame_pool_retained_bytes(&frame);
+            if self.vm_frame_pool_register_slots + register_slots
+                <= VM_FRAME_POOL_MAX_REGISTER_SLOTS
+                && self.vm_frame_pool_retained_bytes + retained_bytes
+                    <= VM_FRAME_POOL_MAX_RETAINED_BYTES
+            {
+                self.vm_frame_pool_register_slots += register_slots;
+                self.vm_frame_pool_retained_bytes += retained_bytes;
+                self.vm_frame_pool.push(frame);
+            }
         }
     }
 
@@ -323,7 +382,14 @@ impl Interpreter {
         exit_line: usize,
     ) -> Frame {
         let mut frame = match self.vm_frame_pool.pop() {
-            Some(f) => f,
+            Some(f) => {
+                // The frame leaves the pool; its retained buffers are
+                // now the active frame's working storage, so they no
+                // longer count against the retention budgets (#97).
+                self.vm_frame_pool_register_slots -= f.registers.capacity();
+                self.vm_frame_pool_retained_bytes -= vm_frame_pool_retained_bytes(&f);
+                f
+            }
             None => Frame {
                 proto_id,
                 module_id,
@@ -5073,5 +5139,168 @@ impl Interpreter {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pooled_frame(reg_capacity: usize, bound_capacity: usize, try_capacity: usize) -> Frame {
+        let mut registers = Vec::with_capacity(reg_capacity);
+        registers.resize(reg_capacity, None);
+        let mut bound_params = Vec::with_capacity(bound_capacity);
+        bound_params.resize(bound_capacity, false);
+        let mut try_states = Vec::with_capacity(try_capacity);
+        try_states.resize_with(try_capacity, TryState::default);
+        Frame {
+            proto_id: 0,
+            module_id: 0,
+            ip: 0,
+            last_ip: 0,
+            registers,
+            captures: Rc::from(Vec::<Option<Value>>::new()),
+            bound_params,
+            try_states,
+            caught_error: None,
+            return_reg: None,
+            call_line: 0,
+            is_external_root: false,
+            exit_line: 0,
+        }
+    }
+
+    /// (register slots, retained bytes) recomputed from the pool
+    /// contents, for comparison with the maintained counters.
+    fn pool_totals(interp: &Interpreter) -> (usize, usize) {
+        interp.vm_frame_pool.iter().fold((0, 0), |(slots, bytes), f| {
+            (
+                slots + f.registers.capacity(),
+                bytes + vm_frame_pool_retained_bytes(f),
+            )
+        })
+    }
+
+    #[test]
+    fn frame_pool_retention_is_bounded_by_budgets() {
+        println!(
+            "size_of: Frame={} Option<Value>={} TryState={}",
+            std::mem::size_of::<Frame>(),
+            std::mem::size_of::<Option<Value>>(),
+            std::mem::size_of::<TryState>()
+        );
+        let mut interp = Interpreter::new();
+
+        // A frame whose register window alone exceeds the budgets is
+        // dropped, never retained (#97).
+        interp.vm_recycle_frame(pooled_frame(100_000, 1, 0));
+        assert!(interp.vm_frame_pool.is_empty());
+        assert_eq!(interp.vm_frame_pool_register_slots, 0);
+        assert_eq!(interp.vm_frame_pool_retained_bytes, 0);
+
+        // Many medium frames: retention stops at a budget (still well
+        // beyond the old 16-frame cap), and the maintained counters
+        // always match the pooled capacities.
+        for _ in 0..600 {
+            interp.vm_recycle_frame(pooled_frame(100, 4, 2));
+        }
+        assert!(
+            interp.vm_frame_pool.len() > 16,
+            "pool len {}",
+            interp.vm_frame_pool.len()
+        );
+        assert!(interp.vm_frame_pool.len() <= VM_FRAME_POOL_MAX_FRAMES);
+        assert!(interp.vm_frame_pool_register_slots <= VM_FRAME_POOL_MAX_REGISTER_SLOTS);
+        assert!(interp.vm_frame_pool_retained_bytes <= VM_FRAME_POOL_MAX_RETAINED_BYTES);
+        assert_eq!(
+            pool_totals(&interp),
+            (
+                interp.vm_frame_pool_register_slots,
+                interp.vm_frame_pool_retained_bytes
+            )
+        );
+
+        // Tiny frames: the frame-count ceiling is the binding bound.
+        let mut interp = Interpreter::new();
+        for _ in 0..600 {
+            interp.vm_recycle_frame(pooled_frame(2, 1, 0));
+        }
+        assert_eq!(interp.vm_frame_pool.len(), VM_FRAME_POOL_MAX_FRAMES);
+        assert_eq!(
+            pool_totals(&interp),
+            (
+                interp.vm_frame_pool_register_slots,
+                interp.vm_frame_pool_retained_bytes
+            )
+        );
+    }
+
+    #[test]
+    fn frame_pool_pop_restores_budget_accounting() {
+        let mut interp = Interpreter::new();
+        for _ in 0..3 {
+            interp.vm_recycle_frame(pooled_frame(10, 2, 1));
+        }
+        assert_eq!(interp.vm_frame_pool.len(), 3);
+
+        let frame = interp.vm_alloc_frame(
+            0,
+            0,
+            5,
+            1,
+            0,
+            interp.empty_captures.clone(),
+            None,
+            0,
+            false,
+            0,
+        );
+        assert_eq!(frame.registers.len(), 5);
+        assert_eq!(frame.bound_params.len(), 1);
+        assert_eq!(interp.vm_frame_pool.len(), 2);
+        assert_eq!(
+            pool_totals(&interp),
+            (
+                interp.vm_frame_pool_register_slots,
+                interp.vm_frame_pool_retained_bytes
+            )
+        );
+    }
+
+    #[test]
+    fn recycled_frame_is_fully_cleared_before_pooling() {
+        let mut interp = Interpreter::new();
+        let mut frame = pooled_frame(4, 2, 1);
+        frame.registers[0] = Some(Value::Bool(true));
+        frame.bound_params[0] = true;
+        frame.caught_error = Some(Value::Bool(true));
+        frame.captures = Rc::from(vec![Some(Value::Bool(true))]);
+        interp.vm_recycle_frame(frame);
+
+        let pooled = interp.vm_frame_pool.last().expect("frame pooled");
+        assert!(pooled.registers.iter().all(Option::is_none));
+        assert!(pooled.bound_params.is_empty());
+        assert!(pooled.try_states.is_empty());
+        assert!(pooled.captures.is_empty());
+        assert!(pooled.caught_error.is_none());
+
+        // Allocating the pooled frame re-establishes clean windows of
+        // exactly the requested sizes.
+        let frame = interp.vm_alloc_frame(
+            0,
+            0,
+            2,
+            2,
+            1,
+            interp.empty_captures.clone(),
+            None,
+            0,
+            false,
+            0,
+        );
+        assert_eq!(frame.registers.len(), 2);
+        assert!(frame.registers.iter().all(Option::is_none));
+        assert_eq!(frame.bound_params, vec![false, false]);
+        assert_eq!(frame.try_states.len(), 1);
     }
 }
