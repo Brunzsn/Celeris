@@ -783,7 +783,8 @@ fn write_json_string(s: &str, out: &mut String) {
 mod tests {
     use super::*;
     use levitas_core::value::{
-        EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, RecordTypeVal, RecordVal, VmFunctionVal,
+        Captures, EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, RecordTypeVal, RecordVal,
+        VmFunctionVal,
     };
     use levitas_core::{HostType, NativeFnVal};
     use std::rc::Rc;
@@ -1588,9 +1589,9 @@ mod tests {
         // These kinds fall through write_value's explicit arms to
         // the generic arm, which names them via type_name().
         let vm_fn = Value::VmFunction(Rc::new(VmFunctionVal {
-            name: Some("f".to_string()),
+            name: Some(Rc::from("f")),
             proto_id: 0,
-            captures: Rc::from(vec![]),
+            captures: Captures::Empty,
             module_id: 0,
             module_identity: None,
             interpreter_id: 0,
