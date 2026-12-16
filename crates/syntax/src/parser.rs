@@ -33,6 +33,37 @@ enum AwaitContext {
     ParamDefault,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokTag {
+    Ident,
+    Number,
+    Str,
+    Bytes,
+    FStr,
+    TrueLit,
+    FalseLit,
+    NoneLit,
+    FunctionKw,
+    AsyncKw,
+    EnumKw,
+    MatchKw,
+    RecordKw,
+    If,
+    While,
+    For,
+    ImportKw,
+    FromKw,
+    Return,
+    Break,
+    Continue,
+    Try,
+    Throw,
+    LParen,
+    LBracket,
+    LBrace,
+    Other,
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -71,18 +102,57 @@ pub fn parse(tokens: Vec<Token>) -> PResult<Vec<Stmt>> {
 
 impl Parser {
     fn peek(&self) -> &Token { &self.tokens[self.pos] }
+    fn peek_tag(&self) -> TokTag {
+        match &self.tokens[self.pos].kind {
+            TokenKind::Ident(_) => TokTag::Ident,
+            TokenKind::Number(_) => TokTag::Number,
+            TokenKind::Str(_) => TokTag::Str,
+            TokenKind::Bytes(_) => TokTag::Bytes,
+            TokenKind::FStr(_) => TokTag::FStr,
+            TokenKind::TrueLit => TokTag::TrueLit,
+            TokenKind::FalseLit => TokTag::FalseLit,
+            TokenKind::NoneLit => TokTag::NoneLit,
+            TokenKind::FunctionKw => TokTag::FunctionKw,
+            TokenKind::AsyncKw => TokTag::AsyncKw,
+            TokenKind::EnumKw => TokTag::EnumKw,
+            TokenKind::MatchKw => TokTag::MatchKw,
+            TokenKind::RecordKw => TokTag::RecordKw,
+            TokenKind::If => TokTag::If,
+            TokenKind::While => TokTag::While,
+            TokenKind::For => TokTag::For,
+            TokenKind::ImportKw => TokTag::ImportKw,
+            TokenKind::FromKw => TokTag::FromKw,
+            TokenKind::Return => TokTag::Return,
+            TokenKind::Break => TokTag::Break,
+            TokenKind::Continue => TokTag::Continue,
+            TokenKind::Try => TokTag::Try,
+            TokenKind::Throw => TokTag::Throw,
+            TokenKind::LParen => TokTag::LParen,
+            TokenKind::LBracket => TokTag::LBracket,
+            TokenKind::LBrace => TokTag::LBrace,
+            _ => TokTag::Other,
+        }
+    }
+    /// Advance past the current token, moving its payload out instead of cloning.
     fn advance(&mut self) -> Token {
-        let tok = self.tokens[self.pos].clone();
+        let pos = self.pos;
         if self.pos < self.tokens.len() - 1 { self.pos += 1; }
-        tok
+        let slot = &mut self.tokens[pos];
+        let kind = std::mem::replace(&mut slot.kind, TokenKind::Eof);
+        Token { kind, line: slot.line, col: slot.col, span: slot.span }
+    }
+    /// Advance past the current token when its payload is not needed.
+    #[inline]
+    fn bump(&mut self) {
+        if self.pos < self.tokens.len() - 1 { self.pos += 1; }
     }
     fn check(&self, kind: &TokenKind) -> bool { discriminant(&self.peek().kind) == discriminant(kind) }
     fn eat(&mut self, kind: &TokenKind) -> bool {
         if self.suppress_newlines > 0 { self.skip_newlines(); }
-        if self.check(kind) { self.advance(); true } else { false }
+        if self.check(kind) { self.bump(); true } else { false }
     }
     fn at_newline(&self) -> bool { matches!(self.peek().kind, TokenKind::Newline) }
-    fn skip_newlines(&mut self) { while self.check(&TokenKind::Newline) { self.advance(); } }
+    fn skip_newlines(&mut self) { while self.check(&TokenKind::Newline) { self.bump(); } }
     fn skip_ignored_newlines(&mut self) {
         if self.suppress_newlines > 0 { self.skip_newlines(); }
     }
@@ -98,7 +168,7 @@ impl Parser {
     fn eat_after_newlines(&mut self, kind: &TokenKind) -> bool {
         if !self.lookahead(kind) { return false; }
         self.skip_newlines();
-        self.advance();
+        self.bump();
         true
     }
     fn eat_else(&mut self) -> bool { self.eat_after_newlines(&TokenKind::Else) }
@@ -135,14 +205,14 @@ impl Parser {
             self.tokens.get(self.pos - 1).map(|t| t.span).unwrap_or_default()
         }
     }
-    fn expect(&mut self, kind: &TokenKind, what: &str) -> PResult<Token> {
+    fn expect(&mut self, kind: &TokenKind, what: &str) -> PResult<()> {
         if self.suppress_newlines > 0 { self.skip_newlines(); }
-        if self.check(kind) { Ok(self.advance()) }
+        if self.check(kind) { self.bump(); Ok(()) }
         else { Err(self.error(format!("expected {}, found {}", what, describe(&self.peek().kind)))) }
     }
     /// Semicolons and newlines separate statements and are skipped between them.
     fn skip_semis(&mut self) {
-        while self.check(&TokenKind::Semi) || self.check(&TokenKind::Newline) { self.advance(); }
+        while self.check(&TokenKind::Semi) || self.check(&TokenKind::Newline) { self.bump(); }
     }
 
     fn prev_token_line(&self) -> usize {
@@ -237,7 +307,7 @@ impl Parser {
     /// The current token must be `if` or `elif`.
     fn parse_if_statement(&mut self, top_level: bool) -> PResult<Stmt> {
         let line = self.peek().line;
-        self.advance(); // 'if' or 'elif'
+        self.bump(); // 'if' or 'elif'
         self.skip_newlines();
         let cond = self.parse_block_header_expr()?;
         let then_body = self.parse_braced_block()?;
@@ -259,33 +329,31 @@ impl Parser {
 
     fn parse_statement(&mut self, top_level: bool) -> PResult<Stmt> {
         let line = self.peek().line;
-        match self.peek().kind.clone() {
-            TokenKind::FunctionKw if self.is_named_function_start() => self.parse_fn_def(line, false),
-            TokenKind::AsyncKw if self.is_named_async_function_start() => self.parse_fn_def(line, true),
-            TokenKind::RecordKw => {
+        match self.peek_tag() {
+            TokTag::FunctionKw if self.is_named_function_start() => self.parse_fn_def(line, false),
+            TokTag::AsyncKw if self.is_named_async_function_start() => self.parse_fn_def(line, true),
+            TokTag::RecordKw => {
                 if !top_level {
-                    let tok = self.peek().clone();
-                    return Err(self.error_at(&tok, "record declarations are only allowed at the top level"));
+                    return Err(self.error_at(&self.tokens[self.pos], "record declarations are only allowed at the top level"));
                 }
                 self.parse_record_decl(line)
             }
-            TokenKind::EnumKw => {
+            TokTag::EnumKw => {
                 if !top_level {
-                    let tok = self.peek().clone();
-                    return Err(self.error_at(&tok, "enum declarations are only allowed at the top level"));
+                    return Err(self.error_at(&self.tokens[self.pos], "enum declarations are only allowed at the top level"));
                 }
                 self.parse_enum_decl(line)
             }
-            TokenKind::If => self.parse_if_statement(top_level),
-            TokenKind::While => {
-                self.advance();
+            TokTag::If => self.parse_if_statement(top_level),
+            TokTag::While => {
+                self.bump();
                 self.skip_newlines();
                 let cond = self.parse_block_header_expr()?;
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::While { cond, body } })
             }
-            TokenKind::For => {
-                self.advance();
+            TokTag::For => {
+                self.bump();
                 self.skip_newlines();
                 let pat_line = self.peek().line;
                 let pattern = if self.check(&TokenKind::LBracket) {
@@ -302,10 +370,11 @@ impl Parser {
                     }
                     Box::new(parsed)
                 } else {
-                    match self.advance().kind {
-                        TokenKind::Ident(name) => Box::new(Expr { line: pat_line, kind: ExprKind::Var(name) }),
+                    let name = match self.advance().kind {
+                        TokenKind::Ident(name) => name,
                         other => return Err(self.error(format!("expected loop variable after 'for', found {}", describe(&other)))),
-                    }
+                    };
+                    Box::new(Expr { line: pat_line, kind: ExprKind::Var(name) })
                 };
                 self.skip_newlines();
                 self.expect(&TokenKind::In, "'in'")?;
@@ -314,26 +383,23 @@ impl Parser {
                 let body = self.parse_braced_block()?;
                 Ok(Stmt { line, kind: StmtKind::For { pattern, iter, body } })
             }
-            TokenKind::ImportKw => {
-                let tok = self.peek().clone();
+            TokTag::ImportKw => {
                 if !top_level {
-                    return Err(self.error_at(&tok, "'import' is only allowed at the top level"));
+                    return Err(self.error_at(&self.tokens[self.pos], "'import' is only allowed at the top level"));
                 }
-                self.advance();
+                self.bump();
                 let module = self.parse_dotted_name()?;
                 let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
                 if self.check(&TokenKind::Comma) {
-                    let t = self.peek().clone();
-                    return Err(self.error_at(&t, "expected end of import declaration, found ','"));
+                    return Err(self.error_at(&self.tokens[self.pos], "expected end of import declaration, found ','"));
                 }
                 Ok(Stmt { line, kind: StmtKind::Import { module, alias } })
             }
-            TokenKind::FromKw => {
-                let tok = self.peek().clone();
+            TokTag::FromKw => {
                 if !top_level {
-                    return Err(self.error_at(&tok, "'from' is only allowed at the top level"));
+                    return Err(self.error_at(&self.tokens[self.pos], "'from' is only allowed at the top level"));
                 }
-                self.advance();
+                self.bump();
                 let module = self.parse_dotted_name()?;
                 // The import clause is required: a newline here does not end
                 // the (still incomplete) declaration.
@@ -349,27 +415,29 @@ impl Parser {
                 }
                 Ok(Stmt { line, kind: StmtKind::FromImport { module, items } })
             }
-            TokenKind::Return => {
-                self.advance();
+            TokTag::Return => {
+                self.bump();
                 // A value only counts when no real newline intervenes (same logical
                 // line; newlines inside block comments emitted no token) and the
                 // next token can start an expression.
                 let value = if !self.at_newline() && self.can_start_expr() { Some(self.parse_expr()?) } else { None };
                 Ok(Stmt { line, kind: StmtKind::Return(value) })
             }
-            TokenKind::Break => { self.advance(); Ok(Stmt { line, kind: StmtKind::Break }) }
-            TokenKind::Continue => { self.advance(); Ok(Stmt { line, kind: StmtKind::Continue }) }
-            TokenKind::Try => {
-                self.advance();
+            TokTag::Break => { self.bump(); Ok(Stmt { line, kind: StmtKind::Break }) }
+            TokTag::Continue => { self.bump(); Ok(Stmt { line, kind: StmtKind::Continue }) }
+            TokTag::Try => {
+                self.bump();
                 let try_body = self.parse_braced_block()?;
                 let mut catch_binding = None;
                 let mut catch_body = None;
                 let mut finally_body = None;
                 if self.eat_after_newlines(&TokenKind::Catch) {
                     self.skip_newlines();
-                    if let TokenKind::Ident(name) = self.peek().kind.clone() {
-                        self.advance();
-                        catch_binding = Some(name);
+                    if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                        let tok = self.advance();
+                        if let TokenKind::Ident(name) = tok.kind {
+                            catch_binding = Some(name);
+                        }
                     }
                     catch_body = Some(self.parse_braced_block()?);
                 }
@@ -381,52 +449,54 @@ impl Parser {
                 }
                 Ok(Stmt { line, kind: StmtKind::Try { try_body, catch_binding, catch_body, finally_body } })
             }
-            TokenKind::Throw => {
-                self.advance();
+            TokTag::Throw => {
+                self.bump();
                 self.skip_newlines();
                 let expr = self.parse_expr()?;
                 Ok(Stmt { line, kind: StmtKind::Throw(expr) })
             }
-            _ => {
-                let expr = self.parse_expr()?;
-                let op = match self.peek().kind {
-                    TokenKind::Assign => Some(AssignOp::Set),
-                    TokenKind::PlusEq => Some(AssignOp::Add),
-                    TokenKind::MinusEq => Some(AssignOp::Sub),
-                    TokenKind::StarEq => Some(AssignOp::Mul),
-                    TokenKind::SlashEq => Some(AssignOp::Div),
-                    TokenKind::PercentEq => Some(AssignOp::Rem),
-                    TokenKind::StarStarEq => Some(AssignOp::Pow),
-                    _ => None,
-                };
-                if let Some(op) = op {
-                    let assign_line = self.peek().line;
-                    self.advance();
-                    match &expr.kind {
-                        ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) => {}
-                        ExprKind::List(_) if op == AssignOp::Set && Self::valid_pattern(&expr) => {}
-                        _ => return Err(ParseError {
-                            msg: "invalid assignment target".to_string(),
-                            line: assign_line,
-                            col: 1,
-                            span: self.peek().span,
-                            is_eof: false,
-                        }),
-                    }
-                    self.skip_newlines();
-                    let value = self.parse_expr()?;
-                    Ok(Stmt { line, kind: StmtKind::Assign { target: Box::new(expr), op, value } })
-                } else {
-                    Ok(Stmt { line, kind: StmtKind::Expr(expr) })
-                }
+            _ => self.parse_expr_or_assign_stmt(line),
+        }
+    }
+
+    fn parse_expr_or_assign_stmt(&mut self, line: usize) -> PResult<Stmt> {
+        let expr = self.parse_expr()?;
+        let op = match self.peek().kind {
+            TokenKind::Assign => Some(AssignOp::Set),
+            TokenKind::PlusEq => Some(AssignOp::Add),
+            TokenKind::MinusEq => Some(AssignOp::Sub),
+            TokenKind::StarEq => Some(AssignOp::Mul),
+            TokenKind::SlashEq => Some(AssignOp::Div),
+            TokenKind::PercentEq => Some(AssignOp::Rem),
+            TokenKind::StarStarEq => Some(AssignOp::Pow),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let assign_line = self.peek().line;
+            self.bump();
+            match &expr.kind {
+                ExprKind::Var(_) | ExprKind::Index(_, _) | ExprKind::Get(_, _) => {}
+                ExprKind::List(_) if op == AssignOp::Set && Self::valid_pattern(&expr) => {}
+                _ => return Err(ParseError {
+                    msg: "invalid assignment target".to_string(),
+                    line: assign_line,
+                    col: 1,
+                    span: self.peek().span,
+                    is_eof: false,
+                }),
             }
+            self.skip_newlines();
+            let value = self.parse_expr()?;
+            Ok(Stmt { line, kind: StmtKind::Assign { target: Box::new(expr), op, value } })
+        } else {
+            Ok(Stmt { line, kind: StmtKind::Expr(expr) })
         }
     }
 
     /// enum Name { Variant, Variant { fields }, ... } — top level only
     /// (enforced by the caller via parse_statement's top_level flag).
     fn parse_enum_decl(&mut self, line: usize) -> PResult<Stmt> {
-        self.advance(); // 'enum'
+        self.bump(); // 'enum'
         self.skip_newlines();
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
@@ -537,27 +607,34 @@ impl Parser {
         // Called only where a token is required (after 'import'/'from'/'as'/
         // '.'/','), so a newline here continues the incomplete declaration.
         self.skip_newlines();
-        let tok = self.peek().clone();
-        match tok.kind.clone() {
-            TokenKind::Ident(name) => { self.advance(); Ok(name) }
-            other => Err(ParseError {
-                msg: format!("expected {}, found {}", what, describe(&other)),
-                line: tok.line,
-                col: tok.col,
-                span: tok.span,
-                is_eof: matches!(other, TokenKind::Eof),
-            }),
+        if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            if let TokenKind::Ident(name) = self.advance().kind {
+                return Ok(name);
+            }
         }
+        let tok = self.peek();
+        let msg = format!("expected {}, found {}", what, describe(&tok.kind));
+        Err(ParseError {
+            msg,
+            line: tok.line,
+            col: tok.col,
+            span: tok.span,
+            is_eof: matches!(tok.kind, TokenKind::Eof),
+        })
     }
 
 
 
     fn parse_record_decl(&mut self, line: usize) -> PResult<Stmt> {
-        self.advance(); // 'record'
+        self.bump(); // 'record'
         self.skip_newlines();
-        let name = match self.peek().kind.clone() {
-            TokenKind::Ident(name) => { self.advance(); name }
-            other => return Err(self.error(format!("expected record name after 'record', found {}", describe(&other)))),
+        if self.peek_tag() != TokTag::Ident {
+            let other = describe(&self.peek().kind);
+            return Err(self.error(format!("expected record name after 'record', found {}", other)));
+        }
+        let name = match self.advance().kind {
+            TokenKind::Ident(name) => name,
+            _ => unreachable!(),
         };
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "'{'")?;
@@ -567,13 +644,16 @@ impl Parser {
         if !self.check(&TokenKind::RBrace) {
             loop {
                 self.skip_newlines();
-                let field_tok = self.peek().clone();
-                let field = match field_tok.kind.clone() {
-                    TokenKind::Ident(name) => { self.advance(); name }
-                    other => return Err(self.error(format!("expected field name in record {}, found {}", name, describe(&other)))),
+                if self.peek_tag() != TokTag::Ident {
+                    let other = describe(&self.peek().kind);
+                    return Err(self.error(format!("expected field name in record {}, found {}", name, other)));
+                }
+                let field = match self.advance().kind {
+                    TokenKind::Ident(name) => name,
+                    _ => unreachable!(),
                 };
                 if fields.contains(&field) {
-                    return Err(self.error_at(&field_tok, format!("duplicate field '{}' in record {}", field, name)));
+                    return Err(self.error_at(&self.tokens[self.pos - 1], format!("duplicate field '{}' in record {}", field, name)));
                 }
                 fields.push(field);
                 if !self.eat(&TokenKind::Comma) { break; }
@@ -611,12 +691,12 @@ impl Parser {
     }
 
     fn parse_construct(&mut self, line: usize, first_name: String) -> PResult<Expr> {
-        self.advance(); // head identifier
         let mut head = Expr { line, kind: ExprKind::Var(first_name) };
         loop {
             self.skip_ignored_newlines();
             if !self.check(&TokenKind::Dot) { break; }
-            let dot_line = self.advance().line;
+            let dot_line = self.peek().line;
+            self.bump();
             self.skip_ignored_newlines();
             match self.advance().kind {
                 TokenKind::Ident(seg) => {
@@ -634,9 +714,13 @@ impl Parser {
         if !self.check(&TokenKind::RBrace) {
             loop {
                 self.skip_newlines();
-                let field = match self.peek().kind.clone() {
-                    TokenKind::Ident(name) => { self.advance(); name }
-                    other => return Err(self.error(format!("expected field name in record literal, found {}", describe(&other)))),
+                if self.peek_tag() != TokTag::Ident {
+                    let other = describe(&self.peek().kind);
+                    return Err(self.error(format!("expected field name in record literal, found {}", other)));
+                }
+                let field = match self.advance().kind {
+                    TokenKind::Ident(name) => name,
+                    _ => unreachable!(),
                 };
                 self.expect(&TokenKind::Colon, "':'")?;
                 self.skip_newlines();
@@ -667,10 +751,10 @@ impl Parser {
     /// The current token is 'async' (when `is_async`) or 'function'.
     fn parse_fn_def(&mut self, line: usize, is_async: bool) -> PResult<Stmt> {
         if is_async {
-            self.advance(); // 'async'
+            self.bump(); // 'async'
             self.skip_newlines();
         }
-        self.advance(); // 'function'
+        self.bump(); // 'function'
         self.skip_newlines();
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
@@ -705,12 +789,21 @@ impl Parser {
             loop {
                 self.skip_newlines();
                 let name_tok = self.advance();
-                let name = match name_tok.kind.clone() {
+                let name_line = name_tok.line;
+                let name_col = name_tok.col;
+                let name_span = name_tok.span;
+                let name = match name_tok.kind {
                     TokenKind::Ident(name) => name,
                     other => return Err(self.error(format!("expected parameter name, found {}", describe(&other)))),
                 };
                 if params.iter().any(|p| p.name == name) {
-                    return Err(self.error_at(&name_tok, format!("duplicate parameter '{}'", name)));
+                    return Err(ParseError {
+                        msg: format!("duplicate parameter '{}'", name),
+                        line: name_line,
+                        col: name_col,
+                        span: name_span,
+                        is_eof: false,
+                    });
                 }
                 let default = if self.eat(&TokenKind::Assign) {
                     seen_default = true;
@@ -723,8 +816,14 @@ impl Parser {
                     Some(Box::new(parsed_default?))
                 } else {
                     if seen_default {
-                        let prev = params.last().map(|p| p.name.clone()).unwrap_or_default();
-                        return Err(self.error_at(&name_tok, format!("required parameter '{}' cannot follow parameter '{}' with a default value", name, prev)));
+                        let prev = params.last().map(|p| p.name.as_str()).unwrap_or("");
+                        return Err(ParseError {
+                            msg: format!("required parameter '{}' cannot follow parameter '{}' with a default value", name, prev),
+                            line: name_line,
+                            col: name_col,
+                            span: name_span,
+                            is_eof: false,
+                        });
                     }
                     None
                 };
@@ -778,11 +877,15 @@ impl Parser {
 
     /// Function expression: `function [name](params) { body }` (name optional).
     fn parse_function_expr(&mut self, line: usize, is_async: bool) -> PResult<Expr> {
-        self.advance(); // 'function'
+        self.bump(); // 'function'
         self.skip_newlines();
-        let name = match self.peek().kind.clone() {
-            TokenKind::Ident(name) => { self.advance(); Some(name) }
-            _ => None,
+        let name = if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            match self.advance().kind {
+                TokenKind::Ident(name) => Some(name),
+                _ => unreachable!(),
+            }
+        } else {
+            None
         };
         let params = self.parse_params()?;
         let saved_await = self.await_context;
@@ -797,26 +900,29 @@ impl Parser {
     /// 'async' is only valid before 'function' or a lambda (SPEC 3.2/6.7);
     /// anything else is a parse error, never an identifier.
     fn parse_async_expr(&mut self, line: usize) -> PResult<Expr> {
-        self.advance(); // 'async'
+        self.bump(); // 'async'
         self.skip_newlines();
-        match self.peek().kind.clone() {
-            TokenKind::FunctionKw => self.parse_function_expr(line, true),
-            TokenKind::Ident(name)
+        match self.peek_tag() {
+            TokTag::FunctionKw => self.parse_function_expr(line, true),
+            TokTag::Ident
                 if !self.guard_no_lambda
                     && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Arrow)) =>
             {
-                self.advance(); // parameter name
-                self.advance(); // =>
+                let name = match self.advance().kind {
+                    TokenKind::Ident(name) => name,
+                    _ => unreachable!(),
+                };
+                self.bump(); // =>
                 self.parse_arrow_function(line, vec![Param { name, default: None }], true)
             }
-            TokenKind::LParen if !self.guard_no_lambda && self.is_arrow_ahead() => {
+            TokTag::LParen if !self.guard_no_lambda && self.is_arrow_ahead() => {
                 let params = self.parse_params()?;
                 self.expect(&TokenKind::Arrow, "'=>'")?;
                 self.parse_arrow_function(line, params, true)
             }
             _ => {
-                let tok = self.peek().clone();
-                Err(self.error_at(&tok, format!("expected 'function' or a lambda after 'async', found {}", describe(&tok.kind))))
+                let msg = format!("expected 'function' or a lambda after 'async', found {}", describe(&self.peek().kind));
+                Err(self.error(msg))
             }
         }
     }
@@ -845,7 +951,10 @@ impl Parser {
         self.parse_or()
     }
 
-    fn binary(&mut self, ops: &[(TokenKind, BinaryOp)], next: fn(&mut Self) -> PResult<Expr>) -> PResult<Expr> {
+    fn binary<F>(&mut self, ops: &[(TokenKind, BinaryOp)], next: F) -> PResult<Expr>
+    where
+        F: Fn(&mut Self) -> PResult<Expr>,
+    {
         let mut left = next(self)?;
         loop {
             if self.suppress_newlines > 0 {
@@ -863,7 +972,7 @@ impl Parser {
             // does not continue the expression (the next arm begins).
             if self.at_line_boundary() { return Ok(left); }
             let line = self.peek().line;
-            self.advance();
+            self.bump();
             // A trailing operator continues onto the next line.
             self.skip_newlines();
             let right = next(self)?;
@@ -876,7 +985,8 @@ impl Parser {
     // `not` binds looser than comparisons (Python-style): `not a == b` means `not (a == b)`.
     fn parse_not(&mut self) -> PResult<Expr> {
         if self.check(&TokenKind::NotKw) {
-            let line = self.advance().line;
+            let line = self.peek().line;
+            self.bump();
             self.skip_newlines();
             let operand = self.parse_not()?;
             return Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Not, Box::new(operand)) });
@@ -897,7 +1007,7 @@ impl Parser {
         }
         let Some(op) = self.comparison_op() else { return Ok(left) };
         let line = self.peek().line;
-        self.advance();
+        self.bump();
         self.skip_newlines();
         let right = self.parse_bitor()?;
         if self.chained_comparison_ahead() {
@@ -959,29 +1069,31 @@ impl Parser {
     fn parse_unary(&mut self) -> PResult<Expr> {
         match self.peek().kind {
             TokenKind::Minus => {
-                let line = self.advance().line;
+                let line = self.peek().line;
+                self.bump();
                 self.skip_newlines();
                 let operand = self.parse_unary()?;
                 Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Neg, Box::new(operand)) })
             }
             TokenKind::Tilde => {
-                let line = self.advance().line;
+                let line = self.peek().line;
+                self.bump();
                 self.skip_newlines();
                 let operand = self.parse_unary()?;
                 Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::BitNot, Box::new(operand)) })
             }
             TokenKind::AwaitKw => {
-                let tok = self.peek().clone();
                 match self.await_context {
                     AwaitContext::SyncFunction => {
-                        return Err(self.error_at(&tok, "'await' is only allowed inside an async function or at the top level"));
+                        return Err(self.error("'await' is only allowed inside an async function or at the top level"));
                     }
                     AwaitContext::ParamDefault => {
-                        return Err(self.error_at(&tok, "'await' is not allowed in parameter default expressions"));
+                        return Err(self.error("'await' is not allowed in parameter default expressions"));
                     }
                     AwaitContext::Allowed => {}
                 }
-                let line = self.advance().line;
+                let line = self.peek().line;
+                self.bump();
                 // A trailing 'await' continues onto the next line, like 'not'.
                 self.skip_newlines();
                 let operand = self.parse_unary()?;
@@ -1000,7 +1112,8 @@ impl Parser {
             return Ok(left);
         }
         if self.check(&TokenKind::StarStar) && !self.at_line_boundary() {
-            let line = self.advance().line;
+            let line = self.peek().line;
+            self.bump();
             self.skip_newlines();
             // Right-associative; parse_unary on the right allows `2 ** -1`.
             let right = self.parse_unary()?;
@@ -1032,9 +1145,9 @@ impl Parser {
             {
                 return Ok(expr);
             }
-            match self.peek().kind.clone() {
-                TokenKind::LParen => {
-                    self.advance();
+            match self.peek_tag() {
+                TokTag::LParen => {
+                    self.bump();
                     let saved = self.allow_construct;
                     self.allow_construct = true;
                     self.suppress_newlines += 1;
@@ -1046,22 +1159,32 @@ impl Parser {
                         loop {
                             // Keyword argument: IDENT '=' expr. Only the single
                             // '=' token counts, so `f(a == 1)` stays positional.
-                            let keyword = match &self.peek().kind {
-                                TokenKind::Ident(name) => {
-                                    let mut next = self.pos + 1;
-                                    while matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Newline)) { next += 1; }
-                                    if matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Assign)) { Some(name.clone()) } else { None }
-                                }
-                                _ => None,
+                            let is_keyword = if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                                let mut next = self.pos + 1;
+                                while matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Newline)) { next += 1; }
+                                matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Assign))
+                            } else {
+                                false
                             };
-                            if let Some(name) = keyword {
-                                let name_tok = self.peek().clone();
-                                self.advance(); // keyword name
+                            if is_keyword {
+                                let name_line = self.peek().line;
+                                let name_col = self.peek().col;
+                                let name_span = self.peek().span;
+                                let name = match self.advance().kind {
+                                    TokenKind::Ident(name) => name,
+                                    _ => unreachable!(),
+                                };
                                 self.skip_newlines();
-                                self.advance(); // '='
+                                self.bump(); // '='
                                 self.skip_newlines();
                                 if keyword_names.contains(&name) {
-                                    return Err(self.error_at(&name_tok, format!("duplicate keyword argument '{}'", name)));
+                                    return Err(ParseError {
+                                        msg: format!("duplicate keyword argument '{}'", name),
+                                        line: name_line,
+                                        col: name_col,
+                                        span: name_span,
+                                        is_eof: false,
+                                    });
                                 }
                                 keyword_names.push(name.clone());
                                 seen_keyword = true;
@@ -1069,8 +1192,7 @@ impl Parser {
                                 args.push(CallArg { keyword: Some(name), expr: value });
                             } else {
                                 if seen_keyword {
-                                    let tok = self.peek().clone();
-                                    return Err(self.error_at(&tok, "positional argument follows keyword argument"));
+                                    return Err(self.error("positional argument follows keyword argument"));
                                 }
                                 let value = self.parse_delimited_expr()?;
                                 args.push(CallArg { keyword: None, expr: value });
@@ -1085,8 +1207,8 @@ impl Parser {
                     self.suppress_newlines -= 1;
                     expr = Expr { line, kind: ExprKind::Call(Box::new(expr), args) };
                 }
-                TokenKind::LBracket => {
-                    self.advance();
+                TokTag::LBracket => {
+                    self.bump();
                     let saved = self.allow_construct;
                     self.allow_construct = true;
                     self.suppress_newlines += 1;
@@ -1111,8 +1233,8 @@ impl Parser {
                         expr = Expr { line, kind: ExprKind::Index(Box::new(expr), index) };
                     }
                 }
-                TokenKind::Dot => {
-                    self.advance();
+                TokTag::Other if self.check(&TokenKind::Dot) => {
+                    self.bump();
                     self.skip_newlines();
                     match self.advance().kind {
                         TokenKind::Ident(name) => { expr = Expr { line, kind: ExprKind::Get(Box::new(expr), name) }; }
@@ -1123,14 +1245,13 @@ impl Parser {
             }
         }
     }
-
     /// if-expression: `if cond { expr } (elif cond { expr })* (else if_expr | else { expr })?`
     /// `elif` is `else if` sugar: an elif branch becomes a nested if-expression
     /// in `else_expr` (the `else` part is optional and yields `none` when absent).
     /// The current token must be `if` or `elif`; each branch is exactly one
     /// expression (a following token other than `}` is a parse error).
     fn parse_if_expr(&mut self, line: usize) -> PResult<Expr> {
-        self.advance(); // 'if' or 'elif'
+        self.bump(); // 'if' or 'elif'
         // The condition is a block-header expression; branch expressions
         // sit inside braces, where construction literals are recognized
         // but keep block-like line sensitivity.
@@ -1179,7 +1300,7 @@ impl Parser {
 
     /// match scrutinee { pattern [if guard] => body, ... } (spec 6.6).
     fn parse_match_expr(&mut self, line: usize) -> PResult<Expr> {
-        self.advance(); // 'match'
+        self.bump(); // 'match'
         self.skip_newlines();
         // The scrutinee is a block-header expression: a construction
         // literal at its start must be parenthesized.
@@ -1235,10 +1356,12 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self, bindings: &mut Vec<String>) -> PResult<Pattern> {
-        let tok = self.peek().clone();
-        match tok.kind.clone() {
-            TokenKind::Ident(first) => {
-                self.advance();
+        match self.peek_tag() {
+            TokTag::Ident => {
+                let first = match self.advance().kind {
+                    TokenKind::Ident(name) => name,
+                    _ => unreachable!(),
+                };
                 // Collect any dotted continuation (variant pattern heads).
                 // A dot on the next line continues the head here: patterns
                 // are terminated by `if`/`=>`/`,`/`}`, never by a dot.
@@ -1251,7 +1374,7 @@ impl Parser {
                         matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Ident(_)))
                     };
                     if !self.check(&TokenKind::Dot) || !next_is_name { break; }
-                    self.advance(); // '.'
+                    self.bump(); // '.'
                     self.skip_newlines();
                     match self.advance().kind {
                         TokenKind::Ident(n) => segs.push(n),
@@ -1299,15 +1422,22 @@ impl Parser {
                     }
                     return Ok(Pattern::Variant { head: segs, variant, fields });
                 }
-                self.register_pattern_binding(bindings, &segs[0])?;
-                Ok(Pattern::Binding(segs[0].clone()))
+                let name = segs.pop().expect("single segment");
+                self.register_pattern_binding(bindings, &name)?;
+                Ok(Pattern::Binding(name))
             }
-            TokenKind::TrueLit => { self.advance(); Ok(Pattern::BoolLit(true)) }
-            TokenKind::FalseLit => { self.advance(); Ok(Pattern::BoolLit(false)) }
-            TokenKind::NoneLit => { self.advance(); Ok(Pattern::NoneLit) }
-            TokenKind::Number(n) => { self.advance(); Ok(Pattern::NumberLit(n)) }
-            TokenKind::Minus => {
-                self.advance();
+            TokTag::TrueLit => { self.bump(); Ok(Pattern::BoolLit(true)) }
+            TokTag::FalseLit => { self.bump(); Ok(Pattern::BoolLit(false)) }
+            TokTag::NoneLit => { self.bump(); Ok(Pattern::NoneLit) }
+            TokTag::Number => {
+                let n = match self.advance().kind {
+                    TokenKind::Number(n) => n,
+                    _ => unreachable!(),
+                };
+                Ok(Pattern::NumberLit(n))
+            }
+            TokTag::Other if self.check(&TokenKind::Minus) => {
+                self.bump();
                 self.skip_newlines();
                 match self.advance().kind {
                     TokenKind::Number(n) => Ok(Pattern::NumberLit(match n {
@@ -1317,9 +1447,24 @@ impl Parser {
                     other => Err(self.error(format!("expected number after '-' in pattern, found {}", describe(&other)))),
                 }
             }
-            TokenKind::Str(s) => { self.advance(); Ok(Pattern::StrLit(s)) }
-            TokenKind::Bytes(data) => { self.advance(); Ok(Pattern::BytesLit(data)) }
-            other => Err(self.error_at(&tok, format!("expected pattern, found {}", describe(&other)))),
+            TokTag::Str => {
+                let s = match self.advance().kind {
+                    TokenKind::Str(s) => s,
+                    _ => unreachable!(),
+                };
+                Ok(Pattern::StrLit(s))
+            }
+            TokTag::Bytes => {
+                let data = match self.advance().kind {
+                    TokenKind::Bytes(data) => data,
+                    _ => unreachable!(),
+                };
+                Ok(Pattern::BytesLit(data))
+            }
+            _ => {
+                let msg = format!("expected pattern, found {}", describe(&self.peek().kind));
+                Err(self.error(msg))
+            }
         }
     }
     /// Convert a lexed formatted string token into an AST node: literal
@@ -1380,35 +1525,47 @@ impl Parser {
     }
 
     fn parse_primary_inner(&mut self, suppressed: bool) -> PResult<Expr> {
-        let tok = self.peek().clone();
-        let line = tok.line;
+        let line = self.peek().line;
         // Only the first primary of a header expression is at its start.
         let at_header_start = self.header_start;
         self.header_start = false;
-        match tok.kind {
-            TokenKind::Number(n) => { self.advance(); Ok(Expr { line, kind: ExprKind::NumberLit(n) }) }
-            TokenKind::Str(s) => { self.advance(); Ok(Expr { line, kind: ExprKind::StrLit(s) }) }
-            TokenKind::Bytes(data) => { self.advance(); Ok(Expr { line, kind: ExprKind::BytesLit(data) }) }
-            TokenKind::FStr(parts) => { self.advance(); self.parse_formatted_string(parts, line) }
-            TokenKind::TrueLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(true) }) }
-            TokenKind::FalseLit => { self.advance(); Ok(Expr { line, kind: ExprKind::BoolLit(false) }) }
-            TokenKind::NoneLit => { self.advance(); Ok(Expr { line, kind: ExprKind::NoneLit }) }
-            TokenKind::FunctionKw => self.parse_function_expr(line, false),
-            TokenKind::AsyncKw => self.parse_async_expr(line),
-            TokenKind::Ident(name) => {
+        match self.peek_tag() {
+            TokTag::Number => {
+                let n = match self.advance().kind { TokenKind::Number(n) => n, _ => unreachable!() };
+                Ok(Expr { line, kind: ExprKind::NumberLit(n) })
+            }
+            TokTag::Str => {
+                let s = match self.advance().kind { TokenKind::Str(s) => s, _ => unreachable!() };
+                Ok(Expr { line, kind: ExprKind::StrLit(s) })
+            }
+            TokTag::Bytes => {
+                let data = match self.advance().kind { TokenKind::Bytes(data) => data, _ => unreachable!() };
+                Ok(Expr { line, kind: ExprKind::BytesLit(data) })
+            }
+            TokTag::FStr => {
+                let parts = match self.advance().kind { TokenKind::FStr(parts) => parts, _ => unreachable!() };
+                self.parse_formatted_string(parts, line)
+            }
+            TokTag::TrueLit => { self.bump(); Ok(Expr { line, kind: ExprKind::BoolLit(true) }) }
+            TokTag::FalseLit => { self.bump(); Ok(Expr { line, kind: ExprKind::BoolLit(false) }) }
+            TokTag::NoneLit => { self.bump(); Ok(Expr { line, kind: ExprKind::NoneLit }) }
+            TokTag::FunctionKw => self.parse_function_expr(line, false),
+            TokTag::AsyncKw => self.parse_async_expr(line),
+            TokTag::Ident => {
                 if !self.guard_no_lambda && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Arrow)) {
-                    self.advance(); // parameter name
-                    self.advance(); // =>
+                    let name = match self.advance().kind { TokenKind::Ident(name) => name, _ => unreachable!() };
+                    self.bump(); // =>
                     self.parse_arrow_function(line, vec![Param { name, default: None }], false)
                 } else if !suppressed && self.is_construct_ahead() {
+                    let name = match self.advance().kind { TokenKind::Ident(name) => name, _ => unreachable!() };
                     self.parse_construct(line, name)
                 } else {
-                    self.advance();
+                    let name = match self.advance().kind { TokenKind::Ident(name) => name, _ => unreachable!() };
                     Ok(Expr { line, kind: ExprKind::Var(name) })
                 }
             }
-            TokenKind::MatchKw => self.parse_match_expr(line),
-            TokenKind::LParen => {
+            TokTag::MatchKw => self.parse_match_expr(line),
+            TokTag::LParen => {
                 // In a guard, a parenthesized expression followed by the
                 // arm's arrow is not a lambda parameter list (D1).
                 if !self.guard_no_lambda && self.is_arrow_ahead() {
@@ -1416,7 +1573,7 @@ impl Parser {
                     self.expect(&TokenKind::Arrow, "'=>'")?;
                     self.parse_arrow_function(line, params, false)
                 } else {
-                    self.advance();
+                    self.bump();
                     let saved = self.allow_construct;
                     self.allow_construct = true;
                     self.suppress_newlines += 1;
@@ -1427,8 +1584,8 @@ impl Parser {
                     Ok(Expr { line, kind: ExprKind::Paren(Box::new(inner)) })
                 }
             }
-            TokenKind::LBracket => {
-                self.advance();
+            TokTag::LBracket => {
+                self.bump();
                 let saved = self.allow_construct;
                 self.allow_construct = true;
                 self.suppress_newlines += 1;
@@ -1447,13 +1604,13 @@ impl Parser {
                 self.suppress_newlines -= 1;
                 Ok(Expr { line, kind: ExprKind::List(items) })
             }
-            TokenKind::LBrace => {
+            TokTag::LBrace => {
                 // A map literal at the very start of a block-header
                 // expression opens the block instead; parenthesize it.
                 if at_header_start {
                     return Err(self.error("expected expression, found '{'"));
                 }
-                self.advance();
+                self.bump();
                 let saved = self.allow_construct;
                 self.allow_construct = true;
                 self.suppress_newlines += 1;
@@ -1476,17 +1633,13 @@ impl Parser {
                 self.suppress_newlines -= 1;
                 Ok(Expr { line, kind: ExprKind::Map(pairs) })
             }
-            TokenKind::If => self.parse_if_expr(line),
-            other => Err(ParseError {
-                msg: format!("expected expression, found {}", describe(&other)),
-                line,
-                col: tok.col,
-                span: tok.span,
-                is_eof: matches!(other, TokenKind::Eof),
-            }),
+            TokTag::If => self.parse_if_expr(line),
+            _ => {
+                let msg = format!("expected expression, found {}", describe(&self.peek().kind));
+                Err(self.error(msg))
+            }
         }
-    }
-}
+    }}
 #[cfg(test)]
 mod tests {
     use super::*;

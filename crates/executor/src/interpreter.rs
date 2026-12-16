@@ -2800,19 +2800,6 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
 
 /// If `expr` is a pure dotted name path (`a.b.c`, parens transparent),
 /// return its segments in order; otherwise None.
-fn dotted_path_segments(expr: &Expr) -> Option<Vec<String>> {
-    fn collect(expr: &Expr, out: &mut Vec<String>) -> bool {
-        match &expr.kind {
-            ExprKind::Paren(inner) => collect(inner, out),
-            ExprKind::Var(name) => { out.push(name.clone()); true }
-            ExprKind::Get(object, name) => collect(object, out) && { out.push(name.clone()); true },
-            _ => false,
-        }
-    }
-    let mut segs = Vec::new();
-    if collect(expr, &mut segs) && !segs.is_empty() { Some(segs) } else { None }
-}
-
 fn short(v: &Value) -> String {
     let s = v.repr();
     if s.chars().count() > 40 { format!("{}...", s.chars().take(40).collect::<String>()) } else { s }

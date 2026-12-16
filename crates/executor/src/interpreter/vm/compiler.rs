@@ -1,10 +1,11 @@
 //! Static scope/capture analysis and the linear bytecode compiler.
 
-use levitas_analysis::bindings::collect_function_locals;
+use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::error::{err_kind, IResult};
 use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
 use levitas_stdlib::builtin_static;
 use levitas_syntax::ast::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -66,18 +67,30 @@ enum RefTarget {
 struct ScopeInfo {
     parent: Option<usize>,
     is_function: bool,
-    locals: HashMap<String, u16>,
-    local_names: Vec<String>,
+    node_count: usize,
+    local_names: RefCell<Vec<String>>,
+    /// Slots into local_names, sorted by name for binary-search lookup.
+    locals_sorted: Vec<u16>,
     self_slot: Option<u16>,
     captures: Vec<String>,
     capture_map: HashMap<String, u16>,
     capture_sources: Vec<CaptureSource>,
 }
 
+impl ScopeInfo {
+    #[inline]
+    fn local_slot(&self, name: &str) -> Option<u16> {
+        let names = self.local_names.borrow();
+        self.locals_sorted
+            .binary_search_by(|&slot| names[slot as usize].as_str().cmp(name))
+            .ok()
+            .map(|idx| self.locals_sorted[idx])
+    }
+}
+
 struct ScopeGraph {
     scopes: Vec<ScopeInfo>,
     children: HashMap<(usize, usize), usize>,
-    pointer_scope: HashMap<usize, usize>,
 }
 
 impl ScopeGraph {
@@ -85,8 +98,9 @@ impl ScopeGraph {
         let root = ScopeInfo {
             parent: None,
             is_function: false,
-            locals: HashMap::new(),
-            local_names: Vec::new(),
+            node_count: 0,
+            local_names: RefCell::new(Vec::new()),
+            locals_sorted: Vec::new(),
             self_slot: None,
             captures: Vec::new(),
             capture_map: HashMap::new(),
@@ -95,7 +109,6 @@ impl ScopeGraph {
         ScopeGraph {
             scopes: vec![root],
             children: HashMap::new(),
-            pointer_scope: HashMap::new(),
         }
     }
 
@@ -106,37 +119,37 @@ impl ScopeGraph {
         params: &[Param],
         body: &[Stmt],
     ) -> usize {
-        let set = collect_function_locals(name, params, body);
-        let mut local_names: Vec<String> = Vec::new();
-        let mut locals: HashMap<String, u16> = HashMap::new();
-        let add = |n: &str, names: &mut Vec<String>, map: &mut HashMap<String, u16>| {
-            if !map.contains_key(n) {
-                let slot = names.len() as u16;
-                names.push(n.to_string());
-                map.insert(n.to_string(), slot);
-            }
-        };
+        let all_locals = collect_function_locals_ref_sorted(name, params, body);
+        let mut local_names: Vec<String> = Vec::with_capacity(all_locals.len());
         if let Some(n) = name {
-            add(n, &mut local_names, &mut locals);
+            local_names.push(n.to_string());
         }
         for p in params {
-            add(&p.name, &mut local_names, &mut locals);
+            let n = p.name.as_str();
+            if !local_names.iter().any(|existing| existing == n) {
+                local_names.push(p.name.clone());
+            }
         }
-        let mut rest: Vec<String> = set
-            .into_iter()
-            .filter(|n| !locals.contains_key(n))
-            .collect();
-        rest.sort();
-        for n in rest {
-            add(&n, &mut local_names, &mut locals);
+        for n in all_locals {
+            if Some(n) == name || params.iter().any(|p| p.name == n) {
+                continue;
+            }
+            local_names.push(n.to_string());
         }
-        let self_slot = name.and_then(|n| locals.get(n).copied());
+        let self_slot = name.and_then(|n| {
+            local_names.iter().position(|existing| existing == n).map(|i| i as u16)
+        });
+        let mut locals_sorted: Vec<u16> = (0..local_names.len() as u16).collect();
+        locals_sorted.sort_unstable_by(|&a, &b| {
+            local_names[a as usize].cmp(&local_names[b as usize])
+        });
         let id = self.scopes.len();
         self.scopes.push(ScopeInfo {
             parent: Some(parent),
             is_function: true,
-            locals,
-            local_names,
+            node_count: 0,
+            local_names: RefCell::new(local_names),
+            locals_sorted,
             self_slot,
             captures: Vec::new(),
             capture_map: HashMap::new(),
@@ -150,14 +163,16 @@ impl ScopeGraph {
     }
 
     fn resolve_name(&mut self, scope_id: usize, name: &str) -> Option<RefTarget> {
-        if let Some(slot) = self.scopes[scope_id].locals.get(name) {
-            return Some(RefTarget::Local(*slot));
+        if let Some(slot) = self.scopes[scope_id].local_slot(name) {
+            return Some(RefTarget::Local(slot));
         }
         if !self.scopes[scope_id].is_function {
             return None;
         }
-        if let Some(idx) = self.scopes[scope_id].capture_map.get(name) {
-            return Some(RefTarget::Capture(*idx));
+        if !self.scopes[scope_id].capture_map.is_empty() {
+            if let Some(idx) = self.scopes[scope_id].capture_map.get(name) {
+                return Some(RefTarget::Capture(*idx));
+            }
         }
         let parent = self.scopes[scope_id].parent?;
         let parent_ref = self.resolve_name(parent, name)?;
@@ -183,7 +198,6 @@ impl ScopeGraph {
     ) -> usize {
         let child = self.create_function_scope(parent, name, params, body);
         self.children.insert((parent, node_ptr), child);
-        self.pointer_scope.insert(node_ptr, child);
         self.analyze_function(child, params, body);
         child
     }
@@ -204,9 +218,11 @@ impl ScopeGraph {
     }
 
     fn analyze_stmt(&mut self, scope: usize, stmt: &Stmt) {
+        self.scopes[scope].node_count += 1;
         match &stmt.kind {
             StmtKind::Expr(e) => self.analyze_expr(scope, e),
             StmtKind::Assign { target, op, value } => {
+                self.scopes[scope].node_count += expr_node_count(target);
                 match &target.kind {
                     ExprKind::List(_) => {}
                     ExprKind::Var(name) => {
@@ -227,7 +243,8 @@ impl ScopeGraph {
                 self.analyze_expr(scope, cond);
                 self.analyze_block(scope, body);
             }
-            StmtKind::For { iter, body, .. } => {
+            StmtKind::For { pattern, iter, body } => {
+                self.scopes[scope].node_count += expr_node_count(pattern);
                 self.analyze_expr(scope, iter);
                 self.analyze_block(scope, body);
             }
@@ -277,6 +294,7 @@ impl ScopeGraph {
     }
 
     fn analyze_expr(&mut self, scope: usize, expr: &Expr) {
+        self.scopes[scope].node_count += 1;
         match &expr.kind {
             ExprKind::Var(name) => {
                 self.resolve_name(scope, name);
@@ -460,8 +478,6 @@ struct FnCompiler<'a> {
     is_async: bool,
     flow_line_zero: bool,
     has_repl_result: bool,
-    scope_locals: HashMap<String, u16>,
-    scope_captures: HashMap<String, u16>,
 
     code: Vec<u32>,
     raw_lines: Vec<u32>,
@@ -514,15 +530,13 @@ fn compile_proto(
     let scope = &graph.scopes[scope_id];
     let is_function = scope.is_function;
     let local_count = if is_function {
-        scope.local_names.len() as u16
+        scope.local_names.borrow().len() as u16
     } else if options.repl_result {
         1
     } else {
         0
     };
-    let local_names: Vec<String> = if is_function {
-        scope.local_names.clone()
-    } else if options.repl_result {
+    let mut local_names: Vec<String> = if options.repl_result && !is_function {
         vec!["<result>".to_string()]
     } else {
         Vec::new()
@@ -531,10 +545,12 @@ fn compile_proto(
         .iter()
         .map(|p| ParamMeta {
             name: p.name.clone(),
-            slot: *scope.locals.get(&p.name).expect("param is a local"),
+            slot: scope.local_slot(&p.name).expect("param is a local"),
             has_default: p.default.is_some(),
         })
         .collect();
+    let node_est = scope.node_count;
+    let capacity = (node_est * 2 + 8).min(2048);
     let local_id = protos.len();
     protos.push(None);
     let mut c = FnCompiler {
@@ -547,23 +563,21 @@ fn compile_proto(
         is_async,
         flow_line_zero: options.flow_line_zero,
         has_repl_result: options.repl_result,
-        scope_locals: scope.locals.clone(),
-        scope_captures: scope.capture_map.clone(),
-        code: Vec::new(),
-        raw_lines: Vec::new(),
-        labels: Vec::new(),
-        fixups: Vec::new(),
-        constants: Vec::new(),
-        names: Vec::new(),
-        calls: Vec::new(),
+        code: Vec::with_capacity(capacity.min(2048)),
+        raw_lines: Vec::with_capacity(capacity.min(2048)),
+        labels: Vec::with_capacity((node_est / 16).max(2)),
+        fixups: Vec::with_capacity((node_est / 16).max(2)),
+        constants: Vec::with_capacity((node_est / 8).max(4)),
+        names: Vec::with_capacity((node_est / 32).max(1)),
+        calls: Vec::with_capacity((node_est / 10).max(1)),
         methods: Vec::new(),
-        assigns: Vec::new(),
-        constructs: Vec::new(),
-        prepares: Vec::new(),
-        slices: Vec::new(),
-        formats: Vec::new(),
+        assigns: Vec::with_capacity((node_est / 32).max(1)),
+        constructs: Vec::with_capacity((node_est / 16).max(1)),
+        prepares: Vec::with_capacity((node_est / 16).max(1)),
+        slices: Vec::with_capacity((node_est / 16).max(1)),
+        formats: Vec::with_capacity((node_est / 16).max(1)),
         raises: Vec::new(),
-        patterns: Vec::new(),
+        patterns: Vec::with_capacity((node_est / 16).max(1)),
         variant_heads: Vec::new(),
         for_metas: Vec::new(),
         finally_metas: Vec::new(),
@@ -573,7 +587,7 @@ fn compile_proto(
         next_reg: local_count as u32,
         max_regs: (local_count as u32).max(1),
         stmt_used_temp: false,
-        long_jumps: count_nodes(body) > 2000,
+        long_jumps: node_est > 2000,
         root_flow_line: 0,
         loops: Vec::new(),
         finally_stack: Vec::new(),
@@ -581,6 +595,7 @@ fn compile_proto(
     };
     if is_function {
         c.compile_function(params, body)?;
+        local_names = std::mem::take(&mut *scope.local_names.borrow_mut());
     } else {
         c.compile_root(body)?;
     }
@@ -592,21 +607,29 @@ fn compile_proto(
 impl<'a> FnCompiler<'a> {
     // ---- low-level emission ------------------------------------------------
 
+    #[inline]
     fn add_label(&mut self) -> usize {
         self.labels.push(None);
         self.labels.len() - 1
     }
 
+    #[inline]
     fn place_label(&mut self, label: usize) {
         self.labels[label] = Some(self.code.len() as u32);
     }
 
+    #[inline]
     fn push_word(&mut self, word: u32, line: usize) {
         self.code.push(word);
         self.raw_lines.push(line as u32);
     }
 
+    #[inline]
     fn emit(&mut self, op: u8, a: u32, b: u32, c: u32, line: usize) {
+        if a <= 0xFF && b <= 0xFF && c <= 0xFF {
+            self.push_word(compact_word(op, a, b, c), line);
+            return;
+        }
         let vals = [a, b, c];
         for (i, v) in vals.iter().enumerate() {
             if *v > 0xFF {
@@ -690,6 +713,7 @@ impl<'a> FnCompiler<'a> {
         (self.names.len() - 1) as u32
     }
 
+    #[inline]
     fn alloc_temp(&mut self) -> u16 {
         self.stmt_used_temp = true;
         let r = self.next_reg;
@@ -713,6 +737,7 @@ impl<'a> FnCompiler<'a> {
         base as u16
     }
 
+    #[inline]
     fn release_to(&mut self, mark: u32) {
         self.next_reg = mark;
     }
@@ -722,7 +747,7 @@ impl<'a> FnCompiler<'a> {
         self.emit(OP_LOAD_CONST, dest as u32, idx, 0, line);
     }
 
-    fn emit_store_binding(&mut self, shared: &SharedCtx, name: &str, src: u16, line: usize) -> IResult<()> {
+    fn emit_store_binding(&mut self, shared: &SharedCtx<'_>, name: &str, src: u16, line: usize) -> IResult<()> {
         match shared.bound_target(name)? {
             BindingTarget::Local(slot) => self.emit(OP_STORE_LOCAL, slot as u32, src as u32, 0, line),
             BindingTarget::Global(slot) => self.emit(OP_STORE_GLOBAL, slot as u32, src as u32, 0, line),
@@ -738,16 +763,18 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn emit_load_name(&mut self, shared: &SharedCtx, name: &str, dest: u16, line: usize) -> IResult<()> {
-        if let Some(slot) = shared.scope_locals.get(name) {
-            self.emit(OP_LOAD_LOCAL, dest as u32, *slot as u32, 0, line);
+    fn emit_load_name(&mut self, shared: &SharedCtx<'_>, name: &str, dest: u16, line: usize) -> IResult<()> {
+        if let Some(slot) = shared.scope.local_slot(name) {
+            self.emit(OP_LOAD_LOCAL, dest as u32, slot as u32, 0, line);
             return Ok(());
         }
-        if let Some(idx) = shared.scope_captures.get(name) {
-            self.emit(OP_LOAD_CAPTURE, dest as u32, *idx as u32, 0, line);
-            return Ok(());
+        if !shared.scope.capture_map.is_empty() {
+            if let Some(idx) = shared.scope.capture_map.get(name) {
+                self.emit(OP_LOAD_CAPTURE, dest as u32, *idx as u32, 0, line);
+                return Ok(());
+            }
         }
-        if shared.module.imports.contains(name) {
+        if !shared.module.imports.is_empty() && shared.module.imports.contains(name) {
             let n = self.add_name(name);
             self.emit(OP_LOAD_IMPORT, dest as u32, n, 0, line);
             return Ok(());
@@ -770,10 +797,10 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn emit_root_ref(&self, shared: &SharedCtx, name: &str) -> RootRef {
-        if let Some(slot) = shared.scope_locals.get(name) {
-            RootRef::Local(*slot)
-        } else if let Some(idx) = shared.scope_captures.get(name) {
+    fn emit_root_ref(&self, shared: &SharedCtx<'_>, name: &str) -> RootRef {
+        if let Some(slot) = shared.scope.local_slot(name) {
+            RootRef::Local(slot)
+        } else if let Some(idx) = shared.scope.capture_map.get(name) {
             RootRef::Capture(*idx)
         } else {
             RootRef::Name(name.to_string())
@@ -785,10 +812,11 @@ impl<'a> FnCompiler<'a> {
     // ---- modules / functions ----------------------------------------------
 
     fn compile_root(&mut self, stmts: &[Stmt]) -> IResult<()> {
+        let graph: &'a ScopeGraph = self.graph;
+        let module: &'a ModuleContext = self.module;
         let shared = SharedCtx {
-            scope_locals: self.scope_locals.clone(),
-            scope_captures: self.scope_captures.clone(),
-            module: self.module.clone(),
+            scope: &graph.scopes[self.scope_id],
+            module,
             base_proto_id: self.base_proto_id,
         };
         for stmt in stmts {
@@ -829,17 +857,18 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn compile_function(&mut self, params: &[Param], body: &[Stmt]) -> IResult<()> {
+        let graph: &'a ScopeGraph = self.graph;
+        let module: &'a ModuleContext = self.module;
         let shared = SharedCtx {
-            scope_locals: self.scope_locals.clone(),
-            scope_captures: self.scope_captures.clone(),
-            module: self.module.clone(),
+            scope: &graph.scopes[self.scope_id],
+            module,
             base_proto_id: self.base_proto_id,
         };
         for (idx, param) in params.iter().enumerate() {
             if let Some(default) = &param.default {
                 let skip = self.add_label();
                 self.emit_jump_if_bound(idx, skip, default.line);
-                let slot = *self.scope_locals.get(&param.name).expect("param local");
+                let slot = shared.scope.local_slot(&param.name).expect("param local");
                 self.compile_expr(&shared, default, slot)?;
                 self.place_label(skip);
             }
@@ -852,14 +881,14 @@ impl<'a> FnCompiler<'a> {
 
     // ---- statements --------------------------------------------------------
 
-    fn compile_block(&mut self, shared: &SharedCtx, stmts: &[Stmt]) -> IResult<()> {
+    fn compile_block(&mut self, shared: &SharedCtx<'_>, stmts: &[Stmt]) -> IResult<()> {
         for stmt in stmts {
             self.compile_stmt(shared, stmt)?;
         }
         Ok(())
     }
 
-    fn compile_stmt(&mut self, shared: &SharedCtx, stmt: &Stmt) -> IResult<()> {
+    fn compile_stmt(&mut self, shared: &SharedCtx<'_>, stmt: &Stmt) -> IResult<()> {
         let base = self.next_reg;
         let outer_used = self.stmt_used_temp;
         self.stmt_used_temp = false;
@@ -873,7 +902,7 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn compile_stmt_inner(&mut self, shared: &SharedCtx, stmt: &Stmt) -> IResult<()> {
+    fn compile_stmt_inner(&mut self, shared: &SharedCtx<'_>, stmt: &Stmt) -> IResult<()> {
         let line = stmt.line;
         match &stmt.kind {
             StmtKind::Expr(expr) => {
@@ -1064,13 +1093,13 @@ impl<'a> FnCompiler<'a> {
         (self.patterns.len() - 1) as u32
     }
 
-    fn compile_destructure_pattern(&mut self, shared: &SharedCtx, expr: &Expr) -> IResult<PatternDesc> {
+    fn compile_destructure_pattern(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> IResult<PatternDesc> {
         self.build_bind_pattern(shared, expr)
     }
 
     fn compile_assign(
         &mut self,
-        shared: &SharedCtx,
+        shared: &SharedCtx<'_>,
         target: &Expr,
         op: AssignOp,
         value: &Expr,
@@ -1131,7 +1160,7 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn compile_bind_list_inline(&mut self, shared: &SharedCtx, target: &Expr, rhs: u16, line: usize) -> IResult<()> {
+    fn compile_bind_list_inline(&mut self, shared: &SharedCtx<'_>, target: &Expr, rhs: u16, line: usize) -> IResult<()> {
         // Destructuring assignment/loop patterns are lowered to a nested
         // PatternDesc list represented by an auxiliary pattern table shape.
         // To keep PatternDesc unchanged, emit a sequence that calls the
@@ -1142,7 +1171,7 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn build_bind_pattern(&mut self, shared: &SharedCtx, expr: &Expr) -> IResult<PatternDesc> {
+    fn build_bind_pattern(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> IResult<PatternDesc> {
         match &expr.kind {
             ExprKind::Paren(inner) => self.build_bind_pattern(shared, inner),
             ExprKind::Var(name) => Ok(PatternDesc::Binding {
@@ -1163,7 +1192,7 @@ impl<'a> FnCompiler<'a> {
 
     fn compile_try(
         &mut self,
-        shared: &SharedCtx,
+        shared: &SharedCtx<'_>,
         try_body: &[Stmt],
         catch_binding: Option<&str>,
         catch_body: Option<&[Stmt]>,
@@ -1283,7 +1312,7 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn emit_bind_caught(&mut self, shared: &SharedCtx, name: &str, line: usize) -> IResult<()> {
+    fn emit_bind_caught(&mut self, shared: &SharedCtx<'_>, name: &str, line: usize) -> IResult<()> {
         match shared.bound_target(name)? {
             BindingTarget::Local(slot) => self.emit(OP_BIND_CAUGHT_LOCAL, slot as u32, 0, 0, line),
             BindingTarget::Global(slot) => self.emit(OP_BIND_CAUGHT_GLOBAL, slot as u32, 0, 0, line),
@@ -1297,7 +1326,7 @@ impl<'a> FnCompiler<'a> {
 
     // ---- expressions -------------------------------------------------------
 
-    fn compile_expr(&mut self, shared: &SharedCtx, expr: &Expr, dest: u16) -> IResult<()> {
+    fn compile_expr(&mut self, shared: &SharedCtx<'_>, expr: &Expr, dest: u16) -> IResult<()> {
         let line = expr.line;
         match &expr.kind {
             ExprKind::NoneLit => self.emit(OP_LOAD_NONE, dest as u32, 0, 0, line),
@@ -1496,7 +1525,7 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn compile_call(&mut self, shared: &SharedCtx, callee: &Expr, args: &[CallArg], line: usize, dest: u16) -> IResult<()> {
+    fn compile_call(&mut self, shared: &SharedCtx<'_>, callee: &Expr, args: &[CallArg], line: usize, dest: u16) -> IResult<()> {
         let mark = self.next_reg;
         let callee_reg = self.alloc_temp();
         self.compile_expr(shared, callee, callee_reg)?;
@@ -1517,7 +1546,7 @@ impl<'a> FnCompiler<'a> {
 
     fn compile_method_call(
         &mut self,
-        shared: &SharedCtx,
+        shared: &SharedCtx<'_>,
         receiver: &Expr,
         method: &str,
         args: &[CallArg],
@@ -1567,34 +1596,31 @@ impl<'a> FnCompiler<'a> {
 
     fn compile_construct(
         &mut self,
-        shared: &SharedCtx,
+        shared: &SharedCtx<'_>,
         head: &Expr,
         fields: &[(String, Expr)],
         line: usize,
         dest: u16,
     ) -> IResult<()> {
         let mark = self.next_reg;
-        let head_meta = if let Some(segs) = super::super::dotted_path_segments(head) {
-            if segs.len() >= 2 {
-                let prefix_reg = self.alloc_temp();
-                let prefix = &segs[..segs.len() - 1];
-                self.emit_load_name(shared, &prefix[0], prefix_reg, line)?;
-                for seg in &prefix[1..] {
-                    let n = self.add_name(seg);
-                    self.emit(OP_GET_ATTR, prefix_reg as u32, prefix_reg as u32, n, line);
-                }
-                let last = segs[segs.len() - 1].clone();
-                let flag_reg = self.alloc_temp();
-                let prep_idx = self.prepares.len() as u32;
-                self.prepares.push(last.clone());
-                self.emit(OP_CONSTRUCT_PREPARE, prefix_reg as u32, prep_idx, flag_reg as u32, line);
-                ConstructHead::Prepared { reg: prefix_reg, variant: last, is_variant_reg: flag_reg }
-            } else {
-                let r = self.alloc_temp();
-                self.compile_expr(shared, head, r)?;
-                self.emit(OP_CONSTRUCT_CHECK, r as u32, 0, 0, line);
-                ConstructHead::Value(r)
+        let mut segs: Vec<&str> = Vec::new();
+        let is_dotted = !matches!(&head.kind, ExprKind::Var(_))
+            && collect_dotted_path_borrowed(head, &mut segs)
+            && segs.len() >= 2;
+        let head_meta = if is_dotted {
+            let prefix_reg = self.alloc_temp();
+            let prefix_len = segs.len() - 1;
+            self.emit_load_name(shared, segs[0], prefix_reg, line)?;
+            for seg in &segs[1..prefix_len] {
+                let n = self.add_name(seg);
+                self.emit(OP_GET_ATTR, prefix_reg as u32, prefix_reg as u32, n, line);
             }
+            let last = segs[prefix_len];
+            let flag_reg = self.alloc_temp();
+            let prep_idx = self.prepares.len() as u32;
+            self.prepares.push(last.to_string());
+            self.emit(OP_CONSTRUCT_PREPARE, prefix_reg as u32, prep_idx, flag_reg as u32, line);
+            ConstructHead::Prepared { reg: prefix_reg, variant: last.to_string(), is_variant_reg: flag_reg }
         } else {
             let r = self.alloc_temp();
             self.compile_expr(shared, head, r)?;
@@ -1617,7 +1643,7 @@ impl<'a> FnCompiler<'a> {
 
     fn compile_match(
         &mut self,
-        shared: &SharedCtx,
+        shared: &SharedCtx<'_>,
         scrutinee: &Expr,
         arms: &[MatchArm],
         line: usize,
@@ -1667,7 +1693,7 @@ impl<'a> FnCompiler<'a> {
 
     fn compile_match_pattern(
         &mut self,
-        shared: &SharedCtx,
+        shared: &SharedCtx<'_>,
         pat: &Pattern,
         scrut_reg: u16,
         line: usize,
@@ -1700,7 +1726,7 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
-    fn emit_head_path(&mut self, shared: &SharedCtx, segs: &[String], dest: u16, line: usize) -> IResult<()> {
+    fn emit_head_path(&mut self, shared: &SharedCtx<'_>, segs: &[String], dest: u16, line: usize) -> IResult<()> {
         self.emit_load_name(shared, &segs[0], dest, line)?;
         for seg in &segs[1..] {
             let n = self.add_name(seg);
@@ -1713,7 +1739,7 @@ impl<'a> FnCompiler<'a> {
 
     fn compile_child(
         &mut self,
-        shared: &SharedCtx,
+        shared: &SharedCtx<'_>,
         node_ptr: usize,
         name: Option<&str>,
         params: &[Param],
@@ -1728,7 +1754,7 @@ impl<'a> FnCompiler<'a> {
             params,
             body,
             is_async,
-            &shared.module,
+            shared.module,
             RootOptions { flow_line_zero: false, repl_result: false },
             shared.base_proto_id,
             self.protos,
@@ -1868,19 +1894,18 @@ impl<'a> FnCompiler<'a> {
 
 // Shared accessors used by FnCompiler helpers (plain data copied out so
 // emission methods do not hold borrows of self fields).
-struct SharedCtx {
-    scope_locals: HashMap<String, u16>,
-    scope_captures: HashMap<String, u16>,
-    module: ModuleContext,
+struct SharedCtx<'a> {
+    scope: &'a ScopeInfo,
+    module: &'a ModuleContext,
     base_proto_id: usize,
 }
 
-impl SharedCtx {
+impl SharedCtx<'_> {
     fn bound_target(&self, name: &str) -> IResult<BindingTarget> {
-        if let Some(slot) = self.scope_locals.get(name) {
-            return Ok(BindingTarget::Local(*slot));
+        if let Some(slot) = self.scope.local_slot(name) {
+            return Ok(BindingTarget::Local(slot));
         }
-        if self.module.imports.contains(name) {
+        if !self.module.imports.is_empty() && self.module.imports.contains(name) {
             return Ok(BindingTarget::Imported(name.to_string()));
         }
         if let Some(slot) = self.module.globals.get(name) {
@@ -1902,61 +1927,48 @@ fn same_constant(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Conservative AST size estimate used only to select absolute-target
-/// conditional jumps for very large functions (avoiding 16-bit overflow).
-fn count_nodes(body: &[Stmt]) -> usize {
-    fn stmts(list: &[Stmt], total: &mut usize) {
-        for s in list {
-            if *total > 2000 { return; }
-            *total += 1;
-            match &s.kind {
-                StmtKind::Expr(e) => expr(e, total),
-                StmtKind::Assign { target, value, .. } => { expr(target, total); expr(value, total); }
-                StmtKind::If { cond, then_body, else_body } => { expr(cond, total); stmts(then_body, total); stmts(else_body, total); }
-                StmtKind::While { cond, body } => { expr(cond, total); stmts(body, total); }
-                StmtKind::For { pattern, iter, body } => { expr(pattern, total); expr(iter, total); stmts(body, total); }
-                StmtKind::FnDef { body, .. } => { let _ = body; }
-                StmtKind::Return(Some(e)) | StmtKind::Throw(e) => expr(e, total),
-                StmtKind::Try { try_body, catch_body, finally_body, .. } => {
-                    stmts(try_body, total);
-                    if let Some(b) = catch_body { stmts(b, total); }
-                    if let Some(b) = finally_body { stmts(b, total); }
-                }
-                _ => {}
-            }
+/// Conservative AST node count for an expression, used to keep the scope
+/// graph's per-scope node estimate conservative for assignment targets/loop
+/// patterns that name resolution does not otherwise walk.
+fn expr_node_count(e: &Expr) -> usize {
+    match &e.kind {
+        ExprKind::FormattedString(parts) => 1 + parts.iter().map(|p| match p {
+            FormattedPart::Expr(x) => expr_node_count(x),
+            _ => 0,
+        }).sum::<usize>(),
+        ExprKind::Var(_) | ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_)
+        | ExprKind::StrLit(_) | ExprKind::BytesLit(_) | ExprKind::Function { .. } => 1,
+        ExprKind::List(xs) => 1 + xs.iter().map(expr_node_count).sum::<usize>(),
+        ExprKind::Map(ps) => 1 + ps.iter().map(|(k, v)| 1 + expr_node_count(k) + expr_node_count(v)).sum::<usize>(),
+        ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Get(x, _) => 1 + expr_node_count(x),
+        ExprKind::Binary(_, a, b) => 1 + expr_node_count(a) + expr_node_count(b),
+        ExprKind::Call(c, args) => 1 + expr_node_count(c) + args.iter().map(|a| expr_node_count(&a.expr)).sum::<usize>(),
+        ExprKind::Index(a, b) => 1 + expr_node_count(a) + expr_node_count(b),
+        ExprKind::Slice { object, start, stop, step } => 1 + expr_node_count(object)
+            + [start, stop, step].into_iter().flatten().map(|p| expr_node_count(p)).sum::<usize>(),
+        ExprKind::IfExpr { cond, then_expr, else_expr } => 1 + expr_node_count(cond) + expr_node_count(then_expr) + expr_node_count(else_expr),
+        ExprKind::Construct { head, fields } => 1 + expr_node_count(head) + fields.iter().map(|(_, v)| expr_node_count(v)).sum::<usize>(),
+        ExprKind::Match { scrutinee, arms } => 1 + expr_node_count(scrutinee)
+            + arms.iter().map(|arm| {
+                arm.guard.as_ref().map(|g| expr_node_count(g)).unwrap_or(0)
+                    + match &arm.body {
+                        MatchBody::Expr(x) => expr_node_count(x),
+                        MatchBody::Block(_) => 1,
+                    }
+            }).sum::<usize>(),
+    }
+}
+
+fn collect_dotted_path_borrowed<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) -> bool {
+    fn collect<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => collect(inner, out),
+            ExprKind::Var(name) => { out.push(name.as_str()); true }
+            ExprKind::Get(object, name) => collect(object, out) && { out.push(name.as_str()); true },
+            _ => false,
         }
     }
-    fn expr(e: &Expr, total: &mut usize) {
-        if *total > 2000 { return; }
-        *total += 1;
-        match &e.kind {
-            ExprKind::FormattedString(parts) => for p in parts { if let FormattedPart::Expr(x) = p { expr(x, total); } },
-            ExprKind::Var(_) | ExprKind::NoneLit | ExprKind::BoolLit(_) | ExprKind::NumberLit(_)
-            | ExprKind::StrLit(_) | ExprKind::BytesLit(_) | ExprKind::Function { .. } => {}
-            ExprKind::List(xs) => for x in xs { expr(x, total); },
-            ExprKind::Map(ps) => for (k, v) in ps { expr(k, total); expr(v, total); },
-            ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Get(x, _) => expr(x, total),
-            ExprKind::Binary(_, a, b) => { expr(a, total); expr(b, total); }
-            ExprKind::Call(c, args) => { expr(c, total); for a in args { expr(&a.expr, total); } }
-            ExprKind::Index(a, b) => { expr(a, total); expr(b, total); }
-            ExprKind::Slice { object, start, stop, step } => {
-                expr(object, total);
-                for p in [start, stop, step].into_iter().flatten() { expr(p, total); }
-            }
-            ExprKind::IfExpr { cond, then_expr, else_expr } => { expr(cond, total); expr(then_expr, total); expr(else_expr, total); }
-            ExprKind::Construct { head, fields } => { expr(head, total); for (_, v) in fields { expr(v, total); } }
-            ExprKind::Match { scrutinee, arms } => {
-                expr(scrutinee, total);
-                for arm in arms {
-                    if let Some(g) = &arm.guard { expr(g, total); }
-                    match &arm.body { MatchBody::Expr(x) => expr(x, total), MatchBody::Block(b) => stmts(b, total) }
-                }
-            }
-        }
-    }
-    let mut total = 0usize;
-    stmts(body, &mut total);
-    total
+    collect(expr, out)
 }
 
 #[derive(Clone)]

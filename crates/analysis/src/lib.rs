@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 pub mod bindings;
 pub use bindings::{
-    collect_bindings, collect_block_bindings, collect_function_locals,
+    collect_bindings, collect_block_bindings, collect_function_locals, collect_function_locals_ref_sorted,
     collect_match_bindings_in_expr, collect_match_pattern_bindings, collect_pattern_bindings,
 };
 
@@ -20,9 +20,11 @@ pub struct Analysis {
 
 impl Analysis {
     pub fn analyze(stmts: &[Stmt], is_builtin: impl Fn(&str) -> bool) -> Self {
+        let top_level_bindings = collect_bindings(stmts);
+        let undefined = find_undefined_with_globals(stmts, &top_level_bindings, &is_builtin);
         Analysis {
-            top_level_bindings: collect_bindings(stmts),
-            undefined: find_undefined(stmts, is_builtin),
+            top_level_bindings,
+            undefined,
         }
     }
 }
@@ -47,19 +49,27 @@ pub struct UndefinedVar {
 /// potentially defined. It never rejects a program that could run.
 pub fn find_undefined(stmts: &[Stmt], is_builtin: impl Fn(&str) -> bool) -> Vec<UndefinedVar> {
     let globals = collect_bindings(stmts);
+    find_undefined_with_globals(stmts, &globals, &is_builtin)
+}
+
+fn find_undefined_with_globals(
+    stmts: &[Stmt],
+    globals: &HashSet<String>,
+    is_builtin: &impl Fn(&str) -> bool,
+) -> Vec<UndefinedVar> {
     let mut out = Vec::new();
-    let mut scopes: Vec<HashSet<String>> = Vec::new();
-    walk_block(stmts, &globals, &mut scopes, &is_builtin, &mut out);
+    let mut scopes: Vec<Vec<&str>> = Vec::new();
+    walk_block(stmts, globals, &mut scopes, is_builtin, &mut out);
     out
 }
 
 /// Check the root name of every variant pattern head (the path prefix is
 /// evaluated with ordinary lookup at runtime).
-fn walk_pattern_heads(
-    pattern: &Pattern,
+fn walk_pattern_heads<'a>(
+    pattern: &'a Pattern,
     line: usize,
     globals: &HashSet<String>,
-    scopes: &[HashSet<String>],
+    scopes: &[Vec<&'a str>],
     is_builtin: &impl Fn(&str) -> bool,
     out: &mut Vec<UndefinedVar>,
 ) {
@@ -73,10 +83,10 @@ fn walk_pattern_heads(
     }
 }
 
-fn walk_block(
-    stmts: &[Stmt],
+fn walk_block<'a>(
+    stmts: &'a [Stmt],
     globals: &HashSet<String>,
-    scopes: &mut Vec<HashSet<String>>,
+    scopes: &mut Vec<Vec<&'a str>>,
     is_builtin: &impl Fn(&str) -> bool,
     out: &mut Vec<UndefinedVar>,
 ) {
@@ -85,16 +95,16 @@ fn walk_block(
     }
 }
 
-fn walk_function(
-    name: Option<&str>,
-    params: &[Param],
-    body: &[Stmt],
+fn walk_function<'a>(
+    name: Option<&'a str>,
+    params: &'a [Param],
+    body: &'a [Stmt],
     globals: &HashSet<String>,
-    scopes: &mut Vec<HashSet<String>>,
+    scopes: &mut Vec<Vec<&'a str>>,
     is_builtin: &impl Fn(&str) -> bool,
     out: &mut Vec<UndefinedVar>,
 ) {
-    let locals = collect_function_locals(name, params, body);
+    let locals = bindings::collect_function_locals_ref_sorted(name, params, body);
     scopes.push(locals);
     // Defaults are evaluated in the function's own frame (SPEC §6.3), so
     // their references resolve against these locals, captures, and globals.
@@ -107,10 +117,10 @@ fn walk_function(
     scopes.pop();
 }
 
-fn walk_stmt(
-    stmt: &Stmt,
+fn walk_stmt<'a>(
+    stmt: &'a Stmt,
     globals: &HashSet<String>,
-    scopes: &mut Vec<HashSet<String>>,
+    scopes: &mut Vec<Vec<&'a str>>,
     is_builtin: &impl Fn(&str) -> bool,
     out: &mut Vec<UndefinedVar>,
 ) {
@@ -166,10 +176,10 @@ fn walk_stmt(
     }
 }
 
-fn walk_expr(
-    expr: &Expr,
+fn walk_expr<'a>(
+    expr: &'a Expr,
     globals: &HashSet<String>,
-    scopes: &mut Vec<HashSet<String>>,
+    scopes: &mut Vec<Vec<&'a str>>,
     is_builtin: &impl Fn(&str) -> bool,
     out: &mut Vec<UndefinedVar>,
 ) {
@@ -252,11 +262,11 @@ fn check_reference(
     name: &str,
     line: usize,
     globals: &HashSet<String>,
-    scopes: &[HashSet<String>],
+    scopes: &[Vec<&str>],
     is_builtin: &impl Fn(&str) -> bool,
     out: &mut Vec<UndefinedVar>,
 ) {
-    if scopes.iter().rev().any(|scope| scope.contains(name)) {
+    if scopes.iter().rev().any(|scope| scope.binary_search(&name).is_ok()) {
         return;
     }
     if globals.contains(name) || is_builtin(name) {
@@ -267,7 +277,6 @@ fn check_reference(
     }
     out.push(UndefinedVar { name: name.to_string(), line });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

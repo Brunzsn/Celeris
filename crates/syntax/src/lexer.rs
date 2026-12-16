@@ -227,42 +227,56 @@ fn find_unterminated_in_parts(parts: &[FStrPart]) -> Option<(usize, usize, Span,
     None
 }
 
-struct Lexer {
-    chars: Vec<char>,
-    /// Byte offset of each char position (len = chars.len() + 1).
-    offsets: Vec<usize>,
+#[inline]
+fn is_ascii_ws_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+struct Lexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
     pos: usize,
     line: usize,
     col: usize,
 }
 
-impl Lexer {
-    fn peek(&self) -> Option<char> { self.chars.get(self.pos).copied() }
-    fn peek_next(&self) -> Option<char> { self.chars.get(self.pos + 1).copied() }
-    fn bump(&mut self) -> Option<char> {
-        let ch = self.peek()?;
+impl<'a> Lexer<'a> {
+    #[inline]
+    fn peek_byte(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
+    #[inline]
+    fn byte_at(&self, offset: usize) -> Option<u8> { self.bytes.get(offset).copied() }
+    #[inline]
+    fn char_at(&self, i: usize) -> Option<char> { self.src.get(i..).and_then(|s| s.chars().next()) }
+    #[inline]
+    fn bump_ascii(&mut self) {
+        let b = self.bytes[self.pos];
         self.pos += 1;
-        if ch == '\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
-        Some(ch)
+        if b == b'\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
     }
-    fn byte_at(&self, pos: usize) -> usize {
-        self.offsets.get(pos).copied().unwrap_or_else(|| self.offsets.last().copied().unwrap_or(0))
+    #[inline]
+    fn bump_char(&mut self) -> Option<char> {
+        let b = *self.bytes.get(self.pos)?;
+        if b < 0x80 {
+            self.pos += 1;
+            if b == b'\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
+            Some(b as char)
+        } else {
+            let ch = self.src[self.pos..].chars().next()?;
+            self.pos += ch.len_utf8();
+            if ch == '\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
+            Some(ch)
+        }
     }
     fn error(&self, msg: impl Into<String>) -> LexError {
-        LexError { msg: msg.into(), line: self.line, col: self.col, span: Span::point(self.byte_at(self.pos)), is_eof: false }
+        LexError { msg: msg.into(), line: self.line, col: self.col, span: Span::point(self.pos), is_eof: false }
     }
     fn error_from(&self, line: usize, col: usize, start_pos: usize, msg: impl Into<String>, is_eof: bool) -> LexError {
-        let start = self.byte_at(start_pos);
-        let end = self.byte_at(self.pos).max(start);
-        LexError { msg: msg.into(), line, col, span: Span::new(start, end), is_eof }
+        let end = self.pos.max(start_pos);
+        LexError { msg: msg.into(), line, col, span: Span::new(start_pos, end), is_eof }
     }
+    #[inline]
     fn token(&self, kind: TokenKind, line: usize, col: usize, start_pos: usize) -> Token {
-        Token {
-            kind,
-            line,
-            col,
-            span: Span::new(self.byte_at(start_pos), self.byte_at(self.pos)),
-        }
+        Token { kind, line, col, span: Span::new(start_pos, self.pos) }
     }
 
     fn skip_ws_and_comments(
@@ -271,55 +285,87 @@ impl Lexer {
         mut trivia: Option<&mut Vec<Trivia>>,
     ) -> Result<(), LexError> {
         loop {
-            match self.peek() {
-                Some(c) if c.is_whitespace() => {
+            match self.peek_byte() {
+                Some(b) if b < 0x80 && is_ascii_ws_byte(b) => {
                     // A real newline is a significant token (SPEC 3.1). Newlines
                     // inside block comments are consumed below without emitting one.
-                    if c == '\n' {
+                    if b == b'\n' {
                         let start_pos = self.pos;
                         let (line, col) = (self.line, self.col);
-                        self.bump();
+                        self.bump_ascii();
                         tokens.push(self.token(TokenKind::Newline, line, col, start_pos));
                     } else {
                         let start_pos = self.pos;
-                        while matches!(self.peek(), Some(c) if c.is_whitespace() && c != '\n') {
-                            self.bump();
+                        while let Some(nb) = self.peek_byte() {
+                            if nb == b'\n' { break; }
+                            if nb < 0x80 {
+                                if !is_ascii_ws_byte(nb) { break; }
+                                self.bump_ascii();
+                            } else {
+                                let ch = self.char_at(self.pos).expect("valid char boundary");
+                                if !ch.is_whitespace() { break; }
+                                self.bump_char();
+                            }
                         }
                         if let Some(trivia) = trivia.as_deref_mut() {
                             trivia.push(Trivia {
                                 kind: TriviaKind::Whitespace,
-                                span: Span::new(self.byte_at(start_pos), self.byte_at(self.pos)),
+                                span: Span::new(start_pos, self.pos),
                             });
                         }
                     }
                 }
-                Some('/') if self.peek_next() == Some('/') => {
+                Some(b) if b >= 0x80 => {
+                    let ch = self.char_at(self.pos).expect("valid char boundary");
+                    if !ch.is_whitespace() { return Ok(()); }
                     let start_pos = self.pos;
-                    while let Some(c) = self.peek() { if c == '\n' { break; } self.bump(); }
+                    while let Some(ch) = self.char_at(self.pos) {
+                        if ch == '\n' || !ch.is_whitespace() { break; }
+                        self.bump_char();
+                    }
                     if let Some(trivia) = trivia.as_deref_mut() {
                         trivia.push(Trivia {
-                            kind: TriviaKind::LineComment,
-                            span: Span::new(self.byte_at(start_pos), self.byte_at(self.pos)),
+                            kind: TriviaKind::Whitespace,
+                            span: Span::new(start_pos, self.pos),
                         });
                     }
                 }
-                Some('/') if self.peek_next() == Some('*') => {
+                Some(b'/') if self.byte_at(self.pos + 1) == Some(b'/') => {
                     let start_pos = self.pos;
-                    let start_line = self.line; let start_col = self.col;
-                    self.bump(); self.bump();
+                    self.pos += 2;
+                    self.col += 2;
+                    while let Some(&cb) = self.bytes.get(self.pos) {
+                        if cb == b'\n' { break; }
+                        if cb < 0x80 { self.pos += 1; self.col += 1; } else { self.bump_char(); }
+                    }
+                    if let Some(trivia) = trivia.as_deref_mut() {
+                        trivia.push(Trivia {
+                            kind: TriviaKind::LineComment,
+                            span: Span::new(start_pos, self.pos),
+                        });
+                    }
+                }
+                Some(b'/') if self.byte_at(self.pos + 1) == Some(b'*') => {
+                    let start_pos = self.pos;
+                    let start_line = self.line;
+                    let start_col = self.col;
+                    self.pos += 2;
+                    self.col += 2;
                     let mut depth = 1usize;
                     while depth > 0 {
-                        match self.peek() {
+                        match self.peek_byte() {
                             None => return Err(self.error_from(start_line, start_col, start_pos, "unterminated block comment", true)),
-                            Some('/') if self.peek_next() == Some('*') => { self.bump(); self.bump(); depth += 1; }
-                            Some('*') if self.peek_next() == Some('/') => { self.bump(); self.bump(); depth -= 1; }
-                            Some(_) => { self.bump(); }
+                            Some(b'/') if self.byte_at(self.pos + 1) == Some(b'*') => { self.pos += 2; self.col += 2; depth += 1; }
+                            Some(b'*') if self.byte_at(self.pos + 1) == Some(b'/') => { self.pos += 2; self.col += 2; depth -= 1; }
+                            Some(b'\n') => { self.bump_ascii(); }
+                            Some(cb) if cb < 0x80 => { self.bump_ascii(); }
+                            Some(_) => { self.bump_char(); }
                         }
                     }
                     if let Some(trivia) = trivia.as_deref_mut() {
                         trivia.push(Trivia {
                             kind: TriviaKind::BlockComment,
-                            span: Span::new(self.byte_at(start_pos), self.byte_at(self.pos)),
+                            span: Span::new(start_pos, self.pos),
                         });
                     }
                 }
@@ -328,16 +374,43 @@ impl Lexer {
         }
     }
 
-    fn lex_string(&mut self, quote: char, start_pos: usize) -> Result<String, LexError> {
-        self.bump(); // opening quote
+    fn lex_string(&mut self, quote: u8, start_pos: usize) -> Result<String, LexError> {
+        self.bump_ascii(); // opening quote
+        let content_start = self.pos;
+        // Fast path: a string without escapes is just a slice copy.
+        let mut i = content_start;
+        let mut chars = 0usize;
+        while let Some(&b) = self.bytes.get(i) {
+            if b == quote {
+                let out = self.src[content_start..i].to_string();
+                self.pos = i + 1;
+                self.col += chars + 1;
+                return Ok(out);
+            }
+            if b == b'\\' || b == b'\n' { break; }
+            if b < 0x80 {
+                i += 1;
+                chars += 1;
+            } else {
+                let ch = self.src[i..].chars().next().expect("valid char boundary");
+                i += ch.len_utf8();
+                chars += 1;
+            }
+        }
         let mut out = String::new();
+        if i > content_start {
+            out.push_str(&self.src[content_start..i]);
+            self.pos = i;
+            self.col += chars;
+        }
+        let quote_ch = quote as char;
         loop {
-            match self.bump() {
+            match self.bump_char() {
                 None => return Err(self.error_from(self.line, self.col, start_pos, "unterminated string", true)),
-                Some(c) if c == quote => return Ok(out),
+                Some(c) if c == quote_ch => return Ok(out),
                 Some('\n') => return Err(self.error("unterminated string (newline in string)")),
                 Some('\\') => {
-                    match self.bump() {
+                    match self.bump_char() {
                         None => return Err(self.error_from(self.line, self.col, start_pos, "unterminated string", true)),
                         Some('n') => out.push('\n'),
                         Some('t') => out.push('\t'),
@@ -355,16 +428,18 @@ impl Lexer {
     }
 
     fn lex_bytes(&mut self, start_pos: usize) -> Result<Vec<u8>, LexError> {
-        self.bump(); // leading 'b'
-        let quote = self.bump().expect("quote after b checked by caller");
+        self.bump_ascii(); // leading 'b'
+        let quote = self.peek_byte().expect("quote after b checked by caller");
+        self.bump_ascii();
         let mut out: Vec<u8> = Vec::new();
+        let quote_ch = quote as char;
         loop {
-            match self.bump() {
+            match self.bump_char() {
                 None => return Err(self.error_from(self.line, self.col, start_pos, "unterminated bytes literal", true)),
-                Some(c) if c == quote => return Ok(out),
+                Some(c) if c == quote_ch => return Ok(out),
                 Some('\n') => return Err(self.error("unterminated bytes literal (newline in bytes literal)")),
                 Some('\\') => {
-                    match self.bump() {
+                    match self.bump_char() {
                         None => return Err(self.error_from(self.line, self.col, start_pos, "unterminated bytes literal", true)),
                         Some('n') => out.push(b'\n'),
                         Some('t') => out.push(b'\t'),
@@ -374,12 +449,12 @@ impl Lexer {
                         Some('"') => out.push(b'"'),
                         Some('\'') => out.push(b'\''),
                         Some('x') => {
-                            let hi = match self.bump() {
+                            let hi = match self.bump_char() {
                                 None => return Err(self.error_from(self.line, self.col, start_pos, "unterminated bytes literal", true)),
                                 Some(c) if c.is_ascii_hexdigit() => c,
                                 Some(_) => return Err(self.error("invalid hex escape in bytes literal (expected two hex digits)")),
                             };
-                            let lo = match self.bump() {
+                            let lo = match self.bump_char() {
                                 None => return Err(self.error_from(self.line, self.col, start_pos, "unterminated bytes literal", true)),
                                 Some(c) if c.is_ascii_hexdigit() => c,
                                 Some(_) => return Err(self.error("invalid hex escape in bytes literal (expected two hex digits)")),
@@ -404,7 +479,7 @@ impl Lexer {
 
     fn formatted_newline_error(&mut self) -> LexError {
         let start_pos = self.pos;
-        self.bump(); // the newline
+        self.bump_ascii(); // the newline
         self.error_from(self.line, self.col, start_pos, "unterminated formatted string (newline in formatted string)", false)
     }
 
@@ -413,7 +488,7 @@ impl Lexer {
             msg: "unterminated formatted string".to_string(),
             line: self.line,
             col: self.col,
-            span: Span::point(self.byte_at(self.pos)),
+            span: Span::point(self.pos),
             is_eof: true,
         }
     }
@@ -422,24 +497,34 @@ impl Lexer {
     /// anywhere in a formatted string is a lex error.
     fn skip_ws_interp(&mut self) -> Result<(), LexError> {
         loop {
-            match self.peek() {
-                Some('\n') => return Err(self.formatted_newline_error()),
-                Some(c) if c.is_whitespace() => { self.bump(); }
-                Some('/') if self.peek_next() == Some('/') => {
-                    while let Some(c) = self.peek() { if c == '\n' { break; } self.bump(); }
+            match self.peek_byte() {
+                Some(b'\n') => return Err(self.formatted_newline_error()),
+                Some(b) if b < 0x80 && is_ascii_ws_byte(b) => { self.bump_ascii(); }
+                Some(b) if b >= 0x80 => {
+                    let ch = self.char_at(self.pos).expect("valid char boundary");
+                    if ch.is_whitespace() { self.bump_char(); } else { return Ok(()); }
                 }
-                Some('/') if self.peek_next() == Some('*') => {
+                Some(b'/') if self.byte_at(self.pos + 1) == Some(b'/') => {
+                    while let Some(&cb) = self.bytes.get(self.pos) {
+                        if cb == b'\n' { break; }
+                        if cb < 0x80 { self.pos += 1; self.col += 1; } else { self.bump_char(); }
+                    }
+                }
+                Some(b'/') if self.byte_at(self.pos + 1) == Some(b'*') => {
                     let start_pos = self.pos;
-                    let start_line = self.line; let start_col = self.col;
-                    self.bump(); self.bump();
+                    let start_line = self.line;
+                    let start_col = self.col;
+                    self.pos += 2;
+                    self.col += 2;
                     let mut depth = 1usize;
                     while depth > 0 {
-                        match self.peek() {
+                        match self.peek_byte() {
                             None => return Err(self.error_from(start_line, start_col, start_pos, "unterminated block comment", true)),
-                            Some('\n') => return Err(self.formatted_newline_error()),
-                            Some('/') if self.peek_next() == Some('*') => { self.bump(); self.bump(); depth += 1; }
-                            Some('*') if self.peek_next() == Some('/') => { self.bump(); self.bump(); depth -= 1; }
-                            Some(_) => { self.bump(); }
+                            Some(b'\n') => return Err(self.formatted_newline_error()),
+                            Some(b'/') if self.byte_at(self.pos + 1) == Some(b'*') => { self.pos += 2; self.col += 2; depth += 1; }
+                            Some(b'*') if self.byte_at(self.pos + 1) == Some(b'/') => { self.pos += 2; self.col += 2; depth -= 1; }
+                            Some(cb) if cb < 0x80 => { self.bump_ascii(); }
+                            Some(_) => { self.bump_char(); }
                         }
                     }
                 }
@@ -453,60 +538,84 @@ impl Lexer {
     /// quote). True only if that string closes on this line and a matching
     /// interpolation-closing `}` still follows it; otherwise the quote is
     /// the outer closer reached before the interpolation's `}`.
-    fn quote_starts_inner_string(&self, quote: char) -> bool {
+    fn quote_starts_inner_string(&self, quote: u8) -> bool {
         // Phase 1: find the candidate string's closing quote.
         let mut i = self.pos + 1;
         loop {
-            match self.chars.get(i).copied() {
-                None | Some('\n') => return false,
-                Some('\\') => { i += 2; }
-                Some(c) if c == quote => { i += 1; break; }
-                Some(_) => { i += 1; }
+            match self.bytes.get(i).copied() {
+                None | Some(b'\n') => return false,
+                Some(b'\\') => {
+                    i += 1;
+                    match self.char_at(i) {
+                        Some(ch) => i += ch.len_utf8(),
+                        None => return false,
+                    }
+                }
+                Some(b) if b == quote => { i += 1; break; }
+                Some(b) if b < 0x80 => { i += 1; }
+                Some(_) => {
+                    let ch = self.char_at(i).expect("valid char boundary");
+                    i += ch.len_utf8();
+                }
             }
         }
         // Phase 2: scan the rest of the line (skipping nested strings and
         // tracking brackets) for the interpolation's closing `}`.
         let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
-        while let Some(c) = self.chars.get(i).copied() {
+        while let Some(&c) = self.bytes.get(i) {
             match c {
-                '\n' => return false,
-                '"' | '\'' => {
+                b'\n' => return false,
+                b'"' | b'\'' => {
                     // Skip a nested string literal.
                     let q = c;
                     i += 1;
                     loop {
-                        match self.chars.get(i).copied() {
-                            None | Some('\n') => return false,
-                            Some('\\') => { i += 2; }
+                        match self.bytes.get(i).copied() {
+                            None | Some(b'\n') => return false,
+                            Some(b'\\') => {
+                                i += 1;
+                                match self.char_at(i) {
+                                    Some(ch) => i += ch.len_utf8(),
+                                    None => return false,
+                                }
+                            }
                             Some(c2) if c2 == q => { i += 1; break; }
-                            Some(_) => { i += 1; }
+                            Some(b2) if b2 < 0x80 => { i += 1; }
+                            Some(_) => {
+                                let ch = self.char_at(i).expect("valid char boundary");
+                                i += ch.len_utf8();
+                            }
                         }
                     }
                 }
-                '(' => { paren += 1; i += 1; }
-                ')' => { if paren > 0 { paren -= 1; } i += 1; }
-                '[' => { bracket += 1; i += 1; }
-                ']' => { if bracket > 0 { bracket -= 1; } i += 1; }
-                '{' => { brace += 1; i += 1; }
-                '}' => {
+                b'(' => { paren += 1; i += 1; }
+                b')' => { if paren > 0 { paren -= 1; } i += 1; }
+                b'[' => { bracket += 1; i += 1; }
+                b']' => { if bracket > 0 { bracket -= 1; } i += 1; }
+                b'{' => { brace += 1; i += 1; }
+                b'}' => {
                     if paren == 0 && bracket == 0 && brace == 0 { return true; }
                     if brace > 0 { brace -= 1; }
                     i += 1;
                 }
-                _ => { i += 1; }
+                b if b < 0x80 => { i += 1; }
+                _ => {
+                    let ch = self.char_at(i).expect("valid char boundary");
+                    i += ch.len_utf8();
+                }
             }
         }
         false
     }
     /// Lex the tokens of one interpolation body (the text after `{`).
     /// Stops at the matching top-level `}`, the closing outer quote, or EOF.
-    fn lex_interp_tokens(&mut self, outer_quote: char) -> Result<InterpOutcome, LexError> {
+    fn lex_interp_tokens(&mut self, outer_quote: u8) -> Result<InterpOutcome, LexError> {
         let mut tokens: Vec<Token> = Vec::new();
         let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
         let mut prev_operand_end = false;
         loop {
             self.skip_ws_interp()?;
-            let Some(ch) = self.peek() else {
+            let Some(ch) = self.peek_byte() else {
                 return Ok(InterpOutcome::UnterminatedEof { tokens });
             };
             // A same-quote character where an operand just ended is the
@@ -515,12 +624,12 @@ impl Lexer {
             // an inner string is matched as a string so that e.g. adjacent
             // string literals produce the normal expression parse error.
             if ch == outer_quote && prev_operand_end && !self.quote_starts_inner_string(ch) {
-                self.bump();
+                self.bump_ascii();
                 return Ok(InterpOutcome::UnterminatedQuote { tokens });
             }
-            if ch == '}' && paren == 0 && bracket == 0 && brace == 0 {
+            if ch == b'}' && paren == 0 && bracket == 0 && brace == 0 {
                 let (end_line, end_col) = (self.line, self.col);
-                self.bump();
+                self.bump_ascii();
                 return Ok(InterpOutcome::Closed { tokens, end_line, end_col });
             }
             let tok = match self.lex_one_token() {
@@ -565,17 +674,18 @@ impl Lexer {
     /// Lex a formatted string literal. The lexer is positioned on the `f`;
     /// the next character is the opening quote.
     fn lex_formatted_string(&mut self) -> Result<Vec<FStrPart>, LexError> {
-        self.bump(); // 'f'
-        let quote = self.bump().expect("opening quote checked by caller");
+        self.bump_ascii(); // 'f'
+        let quote = self.peek_byte().expect("opening quote checked by caller");
+        self.bump_ascii();
         let mut parts: Vec<FStrPart> = Vec::new();
         let mut literal = String::new();
         loop {
-            match self.peek() {
+            match self.peek_byte() {
                 None => return Err(self.formatted_eof_error()),
-                Some('\n') => return Err(self.formatted_newline_error()),
-                Some('\\') => {
-                    self.bump();
-                    match self.bump() {
+                Some(b'\n') => return Err(self.formatted_newline_error()),
+                Some(b'\\') => {
+                    self.bump_ascii();
+                    match self.bump_char() {
                         None => return Err(self.formatted_eof_error()),
                         Some('n') => literal.push('\n'),
                         Some('t') => literal.push('\t'),
@@ -587,83 +697,106 @@ impl Lexer {
                         Some(other) => return Err(self.error(format!("unknown escape sequence '\\{}'", other))),
                     }
                 }
-                Some(c) if c == quote => {
-                    self.bump();
+                Some(b) if b == quote => {
+                    self.bump_ascii();
                     if !literal.is_empty() { parts.push(FStrPart::Text(std::mem::take(&mut literal))); }
                     return Ok(parts);
                 }
-                Some('{') if self.peek_next() == Some('{') => {
-                    self.bump(); self.bump();
+                Some(b'{') if self.byte_at(self.pos + 1) == Some(b'{') => {
+                    self.pos += 2;
+                    self.col += 2;
                     literal.push('{');
                 }
-                Some('{') => {
+                Some(b'{') => {
                     let open_pos = self.pos;
                     let (line, col) = (self.line, self.col);
-                    self.bump();
+                    self.bump_ascii();
                     if !literal.is_empty() { parts.push(FStrPart::Text(std::mem::take(&mut literal))); }
                     match self.lex_interp_tokens(quote)? {
                         InterpOutcome::Closed { tokens, end_line, end_col } => {
-                            let span = Span::new(self.byte_at(open_pos), self.byte_at(self.pos));
+                            let span = Span::new(open_pos, self.pos);
                             parts.push(FStrPart::Expr { tokens, line, col, end_line, end_col, span });
                         }
                         InterpOutcome::UnterminatedQuote { tokens } => {
                             // Surface the innermost unterminated interpolation, if any.
-                            let span = Span::new(self.byte_at(open_pos), self.byte_at(self.pos));
+                            let span = Span::new(open_pos, self.pos);
                             let (line, col, span, is_eof) = find_unterminated_in_tokens(&tokens).unwrap_or((line, col, span, false));
                             parts.push(FStrPart::Unterminated { line, col, span, is_eof });
                             return Ok(parts);
                         }
                         InterpOutcome::UnterminatedEof { tokens } => {
-                            let span = Span::new(self.byte_at(open_pos), self.byte_at(self.pos));
+                            let span = Span::new(open_pos, self.pos);
                             let (line, col, span, is_eof) = find_unterminated_in_tokens(&tokens).unwrap_or((line, col, span, true));
                             parts.push(FStrPart::Unterminated { line, col, span, is_eof });
                             return Ok(parts);
                         }
                     }
                 }
-                Some('}') if self.peek_next() == Some('}') => {
-                    self.bump(); self.bump();
+                Some(b'}') if self.byte_at(self.pos + 1) == Some(b'}') => {
+                    self.pos += 2;
+                    self.col += 2;
                     literal.push('}');
                 }
-                Some('}') => {
+                Some(b'}') => {
                     let brace_pos = self.pos;
                     let (line, col) = (self.line, self.col);
-                    self.bump();
+                    self.bump_ascii();
                     if !literal.is_empty() { parts.push(FStrPart::Text(std::mem::take(&mut literal))); }
-                    let span = Span::new(self.byte_at(brace_pos), self.byte_at(self.pos));
+                    let span = Span::new(brace_pos, self.pos);
                     parts.push(FStrPart::UnmatchedBrace { line, col, span });
                 }
-                Some(c) => { self.bump(); literal.push(c); }
+                Some(b) if b < 0x80 => { self.bump_ascii(); literal.push(b as char); }
+                Some(_) => { let ch = self.bump_char().expect("valid char boundary"); literal.push(ch); }
             }
         }
     }
 
     fn lex_number(&mut self) -> Result<Number, String> {
-        let mut text = String::new();
+        let start = self.pos;
         let mut is_float = false;
-        while let Some(c) = self.peek() { if c.is_ascii_digit() { text.push(c); self.bump(); } else { break; } }
-        if self.peek() == Some('.') && self.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        let mut int_val: u64 = 0;
+        let mut overflow = false;
+        let take_digit = |lx: &mut Self, int_val: &mut u64, overflow: &mut bool| {
+            let d = (lx.bytes[lx.pos] - b'0') as u64;
+            lx.bump_ascii();
+            if !*overflow {
+                match int_val.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                    Some(v) => *int_val = v,
+                    None => *overflow = true,
+                }
+            }
+        };
+        while let Some(b) = self.peek_byte() {
+            if b.is_ascii_digit() { take_digit(self, &mut int_val, &mut overflow); } else { break; }
+        }
+        if self.peek_byte() == Some(b'.') && self.byte_at(self.pos + 1).map(|b| b.is_ascii_digit()).unwrap_or(false) {
             is_float = true;
-            text.push(self.bump().unwrap());
-            while let Some(c) = self.peek() { if c.is_ascii_digit() { text.push(c); self.bump(); } else { break; } }
+            self.bump_ascii();
+            while let Some(b) = self.peek_byte() {
+                if b.is_ascii_digit() { take_digit(self, &mut int_val, &mut overflow); } else { break; }
+            }
         }
         // Exponent is only consumed when digits actually follow (so 1e stays 1 + ident e).
         let exp_start = self.pos;
         let has_exp_digits = {
             let mut i = exp_start + 1;
-            if matches!(self.chars.get(i), Some('+') | Some('-')) { i += 1; }
-            self.chars.get(i).map(|c| c.is_ascii_digit()).unwrap_or(false)
+            if matches!(self.byte_at(i), Some(b'+') | Some(b'-')) { i += 1; }
+            self.byte_at(i).map(|b| b.is_ascii_digit()).unwrap_or(false)
         };
-        if matches!(self.peek(), Some('e') | Some('E')) && has_exp_digits {
+        if matches!(self.peek_byte(), Some(b'e') | Some(b'E')) && has_exp_digits {
             is_float = true;
-            text.push(self.bump().unwrap());
-            if matches!(self.peek(), Some('+') | Some('-')) { text.push(self.bump().unwrap()); }
-            while let Some(c) = self.peek() { if c.is_ascii_digit() { text.push(c); self.bump(); } else { break; } }
+            self.bump_ascii();
+            if matches!(self.peek_byte(), Some(b'+') | Some(b'-')) { self.bump_ascii(); }
+            while let Some(b) = self.peek_byte() {
+                if b.is_ascii_digit() { self.bump_ascii(); } else { break; }
+            }
         }
         if is_float {
-            Ok(Number::Float(text.parse::<f64>().unwrap_or(0.0)))
+            Ok(Number::Float(self.src[start..self.pos].parse::<f64>().unwrap_or(0.0)))
+        } else if overflow || int_val > i64::MAX as u64 {
+            Err("integer literal out of range".to_string())
         } else {
-            text.parse::<i64>().map(Number::Int).map_err(|_| "integer literal out of range".to_string())
+            Ok(Number::Int(int_val as i64))
         }
     }
 }
@@ -679,22 +812,41 @@ pub fn lex_with_trivia(source: &str) -> Result<Lexed, LexError> {
 }
 
 fn lex_impl(source: &str, preserve_trivia: bool) -> Result<Lexed, LexError> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut offsets = Vec::with_capacity(chars.len() + 1);
-    let mut offset = 0usize;
-    offsets.push(0);
-    for ch in &chars {
-        offset += ch.len_utf8();
-        offsets.push(offset);
-    }
-    let mut lx = Lexer { chars, offsets, pos: 0, line: 1, col: 1 };
-    let mut tokens = Vec::new();
+    let mut lx = Lexer { src: source, bytes: source.as_bytes(), pos: 0, line: 1, col: 1 };
+    let mut tokens = Vec::with_capacity(source.len() / 6 + 16);
     let mut trivia = Vec::new();
     loop {
         if preserve_trivia {
             lx.skip_ws_and_comments(&mut tokens, Some(&mut trivia))?;
         } else {
-            lx.skip_ws_and_comments(&mut tokens, None)?;
+            loop {
+                match lx.peek_byte() {
+                    Some(b' ') | Some(b'\t') | Some(b'\r') | Some(0x0B) | Some(0x0C) => {
+                        while let Some(wb) = lx.peek_byte() {
+                            if wb < 0x80 && is_ascii_ws_byte(wb) && wb != b'\n' {
+                                lx.bump_ascii();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    Some(b'\n') => {
+                        let start_pos = lx.pos;
+                        let (line, col) = (lx.line, lx.col);
+                        lx.bump_ascii();
+                        tokens.push(lx.token(TokenKind::Newline, line, col, start_pos));
+                    }
+                    Some(b'/') if matches!(lx.byte_at(lx.pos + 1), Some(b'/') | Some(b'*')) => {
+                        lx.skip_ws_and_comments(&mut tokens, None)?;
+                    }
+                    Some(b) if b >= 0x80 => {
+                        let before = lx.pos;
+                        lx.skip_ws_and_comments(&mut tokens, None)?;
+                        if lx.pos == before { break; }
+                    }
+                    _ => break,
+                }
+            }
         }
         let tok = lx.lex_one_token()?;
         let is_eof = matches!(tok.kind, TokenKind::Eof);
@@ -703,74 +855,77 @@ fn lex_impl(source: &str, preserve_trivia: bool) -> Result<Lexed, LexError> {
     }
 }
 
-impl Lexer {
+impl Lexer<'_> {
     fn lex_one_token(&mut self) -> Result<Token, LexError> {
         let line = self.line; let col = self.col;
         let start_pos = self.pos;
-        let Some(ch) = self.peek() else {
+        let Some(ch) = self.peek_byte() else {
             return Ok(self.token(TokenKind::Eof, line, col, start_pos));
         };
         let kind = match ch {
-            '(' => { self.bump(); TokenKind::LParen }
-            ')' => { self.bump(); TokenKind::RParen }
-            '[' => { self.bump(); TokenKind::LBracket }
-            ']' => { self.bump(); TokenKind::RBracket }
-            '{' => { self.bump(); TokenKind::LBrace }
-            '}' => { self.bump(); TokenKind::RBrace }
-            ',' => { self.bump(); TokenKind::Comma }
-            ':' => { self.bump(); TokenKind::Colon }
-            ';' => { self.bump(); TokenKind::Semi }
-            '.' if self.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false) => TokenKind::Number(match self.lex_number() { Ok(n) => n, Err(msg) => return Err(self.error_from(line, col, start_pos, msg, false)) }),
-            '.' => { self.bump(); TokenKind::Dot }
-            '+' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::PlusEq } else { TokenKind::Plus } }
-            '-' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::MinusEq } else { TokenKind::Minus } }
-            '%' => { self.bump(); if self.peek() == Some('=') { self.bump(); TokenKind::PercentEq } else { TokenKind::Percent } }
-            '*' => {
-                self.bump();
-                if self.peek() == Some('*') {
-                    self.bump();
-                    if self.peek() == Some('=') { self.bump(); TokenKind::StarStarEq } else { TokenKind::StarStar }
-                } else if self.peek() == Some('=') { self.bump(); TokenKind::StarEq } else { TokenKind::Star }
+            b'(' => { self.bump_ascii(); TokenKind::LParen }
+            b')' => { self.bump_ascii(); TokenKind::RParen }
+            b'[' => { self.bump_ascii(); TokenKind::LBracket }
+            b']' => { self.bump_ascii(); TokenKind::RBracket }
+            b'{' => { self.bump_ascii(); TokenKind::LBrace }
+            b'}' => { self.bump_ascii(); TokenKind::RBrace }
+            b',' => { self.bump_ascii(); TokenKind::Comma }
+            b':' => { self.bump_ascii(); TokenKind::Colon }
+            b';' => { self.bump_ascii(); TokenKind::Semi }
+            b'.' if self.byte_at(self.pos + 1).map(|c| c.is_ascii_digit()).unwrap_or(false) => TokenKind::Number(match self.lex_number() { Ok(n) => n, Err(msg) => return Err(self.error_from(line, col, start_pos, msg, false)) }),
+            b'.' => { self.bump_ascii(); TokenKind::Dot }
+            b'+' => { self.bump_ascii(); if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::PlusEq } else { TokenKind::Plus } }
+            b'-' => { self.bump_ascii(); if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::MinusEq } else { TokenKind::Minus } }
+            b'%' => { self.bump_ascii(); if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::PercentEq } else { TokenKind::Percent } }
+            b'*' => {
+                self.bump_ascii();
+                if self.peek_byte() == Some(b'*') {
+                    self.bump_ascii();
+                    if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::StarStarEq } else { TokenKind::StarStar }
+                } else if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::StarEq } else { TokenKind::Star }
             }
-            '/' => {
-                self.bump();
-                if self.peek() == Some('=') { self.bump(); TokenKind::SlashEq } else { TokenKind::Slash }
+            b'/' => {
+                self.bump_ascii();
+                if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::SlashEq } else { TokenKind::Slash }
             }
-            '=' => {
-                self.bump();
-                if self.peek() == Some('=') { self.bump(); TokenKind::EqEq }
-                else if self.peek() == Some('>') { self.bump(); TokenKind::Arrow }
+            b'=' => {
+                self.bump_ascii();
+                if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::EqEq }
+                else if self.peek_byte() == Some(b'>') { self.bump_ascii(); TokenKind::Arrow }
                 else { TokenKind::Assign }
             }
-            '!' => {
-                if self.peek_next() == Some('=') { self.bump(); self.bump(); TokenKind::NotEq }
+            b'!' => {
+                if self.byte_at(self.pos + 1) == Some(b'=') { self.pos += 2; self.col += 2; TokenKind::NotEq }
                 else {
-                    let start = self.byte_at(start_pos);
                     return Err(LexError {
                         msg: "unexpected character '!' (use 'not' for negation, '!=' still works)".to_string(),
                         line,
                         col,
-                        span: Span::new(start, start + 1),
+                        span: Span::new(start_pos, start_pos + 1),
                         is_eof: false,
                     });
                 }
             }
-            '<' => { self.bump(); if self.peek() == Some('<') { self.bump(); TokenKind::Shl } else if self.peek() == Some('=') { self.bump(); TokenKind::LtEq } else { TokenKind::Lt } }
-            '>' => { self.bump(); if self.peek() == Some('>') { self.bump(); TokenKind::Shr } else if self.peek() == Some('=') { self.bump(); TokenKind::GtEq } else { TokenKind::Gt } }
-            '&' => { self.bump(); TokenKind::Amp }
-            '|' => { self.bump(); TokenKind::Pipe }
-            '^' => { self.bump(); TokenKind::Caret }
-            '~' => { self.bump(); TokenKind::Tilde }
-            'b' if matches!(self.peek_next(), Some('"') | Some('\'')) => TokenKind::Bytes(self.lex_bytes(start_pos)?),
-            'f' if matches!(self.peek_next(), Some('"') | Some('\'')) => TokenKind::FStr(self.lex_formatted_string()?),
-            '"' | '\'' => TokenKind::Str(self.lex_string(ch, start_pos)?),
-            c if c.is_ascii_digit() => TokenKind::Number(match self.lex_number() { Ok(n) => n, Err(msg) => return Err(self.error_from(line, col, start_pos, msg, false)) }),
-            c if c.is_ascii_alphabetic() || c == '_' => {
-                let mut name = String::new();
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_alphanumeric() || c == '_' { name.push(c); self.bump(); } else { break; }
+            b'<' => { self.bump_ascii(); if self.peek_byte() == Some(b'<') { self.bump_ascii(); TokenKind::Shl } else if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::LtEq } else { TokenKind::Lt } }
+            b'>' => { self.bump_ascii(); if self.peek_byte() == Some(b'>') { self.bump_ascii(); TokenKind::Shr } else if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::GtEq } else { TokenKind::Gt } }
+            b'&' => { self.bump_ascii(); TokenKind::Amp }
+            b'|' => { self.bump_ascii(); TokenKind::Pipe }
+            b'^' => { self.bump_ascii(); TokenKind::Caret }
+            b'~' => { self.bump_ascii(); TokenKind::Tilde }
+            b'b' if matches!(self.byte_at(self.pos + 1), Some(b'"') | Some(b'\'')) => TokenKind::Bytes(self.lex_bytes(start_pos)?),
+            b'f' if matches!(self.byte_at(self.pos + 1), Some(b'"') | Some(b'\'')) => TokenKind::FStr(self.lex_formatted_string()?),
+            b'"' | b'\'' => TokenKind::Str(self.lex_string(ch, start_pos)?),
+            b if b.is_ascii_digit() => TokenKind::Number(match self.lex_number() { Ok(n) => n, Err(msg) => return Err(self.error_from(line, col, start_pos, msg, false)) }),
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = self.pos;
+                let mut end = start + 1;
+                while let Some(&nb) = self.bytes.get(end) {
+                    if nb.is_ascii_alphanumeric() || nb == b'_' { end += 1; } else { break; }
                 }
-                match name.as_str() {
+                let word = &self.src[start..end];
+                self.pos = end;
+                self.col += end - start;
+                match word {
                     "function" => TokenKind::FunctionKw,
                     "async" => TokenKind::AsyncKw,
                     "await" => TokenKind::AwaitKw,
@@ -799,16 +954,16 @@ impl Lexer {
                     "true" => TokenKind::TrueLit,
                     "false" => TokenKind::FalseLit,
                     "none" => TokenKind::NoneLit,
-                    _ => TokenKind::Ident(name),
+                    _ => TokenKind::Ident(word.to_string()),
                 }
             }
-            other => {
-                let start = self.byte_at(start_pos);
+            _ => {
+                let other = self.char_at(self.pos).unwrap_or('\u{FFFD}');
                 return Err(LexError {
                     msg: format!("unexpected character '{}'", other),
                     line,
                     col,
-                    span: Span::new(start, start + other.len_utf8()),
+                    span: Span::new(start_pos, start_pos + other.len_utf8()),
                     is_eof: false,
                 });
             }
@@ -816,7 +971,6 @@ impl Lexer {
         Ok(self.token(kind, line, col, start_pos))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,5 +1214,38 @@ mod tests {
             let tokens = lex(source).expect("lex");
             assert_eq!(tokens[0].kind, TokenKind::Ident(source.to_string()), "{source}");
         }
+    }
+
+    #[test]
+    fn unicode_strings_and_columns_are_byte_spanned() {
+        let source = "x = \"héllo\" y";
+        let tokens = lex(source).expect("lex");
+        assert_eq!(tokens[2].kind, TokenKind::Str("héllo".to_string()));
+        assert_eq!(&source[tokens[2].span.start..tokens[2].span.end], "\"héllo\"");
+        assert_eq!(tokens[3].kind, TokenKind::Ident("y".to_string()));
+        assert_eq!((tokens[3].line, tokens[3].col), (1, 13));
+    }
+
+    #[test]
+    fn non_ascii_unexpected_character_reports_its_byte_span() {
+        let err = lex("é").unwrap_err();
+        assert_eq!(err.msg, "unexpected character 'é'");
+        assert_eq!((err.line, err.col), (1, 1));
+        assert_eq!((err.span.start, err.span.end), (0, 2));
+    }
+
+    #[test]
+    fn unicode_whitespace_separates_tokens_and_is_trivia_in_tool_mode() {
+        let source = "a b";
+        let tokens = lex(source).expect("lex");
+        assert_eq!(kinds(source), vec![
+            TokenKind::Ident("a".to_string()),
+            TokenKind::Ident("b".to_string()),
+            TokenKind::Eof,
+        ]);
+        assert_eq!((tokens[1].line, tokens[1].col), (1, 3));
+        let lexed = lex_with_trivia(source).expect("lex with trivia");
+        let trivia: Vec<_> = lexed.trivia.iter().map(|t| t.kind).collect();
+        assert_eq!(trivia, vec![TriviaKind::Whitespace]);
     }
 }
