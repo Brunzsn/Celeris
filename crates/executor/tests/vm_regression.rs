@@ -60,6 +60,68 @@ fn wide_operands() {
 }
 
 #[test]
+fn keyword_binding_wide() {
+    // #60: a wide function called with many keyword arguments in
+    // reverse order (every name lookup walks far) inside a loop.
+    // Exact structural results at this scale are the evidence of
+    // linear per-call binding; no wall-clock assertion.
+    const N: usize = 320;
+    const ITERS: i64 = 50;
+    let params: Vec<String> = (0..N).map(|i| format!("p{i}")).collect();
+    let sum_expr = params.join("+");
+    let reversed: Vec<String> = (0..N).rev().map(|i| format!("p{i}={i}")).collect();
+    let sum_n: i64 = (0..N as i64).sum();
+    let head = format!("function f({}) {{ return [p0, p{}, p{}, {}] }}\n", params.join(", "), N - 1, N / 2, sum_expr);
+    let tail = format!("[0, {}, {}, {}]", N - 1, N / 2, sum_n);
+
+    // All-keyword, reversed, looped.
+    let src = format!(
+        "{}total = 0\ni = 0\nwhile i < {} {{ r = f({}) total = total + r[3] i = i + 1 }}\n[r, total]",
+        head,
+        ITERS,
+        reversed.join(", ")
+    );
+    check("wide_kwargs_reversed", &src, &format!("ok:[{}, {}]", tail, sum_n * ITERS));
+
+    // All-positional at the same width.
+    let positional: Vec<String> = (0..N).map(|i| i.to_string()).collect();
+    let src = format!("{}f({})", head, positional.join(", "));
+    check("wide_positional", &src, &format!("ok:{}", tail));
+
+    // Mixed: first half positional, second half keyword reversed.
+    let pos: Vec<String> = (0..N / 2).map(|i| i.to_string()).collect();
+    let kw: Vec<String> = (0..N / 2).rev().map(|i| format!("p{}={}", N / 2 + i, N / 2 + i)).collect();
+    let src = format!("{}f({}, {})", head, pos.join(", "), kw.join(", "));
+    check("wide_mixed_args", &src, &format!("ok:{}", tail));
+
+    // Defaults at width: second half defaulted and omitted.
+    let params_d: Vec<String> = (0..N)
+        .map(|i| if i >= N / 2 { format!("p{i}={i}") } else { format!("p{i}") })
+        .collect();
+    let head_d = format!("function f({}) {{ return [p0, p{}, p{}, {}] }}\n", params_d.join(", "), N - 1, N / 2, sum_expr);
+    let kw_first: Vec<String> = (0..N / 2).rev().map(|i| format!("p{i}={i}")).collect();
+    let src = format!("{}f({})", head_d, kw_first.join(", "));
+    check("wide_kw_defaults", &src, &format!("ok:{}", tail));
+
+    // Error precedence at width, caught structurally.
+    let catch = |call: String| format!("{}r = none\ntry {{ {} }} catch e {{ r = [e.kind, e.message] }}\nr", head, call);
+    // Unexpected keyword after every valid keyword.
+    let src = catch(format!("f({}, zz=1)", reversed.join(", ")));
+    check("wide_unexpected_kw", &src, "ok:[\"arity\", \"function 'f' got an unexpected keyword argument 'zz'\"]");
+    // Duplicate value: positional p0 plus every keyword (p0 last).
+    let src = catch(format!("f(999, {})", reversed.join(", ")));
+    check("wide_multiple_values", &src, "ok:[\"arity\", \"function 'f' got multiple values for argument 'p0'\"]");
+    // Too many positional beats the unknown keyword.
+    let many: Vec<String> = (0..=N).map(|_| "0".to_string()).collect();
+    let src = catch(format!("f({}, zz=1)", many.join(", ")));
+    check("wide_too_many_positional", &src, &format!("ok:[\"arity\", \"function 'f' expects at most {} argument(s), got {}\"]", N, N + 1));
+    // Missing the last required parameter.
+    let missing_kw: Vec<String> = (0..N - 1).rev().map(|i| format!("p{i}={i}")).collect();
+    let src = catch(format!("f({})", missing_kw.join(", ")));
+    check("wide_missing_required", &src, "ok:[\"arity\", \"function 'f' missing required argument(s): 'p319'\"]");
+}
+
+#[test]
 fn vm_regression_programs() {
     let cases: &[(&str, &str, &str)] = &[
         ("nested_try_return", "function f(){ try { return 1 } finally { try { return 2 } finally { } } } f()", "ok:2"),
