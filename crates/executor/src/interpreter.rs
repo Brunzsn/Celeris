@@ -342,6 +342,14 @@ pub struct Interpreter {
     promoted_nodes: HashSet<usize>,
     nursery_sweep_count: u64,
     collector_nodes_visited: u64,
+    // Per-owner incomplete-child key sets (#51 F1): owner -> keys
+    // whose ChildEntry is still incomplete. Maintained at attach,
+    // completion, mark-observed, and bookkeeping pruning so the
+    // nursery evictable check is an O(1) lookup, never a scan of
+    // the owner children list (which grows with retained children).
+    incomplete_owned_children: HashMap<usize, HashSet<usize>>,
+    nursery_evictable_evaluations: u64,
+    nursery_evictable_owner_steps: u64,
     // The thread-safe channel graph this isolate registers its
     // channels in and sweeps at safepoints. One graph should be
     // shared by every isolate of a program (see `set_channel_graph`);
@@ -478,6 +486,9 @@ impl Interpreter {
             promoted_nodes: HashSet::new(),
             nursery_sweep_count: 0,
             collector_nodes_visited: 0,
+            incomplete_owned_children: HashMap::new(),
+            nursery_evictable_evaluations: 0,
+            nursery_evictable_owner_steps: 0,
             channel_graph: OnceLock::new(),
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
@@ -1212,6 +1223,19 @@ impl Interpreter {
         self.collector_nodes_visited
     }
 
+    /// How many garbage-task evictable checks nursery sweeps ran (#51 F1).
+    pub fn nursery_evictable_evaluations(&self) -> u64 {
+        self.nursery_evictable_evaluations
+    }
+
+    /// Deterministic work units spent inside nursery_task_evictable
+    /// owner/waiter checks (#51 F1): waiter entries examined plus one
+    /// per O(1) incomplete-set lookup. Must stay O(1) per evaluation;
+    /// the pre-fix owner-children list scan made it O(owner children).
+    pub fn nursery_evictable_owner_steps(&self) -> u64 {
+        self.nursery_evictable_owner_steps
+    }
+
     /// Number of tasks whose runtime is still registered. Completed
     /// tasks whose handle is no longer referenced by any value (the
     /// registry runtime's own handle is the only remaining strong
@@ -1280,7 +1304,7 @@ impl Interpreter {
     /// here at the next (geometrically spaced) full sweep.
     fn prune_task_bookkeeping(&mut self, _evicted: &[usize]) {
         let tasks_keys: HashSet<usize> = self.tasks.keys().copied().collect();
-        for runtime in self.tasks.values() {
+        for (key, runtime) in self.tasks.iter() {
             if let Ok(mut t) = runtime.try_borrow_mut() {
                 t.children.retain(|c| {
                     c.unobserved_error.is_some()
@@ -1288,8 +1312,24 @@ impl Interpreter {
                             && !(c.completed && c.unobserved_error.is_none()))
                 });
                 t.waiters.retain(|w| tasks_keys.contains(w));
+                // Rebuild this owner incomplete-child set from the
+                // retained entries (#51 F1). This prune already
+                // scans every children list, so the rebuild adds no
+                // asymptotic work; nursery checks stay O(1).
+                let incomplete: HashSet<usize> = t
+                    .children
+                    .iter()
+                    .filter(|c| !c.completed)
+                    .map(|c| c.key)
+                    .collect();
+                if incomplete.is_empty() {
+                    self.incomplete_owned_children.remove(key);
+                } else {
+                    self.incomplete_owned_children.insert(*key, incomplete);
+                }
             }
         }
+        self.incomplete_owned_children.retain(|owner, _| tasks_keys.contains(owner));
         let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
         for key in self.ready_queue.drain(..) {
             if self.tasks.contains_key(&key) {
@@ -1333,7 +1373,14 @@ impl Interpreter {
     /// (if any) no longer tracks it as an incomplete child (a
     /// completed entry keeps only its standalone error value, which
     /// the owner retains independently of this runtime).
-    fn nursery_task_evictable(&self, key: usize, runtime: &Rc<RefCell<vm::TaskRuntime>>) -> bool {
+    ///
+    /// Cost is O(1) in the owner children count (#51 F1): completed
+    /// tasks skip the owner check entirely (vm_complete_task made
+    /// the owner entry completed-or-removed before any safepoint),
+    /// and incomplete tasks consult the maintained per-owner
+    /// incomplete-child set instead of scanning the children list.
+    fn nursery_task_evictable(&mut self, key: usize, runtime: &Rc<RefCell<vm::TaskRuntime>>) -> bool {
+        self.nursery_evictable_evaluations += 1;
         if self.current_task == Some(key) || self.queued_tasks.contains(&key) {
             return false;
         }
@@ -1341,15 +1388,24 @@ impl Interpreter {
         if matches!(t.state, vm::TaskState::Running) {
             return false;
         }
-        if t.waiters.iter().any(|w| self.tasks.contains_key(w)) {
-            return false;
+        for waiter in &t.waiters {
+            self.nursery_evictable_owner_steps += 1;
+            if self.tasks.contains_key(waiter) {
+                return false;
+            }
+        }
+        if matches!(t.state, vm::TaskState::Completed) {
+            return true;
         }
         if let Some(owner) = t.owner {
-            if let Some(owner_runtime) = self.tasks.get(&owner) {
-                let Ok(o) = owner_runtime.try_borrow() else { return false };
-                if o.children.iter().any(|c| c.key == key && !c.completed) {
-                    return false;
-                }
+            self.nursery_evictable_owner_steps += 1;
+            if self
+                .incomplete_owned_children
+                .get(&owner)
+                .map(|set| set.contains(&key))
+                .unwrap_or(false)
+            {
+                return false;
             }
         }
         true
@@ -1420,7 +1476,8 @@ impl Interpreter {
     /// boundaries, await suspension/resumption, task completion, host
     /// returns) once at least 16 new cell/task/channel creations accumulated
     /// since the last sweep (uses of already-known handles never
-    /// count), forcibly at the end of run/module initialization, and on
+    /// count), forcibly at the end of run/entry and by-name module
+    /// initialization and on REPL error, and on
     /// demand via this method. Sweeps never run when no cell/task
     /// exists, so shared-handle-free scripts pay zero collector cost
     /// (no sweep, no registry work, no GC headers on ordinary values).
@@ -1827,6 +1884,7 @@ impl Interpreter {
             }
             for key in &evicted_tasks {
                 self.tasks.remove(key);
+                self.incomplete_owned_children.remove(key);
             }
         }
         for (ptr, node) in &nodes {
@@ -2072,10 +2130,21 @@ impl Interpreter {
     }
 
     /// REPL execution: returns the value of a trailing expression statement, if any.
+    /// Success runs the paced safepoint; an error runs the forced
+    /// full sweep before returning (#51 F2), mirroring run(), so
+    /// cycles abandoned by a failing REPL batch are not left for
+    /// the next batch to discover.
     pub fn run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
-        let value = self.vm_run_repl(stmts)?;
-        self.maybe_collect_scoped_cycles();
-        Ok(value)
+        match self.vm_run_repl(stmts) {
+            Ok(value) => {
+                self.maybe_collect_scoped_cycles();
+                Ok(value)
+            }
+            Err(e) => {
+                self.collect_cell_cycles();
+                Err(e)
+            }
+        }
     }
 
     // Mutating-method classifiers shared with the VM's method dispatch
@@ -2447,6 +2516,10 @@ impl Interpreter {
             self.vm_drive_module_init(loaded.clone(), steps)?;
             Ok(id)
         })();
+        // Forced full sweep on both arms (#51 F2), mirroring
+        // run_entry_inner: module initialization may have created
+        // and abandoned cycles whether it succeeded or failed.
+        self.collect_cell_cycles();
         match result {
             Ok(id) => Ok(self.namespace_value(id)),
             Err(e) => {

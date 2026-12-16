@@ -270,6 +270,38 @@ length(chs)
 }
 
 #[test]
+fn young_cycle_holding_channel_releases_external_exactly_once_under_nursery() {
+    let _guard = serial_lock();
+    reset_created();
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from std.cell import cell
+cells = []
+for i in range(300) { cells.append(cell(i)) }
+"#);
+    run_ok(&mut interp, r#"
+from myapp.ccoll import make_channel
+ch = make_channel()
+c = cell(none)
+c.set([c, ch])
+c = none
+ch = none
+"#);
+    let shared = created_at(0);
+    assert_eq!(shared.external_ref_count(), 1, "held by the young local cycle");
+    let nursery_before = interp.nursery_sweep_count();
+    run_ok(&mut interp, r#"
+for i in range(32) { cells.append(cell(i)) }
+"#);
+    assert!(interp.nursery_sweep_count() > nursery_before, "nursery sweep ran");
+    assert_eq!(shared.external_ref_count(), 0, "nursery released the wrapper exactly once");
+    assert!(shared.is_swept());
+    assert_eq!(interp.live_channel_count(), 0);
+    let _ = interp.collect_scoped_cycles();
+    assert_eq!(shared.external_ref_count(), 0, "no double release at the forced sweep");
+}
+
+#[test]
 fn plain_channel_drop_releases_without_any_cell() {
     let _guard = serial_lock();
     reset_created();

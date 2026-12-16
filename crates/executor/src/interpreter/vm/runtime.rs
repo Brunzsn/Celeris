@@ -1267,6 +1267,13 @@ impl Interpreter {
                 }
             }
         }
+        // Maintain the per-owner incomplete-child set (#51 F1) in
+        // step with the ChildEntry push below; the nursery
+        // evictable check consults it instead of scanning o.children.
+        self.incomplete_owned_children
+            .entry(owner_key)
+            .or_default()
+            .insert(target_key);
         let owner = self.vm_task_runtime(owner_key);
         let mut o = owner.borrow_mut();
         if !o.children.iter().any(|c| c.key == target_key) {
@@ -1282,18 +1289,28 @@ impl Interpreter {
     /// A non-owner waiter has no entry here, so its await never clears
     /// the owner's obligation.
     fn vm_mark_observed(&mut self, owner_key: usize, target_key: usize) {
+        let mut removed_completed = false;
         if let Some(runtime) = self.tasks.get(&owner_key) {
             let mut o = runtime.borrow_mut();
             if let Some(pos) = o.children.iter().position(|c| c.key == target_key) {
                 o.children[pos].unobserved_error = None;
                 if o.children[pos].completed {
                     o.children.remove(pos);
+                    removed_completed = true;
                 }
             }
             // Prune bookkeeping for completed, observed children: the
             // child runtime keeps its cached outcome for reachable
             // handles, but the owner no longer needs the entry.
             o.children.retain(|c| !(c.completed && c.unobserved_error.is_none()));
+        }
+        if removed_completed {
+            // Keep the per-owner incomplete-child set (#51 F1) in step
+            // with the entry removal above (completed entries were
+            // already removed at completion; this is defensive).
+            if let Some(set) = self.incomplete_owned_children.get_mut(&owner_key) {
+                set.remove(&target_key);
+            }
         }
     }
 
@@ -1334,6 +1351,9 @@ impl Interpreter {
             let frames = std::mem::take(&mut t.frames);
             (t.owner, std::mem::take(&mut t.waiters), frames, pending_host_op)
         };
+        // This task no longer tracks any children as an owner (#51 F1):
+        // its ChildEntry list was cleared above.
+        self.incomplete_owned_children.remove(&key);
         for frame in frames {
             self.vm_recycle_frame(frame);
         }
@@ -1347,6 +1367,12 @@ impl Interpreter {
             drop(pending);
         }
         if let Some(owner_key) = owner {
+            // The completed child is no longer incomplete for its
+            // owner (#51 F1), whether the entry below is removed or
+            // retained as a completed unobserved-error entry.
+            if let Some(set) = self.incomplete_owned_children.get_mut(&owner_key) {
+                set.remove(&key);
+            }
             if let Some(runtime) = self.tasks.get(&owner_key).cloned() {
                 let mut o = runtime.borrow_mut();
                 if let Some(pos) = o.children.iter().position(|c| c.key == key) {

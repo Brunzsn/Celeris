@@ -826,6 +826,22 @@ fn collector_reclaims_cells_arriving_via_callback_invoke_args() {
 }
 
 #[test]
+fn promoted_cycle_survives_nursery_then_forced_collect_reclaims_exactly_it() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let (_p, mut interp) = repl_interp("promotedcycle");
+    run_ok(&mut interp, "from std.cell import cell\nfrom myapp.celltest import make_dropbox, drop_count\ncells = []\nfor i in range(300) { cells.append(cell(i)) }\n");
+    run_ok(&mut interp, "a = cell(none)\nb = cell(make_dropbox())\na.set(b)\nb.set([a, b.get()])\n");
+    assert_eq!(interp.collect_scoped_cycles(), 0, "both cycle cells live via globals at the full sweep");
+    run_ok(&mut interp, "a = none\nb = none\nfor i in range(32) { cells.append(cell(i)) }\n");
+    assert_eq!(run_value(&mut interp, "drop_count()"), Value::int(0), "promoted cycle untouched by nursery sweeps");
+    assert_eq!(interp.live_cell_count(), 334);
+    assert_eq!(interp.collect_scoped_cycles(), 2, "forced full sweep reclaims exactly the promoted cycle");
+    assert_eq!(run_value(&mut interp, "drop_count()"), Value::int(1));
+    assert_eq!(interp.live_cell_count(), 332);
+}
+
+#[test]
 fn repeated_get_on_large_cell_never_sweeps() {
     let (_p, mut interp) = repl_interp("bigget");
     run_ok(&mut interp, "from std.cell import cell\nc = cell(range(100000))\n");
