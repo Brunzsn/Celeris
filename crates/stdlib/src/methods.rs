@@ -1,5 +1,5 @@
 use levitas_core::error::{err_kind, IResult};
-use levitas_core::ops::{arity, bytes_find_arg, resolve_index, to_byte, to_i64};
+use levitas_core::ops::{arity, arity_method, bytes_find_arg, resolve_index, to_byte, to_i64};
 use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, Value};
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
@@ -71,7 +71,7 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
     match method {
         "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.list_items().unwrap().len() as i64)) }
         "append" | "push" => {
-            arity(&format!("{}()", method), args, &[1], line)?;
+            arity_method(method, args, &[1], line)?;
             receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.push(args[0].clone());
             Ok(Value::None)
         }
@@ -153,7 +153,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
             }
         }
         "pop" | "remove" => {
-            arity(&format!("{}()", method), args, &[1, 2], line)?;
+            arity_method(method, args, &[1, 2], line)?;
             validate_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
             match map_position(pairs, &args[0]) {
@@ -170,7 +170,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
             Ok(Value::None)
         }
         "contains" | "has" => {
-            arity(&format!("{}()", method), args, &[1], line)?;
+            arity_method(method, args, &[1], line)?;
             validate_map_key(&args[0], line)?;
             Ok(Value::Bool(map_get(receiver.map_pairs().unwrap(), &args[0]).is_some()))
         }
@@ -232,7 +232,7 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
             Ok(Value::list(receiver.bytes_items().unwrap().iter().map(|b| Value::int(i64::from(*b))).collect()))
         }
         "append" | "push" => {
-            arity(&format!("{}()", method), args, &[1], line)?;
+            arity_method(method, args, &[1], line)?;
             let byte = to_byte(&args[0], line)?;
             receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.push(byte);
             Ok(Value::None)
@@ -277,7 +277,7 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
     match method {
         "upper" => { arity("upper()", args, &[0], line)?; Ok(Value::str(text.to_uppercase())) }
         "lower" => { arity("lower()", args, &[0], line)?; Ok(Value::str(text.to_lowercase())) }
-        "strip" | "trim" => { arity(&format!("{}()", method), args, &[0], line)?; Ok(Value::str(text.trim().to_string())) }
+        "strip" | "trim" => { arity_method(method, args, &[0], line)?; Ok(Value::str(text.trim().to_string())) }
         "lstrip" => { arity("lstrip()", args, &[0], line)?; Ok(Value::str(text.trim_start().to_string())) }
         "rstrip" => { arity("rstrip()", args, &[0], line)?; Ok(Value::str(text.trim_end().to_string())) }
         "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(text.chars().count() as i64)) }
@@ -540,5 +540,87 @@ mod tests {
         assert_eq!(own, Value::list(vec![Value::int(1), Value::int(2), Value::int(1), Value::int(2)]));
         let e = call_method_on_value(&mut own, "extend", &[Value::int(5)], 1).unwrap_err();
         assert_eq!(e.msg, "extend() expects a list, got number");
+    }
+
+    #[test]
+    fn converted_method_arity_errors_keep_exact_messages() {
+        // #87: every method that used to build `format!("{}()", method)`
+        // eagerly now goes through arity_method; the arity errors stay
+        // byte-identical (kind, message, line) for both aliases, and a
+        // failed arity check mutates nothing.
+        fn arity_err(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> (String, String, usize) {
+            let e = call_method_on_value(receiver, method, args, line).unwrap_err();
+            (e.kind, e.msg, e.line)
+        }
+        // List append/push ([1]): 0 args and too many.
+        for (method, expected0, expected2) in [
+            ("append", "append() expects 1 argument(s), got 0", "append() expects 1 argument(s), got 2"),
+            ("push", "push() expects 1 argument(s), got 0", "push() expects 1 argument(s), got 2"),
+        ] {
+            let mut receiver = Value::list(vec![]);
+            assert_eq!(arity_err(&mut receiver, method, &[], 23), ("arity".to_string(), expected0.to_string(), 23), "{method} 0 args");
+            assert_eq!(arity_err(&mut receiver, method, &[Value::int(1), Value::int(2)], 24), ("arity".to_string(), expected2.to_string(), 24), "{method} 2 args");
+            assert_eq!(receiver, Value::list(vec![]), "{method} failed arity must not mutate");
+        }
+        // Map pop/remove ([1, 2]): 0 args and too many.
+        let pairs = || Value::map(vec![(Value::int(1), Value::str("one"))]).unwrap();
+        for (method, expected0, expected3) in [
+            ("pop", "pop() expects 1 or 2 argument(s), got 0", "pop() expects 1 or 2 argument(s), got 3"),
+            ("remove", "remove() expects 1 or 2 argument(s), got 0", "remove() expects 1 or 2 argument(s), got 3"),
+        ] {
+            let mut receiver = pairs();
+            assert_eq!(arity_err(&mut receiver, method, &[], 25), ("arity".to_string(), expected0.to_string(), 25), "{method} 0 args");
+            assert_eq!(arity_err(&mut receiver, method, &[Value::int(1), Value::int(9), Value::int(9)], 26), ("arity".to_string(), expected3.to_string(), 26), "{method} 3 args");
+            assert_eq!(receiver, pairs(), "{method} failed arity must not mutate");
+        }
+        // Map contains/has ([1]): 0 args and too many.
+        for (method, expected0, expected2) in [
+            ("contains", "contains() expects 1 argument(s), got 0", "contains() expects 1 argument(s), got 2"),
+            ("has", "has() expects 1 argument(s), got 0", "has() expects 1 argument(s), got 2"),
+        ] {
+            let mut receiver = pairs();
+            assert_eq!(arity_err(&mut receiver, method, &[], 27), ("arity".to_string(), expected0.to_string(), 27), "{method} 0 args");
+            assert_eq!(arity_err(&mut receiver, method, &[Value::int(1), Value::int(2)], 28), ("arity".to_string(), expected2.to_string(), 28), "{method} 2 args");
+            assert_eq!(receiver, pairs(), "{method} failed arity must not mutate");
+        }
+        // Bytes append/push ([1]): 0 args and too many.
+        for (method, expected0, expected2) in [
+            ("append", "append() expects 1 argument(s), got 0", "append() expects 1 argument(s), got 2"),
+            ("push", "push() expects 1 argument(s), got 0", "push() expects 1 argument(s), got 2"),
+        ] {
+            let mut receiver = Value::bytes(vec![1]);
+            assert_eq!(arity_err(&mut receiver, method, &[], 29), ("arity".to_string(), expected0.to_string(), 29), "{method} 0 args");
+            assert_eq!(arity_err(&mut receiver, method, &[Value::int(2), Value::int(3)], 30), ("arity".to_string(), expected2.to_string(), 30), "{method} 2 args");
+            assert_eq!(receiver, Value::bytes(vec![1]), "{method} failed arity must not mutate");
+        }
+        // String strip/trim ([0]): 0 is valid, so 1 and 2 args are wrong.
+        for (method, expected1, expected2) in [
+            ("strip", "strip() expects 0 argument(s), got 1", "strip() expects 0 argument(s), got 2"),
+            ("trim", "trim() expects 0 argument(s), got 1", "trim() expects 0 argument(s), got 2"),
+        ] {
+            let mut receiver = Value::str("  hi  ");
+            assert_eq!(arity_err(&mut receiver, method, &[Value::int(1)], 31), ("arity".to_string(), expected1.to_string(), 31), "{method} 1 arg");
+            assert_eq!(arity_err(&mut receiver, method, &[Value::int(1), Value::int(2)], 32), ("arity".to_string(), expected2.to_string(), 32), "{method} 2 args");
+            assert_eq!(receiver, Value::str("  hi  "), "{method} failed arity must not mutate");
+        }
+        // Valid calls through every converted site still work.
+        let mut receiver = Value::list(vec![]);
+        call_method_on_value(&mut receiver, "append", &[Value::int(1)], 1).unwrap();
+        call_method_on_value(&mut receiver, "push", &[Value::int(2)], 1).unwrap();
+        assert_eq!(receiver, Value::list(vec![Value::int(1), Value::int(2)]));
+        let mut receiver = pairs();
+        assert_eq!(call_method_on_value(&mut receiver, "pop", &[Value::int(1)], 1).unwrap(), Value::str("one"));
+        let mut receiver = pairs();
+        assert_eq!(call_method_on_value(&mut receiver, "remove", &[Value::int(1), Value::str("x")], 1).unwrap(), Value::str("one"));
+        let mut receiver = pairs();
+        assert_eq!(call_method_on_value(&mut receiver, "contains", &[Value::int(1)], 1).unwrap(), Value::Bool(true));
+        assert_eq!(call_method_on_value(&mut receiver, "has", &[Value::int(1)], 1).unwrap(), Value::Bool(true));
+        let mut receiver = Value::bytes(vec![1]);
+        call_method_on_value(&mut receiver, "append", &[Value::int(2)], 1).unwrap();
+        call_method_on_value(&mut receiver, "push", &[Value::int(3)], 1).unwrap();
+        assert_eq!(receiver, Value::bytes(vec![1, 2, 3]));
+        let mut receiver = Value::str("  hi  ");
+        assert_eq!(call_method_on_value(&mut receiver, "strip", &[], 1).unwrap(), Value::str("hi"));
+        assert_eq!(call_method_on_value(&mut receiver, "trim", &[], 1).unwrap(), Value::str("hi"));
     }
 }

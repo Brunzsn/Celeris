@@ -10,6 +10,18 @@ pub fn arity(what: &str, args: &[Value], allowed: &[usize], line: usize) -> IRes
     Err(err_kind(line, "arity", format!("{} expects {} argument(s), got {}", what, expected, args.len())))
 }
 
+/// Arity check for a method whose display name is just "<method>()":
+/// the caller passes the bare method name, so no `format!("{}()", method)`
+/// label is built on a call whose count is valid. The formatted label
+/// (and the expected-counts text) is produced only once the count is
+/// known to be invalid, by delegating to [`arity`] -- the failure kind,
+/// message and line are therefore byte-identical to
+/// `arity(&format!("{}()", method), args, allowed, line)`.
+pub fn arity_method(method: &str, args: &[Value], allowed: &[usize], line: usize) -> IResult<()> {
+    if allowed.contains(&args.len()) { return Ok(()); }
+    arity(&format!("{}()", method), args, allowed, line)
+}
+
 /// Byte offset of the char_pos-th Unicode scalar in s. CharIndices walks
 /// scalars from the start tracking byte offsets (the same byte-offset
 /// logic OP_ITER_NEXT uses with get(byte_idx..) to iterate a string) and
@@ -572,6 +584,36 @@ mod tests {
         let stop = stop.map(Value::int);
         let step = step.map(Value::int);
         index_slice(&Value::str(s), start.as_ref(), stop.as_ref(), step.as_ref(), 1).expect("string slice")
+    }
+
+    #[test]
+    fn arity_method_matches_arity_with_formatted_label_exactly() {
+        // #87: arity_method(method) must be byte-identical to the old
+        // arity(&format!("{}()", method), ...) on failure (kind, message,
+        // line) and succeed for every allowed count -- the caller never
+        // needs to format a label.
+        for method in ["append", "push", "pop", "remove", "contains", "has", "strip", "trim"] {
+            for allowed in [&[0usize][..], &[1][..], &[1, 2][..], &[0, 1][..], &[2][..], &[1, 2, 3][..]] {
+                for got in 0..=4usize {
+                    let args: Vec<Value> = vec![Value::None; got];
+                    match (arity_method(method, &args, allowed, 17), arity(&format!("{}()", method), &args, allowed, 17)) {
+                        (Ok(()), Ok(())) => assert!(allowed.contains(&got), "{method} got={got} allowed={allowed:?}"),
+                        (Err(a), Err(b)) => {
+                            assert!(!allowed.contains(&got), "{method} got={got} allowed={allowed:?}");
+                            assert_eq!((a.kind.as_str(), a.msg.as_str(), a.line), (b.kind.as_str(), b.msg.as_str(), b.line), "{method} allowed={allowed:?} got={got}");
+                        }
+                        _ => panic!("arity_method and arity disagree: {method} allowed={allowed:?} got={got}"),
+                    }
+                }
+            }
+        }
+        // Exact pinned messages, including the " or "-joined counts.
+        let e = arity_method("remove", &[Value::None, Value::None, Value::None], &[1, 2], 5).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "remove() expects 1 or 2 argument(s), got 3", 5));
+        let e = arity_method("append", &[], &[1], 6).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "append() expects 1 argument(s), got 0", 6));
+        let e = arity_method("strip", &[Value::None], &[0], 7).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "strip() expects 0 argument(s), got 1", 7));
     }
 
     #[test]
