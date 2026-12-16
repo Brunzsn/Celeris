@@ -3875,7 +3875,8 @@ impl Interpreter {
                     frame.registers[base + 3] = Some(Value::None);
                 } else {
                     // Snapshot containers by cloning their COW handle:
-                    // every mutation goes through Rc::make_mut, so the
+                    // every mutation goes through the COW make_*_mut
+                    // helpers, so the
                     // snapshot observes exactly the values present when
                     // the loop began without materializing a copy (and
                     // without pre-expanding strings/bytes/map keys).
@@ -5275,8 +5276,17 @@ impl Interpreter {
                     for i in 0..segments.len() {
                         target = descend_mut(target, segments.get(i).seg_ref(), line)?;
                     }
-                    *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
-                    Ok(())
+                    // #96: replace the whole list value instead of
+                    // `make_list_mut`-then-overwrite, which cloned a
+                    // shared buffer only to discard it immediately.
+                    // Aliases keep the old `Rc` either way, so the
+                    // COW isolation is identical.
+                    if matches!(target, Value::List(_)) {
+                        *target = Value::List(Rc::new(sorted));
+                        Ok(())
+                    } else {
+                        Err(err_kind(line, "type", format!("expected list, got {}", target.type_name())))
+                    }
                 })?;
                 self.vm_store_dest(fi, dest, Value::None);
                 Ok(())
@@ -5313,8 +5323,15 @@ impl Interpreter {
                     }
                 };
                 let sorted = self.sorted_items(&items, &args.positional, line)?;
-                let mut owned = base;
-                *owned.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
+                // `base` was matched as a list above. This
+                // value-receiver path sorts a clone and discards it
+                // (the register slot keeps its own `Rc`; only the
+                // root path persists a mutation), so there is nothing
+                // to store `sorted` into -- and no COW clone of
+                // `base` to discard either (#96). `sorted` and
+                // `base` drop at the end of this arm, exactly as
+                // the overwritten clone did before.
+                drop(sorted);
                 self.vm_store_dest(fi, dest, Value::None);
                 Ok(())
             }

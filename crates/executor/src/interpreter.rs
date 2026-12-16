@@ -3500,7 +3500,8 @@ fn short(v: &Value) -> String {
 }
 
 
-/// Descend one segment into a uniquely-owned container, path-copying with `Rc::make_mut`.
+/// Descend one segment into a uniquely-owned container, path-copying
+/// through the COW `make_*_mut` helpers (#96).
 fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) -> IResult<&'a mut Value> {
     match seg {
         SegRef::Index(key) => match cur {
@@ -3554,7 +3555,7 @@ fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line: usize) -> 
             }
             Value::Map(_) => {
                 validate_map_key(key, line)?;
-                let pairs = parent.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
+                let pairs = parent.make_map_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
                 map_insert(pairs, key.clone(), value);
                 Ok(())
             }
@@ -3573,7 +3574,7 @@ fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line: usize) -> 
         SegRef::Key(name) => match parent {
             Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot assign '.{}'", mv.display, name))),
             Value::Map(_) => {
-                let pairs = parent.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
+                let pairs = parent.make_map_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
                 map_insert_str(pairs, name, value);
                 Ok(())
             }
