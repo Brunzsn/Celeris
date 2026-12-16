@@ -642,6 +642,66 @@ fn interned_static_type_name(label: &'static str) -> Value {
     Value::Str(payload)
 }
 
+/// Upper bound on the spare slots a COW clone carries (#96).
+///
+/// The bound caps the retained-capacity waste a clone can leave
+/// behind (capacity above length is otherwise unobservable: no
+/// language operation exposes it, only allocation/retained-byte
+/// accounting does). 64 slots retain at most 64 spare elements --
+/// 1,536 bytes for a list (24-byte `Value` elements), 3,072 bytes
+/// for a map (48-byte pairs), 64 bytes for bytes -- per cloned
+/// container, while still covering the append bursts that follow a
+/// typical shared mutation of a small-to-medium container.
+const COW_SPARE_CAP: usize = 64;
+
+/// Spare slots allocated beyond `len` when a shared container is
+/// cloned for mutation (#96): `clamp(len / 2, 1, COW_SPARE_CAP)` for
+/// non-empty containers, and 0 for an empty one. The `len / 2`
+/// growth amortizes a burst of appends on the copy (the first
+/// appends after the clone need no realloc, and Vec's own doubling
+/// takes over afterwards); the minimum of 1 guarantees a single
+/// append/insert after cloning a 1-element container does not
+/// immediately reallocate. An empty shared clone stays exact: it
+/// allocates no buffer at all, and the following push grows from
+/// empty by Vec's normal amortized policy -- reserving one slot
+/// there would trade the push allocation for an equal clone
+/// allocation and churn retained capacity on every empty clone.
+fn cow_spare_capacity(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (len / 2).clamp(1, COW_SPARE_CAP)
+    }
+}
+
+/// Custom `Rc::make_mut` for the growable containers (#96): a
+/// uniquely owned `Rc` (no other strong or weak pointers, exactly
+/// `Rc::get_mut`'s condition) is returned untouched; otherwise the
+/// elements are cloned into a fresh `Vec` with `spare` extra slots,
+/// the `Rc` is repointed at it, and the fresh allocation (strong
+/// count 1, no weaks) is returned. The source buffer is cloned
+/// fully before the `Rc` is replaced, so existing aliases keep
+/// observing the untouched original -- identical COW isolation to
+/// `Rc::make_mut`, whose `Clone`-based copy cannot reserve the
+/// spare capacity.
+fn cow_make_mut<T: Clone>(rc: &mut Rc<Vec<T>>, spare: usize) -> &mut Vec<T> {
+    // `strong_count == 1 && weak_count == 0` is exactly the condition
+    // under which `Rc::get_mut` returns `Some` (it fails when any
+    // other strong OR weak pointer exists); testing the counts first
+    // keeps the clone branch free of the `get_mut` borrow.
+    if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 {
+        return Rc::get_mut(rc).expect("strong=1 and weak=0 means uniquely owned");
+    }
+    let capacity = rc
+        .len()
+        .checked_add(spare)
+        .expect("capacity overflow");
+    let mut cloned = Vec::with_capacity(capacity);
+    cloned.extend_from_slice(rc);
+    *rc = Rc::new(cloned);
+    Rc::get_mut(rc).expect("a freshly allocated Rc is uniquely owned")
+}
+
 impl Value {
     pub fn number(n: Number) -> Value { Value::Number(n) }
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
@@ -798,24 +858,53 @@ impl Value {
         match self { Value::Bytes(v) => Ok(v), other => Err(format!("expected bytes, got {}", other.type_name())) }
     }
 
-    /// Copy-on-write access to a list: `Rc::make_mut` clones the vector iff it is shared.
+    /// Copy-on-write access to a list (#96): when the `Rc` is shared the
+    /// vector is cloned into a buffer with spare capacity (see
+    /// `cow_spare_capacity`) instead of `Vec::clone`'s exact-length
+    /// capacity, so the append/insert that typically follows the clone
+    /// does not immediately reallocate and copy the whole vector a
+    /// second time. When the `Rc` is uniquely owned the existing
+    /// buffer is returned as-is with its retained capacity.
     pub fn make_list_mut(&mut self) -> Result<&mut Vec<Value>, String> {
+        self.make_list_mut_reserve(0)
+    }
+    /// Copy-on-write list access guaranteeing at least `extra` spare
+    /// slots after a shared clone (#96): the clone capacity is
+    /// `len + max(cow_spare_capacity(len), extra)`, so growth callers
+    /// (append/insert `extra = 1`, extend `extra = source.len()`) never
+    /// reallocate on the immediately following growth. A uniquely owned
+    /// list is returned untouched, as in `make_list_mut`.
+    pub fn make_list_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<Value>, String> {
         match self {
-            Value::List(rc) => Ok(Rc::make_mut(rc)),
+            Value::List(rc) => Ok(cow_make_mut(rc, cow_spare_capacity(rc.len()).max(extra))),
             other => Err(format!("expected list, got {}", other.type_name())),
         }
     }
-    /// Copy-on-write access to bytes: `Rc::make_mut` clones the buffer iff shared.
+    /// Copy-on-write access to bytes (#96): spare-capacity clone iff
+    /// shared, untouched buffer iff unique; see `make_list_mut`.
     pub fn make_bytes_mut(&mut self) -> Result<&mut Vec<u8>, String> {
+        self.make_bytes_mut_reserve(0)
+    }
+    /// Copy-on-write bytes access guaranteeing at least `extra` spare
+    /// slots after a shared clone (#96); see `make_list_mut_reserve`.
+    pub fn make_bytes_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<u8>, String> {
         match self {
-            Value::Bytes(rc) => Ok(Rc::make_mut(rc)),
+            Value::Bytes(rc) => Ok(cow_make_mut(rc, cow_spare_capacity(rc.len()).max(extra))),
             other => Err(format!("expected bytes, got {}", other.type_name())),
         }
     }
-    /// Copy-on-write access to a map: `Rc::make_mut` clones the pairs iff shared.
+    /// Copy-on-write access to a map (#96): spare-capacity clone iff
+    /// shared, untouched buffer iff unique; see `make_list_mut`. The
+    /// spare slot makes the common insert-a-new-key-after-COW pattern
+    /// realloc-free; replacing an existing key needs none of it.
     pub fn make_map_mut(&mut self) -> Result<&mut Vec<(Value, Value)>, String> {
+        self.make_map_mut_reserve(0)
+    }
+    /// Copy-on-write map access guaranteeing at least `extra` spare
+    /// slots after a shared clone (#96); see `make_list_mut_reserve`.
+    pub fn make_map_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<(Value, Value)>, String> {
         match self {
-            Value::Map(rc) => Ok(Rc::make_mut(rc)),
+            Value::Map(rc) => Ok(cow_make_mut(rc, cow_spare_capacity(rc.len()).max(extra))),
             other => Err(format!("expected map, got {}", other.type_name())),
         }
     }
@@ -1522,7 +1611,8 @@ pub fn map_position(pairs: &[(Value, Value)], key: &Value) -> Option<usize> {
     pairs.iter().position(|(k, _)| k == key)
 }
 
-/// Insert or replace in an (already uniquely-owned, via `Rc::make_mut`) pair list.
+/// Insert or replace in an (already uniquely-owned, via the COW
+/// `make_*_mut` helpers) pair list.
 pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
     if let Some(pos) = map_position(pairs, &key) {
         pairs[pos].1 = value;
