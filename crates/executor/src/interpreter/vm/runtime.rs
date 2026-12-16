@@ -20,7 +20,7 @@ use levitas_core::value::{
 use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -356,10 +356,11 @@ impl Interpreter {
             // One shared planned set across decls: a dependency shared by
             // two imports initializes once, at its first step position.
             let mut planned: HashSet<usize> = HashSet::new();
-            for decl in &resolved {
+            let by_id = super::super::loaded_module_index(&loaded);
+            for decl in resolved {
                 let dep_id = decl.dep_id.expect("resolved repl import");
-                self.expand_module_init_steps(&loaded, dep_id, &mut steps, &mut planned);
-                steps.push(InitStep::Bind { importer: 0, decl: decl.clone() });
+                self.expand_module_init_steps(&mut loaded, &by_id, dep_id, &mut steps, &mut planned);
+                steps.push(InitStep::Bind { importer: 0, decl });
             }
         }
         // The REPL input itself runs as the final module-init step of
@@ -374,17 +375,7 @@ impl Interpreter {
                 // As with load-time failures: modules this input loaded
                 // but never finished initializing leave the session cache
                 // so a retry reloads them; initialized modules stay.
-                for id in loaded_ids {
-                    if id != 0 && !self.modules[id].initialized {
-                        let stale: Vec<String> = self.module_cache.iter()
-                            .filter(|(_, v)| **v == id)
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for key in stale {
-                            self.module_cache.remove(&key);
-                        }
-                    }
-                }
+                self.evict_uninitialized_from_module_cache(&loaded_ids);
                 Err(err)
             }
         }
@@ -404,10 +395,11 @@ impl Interpreter {
             let (prepared_loaded, resolved) = self.prepare_repl_imports(stmts, &decls)?;
             loaded = prepared_loaded;
             let mut planned: HashSet<usize> = HashSet::new();
-            for decl in &resolved {
+            let by_id = super::super::loaded_module_index(&loaded);
+            for decl in resolved {
                 let dep_id = decl.dep_id.expect("resolved import");
-                self.expand_module_init_steps(&loaded, dep_id, &mut steps, &mut planned);
-                steps.push(InitStep::Bind { importer: 0, decl: decl.clone() });
+                self.expand_module_init_steps(&mut loaded, &by_id, dep_id, &mut steps, &mut planned);
+                steps.push(InitStep::Bind { importer: 0, decl });
             }
         }
         loaded.push(super::super::LoadedModule { id: 0, stmts: stmts.to_vec(), decls: Vec::new() });
@@ -418,17 +410,7 @@ impl Interpreter {
             Err(err) => {
                 // As in vm_run_repl: modules loaded but never finished
                 // initializing leave the cache so a retry reloads them.
-                for id in loaded_ids {
-                    if id != 0 && !self.modules[id].initialized {
-                        let stale: Vec<String> = self.module_cache.iter()
-                            .filter(|(_, v)| **v == id)
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for key in stale {
-                            self.module_cache.remove(&key);
-                        }
-                    }
-                }
+                self.evict_uninitialized_from_module_cache(&loaded_ids);
                 Err(err)
             }
         }
@@ -2139,9 +2121,10 @@ impl Interpreter {
                 }
                 InitStep::Run { module_id, dynamic, flow_line_zero, repl_result } => {
                     if !progress.frame_started {
-                        let Some(loaded) = progress.loaded.iter().find(|m| m.id == module_id) else {
+                        let Some(&loaded_pos) = progress.loaded_by_id.get(&module_id) else {
                             return SliceResult::Failed(err_kind(0, "value", "internal error: module not loaded"));
                         };
+                        let loaded = &progress.loaded[loaded_pos];
                         let proto_id = match self.vm_compile_unit(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
                             Ok(id) => id,
                             Err(err) => return SliceResult::Failed(err),
@@ -2243,12 +2226,13 @@ impl Interpreter {
     /// Create the root task for a module-initialization step sequence
     /// and drive the isolate to its completion (SPEC 6.7/10.7).
     pub(in crate::interpreter) fn vm_drive_module_init(&mut self, loaded: Vec<super::super::LoadedModule>, steps: Vec<InitStep>) -> IResult<Value> {
+        let loaded_by_id = super::super::loaded_module_index(&loaded);
         let handle = self.vm_make_task(TaskKind::ModuleInit, true);
         let key = Self::vm_task_key_of(&handle);
         {
             let runtime = self.vm_task_runtime(key);
             let mut t = runtime.borrow_mut();
-            t.init = Some(ModuleInitProgress { loaded, steps, pos: 0, frame_started: false, result: Value::None });
+            t.init = Some(ModuleInitProgress { loaded, loaded_by_id, steps, pos: 0, frame_started: false, result: Value::None });
         }
         self.vm_enqueue_task(key);
         self.vm_drive_scheduler(key)
@@ -2259,7 +2243,8 @@ impl Interpreter {
     /// importer, before the importer's own run step.
     pub(in crate::interpreter) fn expand_module_init_steps(
         &self,
-        loaded: &[super::super::LoadedModule],
+        loaded: &mut [super::super::LoadedModule],
+        by_id: &HashMap<usize, usize>,
         target_id: usize,
         steps: &mut Vec<InitStep>,
         planned: &mut HashSet<usize>,
@@ -2267,21 +2252,27 @@ impl Interpreter {
         if self.modules[target_id].initialized || planned.contains(&target_id) {
             return;
         }
-        let Some(lm) = loaded.iter().find(|m| m.id == target_id) else { return };
+        let Some(&pos) = by_id.get(&target_id) else { return };
         planned.insert(target_id);
-        for decl in lm.decls.clone() {
+        // Move this module's decls into their Bind steps instead of
+        // cloning the decl list to recurse. Callers validate before
+        // planning and the drive reads only `stmts` from `loaded`,
+        // so visited modules' decl lists are left empty here.
+        let decls = std::mem::take(&mut loaded[pos].decls);
+        for decl in decls {
             let dep_id = decl.dep_id.expect("resolved import dependency");
-            self.expand_module_init_steps(loaded, dep_id, steps, planned);
+            self.expand_module_init_steps(loaded, by_id, dep_id, steps, planned);
             steps.push(InitStep::Bind { importer: target_id, decl });
         }
         steps.push(InitStep::Run { module_id: target_id, dynamic: false, flow_line_zero: target_id == 0, repl_result: false });
         steps.push(InitStep::Freeze { module_id: target_id });
     }
 
-    pub(in crate::interpreter) fn module_init_steps(&self, loaded: &[super::super::LoadedModule], target_id: usize) -> Vec<InitStep> {
+    pub(in crate::interpreter) fn module_init_steps(&self, loaded: &mut [super::super::LoadedModule], target_id: usize) -> Vec<InitStep> {
         let mut steps = Vec::new();
         let mut planned = HashSet::new();
-        self.expand_module_init_steps(loaded, target_id, &mut steps, &mut planned);
+        let by_id = super::super::loaded_module_index(loaded);
+        self.expand_module_init_steps(loaded, &by_id, target_id, &mut steps, &mut planned);
         steps
     }
 
