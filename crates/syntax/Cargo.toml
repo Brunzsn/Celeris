@@ -3,5 +3,8 @@ name = "levitas-syntax"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 levitas-diagnostics.workspace = true

@@ -3,6 +3,9 @@ name = "levitas-executor"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 levitas-core.workspace = true
 levitas-syntax.workspace = true

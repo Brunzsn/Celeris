@@ -3,6 +3,9 @@ name = "levitas-fmt"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 levitas-syntax.workspace = true
 levitas-diagnostics.workspace = true

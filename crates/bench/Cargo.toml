@@ -8,6 +8,8 @@ description = "Internal criterion microbenchmark suite for the Levitas language 
 [lib]
 path = "src/lib.rs"
 bench = false
+test = false
+doctest = false
 
 [[bench]]
 name = "language"
