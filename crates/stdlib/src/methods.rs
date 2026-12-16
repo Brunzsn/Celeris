@@ -72,13 +72,14 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
         "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.list_items().unwrap().len() as i64)) }
         "append" | "push" => {
             arity_method(method, args, &[1], line)?;
-            receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.push(args[0].clone());
+            receiver.make_list_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?.push(args[0].clone());
             Ok(Value::None)
         }
         "extend" => {
             arity("extend()", args, &[1], line)?;
             let extra: &[Value] = match &args[0] { Value::List(items) => items.as_slice(), other => return Err(err_kind(line, "type", format!("extend() expects a list, got {}", other.type_name()))) };
-            receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.extend_from_slice(extra);
+            let extra_len = extra.len();
+            receiver.make_list_mut_reserve(extra_len).map_err(|e| err_kind(line, "type", e))?.extend_from_slice(extra);
             Ok(Value::None)
         }
         "pop" => {
@@ -98,7 +99,7 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
         "insert" => {
             arity("insert()", args, &[2], line)?;
             let raw = to_i64(&args[0], line, "insert index")?;
-            let items = receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
+            let items = receiver.make_list_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
             let pos = if raw < 0 { (items.len() as i64 + raw).max(0) } else { raw.min(items.len() as i64) } as usize;
             items.insert(pos, args[1].clone());
             Ok(Value::None)
@@ -186,7 +187,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         "set" => {
             arity("set()", args, &[2], line)?;
             validate_map_key(&args[0], line)?;
-            let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
+            let pairs = receiver.make_map_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
             map_insert(pairs, args[0].clone(), args[1].clone());
             Ok(Value::None)
         }
@@ -255,13 +256,14 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
         "append" | "push" => {
             arity_method(method, args, &[1], line)?;
             let byte = to_byte(&args[0], line)?;
-            receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.push(byte);
+            receiver.make_bytes_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?.push(byte);
             Ok(Value::None)
         }
         "extend" => {
             arity("extend()", args, &[1], line)?;
             let extra: &[u8] = match &args[0] { Value::Bytes(data) => data.as_slice(), other => return Err(err_kind(line, "type", format!("extend() expects bytes, got {}", other.type_name()))) };
-            receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.extend_from_slice(extra);
+            let extra_len = extra.len();
+            receiver.make_bytes_mut_reserve(extra_len).map_err(|e| err_kind(line, "type", e))?.extend_from_slice(extra);
             Ok(Value::None)
         }
         "pop" => {
@@ -535,8 +537,8 @@ mod tests {
 
     #[test]
     fn bytes_and_list_extend_borrowed_arg_keeps_cow_and_self_alias() {
-        // extend() borrows the argument slice; Rc::make_mut in the
-        // mutating path still clones a shared receiver first, so an
+        // extend() borrows the argument slice; the COW clone in the
+        // mutating path still copies a shared receiver first, so an
         // aliased source stays intact and self-extension doubles.
         let original = Value::bytes(b"hi".to_vec());
         let mut copy = original.clone();
