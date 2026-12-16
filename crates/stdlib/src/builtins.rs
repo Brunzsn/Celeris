@@ -2,8 +2,10 @@ use levitas_core::error::{err_kind, IResult};
 use levitas_core::ops::{arity, compare_values, expect_number, to_byte, to_i64};
 use levitas_core::value::{Number, Value};
 use levitas_core::host::{ProcessStdio, ScriptStdio};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -50,6 +52,150 @@ pub fn range_spec(args: &[Value], line: usize) -> IResult<RangeSpec> {
         return Err(err_kind(line, "value", "range() is too large"));
     }
     Ok(RangeSpec { start, step, count: count as usize })
+}
+
+/// Bounds for the shared `range()` template cache (#105).
+///
+/// At most 32 distinct sequences are retained, covering the handful
+/// of shapes a script typically re-requests in a loop (the measured
+/// bench shapes are a single 512-element and a single 256-element
+/// sequence). Total retained elements are capped at 1,000,000
+/// `Value`s (24 bytes each, so at most ~24 MiB per thread, and that
+/// ceiling is reached only if a script actually requested that many
+/// elements across <=32 distinct cached sequences). A single
+/// sequence larger than 65,536 elements (1.5 MiB) is never cached:
+/// templates exist for the common small sizes, and capping the
+/// entry size also caps the one-off COW clone a mutate-after-
+/// `range()` pays (see `range_list`). Larger sequences fall back
+/// to a fresh unique list on every call, exactly as before this
+/// cache existed, so they never regress.
+const RANGE_CACHE_MAX_ENTRIES: usize = 32;
+const RANGE_CACHE_MAX_TOTAL_ELEMENTS: usize = 1_000_000;
+const RANGE_CACHE_MAX_ENTRY_ELEMENTS: usize = 65_536;
+
+/// FIFO-bounded cache of immutable `range()` templates, keyed by the
+/// validated `RangeSpec`. Two specs with the same `(start, step,
+/// count)` produce the identical sequence, so the key is complete;
+/// all empty sequences share one normalized key (see `range_list`).
+struct RangeCache {
+    entries: Vec<(RangeSpec, Rc<Vec<Value>>)>, // front is oldest
+    total_elements: usize,
+}
+
+thread_local! {
+    // Shared immutable `range()` templates (#105). Thread-local
+    // because the builtin entry point receives only `(args, line)`
+    // -- there is no interpreter handle to own the cache -- and
+    // because the cached `Rc<Vec<Value>>` payloads are not `Send`
+    // (`Value` is `Rc`-based, not `Send`/`Sync`): a cached clone is
+    // only ever produced and consumed on the thread that built it,
+    // each thread lazily builds (and at thread exit drops) its own
+    // copies, and `thread_local!` gives that lazy per-thread
+    // initialization with no unsafe and no `Sync` bound. This is
+    // the same justification as the static type-name intern cache
+    // in `levitas_core::value` (#89). The entry `Vec` is created
+    // with its full bounded capacity up front so cache hits and
+    // the first insert of each bounded entry never grow it.
+    static RANGE_TEMPLATE_CACHE: RefCell<RangeCache> = RefCell::new(RangeCache {
+        entries: Vec::with_capacity(RANGE_CACHE_MAX_ENTRIES),
+        total_elements: 0,
+    });
+}
+
+/// Build the list value for a validated `RangeSpec` (#105).
+///
+/// A cache hit returns a clone of the cached template's `Rc` -- a
+/// refcount bump, zero allocations. A miss builds the exact
+/// sequence the former per-call materialization built, caches it
+/// (subject to the bounds above), and returns that same `Rc`.
+///
+/// Sharing is unobservable because every list mutation in the
+/// language goes through the COW `make_list_mut` /
+/// `make_list_mut_reserve` helpers (`core::value::cow_make_mut`):
+/// those helpers mutate in place only when the `Rc` is uniquely
+/// owned (`strong == 1 && weak == 0`, exactly `Rc::get_mut`'s
+/// condition) and otherwise clone the buffer before mutating.
+/// While a template is cached the cache itself holds a strong
+/// `Rc`, so a returned template list is never uniquely owned and
+/// any mutation clones first -- the cached template, and every
+/// other list returned for the same spec, keep the original
+/// contents, exactly as if `range()` had materialized a fresh
+/// list per call. After a template is evicted, a caller still
+/// holding the previous `Rc` may become its sole owner; mutating
+/// it in place then is correct too, because no other alias --
+/// cache or caller -- observes that buffer any more (the same
+/// situation as an ordinary aliased list whose other aliases were
+/// dropped). Template elements are plain integers by
+/// construction, so dropping an evicted template runs no user
+/// code and cannot reenter this cache.
+///
+/// The tradeoff is the mutate-after-`range()` pattern: instead
+/// of mutating a unique list in place, the first mutation pays
+/// one COW clone of the template (buffer + `Rc` box, with the
+/// #96 spare capacity so the following growth does not
+/// reallocate). Read-only reuse -- the measured
+/// `length(range(...))` loop shapes -- pays nothing after the
+/// first call for a spec.
+fn range_list(spec: RangeSpec) -> Value {
+    // Every empty sequence is the same list; normalize its key so
+    // all count-0 shapes share one cached empty template (one `Rc`
+    // box on the first ever call, a refcount bump thereafter).
+    let key = if spec.count == 0 {
+        RangeSpec { start: 0, step: 1, count: 0 }
+    } else {
+        spec
+    };
+    let hit = RANGE_TEMPLATE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .entries
+            .iter()
+            .find(|(cached_key, _)| *cached_key == key)
+            .map(|(_, template)| template.clone())
+    });
+    if let Some(template) = hit {
+        return Value::List(template);
+    }
+    // Miss: materialize exactly as the former unbounded per-call
+    // code did (exact capacity, i128 stepping, `i64` elements).
+    let mut out = Vec::with_capacity(key.count);
+    let mut cur = key.start as i128;
+    for _ in 0..key.count {
+        out.push(Value::int(cur as i64));
+        cur += key.step as i128;
+    }
+    if key.count > RANGE_CACHE_MAX_ENTRY_ELEMENTS {
+        // Too large to retain: return the fresh unique list
+        // uncached, exactly as before the cache existed.
+        return Value::list(out);
+    }
+    let template = Rc::new(out);
+    let _ = RANGE_TEMPLATE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        // No user code can run during the build above, so no other
+        // insert can have raced this key in; recheck defensively
+        // anyway so the cache can never hold a duplicate key.
+        if let Some((_, cached)) = cache.entries.iter().find(|(k, _)| *k == key) {
+            return cached.clone();
+        }
+        // Evict oldest-first (FIFO) until both bounds hold with
+        // the new entry included. `key.count` is at most
+        // RANGE_CACHE_MAX_ENTRY_ELEMENTS, itself at most
+        // RANGE_CACHE_MAX_TOTAL_ELEMENTS, so an empty cache
+        // always has room and
+        // this loop terminates. At the 32-entry bound,
+        // `Vec::remove(0)` shifts at most 31 entries -- trivial.
+        while cache.entries.len() >= RANGE_CACHE_MAX_ENTRIES
+            || cache.total_elements + key.count > RANGE_CACHE_MAX_TOTAL_ELEMENTS
+        {
+            let (evicted_key, _) = cache.entries.remove(0);
+            cache.total_elements -= evicted_key.count;
+        }
+        cache.total_elements += key.count;
+        cache.entries.push((key, template.clone()));
+        template.clone()
+    });
+    Value::List(template)
 }
 
 /// Static builtin name lookup (interned builtin values used by bytecode).
@@ -210,17 +356,11 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             Ok(Value::list(out))
         }
         "range" => {
-            let spec = range_spec(args, line)?;
-            if spec.count == 0 {
-                return Ok(Value::list(vec![]));
-            }
-            let mut out = Vec::with_capacity(spec.count);
-            let mut cur = spec.start as i128;
-            for _ in 0..spec.count {
-                out.push(Value::int(cur as i64));
-                cur += spec.step as i128;
-            }
-            Ok(Value::list(out))
+            // Shared immutable templates with COW on mutation
+            // (#105); see `range_list` for the bounds and the
+            // mutation-safety argument. Validation and errors are
+            // unchanged (`range_spec`).
+            Ok(range_list(range_spec(args, line)?))
         }
         "input" => {
             arity("input()", args, &[0, 1], line)?;
@@ -588,6 +728,304 @@ mod tests {
         assert_eq!(result, Value::str(""));
         assert_eq!(stdio.writes, vec!["[1, \"a\"]".to_string()]);
         assert_eq!(stdio.flushes, 1);
+    }
+
+    // #105: shared `range()` templates. Two results for the same
+    // spec deliberately share one `Rc` while cached; every
+    // mutation below must leave the other result and every later
+    // `range()` result for that spec untouched (COW isolation).
+    fn range_of(args: &[Value]) -> Value {
+        call_builtin("range", args, 7, &[]).unwrap()
+    }
+
+    fn ints_of(value: &Value) -> Vec<i64> {
+        value
+            .list_items()
+            .unwrap()
+            .iter()
+            .map(|item| match item {
+                Value::Number(Number::Int(i)) => *i,
+                other => panic!("range element must be an exact integer, got {}", other.repr()),
+            })
+            .collect()
+    }
+
+    fn list_rc_ptr(value: &Value) -> *const Vec<Value> {
+        match value {
+            Value::List(rc) => Rc::as_ptr(rc),
+            other => panic!("expected list, got {}", other.type_name()),
+        }
+    }
+
+    #[test]
+    fn range_semantics_exact() {
+        // One-, two- and three-argument forms, negative steps,
+        // empty sequences and the exact i64 stepping.
+        assert_eq!(ints_of(&range_of(&[Value::int(5)])), vec![0, 1, 2, 3, 4]);
+        assert_eq!(ints_of(&range_of(&[Value::int(1)])), vec![0]);
+        assert_eq!(ints_of(&range_of(&[Value::int(0)])), Vec::<i64>::new());
+        assert_eq!(ints_of(&range_of(&[Value::int(-3)])), Vec::<i64>::new());
+        assert_eq!(ints_of(&range_of(&[Value::int(2), Value::int(5)])), vec![2, 3, 4]);
+        assert_eq!(ints_of(&range_of(&[Value::int(5), Value::int(5)])), Vec::<i64>::new());
+        assert_eq!(ints_of(&range_of(&[Value::int(0), Value::int(10), Value::int(3)])), vec![0, 3, 6, 9]);
+        assert_eq!(ints_of(&range_of(&[Value::int(5), Value::int(0), Value::int(-2)])), vec![5, 3, 1]);
+        assert_eq!(ints_of(&range_of(&[Value::int(5), Value::int(5), Value::int(-1)])), Vec::<i64>::new());
+        assert_eq!(ints_of(&range_of(&[Value::int(5), Value::int(0), Value::int(1)])), Vec::<i64>::new());
+        // Whole-number float arguments are exact integers (SPEC
+        // 5.7) and take the same path.
+        assert_eq!(ints_of(&range_of(&[Value::float(3.0)])), vec![0, 1, 2]);
+        // `type(range(...))` is still "list", equality is by
+        // content, and repr is the ordinary list repr.
+        let xs = range_of(&[Value::int(4)]);
+        assert_eq!(xs.type_name(), "list");
+        assert_eq!(xs.repr(), "[0, 1, 2, 3]");
+        assert_eq!(xs, Value::list(vec![Value::int(0), Value::int(1), Value::int(2), Value::int(3)]));
+        assert_eq!(range_of(&[Value::int(0)]).repr(), "[]");
+        // Different argument forms computing the same validated
+        // spec share the template (the cache key is the spec).
+        assert_eq!(list_rc_ptr(&range_of(&[Value::int(5)])), list_rc_ptr(&range_of(&[Value::int(0), Value::int(5)])));
+        assert_eq!(list_rc_ptr(&range_of(&[Value::int(5)])), list_rc_ptr(&range_of(&[Value::int(0), Value::int(5), Value::int(1)])));
+        // Every empty shape shares the one normalized empty
+        // template.
+        let empty = list_rc_ptr(&range_of(&[Value::int(0)]));
+        assert_eq!(empty, list_rc_ptr(&range_of(&[Value::int(9), Value::int(9)])));
+        assert_eq!(empty, list_rc_ptr(&range_of(&[Value::int(0), Value::int(5), Value::int(-1)])));
+        assert_eq!(empty, list_rc_ptr(&range_of(&[Value::int(5), Value::int(9), Value::int(-1)])));
+        // A descending range that does produce elements:
+        assert_eq!(ints_of(&range_of(&[Value::int(9), Value::int(0), Value::int(-1)])), vec![9, 8, 7, 6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn range_errors_exact() {
+        let err = |args: &[Value]| {
+            let e = call_builtin("range", args, 7, &[]).unwrap_err();
+            (e.kind, e.msg, e.line)
+        };
+        assert_eq!(
+            err(&[]),
+            ("arity".to_string(), "range() expects 1 or 2 or 3 argument(s), got 0".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::int(1), Value::int(2), Value::int(3), Value::int(4)]),
+            ("arity".to_string(), "range() expects 1 or 2 or 3 argument(s), got 4".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::int(0), Value::int(5), Value::int(0)]),
+            ("value".to_string(), "range() step must not be zero".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::int(0), Value::int(10_000_001)]),
+            ("value".to_string(), "range() is too large".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::int(0), Value::int(20_000_002), Value::int(2)]),
+            ("value".to_string(), "range() is too large".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::None]),
+            ("type".to_string(), "range() argument must be a number, got none".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::str("x")]),
+            ("type".to_string(), "range() argument must be a number, got string".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::int(0), Value::list(vec![])]),
+            ("type".to_string(), "range() argument must be a number, got list".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::float(1.5)]),
+            ("value".to_string(), "range() argument must be an integer".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::int(0), Value::int(5), Value::float(0.5)]),
+            ("value".to_string(), "range() argument must be an integer".to_string(), 7)
+        );
+        // The 10,000,000 boundary itself is accepted by
+        // `range_spec` (checked there so the test does not have
+        // to materialize ten million integers).
+        let spec = range_spec(&[Value::int(0), Value::int(10_000_000)], 7).unwrap();
+        assert_eq!(spec, RangeSpec { start: 0, step: 1, count: 10_000_000 });
+    }
+
+    #[test]
+    fn range_results_independent_under_mutation() {
+        use crate::methods::call_method_on_value;
+
+        // append/push on one shared-template result must not
+        // touch another result (still sharing the template) or
+        // a later `range()` for the same spec.
+        let mut xs = range_of(&[Value::int(5)]);
+        let ys = range_of(&[Value::int(5)]);
+        assert_eq!(list_rc_ptr(&xs), list_rc_ptr(&ys), "same spec must share the cached template");
+        call_method_on_value(&mut xs, "append", &[Value::int(9)], 1).unwrap();
+        assert_eq!(ints_of(&xs), vec![0, 1, 2, 3, 4, 9]);
+        assert_eq!(ints_of(&ys), vec![0, 1, 2, 3, 4]);
+        assert_eq!(ints_of(&range_of(&[Value::int(5)])), vec![0, 1, 2, 3, 4]);
+        assert_ne!(list_rc_ptr(&xs), list_rc_ptr(&ys), "mutation must COW-clone");
+
+        let mut xs = range_of(&[Value::int(1), Value::int(4)]);
+        let ys = range_of(&[Value::int(1), Value::int(4)]);
+        call_method_on_value(&mut xs, "push", &[Value::int(9)], 1).unwrap();
+        call_method_on_value(&mut xs, "extend", &[Value::list(vec![Value::int(10)])], 1).unwrap();
+        call_method_on_value(&mut xs, "insert", &[Value::int(0), Value::int(-1)], 1).unwrap();
+        assert_eq!(ints_of(&xs), vec![-1, 1, 2, 3, 9, 10]);
+        assert_eq!(ints_of(&ys), vec![1, 2, 3]);
+        assert_eq!(ints_of(&range_of(&[Value::int(1), Value::int(4)])), vec![1, 2, 3]);
+
+        // pop/remove/clear each COW-clone before removing.
+        let mut xs = range_of(&[Value::int(4)]);
+        let ys = range_of(&[Value::int(4)]);
+        assert_eq!(call_method_on_value(&mut xs, "pop", &[], 1).unwrap(), Value::int(3));
+        assert_eq!(ints_of(&xs), vec![0, 1, 2]);
+        assert_eq!(ints_of(&ys), vec![0, 1, 2, 3]);
+
+        let mut xs = range_of(&[Value::int(4)]);
+        let ys = range_of(&[Value::int(4)]);
+        call_method_on_value(&mut xs, "remove", &[Value::int(1)], 1).unwrap();
+        assert_eq!(ints_of(&xs), vec![0, 2, 3]);
+        assert_eq!(ints_of(&ys), vec![0, 1, 2, 3]);
+
+        let mut xs = range_of(&[Value::int(4)]);
+        let ys = range_of(&[Value::int(4)]);
+        call_method_on_value(&mut xs, "clear", &[], 1).unwrap();
+        assert!(xs.list_items().unwrap().is_empty());
+        assert_eq!(ints_of(&ys), vec![0, 1, 2, 3]);
+        assert_eq!(ints_of(&range_of(&[Value::int(4)])), vec![0, 1, 2, 3]);
+
+        // Direct element assignment through the COW helper (the
+        // `set_final` path used by `xs[0] = 99`).
+        let mut xs = range_of(&[Value::int(3)]);
+        let ys = range_of(&[Value::int(3)]);
+        xs.make_list_mut().unwrap()[0] = Value::int(99);
+        assert_eq!(ints_of(&xs), vec![99, 1, 2]);
+        assert_eq!(ints_of(&ys), vec![0, 1, 2]);
+
+        // `copy()` shares the `Rc` (existing semantics); mutating
+        // the copy COW-clones and leaves the original and the
+        // template untouched.
+        let xs = range_of(&[Value::int(3)]);
+        let mut copied = call_method_on_value(&mut xs.clone(), "copy", &[], 1).unwrap();
+        assert_eq!(list_rc_ptr(&copied), list_rc_ptr(&xs));
+        call_method_on_value(&mut copied, "append", &[Value::int(9)], 1).unwrap();
+        assert_eq!(ints_of(&copied), vec![0, 1, 2, 9]);
+        assert_eq!(ints_of(&xs), vec![0, 1, 2]);
+        assert_eq!(ints_of(&range_of(&[Value::int(3)])), vec![0, 1, 2]);
+
+        // Passing a result into a cell and mutating the value
+        // read back out leaves the cell contents (another alias
+        // of the same `Rc`) and the template untouched.
+        let cell_value = Value::cell(range_of(&[Value::int(4)]));
+        let cell = match &cell_value {
+            Value::Cell(cell) => cell.clone(),
+            other => panic!("expected cell, got {}", other.type_name()),
+        };
+        let mut got = cell.get();
+        call_method_on_value(&mut got, "append", &[Value::int(9)], 1).unwrap();
+        assert_eq!(ints_of(&got), vec![0, 1, 2, 3, 9]);
+        assert_eq!(ints_of(&cell.get()), vec![0, 1, 2, 3]);
+        assert_eq!(ints_of(&range_of(&[Value::int(4)])), vec![0, 1, 2, 3]);
+
+        // Nested: a list literal holding a range result; mutating
+        // the nested element through the COW helper leaves a
+        // sibling result and the template untouched.
+        let mut outer = Value::list(vec![range_of(&[Value::int(3)])]);
+        let sibling = range_of(&[Value::int(3)]);
+        outer.make_list_mut().unwrap()[0].make_list_mut().unwrap().push(Value::int(9));
+        assert_eq!(ints_of(&outer.list_items().unwrap()[0]), vec![0, 1, 2, 9]);
+        assert_eq!(ints_of(&sibling), vec![0, 1, 2]);
+        assert_eq!(ints_of(&range_of(&[Value::int(3)])), vec![0, 1, 2]);
+
+        // Empty template: appending to one empty result leaves
+        // every other empty result empty.
+        let mut xs = range_of(&[Value::int(0)]);
+        let ys = range_of(&[Value::int(0)]);
+        call_method_on_value(&mut xs, "append", &[Value::int(7)], 1).unwrap();
+        assert_eq!(ints_of(&xs), vec![7]);
+        assert!(ys.list_items().unwrap().is_empty());
+        assert!(range_of(&[Value::int(0)]).list_items().unwrap().is_empty());
+
+        // JSON rendering reads the template contents; mutating
+        // one result does not change what a fresh result
+        // serializes to.
+        let mut xs = range_of(&[Value::int(4)]);
+        assert_eq!(crate::stringify_json(&xs).unwrap(), "[0,1,2,3]");
+        call_method_on_value(&mut xs, "append", &[Value::int(9)], 1).unwrap();
+        assert_eq!(crate::stringify_json(&range_of(&[Value::int(4)])).unwrap(), "[0,1,2,3]");
+
+        // Transfer snapshots read the template and materialize a
+        // fresh, independent list on the other side.
+        let snap = levitas_core::transfer::TransferSnapshot::from_value(&range_of(&[Value::int(3)])).unwrap();
+        let mut moved = snap.materialize_default().unwrap();
+        assert_eq!(ints_of(&moved), vec![0, 1, 2]);
+        call_method_on_value(&mut moved, "append", &[Value::int(9)], 1).unwrap();
+        assert_eq!(ints_of(&range_of(&[Value::int(3)])), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn range_cache_bounds_and_eviction() {
+        fn cache_keys() -> Vec<RangeSpec> {
+            RANGE_TEMPLATE_CACHE.with(|cache| {
+                cache.borrow().entries.iter().map(|(key, _)| *key).collect()
+            })
+        }
+        fn cache_total() -> usize {
+            RANGE_TEMPLATE_CACHE.with(|cache| {
+                let cache = cache.borrow();
+                assert_eq!(
+                    cache.total_elements,
+                    cache.entries.iter().map(|(key, _)| key.count).sum::<usize>(),
+                    "total_elements must always equal the sum of entry counts"
+                );
+                assert!(cache.entries.len() <= RANGE_CACHE_MAX_ENTRIES);
+                assert!(cache.total_elements <= RANGE_CACHE_MAX_TOTAL_ELEMENTS);
+                cache.total_elements
+            })
+        }
+
+        // Entry bound: 40 distinct small specs (unique to this
+        // test) through a 32-entry FIFO cache evict the oldest;
+        // re-requesting an evicted spec regenerates it exactly
+        // and re-caches it without breaching either bound.
+        let first = RangeSpec { start: 500_000, step: 1, count: 3 };
+        for i in 0..40i64 {
+            let start = 500_000 + i;
+            let got = range_of(&[Value::int(start), Value::int(start + 3)]);
+            assert_eq!(ints_of(&got), vec![start, start + 1, start + 2]);
+        }
+        let keys = cache_keys();
+        assert!(keys.len() <= RANGE_CACHE_MAX_ENTRIES);
+        assert!(!keys.contains(&first), "oldest spec must have been evicted FIFO");
+        assert!(keys.contains(&RangeSpec { start: 500_039, step: 1, count: 3 }));
+        let _ = cache_total();
+        let regenerated = range_of(&[Value::int(500_000), Value::int(500_003)]);
+        assert_eq!(ints_of(&regenerated), vec![500_000, 500_001, 500_002]);
+        assert!(cache_keys().contains(&first), "regenerated spec must be re-cached");
+        let _ = cache_total();
+
+        // Total-elements bound: 18 sequences of the maximum
+        // cacheable entry size (65,536) would retain
+        // 1,179,648 elements unbounded; the 1,000,000-element
+        // budget must evict oldest-first and hold.
+        for i in 0..18i64 {
+            let start = 600_000 + i * 100_000;
+            let got = range_of(&[Value::int(start), Value::int(start + 65_536)]);
+            assert_eq!(got.list_items().unwrap().len(), 65_536);
+        }
+        let _ = cache_total();
+        // The newest max-size spec survives and still hits.
+        assert!(cache_keys().contains(&RangeSpec { start: 600_000 + 17 * 100_000, step: 1, count: 65_536 }));
+
+        // Per-entry cap: 65,537 elements is computed fresh and
+        // never cached, on either call.
+        let big_key = RangeSpec { start: 700_000, step: 1, count: RANGE_CACHE_MAX_ENTRY_ELEMENTS + 1 };
+        for _ in 0..2 {
+            let got = range_of(&[Value::int(700_000), Value::int(700_000 + 65_537)]);
+            assert_eq!(got.list_items().unwrap().len(), 65_537);
+            assert_eq!(ints_of(&got)[0], 700_000);
+            assert!(!cache_keys().contains(&big_key), "oversized spec must not be cached");
+        }
+        let _ = cache_total();
     }
 }
 
