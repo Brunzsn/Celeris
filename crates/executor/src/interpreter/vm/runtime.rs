@@ -118,7 +118,7 @@ enum VmFlow {
 }
 
 #[inline(always)]
-fn decode_instruction(code: &[u32], start: usize) -> IResult<(u8, u32, u32, u32, usize, u32)> {
+pub(super) fn decode_instruction(code: &[u32], start: usize) -> IResult<(u8, u32, u32, u32, usize, u32)> {
     let Some(&word) = code.get(start) else {
         return Err(err_kind(0, "value", "internal error: bytecode overrun"));
     };
@@ -173,7 +173,7 @@ fn decode_instruction_wide(code: &[u32], start: usize) -> IResult<(u8, u32, u32,
     }
 }
 
-fn sign_extend24(raw: u32) -> i32 {
+pub(super) fn sign_extend24(raw: u32) -> i32 {
     let v = raw & 0x00FF_FFFF;
     if v & 0x0080_0000 != 0 {
         (v | 0xFF00_0000) as i32
@@ -182,7 +182,7 @@ fn sign_extend24(raw: u32) -> i32 {
     }
 }
 
-fn sign_extend16(raw: u32) -> i32 {
+pub(super) fn sign_extend16(raw: u32) -> i32 {
     let v = raw & 0xFFFF;
     if v & 0x8000 != 0 {
         (v | 0xFFFF_0000) as i32
