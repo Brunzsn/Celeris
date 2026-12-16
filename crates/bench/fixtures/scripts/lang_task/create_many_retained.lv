@@ -1,0 +1,11 @@
+async function work(x) {
+  return x * 2
+}
+function run() {
+  tasks = []
+  for i in range(2000) {
+    tasks.append(work(i))
+  }
+  return length(tasks)
+}
+run()

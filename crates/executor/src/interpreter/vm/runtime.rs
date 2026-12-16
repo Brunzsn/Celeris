@@ -877,6 +877,8 @@ impl Interpreter {
         self.tasks.insert(key, Rc::new(RefCell::new(runtime)));
         if !internal {
             self.task_creations_since_sweep += 1;
+            self.creations_since_full_sweep += 1;
+            self.nursery_tasks.insert(key);
         }
         key
     }
