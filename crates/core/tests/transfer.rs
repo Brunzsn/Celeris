@@ -7,7 +7,8 @@ use levitas_core::value::{
     RecordTypeVal, RecordVal, VmFunctionVal, NAN_MAP_KEY_MESSAGE,
 };
 use levitas_core::{
-    Arity, DefaultTransferResolver, HostContext, HostError, HostType, NativeFnVal, NativeResult,
+    register_snapshot_internal_edges, release_snapshot_internal_edges, Arity,
+    DefaultTransferResolver, HostContext, HostError, HostType, NativeFnVal, NativeResult,
     TransferResolver, TransferSnapshot, Value, VmFunctionIdentity,
 };
 use std::cell::RefCell;
@@ -663,6 +664,57 @@ fn channels_nested_in_cells_closures_and_containers_are_enumerated() {
     if let Value::Record(drec) = &dest[1] {
         assert_eq!(drec.fields[0], ch1);
     } else { panic!("expected record"); }
+}
+
+#[test]
+fn many_distinct_channels_enumerate_once_in_first_encounter_order() {
+    const N: u64 = 512;
+    let channels: Vec<Value> = (0..N).map(Value::channel).collect();
+    let shared: Vec<_> = channels
+        .iter()
+        .map(|ch| ch.as_channel_shared().expect("channel"))
+        .collect();
+    let baseline: Vec<usize> = shared.iter().map(Arc::strong_count).collect();
+    // Distinct channels first (in order), then aliases in reverse:
+    // aliases must not append, reorder, or add edges.
+    let mut items: Vec<Value> = channels.clone();
+    items.extend(channels.iter().rev().cloned());
+    items.push(channels[0].clone());
+    let snap = TransferSnapshot::from_value(&Value::list(items)).expect("snapshot");
+
+    let handles = snap.channel_handles();
+    assert_eq!(handles.len(), N as usize);
+    for (index, handle) in handles.iter().enumerate() {
+        assert!(Arc::ptr_eq(handle, &shared[index]), "channel {index} out of first-encounter order");
+    }
+    drop(handles);
+    let iterated: Vec<_> = snap.channels().collect();
+    assert_eq!(iterated.len(), N as usize);
+    assert!(iterated.iter().zip(&shared).all(|(handle, want)| Arc::ptr_eq(handle, want)));
+    drop(iterated);
+
+    for shared in &shared {
+        assert!(snap.contains_channel(shared));
+    }
+    // A fresh core with the same id is a different channel.
+    assert!(!snap.contains_channel(&Value::channel(0).as_channel_shared().expect("channel")));
+
+    // The handle index holds no Arc clones of its own: exactly one
+    // snapshot strong reference per distinct channel, aliases aside.
+    for (index, shared) in shared.iter().enumerate() {
+        assert_eq!(Arc::strong_count(shared), baseline[index] + 1, "channel {index}");
+    }
+
+    // Edge bookkeeping: exactly one internal edge per distinct
+    // channel -- aliases neither double-count nor miss an edge.
+    register_snapshot_internal_edges(&snap);
+    for shared in &shared {
+        assert_eq!(shared.internal_ref_count(), 1);
+    }
+    release_snapshot_internal_edges(&snap);
+    for shared in &shared {
+        assert_eq!(shared.internal_ref_count(), 0);
+    }
 }
 
 #[test]
