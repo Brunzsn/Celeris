@@ -2,6 +2,7 @@ use crate::ast::*;
 use crate::lexer::{describe, FStrPart, Token, TokenKind};
 use crate::number::Number;
 use levitas_diagnostics::Span;
+use std::collections::HashSet;
 use std::fmt;
 use std::mem::discriminant;
 
@@ -509,16 +510,18 @@ impl Parser {
             return Err(self.error("enum declaration must declare at least one variant"));
         }
         let mut variants: Vec<EnumVariantDecl> = Vec::new();
+        let mut seen_variants: HashSet<String> = HashSet::new();
         loop {
             self.skip_newlines();
             let vname = match self.advance().kind {
                 TokenKind::Ident(name) => name,
                 other => return Err(self.error(format!("expected variant name, found {}", describe(&other)))),
             };
-            if variants.iter().any(|v| v.name == vname) {
+            if !seen_variants.insert(vname.clone()) {
                 return Err(self.error(format!("duplicate variant '{}' in enum {}", vname, name)));
             }
             let mut fields: Vec<String> = Vec::new();
+            let mut seen_fields: HashSet<String> = HashSet::new();
             self.skip_newlines();
             if self.eat(&TokenKind::LBrace) {
                 self.skip_newlines();
@@ -529,7 +532,7 @@ impl Parser {
                             TokenKind::Ident(f) => f,
                             other => return Err(self.error(format!("expected field name, found {}", describe(&other)))),
                         };
-                        if fields.contains(&field) {
+                        if !seen_fields.insert(field.clone()) {
                             return Err(self.error(format!("duplicate field '{}' in variant {}.{}", field, name, vname)));
                         }
                         fields.push(field);
@@ -641,6 +644,7 @@ impl Parser {
         self.suppress_newlines += 1;
         self.skip_newlines();
         let mut fields: Vec<String> = Vec::new();
+        let mut seen_fields: HashSet<String> = HashSet::new();
         if !self.check(&TokenKind::RBrace) {
             loop {
                 self.skip_newlines();
@@ -652,7 +656,7 @@ impl Parser {
                     TokenKind::Ident(name) => name,
                     _ => unreachable!(),
                 };
-                if fields.contains(&field) {
+                if !seen_fields.insert(field.clone()) {
                     return Err(self.error_at(&self.tokens[self.pos - 1], format!("duplicate field '{}' in record {}", field, name)));
                 }
                 fields.push(field);
@@ -784,6 +788,7 @@ impl Parser {
         self.suppress_newlines += 1;
         self.skip_newlines();
         let mut params: Vec<Param> = Vec::new();
+        let mut seen_params: HashSet<String> = HashSet::new();
         let mut seen_default = false;
         if !self.check(&TokenKind::RParen) {
             loop {
@@ -796,7 +801,7 @@ impl Parser {
                     TokenKind::Ident(name) => name,
                     other => return Err(self.error(format!("expected parameter name, found {}", describe(&other)))),
                 };
-                if params.iter().any(|p| p.name == name) {
+                if !seen_params.insert(name.clone()) {
                     return Err(ParseError {
                         msg: format!("duplicate parameter '{}'", name),
                         line: name_line,
@@ -1153,7 +1158,7 @@ impl Parser {
                     self.suppress_newlines += 1;
                     self.skip_newlines();
                     let mut args: Vec<CallArg> = Vec::new();
-                    let mut keyword_names: Vec<String> = Vec::new();
+                    let mut keyword_names: HashSet<String> = HashSet::new();
                     let mut seen_keyword = false;
                     if !self.check(&TokenKind::RParen) {
                         loop {
@@ -1177,7 +1182,7 @@ impl Parser {
                                 self.skip_newlines();
                                 self.bump(); // '='
                                 self.skip_newlines();
-                                if keyword_names.contains(&name) {
+                                if !keyword_names.insert(name.clone()) {
                                     return Err(ParseError {
                                         msg: format!("duplicate keyword argument '{}'", name),
                                         line: name_line,
@@ -1186,7 +1191,6 @@ impl Parser {
                                         is_eof: false,
                                     });
                                 }
-                                keyword_names.push(name.clone());
                                 seen_keyword = true;
                                 let value = self.parse_delimited_expr()?;
                                 args.push(CallArg { keyword: Some(name), expr: value });
@@ -1315,7 +1319,7 @@ impl Parser {
         loop {
             self.skip_semis();
             if self.check(&TokenKind::RBrace) { break; }
-            let mut bindings: Vec<String> = Vec::new();
+            let mut bindings: HashSet<String> = HashSet::new();
             let pattern = self.parse_pattern(&mut bindings)?;
             self.skip_newlines();
             let guard = if self.eat(&TokenKind::If) {
@@ -1347,15 +1351,14 @@ impl Parser {
         Ok(Expr { line, kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms } })
     }
 
-    fn register_pattern_binding(&self, bindings: &mut Vec<String>, name: &str) -> PResult<()> {
-        if bindings.iter().any(|b| b == name) {
+    fn register_pattern_binding(&self, bindings: &mut HashSet<String>, name: &str) -> PResult<()> {
+        if !bindings.insert(name.to_string()) {
             return Err(self.error(format!("duplicate binding '{}' in pattern", name)));
         }
-        bindings.push(name.to_string());
         Ok(())
     }
 
-    fn parse_pattern(&mut self, bindings: &mut Vec<String>) -> PResult<Pattern> {
+    fn parse_pattern(&mut self, bindings: &mut HashSet<String>) -> PResult<Pattern> {
         match self.peek_tag() {
             TokTag::Ident => {
                 let first = match self.advance().kind {
@@ -1389,6 +1392,7 @@ impl Parser {
                     let mut fields: Vec<(String, Pattern)> = Vec::new();
                     self.skip_newlines();
                     if self.eat(&TokenKind::LBrace) {
+                        let mut seen_fields: HashSet<String> = HashSet::new();
                         self.suppress_newlines += 1;
                         self.skip_newlines();
                         if !self.check(&TokenKind::RBrace) {
@@ -1398,7 +1402,7 @@ impl Parser {
                                     TokenKind::Ident(f) => f,
                                     other => return Err(self.error(format!("expected field name in pattern, found {}", describe(&other)))),
                                 };
-                                if fields.iter().any(|(n, _)| *n == fname) {
+                                if !seen_fields.insert(fname.clone()) {
                                     return Err(self.error(format!("duplicate field '{}' in pattern", fname)));
                                 }
                                 self.skip_newlines();
@@ -2712,4 +2716,171 @@ mod tests {
         let err = crate::lexer::lex("x = f\"abc").unwrap_err();
         assert_eq!(err.msg, "unterminated formatted string");
         assert!(err.is_eof);
-    }}
+    }
+
+    #[test]
+    fn duplicate_checks_report_first_duplicate() {
+        // Enum variants: the first repeated name wins, and a duplicate
+        // variant is reported before its fields are examined.
+        let err = parse_err("enum E { A, B, B, A }\n");
+        assert_eq!(err.msg, "duplicate variant 'B' in enum E");
+        let err = parse_err("enum E { A, A { x, x } }\n");
+        assert_eq!(err.msg, "duplicate variant 'A' in enum E");
+        // Enum variant fields.
+        let err = parse_err("enum E { V { x, y, x } }\n");
+        assert_eq!(err.msg, "duplicate field 'x' in variant E.V");
+        // Record fields report at the duplicate field token.
+        let err = parse_err("record R { a, b, a, b }\n");
+        assert_eq!(err.msg, "duplicate field 'a' in record R");
+        assert_eq!((err.line, err.col), (1, 18));
+        // Parameters: a duplicate wins over the required-after-default
+        // rule and over parsing the duplicate's default expression.
+        let err = parse_err("function f(a, b, b, a) { return b }\n");
+        assert_eq!(err.msg, "duplicate parameter 'b'");
+        assert_eq!((err.line, err.col), (1, 18));
+        let err = parse_err("function f(a = 1, a) { return a }\n");
+        assert_eq!(err.msg, "duplicate parameter 'a'");
+        let err = parse_err("function f(a, a = ) { return a }\n");
+        assert_eq!(err.msg, "duplicate parameter 'a'");
+        // Keyword arguments: a duplicate wins over parsing its value.
+        let err = parse_err("x = f(a = 1, b = 2, b = 3, a = 4)\n");
+        assert_eq!(err.msg, "duplicate keyword argument 'b'");
+        assert_eq!((err.line, err.col), (1, 21));
+        let err = parse_err("x = f(a = 1, a = )\n");
+        assert_eq!(err.msg, "duplicate keyword argument 'a'");
+        assert_eq!((err.line, err.col), (1, 14));
+        // Pattern fields: a duplicate field wins over a duplicate binding
+        // in its subpattern, in both colon and shorthand forms.
+        let err = parse_err("match v { E.V { f: x, f: x } => 0 }\n");
+        assert_eq!(err.msg, "duplicate field 'f' in pattern");
+        let err = parse_err("match v { E.V { f, f } => 0 }\n");
+        assert_eq!(err.msg, "duplicate field 'f' in pattern");
+        // Pattern bindings: duplicates are caught across fields and
+        // across nested patterns sharing the arm's binding scope.
+        let err = parse_err("match v { E.V { f: x, g: x } => 0 }\n");
+        assert_eq!(err.msg, "duplicate binding 'x' in pattern");
+        let err = parse_err("match v { E.V { f: E.W { g: x }, h: x } => 0 }\n");
+        assert_eq!(err.msg, "duplicate binding 'x' in pattern");
+    }
+
+    #[test]
+    fn large_duplicate_scans_parse_in_linear_time() {
+        use std::time::{Duration, Instant};
+        fn sources(n: usize) -> Vec<(&'static str, String)> {
+            let names = |prefix: &str| {
+                (0..n).map(|i| format!("{prefix}{i}")).collect::<Vec<_>>().join(", ")
+            };
+            let pairs = |field: &str, value: &dyn Fn(usize) -> String| {
+                (0..n).map(|i| format!("{field}{i}: {}", value(i))).collect::<Vec<_>>().join(", ")
+            };
+            vec![
+                ("record fields", format!("record R {{ {} }}\n", names("f"))),
+                ("enum variants", format!("enum E {{ {} }}\n", names("V"))),
+                ("enum variant fields", format!("enum E {{ V {{ {} }} }}\n", names("f"))),
+                ("parameters", format!("function f({}) {{ return 1 }}\n", names("p"))),
+                (
+                    "keyword arguments",
+                    format!(
+                        "x = f({})\n",
+                        (0..n).map(|i| format!("k{i} = {i}")).collect::<Vec<_>>().join(", ")
+                    ),
+                ),
+                (
+                    "pattern fields and bindings",
+                    format!("match v {{ E.V {{ {} }} => 0 }}\n", pairs("f", &|i| format!("b{i}"))),
+                ),
+            ]
+        }
+        let small_n = 2_000;
+        let large_n = 8_000;
+        let small = sources(small_n);
+        let large = sources(large_n);
+        // Quadrupling the item count must stay linear-ish (not the 16x
+        // growth of a quadratic scan), allowing generous timing slack.
+        let best = |source: &str| {
+            let mut elapsed = Duration::MAX;
+            for _ in 0..3 {
+                let start = Instant::now();
+                parse_source(source).expect("parse large source");
+                elapsed = elapsed.min(start.elapsed());
+            }
+            elapsed
+        };
+        for ((label, small_src), (_, large_src)) in small.iter().zip(large.iter()) {
+            let small_time = best(small_src);
+            let large_time = best(large_src);
+            assert!(
+                large_time < small_time * 10 + Duration::from_millis(100),
+                "{label}: parsing {large_n} items took {large_time:?}, vs {small_time:?} for {small_n} items (expected linear-ish scaling)"
+            );
+        }
+        // The large parses keep every item, in source order.
+        for (label, src) in large.iter() {
+            let stmts = parse_source(src).expect("parse large source");
+            let last = large_n - 1;
+            match *label {
+                "record fields" => match &stmts[0].kind {
+                    StmtKind::RecordDecl { fields, .. } => {
+                        assert_eq!(fields.len(), large_n);
+                        assert_eq!(fields[0], "f0");
+                        assert_eq!(fields[last], format!("f{last}"));
+                    }
+                    other => panic!("expected record decl, got {:?}", std::mem::discriminant(other)),
+                },
+                "enum variants" => match &stmts[0].kind {
+                    StmtKind::EnumDecl { variants, .. } => {
+                        assert_eq!(variants.len(), large_n);
+                        assert_eq!(variants[0].name, "V0");
+                        assert_eq!(variants[last].name, format!("V{last}"));
+                    }
+                    other => panic!("expected enum decl, got {:?}", std::mem::discriminant(other)),
+                },
+                "enum variant fields" => match &stmts[0].kind {
+                    StmtKind::EnumDecl { variants, .. } => {
+                        assert_eq!(variants.len(), 1);
+                        assert_eq!(variants[0].fields.len(), large_n);
+                        assert_eq!(variants[0].fields[0], "f0");
+                        assert_eq!(variants[0].fields[last], format!("f{last}"));
+                    }
+                    other => panic!("expected enum decl, got {:?}", std::mem::discriminant(other)),
+                },
+                "parameters" => match &stmts[0].kind {
+                    StmtKind::FnDef { params, .. } => {
+                        assert_eq!(params.len(), large_n);
+                        assert_eq!(params[0].name, "p0");
+                        assert_eq!(params[last].name, format!("p{last}"));
+                    }
+                    other => panic!("expected fn def, got {:?}", std::mem::discriminant(other)),
+                },
+                "keyword arguments" => match &stmts[0].kind {
+                    StmtKind::Assign { value, .. } => match &value.kind {
+                        ExprKind::Call(_, args) => {
+                            assert_eq!(args.len(), large_n);
+                            assert_eq!(args[0].keyword.as_deref(), Some("k0"));
+                            assert_eq!(args[last].keyword.as_deref(), Some(format!("k{last}").as_str()));
+                        }
+                        other => panic!("expected call, got {:?}", std::mem::discriminant(other)),
+                    },
+                    other => panic!("expected assignment, got {:?}", std::mem::discriminant(other)),
+                },
+                "pattern fields and bindings" => match &stmts[0].kind {
+                    StmtKind::Expr(expr) => match &expr.kind {
+                        ExprKind::Match { arms, .. } => match &arms[0].pattern {
+                            Pattern::Variant { fields, .. } => {
+                                assert_eq!(fields.len(), large_n);
+                                assert_eq!(fields[0].0, "f0");
+                                assert_eq!(fields[last].0, format!("f{last}"));
+                                assert!(matches!(&fields[0].1, Pattern::Binding(name) if name == "b0"));
+                                assert!(matches!(&fields[last].1, Pattern::Binding(name) if name == &format!("b{last}")));
+                            }
+                            other => panic!("expected variant pattern, got {:?}", std::mem::discriminant(other)),
+                        },
+                        other => panic!("expected match, got {:?}", std::mem::discriminant(other)),
+                    },
+                    other => panic!("expected expression statement, got {:?}", std::mem::discriminant(other)),
+                },
+                other => panic!("unexpected source {other}"),
+            }
+        }
+    }
+}
