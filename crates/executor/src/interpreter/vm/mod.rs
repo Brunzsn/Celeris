@@ -18,6 +18,45 @@ use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+/// Deterministic VM work counters (`vm-counters` feature).
+///
+/// `steps` counts logical instructions executed (a `WIDE` prefix and its
+/// operand count as one instruction, matching `decode_instruction`), `opcodes`
+/// is the per-opcode histogram, and the remaining fields count selected
+/// instruction classes at dispatch time.
+#[derive(Debug, Clone)]
+pub struct ExecCounters {
+    pub steps: u64,
+    pub opcodes: [u64; 256],
+    pub calls: u64,
+    pub method_calls: u64,
+    pub awaits: u64,
+}
+
+impl Default for ExecCounters {
+    fn default() -> Self {
+        Self {
+            steps: 0,
+            opcodes: [0; 256],
+            calls: 0,
+            method_calls: 0,
+            awaits: 0,
+        }
+    }
+}
+
+impl ExecCounters {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    pub fn record_step(&mut self, op: u8) {
+        self.steps += 1;
+        self.opcodes[op as usize] += 1;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
     Normal,

@@ -25,6 +25,7 @@ on:
           - lang
           - startup
           - allocations
+          - steps
       compare:
         description: "Compare input ref against output ref, or benchmark only one ref"
         required: true
@@ -87,27 +88,37 @@ jobs:
 
           run_language=true
           run_allocations=true
+          run_steps=true
           section_filter=""
           case "$section" in
             all) ;;
             frontend)
               section_filter="^frontend_"
               run_allocations=false
+              run_steps=false
               ;;
             core)
               section_filter="^core_"
               run_allocations=false
+              run_steps=false
               ;;
             lang)
               section_filter="^lang_"
               run_allocations=false
+              run_steps=false
               ;;
             startup)
               section_filter="^startup/"
               run_allocations=false
+              run_steps=false
               ;;
             allocations)
               run_language=false
+              run_steps=false
+              ;;
+            steps)
+              run_language=false
+              run_allocations=false
               ;;
             *)
               echo "Unknown section: $section" >&2
@@ -132,6 +143,7 @@ jobs:
           echo "output_checkout_ref=$output_checkout_ref" >> "$GITHUB_OUTPUT"
           echo "run_language=$run_language" >> "$GITHUB_OUTPUT"
           echo "run_allocations=$run_allocations" >> "$GITHUB_OUTPUT"
+          echo "run_steps=$run_steps" >> "$GITHUB_OUTPUT"
           echo "bench_filter=$bench_filter" >> "$GITHUB_OUTPUT"
 
           if [ "$compare" = "single" ]; then
@@ -139,7 +151,7 @@ jobs:
           else
             echo "Mode: compare ($input_ref -> $output_ref)"
           fi
-          echo "Section: $section (language=$run_language, allocations=$run_allocations)"
+          echo "Section: $section (language=$run_language, allocations=$run_allocations, steps=$run_steps)"
           echo "Criterion filter: ${bench_filter:-<none>}"
 
       - name: Checkout input ref
@@ -188,6 +200,13 @@ jobs:
           CRITERION_HOME: ${{ github.workspace }}/bench-results/input
         run: cargo bench -p levitas-bench --bench allocations --locked
 
+      - name: Step counter report input ref
+        if: steps.setup.outputs.compare == 'compare' && steps.setup.outputs.run_steps == 'true'
+        working-directory: input
+        env:
+          CRITERION_HOME: ${{ github.workspace }}/bench-results/input
+        run: cargo bench -p levitas-bench --bench steps --features vm-counters --locked
+
       - name: Benchmark output ref
         if: steps.setup.outputs.run_language == 'true'
         working-directory: output
@@ -208,6 +227,13 @@ jobs:
         env:
           CRITERION_HOME: ${{ github.workspace }}/bench-results/output
         run: cargo bench -p levitas-bench --bench allocations --locked
+
+      - name: Step counter report output ref
+        if: steps.setup.outputs.run_steps == 'true'
+        working-directory: output
+        env:
+          CRITERION_HOME: ${{ github.workspace }}/bench-results/output
+        run: cargo bench -p levitas-bench --bench steps --features vm-counters --locked
 
       - name: Write benchmark summary
         if: always()

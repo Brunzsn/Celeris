@@ -6,6 +6,12 @@ edition.workspace = true
 [lib]
 doctest = false
 
+[features]
+# Deterministic VM work counters (steps + opcode histogram). Off by default:
+# instrumentation sits in the per-instruction dispatch loop and must not
+# perturb timing benchmarks.
+vm-counters = []
+
 [dependencies]
 levitas-core.workspace = true
 levitas-syntax.workspace = true

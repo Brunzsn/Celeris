@@ -76,6 +76,38 @@ def load_allocations(root: Path) -> dict[str, dict]:
     return out
 
 
+def load_steps(root: Path) -> dict[str, dict]:
+    path = root / "steps.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, dict] = {}
+    if not isinstance(data, list):
+        return out
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("benchmark")
+        if not isinstance(name, str):
+            continue
+        try:
+            opcodes = row.get("opcodes", {})
+            if not isinstance(opcodes, dict):
+                opcodes = {}
+            out[name] = {
+                "steps": int(row["steps"]),
+                "calls": int(row["calls"]),
+                "method_calls": int(row["method_calls"]),
+                "awaits": int(row["awaits"]),
+                "opcodes": {str(k): int(v) for k, v in opcodes.items()},
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
 def fmt_count(value: int | None) -> str:
     if value is None:
         return "—"
@@ -227,6 +259,113 @@ def allocation_section(
     return lines
 
 
+def top_opcodes(opcodes: dict[str, int], total: int, limit: int = 5) -> str:
+    if not opcodes:
+        return "—"
+    denom = total if total > 0 else 1
+    ordered = sorted(opcodes.items(), key=lambda item: (-item[1], item[0]))[:limit]
+    return ", ".join(f"{name} {count / denom * 100.0:.1f}%" for name, count in ordered)
+
+
+def opcode_changes(base: dict[str, int], head: dict[str, int], limit: int = 4) -> str:
+    deltas: list[tuple[str, int]] = []
+    for name in set(base) | set(head):
+        delta = head.get(name, 0) - base.get(name, 0)
+        if delta != 0:
+            deltas.append((name, delta))
+    if not deltas:
+        return "—"
+    deltas.sort(key=lambda item: (-abs(item[1]), item[0]))
+    return ", ".join(f"{name} {delta:+,}" for name, delta in deltas[:limit])
+
+
+def steps_section(
+    input_steps: dict[str, dict],
+    output_steps: dict[str, dict],
+) -> list[str]:
+    if not input_steps and not output_steps:
+        return []
+    lines: list[str] = ["## VM steps", ""]
+    all_ids = sorted(set(input_steps) | set(output_steps))
+    changed = []
+    unchanged = 0
+    new_count = 0
+    removed_count = 0
+    for bench_id in all_ids:
+        base = input_steps.get(bench_id)
+        head = output_steps.get(bench_id)
+        if base is None:
+            new_count += 1
+            changed.append((bench_id, None, head))
+        elif head is None:
+            removed_count += 1
+            changed.append((bench_id, base, None))
+        elif base == head:
+            unchanged += 1
+        else:
+            changed.append((bench_id, base, head))
+
+    lines.append(
+        f"- {len(changed)} changed, {unchanged} unchanged, {new_count} new, "
+        f"{removed_count} removed ({len(all_ids)} tracked)"
+    )
+    lines.append("")
+    if not changed:
+        lines.append("VM step counts are identical between input and output.")
+        lines.append("")
+    else:
+        lines.append(
+            "| Benchmark | Input steps | Output steps | Δ steps | Δ calls | Δ method calls | Δ awaits | Opcode changes |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
+        for bench_id, base, head in changed:
+            base_steps = base["steps"] if base else None
+            head_steps = head["steps"] if head else None
+            delta_steps = (
+                head_steps - base_steps
+                if base_steps is not None and head_steps is not None
+                else None
+            )
+            delta_calls = head["calls"] - base["calls"] if base and head else None
+            delta_methods = (
+                head["method_calls"] - base["method_calls"] if base and head else None
+            )
+            delta_awaits = head["awaits"] - base["awaits"] if base and head else None
+            opcode_text = (
+                opcode_changes(base.get("opcodes", {}), head.get("opcodes", {}))
+                if base and head
+                else "—"
+            )
+            lines.append(
+                f"| `{bench_id}` | {fmt_count(base_steps)} | {fmt_count(head_steps)} | "
+                f"{fmt_count_delta(delta_steps)} | {fmt_count_delta(delta_calls)} | "
+                f"{fmt_count_delta(delta_methods)} | {fmt_count_delta(delta_awaits)} | "
+                f"{opcode_text} |"
+            )
+        lines.append("")
+
+    display = output_steps or input_steps
+    if display:
+        lines.append("<details>")
+        lines.append(f"<summary>All step counts ({len(display)})</summary>")
+        lines.append("")
+        lines.append(
+            "| Benchmark | Steps | Calls | Method calls | Awaits | Top opcodes |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---|")
+        for bench_id in sorted(display):
+            row = display[bench_id]
+            lines.append(
+                f"| `{bench_id}` | {fmt_count(row['steps'])} | "
+                f"{fmt_count(row['calls'])} | {fmt_count(row['method_calls'])} | "
+                f"{fmt_count(row['awaits'])} | "
+                f"{top_opcodes(row.get('opcodes', {}), row['steps'])} |"
+            )
+        lines.append("")
+        lines.append("</details>")
+        lines.append("")
+    return lines
+
 def single_allocation_section(allocations: dict[str, dict]) -> list[str]:
     if not allocations:
         return []
@@ -263,6 +402,7 @@ def single_allocation_section(allocations: dict[str, dict]) -> list[str]:
 def build_single_markdown(
     output_results: dict[str, Result],
     output_allocs: dict[str, dict],
+    output_steps: dict[str, dict],
     output_label: str,
     section_text: str,
     filter_text: str,
@@ -293,6 +433,32 @@ def build_single_markdown(
         lines.append("</details>")
         lines.append("")
 
+    if output_steps:
+        lines.append("## VM steps")
+        lines.append("")
+        lines.append(
+            f"- {len(output_steps)} benchmarks tracked (deterministic instruction counts, "
+            f"one run per script)"
+        )
+        lines.append("")
+        lines.append("<details>")
+        lines.append(f"<summary>All step counts ({len(output_steps)})</summary>")
+        lines.append("")
+        lines.append(
+            "| Benchmark | Steps | Calls | Method calls | Awaits | Top opcodes |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---|")
+        for bench_id in sorted(output_steps):
+            row = output_steps[bench_id]
+            lines.append(
+                f"| `{bench_id}` | {fmt_count(row['steps'])} | "
+                f"{fmt_count(row['calls'])} | {fmt_count(row['method_calls'])} | "
+                f"{fmt_count(row['awaits'])} | "
+                f"{top_opcodes(row.get('opcodes', {}), row['steps'])} |"
+            )
+        lines.append("")
+        lines.append("</details>")
+        lines.append("")
     lines.extend(single_allocation_section(output_allocs))
     return "\n".join(lines)
 
@@ -302,6 +468,8 @@ def build_markdown(
     output_results: dict[str, Result],
     input_allocs: dict[str, dict],
     output_allocs: dict[str, dict],
+    input_steps: dict[str, dict],
+    output_steps: dict[str, dict],
     input_label: str,
     output_label: str,
     filter_text: str,
@@ -358,6 +526,7 @@ def build_markdown(
     if not rows:
         lines.append("No benchmark timing results were found.")
         lines.append("")
+        lines.extend(steps_section(input_steps, output_steps))
         lines.extend(allocation_section(input_allocs, output_allocs))
         return "\n".join(lines)
 
@@ -400,6 +569,7 @@ def build_markdown(
         lines.append("None.")
     lines.append("")
 
+    lines.extend(steps_section(input_steps, output_steps))
     lines.extend(allocation_section(input_allocs, output_allocs))
 
     lines.append("<details>")
@@ -437,14 +607,18 @@ def main() -> int:
 
     output_results = load_results(Path(args.output))
     output_allocs = load_allocations(Path(args.output))
+    output_steps = load_steps(Path(args.output))
     if args.input:
         input_results = load_results(Path(args.input))
         input_allocs = load_allocations(Path(args.input))
+        input_steps = load_steps(Path(args.input))
         markdown = build_markdown(
             input_results,
             output_results,
             input_allocs,
             output_allocs,
+            input_steps,
+            output_steps,
             args.input_label,
             args.output_label,
             args.filter,
@@ -455,6 +629,7 @@ def main() -> int:
         markdown = build_single_markdown(
             output_results,
             output_allocs,
+            output_steps,
             args.output_label,
             args.section,
             args.filter,

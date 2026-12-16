@@ -366,6 +366,9 @@ pub struct Interpreter {
     active_slice_base: Option<usize>,
     driving: bool,
     next_task_id: u64,
+    /// Deterministic VM work counters; only compiled in with `vm-counters`.
+    #[cfg(feature = "vm-counters")]
+    exec_counters: vm::ExecCounters,
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
@@ -456,9 +459,23 @@ impl Interpreter {
             active_slice_base: None,
             driving: false,
             next_task_id: 1,
+            #[cfg(feature = "vm-counters")]
+            exec_counters: vm::ExecCounters::default(),
         }
     }
     pub fn set_script_args(&mut self, args: Vec<String>) { self.script_args = args; }
+
+    /// Deterministic VM execution counters (`vm-counters` feature).
+    #[cfg(feature = "vm-counters")]
+    pub fn vm_counters(&self) -> &vm::ExecCounters {
+        &self.exec_counters
+    }
+
+    /// Reset the deterministic VM execution counters to zero.
+    #[cfg(feature = "vm-counters")]
+    pub fn reset_vm_counters(&mut self) {
+        self.exec_counters.reset();
+    }
     pub fn set_project_root(&mut self, root: PathBuf) {
         let root = absolutize_path(&root);
         self.project_root_override = Some(root.clone());
@@ -2915,6 +2932,36 @@ mod tests {
         interp.run_repl(&stmts)
     }
 
+
+    #[cfg(feature = "vm-counters")]
+    #[test]
+    fn vm_counters_track_steps_and_are_deterministic() {
+        let source = "function add_one(x) { return x + 1 }\ntotal = 0\nfor i in range(8) { total = add_one(total) }\ntotal";
+        let tokens = lexer::lex(source).unwrap();
+        let stmts = parser::parse(tokens).unwrap();
+        let mut first = Interpreter::new();
+        first.run_repl(&stmts).unwrap();
+        let first_counts = first.vm_counters().clone();
+        assert!(first_counts.steps > 0);
+        assert_eq!(
+            first_counts.steps,
+            first_counts.opcodes.iter().sum::<u64>()
+        );
+        assert!(first_counts.opcodes[vm::bytecode::OP_LOOP_JUMP as usize] > 0);
+        assert!(first_counts.calls > 0);
+
+        let mut second = Interpreter::new();
+        second.run_repl(&stmts).unwrap();
+        let second_counts = second.vm_counters();
+        assert_eq!(first_counts.steps, second_counts.steps);
+        assert_eq!(first_counts.opcodes, second_counts.opcodes);
+        assert_eq!(first_counts.calls, second_counts.calls);
+        assert_eq!(first_counts.method_calls, second_counts.method_calls);
+        assert_eq!(first_counts.awaits, second_counts.awaits);
+
+        second.reset_vm_counters();
+        assert_eq!(second.vm_counters().steps, 0);
+    }
 
     fn ok_value(source: &str) -> Value {
         run_source(source).unwrap().expect("expected a trailing value")

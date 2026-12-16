@@ -2472,6 +2472,8 @@ impl Interpreter {
         let proto = self.vm_protos[proto_id].clone();
         let start_ip = self.vm_frames[fi].ip;
         let (op, a, b, c, next_ip) = decode_instruction(&proto.code, start_ip)?;
+        #[cfg(feature = "vm-counters")]
+        self.exec_counters.record_step(op);
         self.vm_frames[fi].last_ip = start_ip;
         self.vm_frames[fi].ip = next_ip;
         let line = proto.line_for(start_ip);
@@ -2825,6 +2827,10 @@ impl Interpreter {
                 self.reg_set(fi, a, Value::str(out));
             }
             OP_CALL => {
+                #[cfg(feature = "vm-counters")]
+                {
+                    self.exec_counters.calls += 1;
+                }
                 let callee = self.reg_get(fi, a)?;
                 let dest = b as u16;
                 let meta = &proto.calls[c as usize];
@@ -2881,6 +2887,10 @@ impl Interpreter {
                 }
             }
             OP_METHOD_CALL => {
+                #[cfg(feature = "vm-counters")]
+                {
+                    self.exec_counters.method_calls += 1;
+                }
                 let dest = a as u16;
                 let meta = &proto.methods[b as usize];
                 self.vm_method_call(fi, &proto, meta, dest, line)?;
@@ -3186,6 +3196,10 @@ impl Interpreter {
                 return Err(err_kind(line, &meta.kind, &meta.message));
             }
             OP_AWAIT => {
+                #[cfg(feature = "vm-counters")]
+                {
+                    self.exec_counters.awaits += 1;
+                }
                 let target = self.reg_get(fi, b)?;
                 return self.vm_op_await(fi, a as u16, &target, line);
             }

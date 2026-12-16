@@ -44,6 +44,14 @@ Suite layout:
   state/leak retained past the measured work). Async/channel suspension
   scripts whose exact allocation counts vary with cycle-collector traversal
   order are timing-only in `language` and excluded here.
+- `steps`: deterministic VM work counters over the `lang_*` script cases
+  (`cargo bench -p levitas-bench --bench steps --features vm-counters`).
+  Counts logical instructions executed, VM/method calls, awaits, and a full
+  per-opcode histogram; scripts are run twice in fresh interpreters and any
+  case whose counts differ is skipped. Written to
+  `target/criterion/steps.md` and `steps.json` (or `$CRITERION_HOME`). The
+  `vm-counters` feature is off by default so timing benchmarks never include
+  the per-instruction instrumentation.
 
 Criterion is configured with a short warm-up/measurement window for the large
 suite; override it on the command line (for example `--warm-up-time 3
@@ -53,7 +61,7 @@ optimization.
 The GitHub Actions workflow `.github/workflows/bench.yml` is run manually via
 `workflow_dispatch` and is not triggered automatically on pull requests. It
 can run the full suite or a selected section (`all`, `frontend`, `core`,
-`lang`, `startup`, or `allocations`), and can either compare an explicit
+`lang`, `startup`, `allocations`, or `steps`), and can either compare an explicit
 `input_ref` against `output_ref` or benchmark a single ref (`output_ref`,
 defaulting to the current ref). Results are written to the job summary and
 uploaded as an artifact: a delta comparison in compare mode, or a single-ref

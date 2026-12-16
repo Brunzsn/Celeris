@@ -5,6 +5,11 @@ edition.workspace = true
 publish = false
 description = "Internal criterion microbenchmark suite for the Levitas language runtime"
 
+[features]
+# Deterministic VM step/opcode counters for the `steps` bench target. Kept off
+# by default so timing benchmarks are never instrumented.
+vm-counters = ["levitas-executor/vm-counters"]
+
 [lib]
 path = "src/lib.rs"
 bench = false
@@ -19,6 +24,11 @@ harness = false
 [[bench]]
 name = "allocations"
 path = "benches/allocations.rs"
+harness = false
+
+[[bench]]
+name = "steps"
+path = "benches/steps.rs"
 harness = false
 
 [dependencies]
