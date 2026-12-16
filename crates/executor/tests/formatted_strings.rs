@@ -111,6 +111,34 @@ f"{s}|{1.5}|{4 / 2}|{true}|{none}|{[1, "a", none]}|{ {"k": [1, 2]} }|{print}""##
 }
 
 #[test]
+fn direct_write_number_and_container_interpolations() {
+    // Numbers render through the direct writer: integral floats have no
+    // trailing .0, -0.0 is "0", magnitudes are full decimal digits.
+    assert_eq!(
+        eval_str("f\"n={1.0}|{2.0}|{-0.0}|{0.1}|{1e20}|{1e-7}|{1234567}\""),
+        "n=1|2|0|0.1|100000000000000000000|0.0000001|1234567"
+    );
+    // Multiple interpolations of numbers/strings/containers plus literal
+    // braces, in one formatted string.
+    assert_eq!(
+        eval_str(r##"x = 3
+f"a={x} b={1.5} c={1.0} d={[1, 's', none]} e={ {'k': x} } {{lit}}""##),
+        "a=3 b=1.5 c=1 d=[1, \"s\", none] e={\"k\": 3} {lit}"
+    );
+    // Nested formatted strings interpolating numbers and containers.
+    assert_eq!(
+        eval_str(r##"s = "ada"
+f"{s}|{f"n={2.0}"}|{f"{[1.5]}"}""##),
+        "ada|n=2|[1.5]"
+    );
+    // Record and enum values render through Display.
+    assert_eq!(
+        eval_str("enum Color { Red, Rgb { r, g, b } }\nrecord Point { x, y }\nf\"{Color.Red}|{Color.Rgb { r: 1, g: 2, b: 3 }}|{Point { x: 1, y: 2 }}\""),
+        "Color.Red|Color.Rgb { r: 1, g: 2, b: 3 }|Point { x: 1, y: 2 }"
+    );
+}
+
+#[test]
 fn adjacent_and_boundary_interpolations() {
     assert_eq!(eval_str("f\"{1}{2}\""), "12");
     assert_eq!(eval_str("f\"{1}mid{2}\""), "1mid2");

@@ -21,6 +21,7 @@ use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spe
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -3231,13 +3232,24 @@ impl Interpreter {
             }
             OP_FORMAT => {
                 let meta = &proto.formats[b as usize];
-                let mut out = String::new();
+                // Pre-size from the literal parts plus a per-register
+                // estimate (16 bytes): capacity never affects output, and
+                // longer spellings grow amortized. Writing each register
+                // through Display into `out` allocates no temporary String
+                // per interpolation (#90).
+                let capacity = meta.parts.iter().fold(0usize, |acc, part| {
+                    acc.saturating_add(match part {
+                        FormatPartMeta::Text(t) => t.len(),
+                        FormatPartMeta::Reg(_) => 16,
+                    })
+                });
+                let mut out = String::with_capacity(capacity);
                 for part in &meta.parts {
                     match part {
                         FormatPartMeta::Text(t) => out.push_str(t),
                         FormatPartMeta::Reg(r) => {
                             let v = self.reg_get_named(fi, proto, *r as u32, line)?;
-                            out.push_str(&format!("{}", v));
+                            let _ = write!(&mut out, "{}", v);
                         }
                     }
                 }
