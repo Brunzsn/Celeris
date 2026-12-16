@@ -1,0 +1,760 @@
+//! Temporary diagnostic bytecode disassembler.
+//!
+//! Not used by the VM at runtime. It decodes the same instruction stream as
+//! `runtime.rs` (sharing `decode_instruction`) and renders symbolic operands,
+//! side-table metadata, source lines, and static statistics so generated
+//! bytecode can be inspected for optimization opportunities.
+
+use super::bytecode::*;
+use super::compiler::{compile_program, ModuleContext, RootOptions};
+use super::runtime::{decode_instruction, sign_extend16, sign_extend24};
+use levitas_analysis::bindings::collect_bindings;
+use levitas_core::error::IResult;
+use levitas_core::value::Value;
+use levitas_syntax::ast::{Stmt, StmtKind};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
+use std::rc::Rc;
+
+/// Compile a statement list with the same module-global slot layout the
+/// interpreter's `vm_compile_unit` uses, so disassembly matches what
+/// `lv run` actually executes. Returns the protos and global names by slot.
+pub fn compile_for_disassembly(stmts: &[Stmt]) -> IResult<(Vec<Rc<Proto>>, Vec<String>)> {
+    let mut imports: HashSet<String> = HashSet::new();
+    collect_import_bindings(stmts, &mut imports);
+    let bindings = collect_bindings(stmts);
+    let mut names: Vec<String> = bindings
+        .into_iter()
+        .filter(|n| !imports.contains(n))
+        .collect();
+    names.sort();
+    let globals: HashMap<String, u16> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i as u16))
+        .collect();
+    let ctx = ModuleContext {
+        globals,
+        imports,
+        dynamic: false,
+    };
+    let protos = compile_program(stmts, &ctx, RootOptions::default(), 0)?;
+    Ok((protos, names))
+}
+
+fn collect_import_bindings(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Import { module, alias } => {
+                let binding = alias
+                    .clone()
+                    .unwrap_or_else(|| module.last().cloned().unwrap_or_default());
+                out.insert(binding);
+            }
+            StmtKind::FromImport { items, .. } => {
+                for (name, alias) in items {
+                    out.insert(alias.clone().unwrap_or_else(|| name.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One decoded instruction, including any preceding `WIDE` prefixes and the
+/// extra absolute-target word consumed by `*_ABS` conditional jumps.
+struct Decoded {
+    start_ip: usize,
+    op_word_ip: usize,
+    op: u8,
+    a: u32,
+    b: u32,
+    c: u32,
+    /// Widened operand slots and their raw values, in prefix order.
+    wides: Vec<(usize, u32)>,
+    /// Absolute target word for `OP_JUMP_IF_*_ABS`.
+    abs_target: Option<u32>,
+}
+
+fn decode_proto(proto: &Proto) -> Vec<Decoded> {
+    let code = &proto.code;
+    let mut out = Vec::new();
+    let mut ip = 0usize;
+    while ip < code.len() {
+        let start = ip;
+        let Ok((op, a, b, c, next_ip, _word)) = decode_instruction(code, start) else {
+            out.push(Decoded {
+                start_ip: start,
+                op_word_ip: start,
+                op: code[start] as u8,
+                a: 0,
+                b: 0,
+                c: 0,
+                wides: Vec::new(),
+                abs_target: None,
+            });
+            ip = start + 1;
+            continue;
+        };
+        let op_word_ip = next_ip - 1;
+        let mut wides = Vec::new();
+        let mut p = start;
+        while p < op_word_ip {
+            let word = code[p];
+            if (word & 0xFF) as u8 == OP_WIDE && p + 1 < op_word_ip {
+                let slot = ((word >> 8) & 0xFF) as usize;
+                wides.push((slot, code[p + 1]));
+                p += 2;
+            } else {
+                p += 1;
+            }
+        }
+        let mut abs_target = None;
+        let mut cursor = next_ip;
+        if matches!(op, OP_JUMP_IF_FALSE_ABS | OP_JUMP_IF_BOUND_ABS)
+            && op_word_ip + 1 < code.len()
+        {
+            abs_target = Some(code[op_word_ip + 1]);
+            cursor = op_word_ip + 2;
+        }
+        if cursor <= start {
+            cursor = start + 1;
+        }
+        out.push(Decoded {
+            start_ip: start,
+            op_word_ip,
+            op,
+            a,
+            b,
+            c,
+            wides,
+            abs_target,
+        });
+        ip = cursor;
+    }
+    out
+}
+
+/// Render every proto of a compiled program as a readable disassembly.
+pub fn disassemble_protos(protos: &[Rc<Proto>], global_names: &[String]) -> String {
+    let decoded: Vec<Vec<Decoded>> = protos.iter().map(|p| decode_proto(p)).collect();
+    let mut out = String::new();
+    let mut total_words = 0usize;
+    let mut total_insns = 0usize;
+    let mut total_wide = 0usize;
+    let mut totals: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for (proto, insns) in protos.iter().zip(decoded.iter()) {
+        total_words += proto.code.len();
+        total_insns += insns.len();
+        for ins in insns {
+            total_wide += ins.wides.len();
+            *totals.entry(opcode_name(ins.op)).or_insert(0) += 1;
+        }
+    }
+    let _ = writeln!(
+        out,
+        "== bytecode disassembly: {} proto(s), {} words, {} instruction(s), {} WIDE prefix(es) ==",
+        protos.len(),
+        total_words,
+        total_insns,
+        total_wide
+    );
+    let mut sorted_totals: Vec<(&'static str, usize)> = totals.into_iter().collect();
+    sorted_totals.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
+    let total_text: Vec<String> = sorted_totals
+        .iter()
+        .map(|(op, n)| format!("{op}={n}"))
+        .collect();
+    let _ = writeln!(out, "static opcode totals: {}", total_text.join(", "));
+    for (id, (proto, insns)) in protos.iter().zip(decoded.iter()).enumerate() {
+        out.push('\n');
+        write_proto(&mut out, id, proto, insns, global_names);
+    }
+    out
+}
+
+fn write_proto(
+    out: &mut String,
+    id: usize,
+    proto: &Proto,
+    insns: &[Decoded],
+    globals: &[String],
+) {
+    let label = proto.name.as_deref().unwrap_or("<module>");
+    let kind = if proto.is_function { "fn" } else { "module" };
+    let async_kw = if proto.is_async { " async" } else { "" };
+    let wide_total: usize = insns.iter().map(|i| i.wides.len()).sum();
+    let _ = writeln!(
+        out,
+        "proto #{id} {kind}{async_kw} {label}  [words={} insns={} wide={} locals={} max_regs={} consts={} names={} try={} handlers={}]",
+        proto.code.len(),
+        insns.len(),
+        wide_total,
+        proto.local_count,
+        proto.max_registers,
+        proto.constants.len(),
+        proto.names.len(),
+        proto.try_count,
+        proto.exception_table.len()
+    );
+    if !proto.params.is_empty() {
+        let params: Vec<String> = proto
+            .params
+            .iter()
+            .map(|p| {
+                if p.has_default {
+                    format!("l{}({}=default)", p.slot, p.name)
+                } else {
+                    format!("l{}({})", p.slot, p.name)
+                }
+            })
+            .collect();
+        let _ = writeln!(out, "  params:   {}", params.join(", "));
+    }
+    if let Some(slot) = proto.self_slot {
+        let _ = writeln!(out, "  self:     l{slot}");
+    }
+    if !proto.local_names.is_empty() {
+        let locals: Vec<String> = proto
+            .local_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("l{i}={n}"))
+            .collect();
+        let _ = writeln!(out, "  locals:   {}", locals.join(", "));
+    }
+    if !proto.capture_names.is_empty() {
+        let captures: Vec<String> = proto
+            .capture_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let src = match proto.capture_sources.get(i) {
+                    Some(CaptureSource::ParentLocal(slot)) => format!(" <- parent l{slot}"),
+                    Some(CaptureSource::ParentCapture(idx)) => format!(" <- parent c{idx}"),
+                    None => String::new(),
+                };
+                format!("c{i}={n}{src}")
+            })
+            .collect();
+        let _ = writeln!(out, "  captures: {}", captures.join(", "));
+    }
+    if !proto.constants.is_empty() {
+        let consts: Vec<String> = proto
+            .constants
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("k{i}={}", format_value(v)))
+            .collect();
+        let _ = writeln!(out, "  constants: {}", consts.join(", "));
+    }
+    if !proto.names.is_empty() {
+        let names: Vec<String> = proto
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("n{i}={:?}", truncate(n, 32)))
+            .collect();
+        let _ = writeln!(out, "  names:    {}", names.join(", "));
+    }
+    if !proto.children.is_empty() {
+        let children: Vec<String> = proto.children.iter().map(|c| format!("#{c}")).collect();
+        let _ = writeln!(out, "  children: {}", children.join(", "));
+    }
+    let _ = writeln!(out, "  code:");
+    let _ = writeln!(out, "      ip  line  wide   {:<20} operands", "op");
+    for ins in insns {
+        let line = proto.line_for(ins.start_ip);
+        let wide_col = if ins.wides.is_empty() {
+            String::new()
+        } else {
+            let slots: String = ins
+                .wides
+                .iter()
+                .map(|(slot, _)| match slot {
+                    0 => 'a',
+                    1 => 'b',
+                    2 => 'c',
+                    _ => '?',
+                })
+                .collect();
+            format!("W[{slots}]")
+        };
+        let text = format_insn(proto, globals, ins);
+        let _ = writeln!(
+            out,
+            "  {:>6}  {:>4}  {:<5}  {:<20} {}",
+            ins.start_ip,
+            line,
+            wide_col,
+            opcode_name(ins.op),
+            text
+        );
+    }
+    if !proto.exception_table.is_empty() {
+        let _ = writeln!(out, "  handlers:");
+        for (i, h) in proto.exception_table.iter().enumerate() {
+            let action = match h.action {
+                HandlerAction::Catch => "catch".to_string(),
+                HandlerAction::Finally(try_id) => format!("finally(try={try_id})"),
+            };
+            let _ = writeln!(
+                out,
+                "    [{i}] words {}..{} -> ip {} ({action}) waterline=r{}",
+                h.start, h.end, h.target, h.waterline
+            );
+        }
+    }
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for ins in insns {
+        *counts.entry(opcode_name(ins.op)).or_insert(0) += 1;
+    }
+    let count_text: Vec<String> = counts.iter().map(|(op, n)| format!("{op}={n}")).collect();
+    let _ = writeln!(out, "  static opcodes: {}", count_text.join(", "));
+}
+
+fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
+    let (a, b, c) = (ins.a, ins.b, ins.c);
+    let word = proto.code.get(ins.op_word_ip).copied().unwrap_or(0);
+    match ins.op {
+        OP_WIDE => format!("stray wide prefix a={a}"),
+        OP_LOAD_CONST => format!("{}, {}", reg(a), konst(proto, b)),
+        OP_LOAD_NONE | OP_LOAD_TRUE | OP_LOAD_FALSE | OP_RETURN_NONE | OP_FLOW_BREAK
+        | OP_FLOW_CONTINUE | OP_FLOW_RETURN | OP_CLEAR_CAUGHT => {
+            if matches!(ins.op, OP_LOAD_NONE | OP_LOAD_TRUE | OP_LOAD_FALSE) {
+                reg(a)
+            } else {
+                String::new()
+            }
+        }
+        OP_LOAD_LOCAL => format!("{}, {}", reg(a), local(proto, b)),
+        OP_STORE_LOCAL => format!("{}, {}", local(proto, a), reg(b)),
+        OP_LOAD_CAPTURE => format!("{}, {}", reg(a), capture(proto, b)),
+        OP_LOAD_GLOBAL => format!("{}, {}", reg(a), global_ref(globals, b)),
+        OP_STORE_GLOBAL => format!("{}, {}", global_ref(globals, a), reg(b)),
+        OP_LOAD_IMPORT | OP_LOAD_NAME => format!("{}, {}", reg(a), name_ref(proto, b)),
+        OP_LOAD_UNDEFINED | OP_BIND_CAUGHT_IMPORTED => name_ref(proto, a),
+        OP_CLEAR_TEMPS => format!("from {}", reg(a)),
+        OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT | OP_AWAIT | OP_TRUTHY => {
+            format!("{}, {}", reg(a), reg(b))
+        }
+        OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_REM | OP_POW | OP_BITAND | OP_BITOR
+        | OP_BITXOR | OP_SHL | OP_SHR | OP_EQ | OP_NOT_EQ | OP_LT | OP_LT_EQ | OP_GT
+        | OP_GT_EQ | OP_IN => format!("{}, {}, {}", reg(a), reg(b), reg(c)),
+        OP_JUMP | OP_LOOP_JUMP => {
+            let delta = sign_extend24(word >> 8);
+            let target = ins.op_word_ip as i64 + delta as i64;
+            format!("-> ip {target}")
+        }
+        OP_JUMP_IF_FALSE => {
+            let delta = sign_extend16(word >> 16);
+            let target = ins.op_word_ip as i64 + delta as i64;
+            format!("{}, -> ip {target}", reg(a))
+        }
+        OP_JUMP_IF_BOUND => {
+            let delta = sign_extend16(word >> 16);
+            let target = ins.op_word_ip as i64 + delta as i64;
+            format!("param#{a}, -> ip {target}")
+        }
+        OP_JUMP_IF_FALSE_ABS => {
+            let target = ins
+                .abs_target
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            format!("{}, -> ip {target}", reg(a))
+        }
+        OP_JUMP_IF_BOUND_ABS => {
+            let target = ins
+                .abs_target
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            format!("param#{a}, -> ip {target}")
+        }
+        OP_MAKE_LIST | OP_MAKE_MAP => format!(
+            "{} <- {}, {} item(s) from {}",
+            reg(a),
+            if ins.op == OP_MAKE_LIST { "list" } else { "map" },
+            c,
+            reg(b)
+        ),
+        OP_VALIDATE_MAP_KEY => reg(a),
+        OP_MAKE_CLOSURE => format!("{}, proto#{b}", reg(a)),
+        OP_GET_ATTR => format!("{}, {}, {}", reg(a), reg(b), name_ref(proto, c)),
+        OP_GET_INDEX => format!("{}, {}, {}", reg(a), reg(b), reg(c)),
+        OP_SLICE => format!("{}, {}, {}", reg(a), reg(b), slice_meta(proto, c)),
+        OP_FORMAT => format!("{}, {}", reg(a), format_meta(proto, b)),
+        OP_CALL => format!("{}, -> {}, {}", reg(a), reg(b), call_meta(proto, c)),
+        OP_METHOD_CALL => format!("-> {}, {}", reg(a), method_meta(proto, b)),
+        OP_ASSIGN_PLACE => assign_meta(proto, a),
+        OP_BIND_PATTERN => format!("{}, {}", pattern_desc(proto, globals, a), reg(b)),
+        OP_CONSTRUCT => format!("{}, {}", reg(a), construct_meta(proto, b)),
+        OP_RESOLVE_VARIANT_HEAD => format!("{}, {}", reg(a), variant_head(proto, b)),
+        OP_TEST_PATTERN => format!(
+            "{}, {}, -> {}",
+            pattern_desc(proto, globals, a),
+            reg(b),
+            reg(c)
+        ),
+        OP_NO_MATCH => format!("{}", reg(a)),
+        OP_SET_TRY_NORMAL => format!("try#{a}"),
+        OP_SET_TRY_RETURN => format!("try#{a}, {}", reg(b)),
+        OP_SET_TRY_JUMP => {
+            let kind = match b {
+                1 => "break",
+                2 => "continue",
+                3 => "continue-finally",
+                _ => "?",
+            };
+            format!("try#{a}, {kind}")
+        }
+        OP_DISPATCH_FINALLY => finally_meta(proto, a),
+        OP_BIND_CAUGHT_LOCAL => local(proto, a),
+        OP_BIND_CAUGHT_GLOBAL => global_ref(globals, a),
+        OP_THROW | OP_RETURN => reg(a),
+        OP_RAISE => raise_meta(proto, a),
+        OP_FOR_PREPARE => format!("base={} (4-reg block)", reg(a)),
+        OP_FOR_NEXT => format!("{}, {}", reg(a), for_meta(proto, b)),
+        OP_FOR_RANGE_PREPARE => {
+            if c > 0 {
+                let last = b as u32 + c - 1;
+                format!(
+                    "base={}, args=r{}..r{}({})",
+                    reg(a),
+                    b,
+                    last,
+                    c
+                )
+            } else {
+                format!("base={}, args=({})", reg(a), c)
+            }
+        }
+        OP_FOR_RANGE_NEXT => format!("{}, {}", reg(a), for_meta(proto, b)),
+        OP_CONSTRUCT_PREPARE => {
+            let name = proto.prepares.get(b as usize).cloned().unwrap_or_default();
+            format!("{}, prepare#{b}({name:?}), flag={}", reg(a), reg(c))
+        }
+        OP_CONSTRUCT_CHECK => reg(a),
+        _ => format!("a={a} b={b} c={c}"),
+    }
+}
+
+fn reg(n: u32) -> String {
+    format!("r{n}")
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(3)).collect();
+        t.push_str("...");
+        t
+    }
+}
+
+fn format_value(v: &Value) -> String {
+    let text = match v {
+        Value::Str(s) => format!("{:?}", s.as_str()),
+        Value::Bytes(b) => format!("bytes[{}]", b.len()),
+        _ => v.to_string(),
+    };
+    truncate(&text, 48)
+}
+
+fn local(proto: &Proto, slot: u32) -> String {
+    match proto.local_names.get(slot as usize) {
+        Some(name) => format!("l{slot}({name})"),
+        None => format!("l{slot}"),
+    }
+}
+
+fn capture(proto: &Proto, idx: u32) -> String {
+    match proto.capture_names.get(idx as usize) {
+        Some(name) => format!("c{idx}({name})"),
+        None => format!("c{idx}"),
+    }
+}
+
+fn name_ref(proto: &Proto, idx: u32) -> String {
+    match proto.names.get(idx as usize) {
+        Some(name) => format!("n{idx}({:?})", truncate(name, 32)),
+        None => format!("n{idx}"),
+    }
+}
+
+fn global_ref(globals: &[String], slot: u32) -> String {
+    match globals.get(slot as usize) {
+        Some(name) => format!("g{slot}({name})"),
+        None => format!("g{slot}"),
+    }
+}
+
+fn konst(proto: &Proto, idx: u32) -> String {
+    match proto.constants.get(idx as usize) {
+        Some(v) => format!("k{idx}({})", format_value(v)),
+        None => format!("k{idx}"),
+    }
+}
+
+fn root_ref(proto: &Proto, root: &RootRef) -> String {
+    match root {
+        RootRef::Local(slot) => local(proto, *slot as u32),
+        RootRef::Capture(idx) => capture(proto, *idx as u32),
+        RootRef::Name(name) => format!("name({name})"),
+    }
+}
+
+fn place_ref(proto: &Proto, place: &PlaceDesc) -> String {
+    let mut s = root_ref(proto, &place.root);
+    for seg in &place.segments {
+        match seg {
+            SegmentDesc::Key(k) => {
+                s.push('.');
+                s.push_str(k);
+            }
+            SegmentDesc::Index(r) => {
+                let _ = write!(s, "[r{r}]");
+            }
+        }
+    }
+    s
+}
+
+fn binding_target(proto: &Proto, globals: &[String], target: &BindingTarget) -> String {
+    match target {
+        BindingTarget::Local(slot) => local(proto, *slot as u32),
+        BindingTarget::Global(slot) => global_ref(globals, *slot as u32),
+        BindingTarget::Imported(name) => format!("import({name})"),
+    }
+}
+
+fn pattern_desc(proto: &Proto, globals: &[String], p_idx: u32) -> String {
+    match proto.patterns.get(p_idx as usize) {
+        Some(p) => pattern_text(proto, globals, p),
+        None => format!("pattern#{p_idx}"),
+    }
+}
+
+fn pattern_text(proto: &Proto, globals: &[String], p: &PatternDesc) -> String {
+    match p {
+        PatternDesc::Wildcard => "_".to_string(),
+        PatternDesc::Binding { target } => binding_target(proto, globals, target),
+        PatternDesc::Literal(v) => format_value(v),
+        PatternDesc::Invalid => "<invalid>".to_string(),
+        PatternDesc::List(items) => {
+            let inner: Vec<String> = items.iter().map(|i| pattern_text(proto, globals, i)).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        PatternDesc::Variant {
+            head_reg,
+            variant,
+            fields,
+        } => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(n, pat)| format!("{n}: {}", pattern_text(proto, globals, pat)))
+                .collect();
+            format!("{variant}(r{head_reg}){{ {} }}", inner.join(", "))
+        }
+    }
+}
+
+fn call_meta(proto: &Proto, idx: u32) -> String {
+    match proto.calls.get(idx as usize) {
+        Some(m) => {
+            let mut s = format!("call#{idx}");
+            if m.arg_count > 0 {
+                let last = m.arg_base as u32 + m.arg_count as u32 - 1;
+                let _ = write!(s, " args=r{}..r{}({})", m.arg_base, last, m.arg_count);
+            }
+            if !m.keywords.is_empty() {
+                let kws: Vec<String> = m
+                    .keywords
+                    .iter()
+                    .map(|(pos, name)| format!("{name}@arg{pos}"))
+                    .collect();
+                let _ = write!(s, " kw[{}]", kws.join(","));
+            }
+            s
+        }
+        None => format!("call#{idx}"),
+    }
+}
+
+fn method_meta(proto: &Proto, idx: u32) -> String {
+    match proto.methods.get(idx as usize) {
+        Some(m) => {
+            let recv = match &m.receiver {
+                MethodReceiver::Value(r) => reg(*r as u32),
+                MethodReceiver::Place(p) => place_ref(proto, p),
+            };
+            let mut s = format!("{recv}.{}", m.method);
+            if m.arg_count > 0 {
+                let last = m.arg_base as u32 + m.arg_count as u32 - 1;
+                let _ = write!(s, " args=r{}..r{}({})", m.arg_base, last, m.arg_count);
+            }
+            if !m.keywords.is_empty() {
+                let kws: Vec<String> = m
+                    .keywords
+                    .iter()
+                    .map(|(pos, name)| format!("{name}@arg{pos}"))
+                    .collect();
+                let _ = write!(s, " kw[{}]", kws.join(","));
+            }
+            let _ = write!(s, " [method#{idx}]");
+            s
+        }
+        None => format!("method#{idx}"),
+    }
+}
+
+fn assign_meta(proto: &Proto, idx: u32) -> String {
+    match proto.assigns.get(idx as usize) {
+        Some(m) => {
+            let place = place_ref(proto, &m.place);
+            match m.op {
+                Some(op) => format!("assign#{idx} {place} <- ({op:?}) {}", reg(m.rhs_reg as u32)),
+                None => format!("assign#{idx} {place} <- {}", reg(m.rhs_reg as u32)),
+            }
+        }
+        None => format!("assign#{idx}"),
+    }
+}
+
+fn construct_meta(proto: &Proto, idx: u32) -> String {
+    match proto.constructs.get(idx as usize) {
+        Some(m) => {
+            let head = match &m.head {
+                ConstructHead::Prefix { reg: r, last } => format!("r{r}.{last}"),
+                ConstructHead::Prepared {
+                    reg: r,
+                    variant,
+                    is_variant_reg,
+                } => format!("r{r}.{variant}(varflag=r{is_variant_reg})"),
+                ConstructHead::Value(r) => reg(*r as u32),
+            };
+            let fields: Vec<String> = m
+                .fields
+                .iter()
+                .map(|(n, r)| format!("{n}={}", reg(*r as u32)))
+                .collect();
+            format!("construct#{idx} {head} {{ {} }}", fields.join(", "))
+        }
+        None => format!("construct#{idx}"),
+    }
+}
+
+fn slice_meta(proto: &Proto, idx: u32) -> String {
+    match proto.slices.get(idx as usize) {
+        Some(m) => {
+            let part = |r: Option<u16>| match r {
+                Some(r) => reg(r as u32),
+                None => "-".to_string(),
+            };
+            format!(
+                "slice#{idx}[{}:{}:{}]",
+                part(m.start),
+                part(m.stop),
+                part(m.step)
+            )
+        }
+        None => format!("slice#{idx}"),
+    }
+}
+
+fn format_meta(proto: &Proto, idx: u32) -> String {
+    match proto.formats.get(idx as usize) {
+        Some(m) => {
+            let parts: Vec<String> = m
+                .parts
+                .iter()
+                .map(|p| match p {
+                    FormatPartMeta::Text(t) => format!("{t:?}"),
+                    FormatPartMeta::Reg(r) => reg(*r as u32),
+                })
+                .collect();
+            format!("format#{idx}([{}])", parts.join(", "))
+        }
+        None => format!("format#{idx}"),
+    }
+}
+
+fn raise_meta(proto: &Proto, idx: u32) -> String {
+    match proto.raises.get(idx as usize) {
+        Some(m) => format!("raise#{idx}(kind={:?}, msg={:?})", m.kind, m.message),
+        None => format!("raise#{idx}"),
+    }
+}
+
+fn for_meta(proto: &Proto, idx: u32) -> String {
+    match proto.for_metas.get(idx as usize) {
+        Some(m) => format!("for#{idx}(done_ip={})", m.done_ip),
+        None => format!("for#{idx}"),
+    }
+}
+
+fn finally_meta(proto: &Proto, idx: u32) -> String {
+    match proto.finally_metas.get(idx as usize) {
+        Some(m) => {
+            let mut s = format!("finally#{idx}(try#{}, after_ip={}", m.try_id, m.after_ip);
+            if let Some(o) = &m.outer {
+                let _ = write!(s, ", outer=try#{}@{}", o.try_id, o.finally_ip);
+            }
+            if let Some(o) = &m.outer_jump {
+                let _ = write!(s, ", outer_jump=try#{}@{}", o.try_id, o.finally_ip);
+            }
+            if let Some(t) = m.break_target {
+                let _ = write!(s, ", break_ip={t}");
+            }
+            if let Some(t) = m.continue_target {
+                let _ = write!(s, ", continue_ip={t}");
+            }
+            s.push(')');
+            s
+        }
+        None => format!("finally#{idx}"),
+    }
+}
+
+fn variant_head(proto: &Proto, idx: u32) -> String {
+    match proto.variant_heads.get(idx as usize) {
+        Some(m) => format!("variant#{idx}({}, fields=[{}])", m.variant, m.fields.join(",")),
+        None => format!("variant#{idx}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disassembles_module_and_function_protos() {
+        let stmts = levitas_syntax::parse_source(
+            "x = 1\nfunction add(a, b) { return a + b }\nfor i in range(3) { x = add(x, i) }\nprint(x)\n",
+        )
+        .unwrap();
+        let (protos, globals) = compile_for_disassembly(&stmts).unwrap();
+        let text = disassemble_protos(&protos, &globals);
+        assert!(text.contains("proto #0 module"));
+        assert!(text.contains("proto #1 fn"));
+        assert!(text.contains("ADD"));
+        assert!(text.contains("CALL"));
+        assert!(text.contains("FOR_RANGE_PREPARE"));
+        assert!(text.contains("FOR_RANGE_NEXT"));
+        assert!(text.contains("(x)"));
+    }
+
+    #[test]
+    fn reports_wide_prefixes() {
+        // 260 distinct locals force at least one WIDE-prefixed slot operand.
+        let mut source = String::new();
+        for i in 0..260 {
+            let _ = writeln!(source, "v{i} = {i}");
+        }
+        let stmts = levitas_syntax::parse_source(&source).unwrap();
+        let (protos, globals) = compile_for_disassembly(&stmts).unwrap();
+        let text = disassemble_protos(&protos, &globals);
+        assert!(text.contains("W["), "expected wide marker in:\n{text}");
+        assert!(text.contains("WIDE prefix(es)"));
+    }
+}

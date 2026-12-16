@@ -56,6 +56,7 @@ fn run() -> i32 {
         "lint" => cmd_lint(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
+        "disasm" => cmd_disasm(&args[1..]),
         first if first.starts_with('-') && first != "-" => {
             usage_error();
             2
@@ -74,13 +75,14 @@ fn print_help() {
     println!("  lv lint [--root DIR] [paths...]");
     println!("  lv test [--root DIR] [paths...] [--filter PATTERN]");
     println!("  lv fmt [--root DIR] [--check] [paths...]");
+    println!("  lv disasm [--root DIR] [paths...] (diagnostic bytecode dump)");
     println!("  lv --help | -h");
     println!("  lv --version | -V");
 }
 
 fn usage_error() {
     eprintln!(
-        "usage: lv [run|repl|lint|test|fmt] ... | lv <file.lv> [args...] | --help | --version"
+        "usage: lv [run|repl|lint|test|fmt|disasm] ... | lv <file.lv> [args...] | --help | --version"
     );
 }
 
@@ -278,6 +280,83 @@ fn gather_files(paths: &[String], root: &Path, test_only: bool) -> Result<Vec<Pa
     out.sort();
     out.dedup();
     Ok(out)
+}
+
+fn cmd_disasm(rest: &[String]) -> i32 {
+    let mut root: Option<PathBuf> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--root" => {
+                i += 1;
+                if i >= rest.len() {
+                    return missing_value("--root");
+                }
+                root = Some(PathBuf::from(&rest[i]));
+            }
+            "--" => {
+                paths.extend(rest[i + 1..].iter().cloned());
+                break;
+            }
+            arg if arg.starts_with('-') && arg != "-" => return unknown_option(arg),
+            arg => paths.push(arg.to_string()),
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        eprintln!("error: disasm needs at least one file");
+        usage_error();
+        return 2;
+    }
+    let root = resolve_root(root);
+    let files = match gather_files(&paths, &root, false) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    let mut failed = false;
+    for (file_idx, file) in files.iter().enumerate() {
+        let display = file.display().to_string();
+        let source = match std::fs::read_to_string(file) {
+            Ok(source) => source,
+            Err(e) => {
+                eprintln!("Error: cannot read '{}': {}", display, e);
+                failed = true;
+                continue;
+            }
+        };
+        let stmts = match levitas_syntax::parse_source(&source) {
+            Ok(stmts) => stmts,
+            Err(e) => {
+                eprintln!("error: {}:{}", display, e);
+                failed = true;
+                continue;
+            }
+        };
+        let (protos, globals) =
+            match levitas_executor::vm::disasm::compile_for_disassembly(&stmts) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {}: {}", display, e);
+                    failed = true;
+                    continue;
+                }
+            };
+        if files.len() > 1 {
+            if file_idx > 0 {
+                println!();
+            }
+            println!("// ==== {} ====", display);
+        }
+        print!(
+            "{}",
+            levitas_executor::vm::disasm::disassemble_protos(&protos, &globals)
+        );
+    }
+    if failed { 1 } else { 0 }
 }
 
 fn cmd_lint(rest: &[String]) -> i32 {
