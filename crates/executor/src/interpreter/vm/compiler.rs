@@ -952,18 +952,33 @@ impl<'a> FnCompiler<'a> {
                 let base = self.alloc_temps(4);
                 let outer_used = self.stmt_used_temp;
                 self.stmt_used_temp = false;
-                self.compile_expr(shared, iter, base)?;
+                let range_call = self.builtin_range_call(shared, iter);
+                let is_range = range_call.is_some();
+                if let Some((range_args, range_line)) = range_call {
+                    let arg_base = self.alloc_temps(range_args.len());
+                    for (i, arg) in range_args.iter().enumerate() {
+                        self.compile_expr(shared, &arg.expr, arg_base + i as u16)?;
+                    }
+                    self.emit(
+                        OP_FOR_RANGE_PREPARE,
+                        base as u32,
+                        arg_base as u32,
+                        range_args.len() as u32,
+                        range_line,
+                    );
+                } else {
+                    self.compile_expr(shared, iter, base)?;
+                    self.emit(OP_FOR_PREPARE, base as u32, 0, 0, line);
+                }
                 self.stmt_used_temp = outer_used || self.stmt_used_temp;
-                self.emit(OP_FOR_PREPARE, base as u32, 0, 0, line);
                 let start = self.add_label();
                 self.place_label(start);
                 let end = self.add_label();
                 let meta_idx = self.for_metas.len();
                 self.for_metas.push(CForMeta { done_label: end });
-                self.emit(OP_FOR_NEXT, base as u32, meta_idx as u32, 0, line);
-                let pat = self.compile_destructure_pattern(shared, pattern)?;
-                let pat_idx = self.push_pattern(pat);
-                self.emit(OP_BIND_PATTERN, pat_idx, (base + 3) as u32, 0, line);
+                let next_op = if is_range { OP_FOR_RANGE_NEXT } else { OP_FOR_NEXT };
+                self.emit(next_op, base as u32, meta_idx as u32, 0, line);
+                self.compile_loop_binding(shared, pattern, base, line)?;
                 self.loops.push(LoopCtx {
                     break_label: end,
                     continue_label: start,
@@ -1095,6 +1110,66 @@ impl<'a> FnCompiler<'a> {
 
     fn compile_destructure_pattern(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> IResult<PatternDesc> {
         self.build_bind_pattern(shared, expr)
+    }
+
+    /// Compile a for-loop pattern binding. The overwhelmingly common
+    /// simple-variable case binds directly with one store instruction;
+    /// complex destructuring keeps the generic pattern helper.
+    fn compile_loop_binding(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        pattern: &Expr,
+        base: u16,
+        line: usize,
+    ) -> IResult<()> {
+        if let Some(name) = simple_binding_name(pattern) {
+            return self.emit_store_binding(shared, name, base + 3, line);
+        }
+        let pat = self.compile_destructure_pattern(shared, pattern)?;
+        let pat_idx = self.push_pattern(pat);
+        self.emit(OP_BIND_PATTERN, pat_idx, (base + 3) as u32, 0, line);
+        Ok(())
+    }
+
+    /// Detect `range(...)` calls that resolve unambiguously to the
+    /// builtin (not shadowed by locals/captures/imports/globals and not
+    /// in a dynamic module): the for loop can then run a counted loop
+    /// without materializing the intermediate list. Keyword/arity-error
+    /// cases fall back to the ordinary call path to preserve diagnostics.
+    fn builtin_range_call<'b>(
+        &self,
+        shared: &SharedCtx<'_>,
+        iter: &'b Expr,
+    ) -> Option<(&'b [CallArg], usize)> {
+        let mut expr = iter;
+        while let ExprKind::Paren(inner) = &expr.kind {
+            expr = inner;
+        }
+        let ExprKind::Call(callee, args) = &expr.kind else {
+            return None;
+        };
+        let mut callee_expr = callee.as_ref();
+        while let ExprKind::Paren(inner) = &callee_expr.kind {
+            callee_expr = inner;
+        }
+        let ExprKind::Var(name) = &callee_expr.kind else {
+            return None;
+        };
+        if name != "range" || shared.module.dynamic {
+            return None;
+        }
+        if shared.scope.local_slot("range").is_some()
+            || shared.scope.capture_map.contains_key("range")
+            || shared.module.imports.contains("range")
+            || shared.module.globals.contains_key("range")
+            || builtin_static("range") != Some("range")
+        {
+            return None;
+        }
+        if args.is_empty() || args.len() > 3 || args.iter().any(|a| a.keyword.is_some()) {
+            return None;
+        }
+        Some((args.as_slice(), expr.line))
     }
 
     fn compile_assign(
@@ -1538,7 +1613,8 @@ impl<'a> FnCompiler<'a> {
             self.compile_expr(shared, &arg.expr, arg_base + i as u16)?;
         }
         let meta_idx = self.calls.len() as u32;
-        self.calls.push(CallMeta { arg_base, arg_count: args.len() as u16, keywords });
+        let positional_count = (args.len() - keywords.len()) as u16;
+        self.calls.push(CallMeta { arg_base, arg_count: args.len() as u16, positional_count, keywords });
         self.emit(OP_CALL, callee_reg as u32, dest as u32, meta_idx, line);
         self.release_to(mark);
         Ok(())
@@ -1924,6 +2000,16 @@ fn same_constant(a: &Value, b: &Value) -> bool {
         (Value::Number(Number::Float(x)), Value::Number(Number::Float(y))) => x.to_bits() == y.to_bits(),
         (Value::Number(_), Value::Number(_)) => false,
         _ => a == b,
+    }
+}
+
+/// Simple loop/assignment target binding: a bare variable, possibly
+/// parenthesized. Returns its name for direct store emission.
+fn simple_binding_name(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Paren(inner) => simple_binding_name(inner),
+        ExprKind::Var(name) => Some(name.as_str()),
+        _ => None,
     }
 }
 

@@ -17,7 +17,7 @@ use levitas_core::transfer::TransferSnapshot;
 use levitas_core::value::{
     validate_map_key, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
-use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin};
+use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -30,6 +30,48 @@ enum Step {
     /// The running task suspended at `await`; its frame segment stays
     /// on the VM stack for the scheduler slice to save into the task.
     Suspended,
+}
+
+/// Dispatch loop state carried across instructions while the active
+/// frame stays put: the current proto `Rc` is cached (refreshed only on
+/// frame/proto changes) and the instruction pointer lives in a local
+/// instead of being reloaded/stored in the frame every step.
+struct VmDispatch {
+    depth: usize,
+    proto_id: usize,
+    proto: Rc<Proto>,
+    ip: usize,
+}
+
+impl VmDispatch {
+    fn new(interp: &Interpreter) -> Option<Self> {
+        let depth = interp.vm_frames.len();
+        if depth == 0 {
+            return None;
+        }
+        let fi = depth - 1;
+        let proto_id = interp.vm_frames[fi].proto_id;
+        let proto = interp.vm_protos.get(proto_id)?.clone();
+        let ip = interp.vm_frames[fi].ip;
+        Some(Self { depth, proto_id, proto, ip })
+    }
+
+    /// Refresh after a frame push/pop/error-handler transition: the
+    /// current frame's proto and saved ip become the dispatch state.
+    fn refresh(&mut self, interp: &Interpreter) {
+        let depth = interp.vm_frames.len();
+        self.depth = depth;
+        if depth == 0 {
+            return;
+        }
+        let fi = depth - 1;
+        let proto_id = interp.vm_frames[fi].proto_id;
+        if proto_id != self.proto_id {
+            self.proto_id = proto_id;
+            self.proto = interp.vm_protos[proto_id].clone();
+        }
+        self.ip = interp.vm_frames[fi].ip;
+    }
 }
 
 /// Result of executing a freshly started channel operation
@@ -76,7 +118,26 @@ enum VmFlow {
 }
 
 #[inline(always)]
-fn decode_instruction(code: &[u32], start: usize) -> IResult<(u8, u32, u32, u32, usize)> {
+fn decode_instruction(code: &[u32], start: usize) -> IResult<(u8, u32, u32, u32, usize, u32)> {
+    let Some(&word) = code.get(start) else {
+        return Err(err_kind(0, "value", "internal error: bytecode overrun"));
+    };
+    let op = (word & 0xFF) as u8;
+    if op != OP_WIDE {
+        return Ok((
+            op,
+            (word >> 8) & 0xFF,
+            (word >> 16) & 0xFF,
+            (word >> 24) & 0xFF,
+            start + 1,
+            word,
+        ));
+    }
+    decode_instruction_wide(code, start)
+}
+
+#[cold]
+fn decode_instruction_wide(code: &[u32], start: usize) -> IResult<(u8, u32, u32, u32, usize, u32)> {
     let mut ip = start;
     let mut overrides: [Option<u32>; 3] = [None, None, None];
     loop {
@@ -108,7 +169,7 @@ fn decode_instruction(code: &[u32], start: usize) -> IResult<(u8, u32, u32, u32,
         if let Some(v) = overrides[2] {
             c = v;
         }
-        return Ok((op, a, b, c, ip + 1));
+        return Ok((op, a, b, c, ip + 1, word));
     }
 }
 
@@ -179,7 +240,7 @@ impl Interpreter {
         for slot in &mut frame.registers {
             *slot = None;
         }
-        frame.captures = Rc::from(Vec::<Option<Value>>::new());
+        frame.captures = self.empty_captures.clone();
         frame.bound_params.clear();
         frame.try_states.clear();
         frame.caught_error = None;
@@ -215,7 +276,7 @@ impl Interpreter {
                 ip: 0,
                 last_ip: 0,
                 registers: Vec::new(),
-                captures: Rc::from(Vec::<Option<Value>>::new()),
+                captures: self.empty_captures.clone(),
                 bound_params: Vec::new(),
                 try_states: Vec::new(),
                 caught_error: None,
@@ -229,11 +290,11 @@ impl Interpreter {
         frame.module_id = module_id;
         frame.ip = 0;
         frame.last_ip = 0;
+        // Pooled frames arrive from vm_recycle_frame with every slot
+        // already cleared; fresh frames start with an empty register
+        // vector, so one resize establishes the clean register window.
         frame.registers.resize(reg_size, None);
         frame.registers.truncate(reg_size);
-        for slot in &mut frame.registers {
-            *slot = None;
-        }
         frame.captures = captures;
         frame.bound_params.clear();
         frame.bound_params.resize(bound_len, false);
@@ -256,7 +317,7 @@ impl Interpreter {
             size,
             0,
             proto.try_count as usize,
-            Rc::from(Vec::<Option<Value>>::new()),
+            self.empty_captures.clone(),
             None,
             0,
             false,
@@ -500,7 +561,7 @@ impl Interpreter {
             .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?
             .clone();
         let display_name = || f.name.as_deref().unwrap_or("<function>");
-        let positional_count = meta.arg_count as usize - meta.keywords.len();
+        let positional_count = meta.positional_count as usize;
         if positional_count > proto.params.len() {
             return Err(err_kind(
                 line,
@@ -579,18 +640,49 @@ impl Interpreter {
     // ---- main loop ---------------------------------------------------------
 
     fn vm_run_until(&mut self, base_depth: usize) -> IResult<Value> {
+        let mut dispatch = VmDispatch::new(self);
         loop {
-            match self.vm_step() {
-                Ok(Step::Continue) => {}
+            let (start_ip, result) = match dispatch.as_mut() {
+                Some(d) => (d.ip, self.vm_step(&d.proto, &mut d.ip)),
+                None => return Err(err_kind(0, "value", "internal error: empty VM stack")),
+            };
+            match result {
+                Ok(Step::Continue) => {
+                    if let Some(d) = dispatch.as_mut() {
+                        if self.vm_frames.len() != d.depth {
+                            d.refresh(self);
+                        }
+                    }
+                }
                 Ok(Step::Finished(value)) => return Ok(value),
                 Ok(Step::Suspended) => {
+                    if let Some(d) = dispatch.as_mut() {
+                        if self.vm_frames.len() == d.depth {
+                            if let Some(frame) = self.vm_frames.last_mut() {
+                                frame.last_ip = start_ip;
+                                frame.ip = d.ip;
+                            }
+                        }
+                    }
                     return Err(err_kind(0, "task", "internal error: await suspended outside a task slice"));
                 }
                 Err(err) => {
+                    if let Some(d) = dispatch.as_mut() {
+                        if self.vm_frames.len() == d.depth {
+                            if let Some(frame) = self.vm_frames.last_mut() {
+                                frame.last_ip = start_ip;
+                                frame.ip = d.ip;
+                            }
+                        }
+                    }
                     if self.vm_frames.len() <= base_depth {
                         return Err(err);
                     }
                     self.vm_handle_error(err, base_depth)?;
+                    match dispatch.as_mut() {
+                        Some(d) => d.refresh(self),
+                        None => dispatch = VmDispatch::new(self),
+                    }
                 }
             }
         }
@@ -840,6 +932,13 @@ impl Interpreter {
     /// direct `continue`, and the final finally-dispatch `continue`
     /// resume) and synchronous VM-function call boundaries.
     fn vm_check_safepoint(&mut self, line: usize) -> IResult<()> {
+        // Fast path: no sticky cancellation request exists anywhere in
+        // this isolate and there is no parent-isolate signal, so no
+        // safepoint can deliver an error. Once active, keep the exact
+        // existing task-map check (still cheap relative to no loop).
+        if self.external_cancel.is_none() && !self.cancel_safepoints_active {
+            return Ok(());
+        }
         self.apply_external_cancel();
         match self.current_task {
             Some(key) => self.vm_check_task_cancelled(key, line),
@@ -1044,6 +1143,7 @@ impl Interpreter {
                 }
                 let unstarted = matches!(t.state, TaskState::Unstarted);
                 t.pending_cancelled = true;
+                self.cancel_safepoints_active = true;
                 if t.body_outcome.is_some()
                     && t.close_started
                     && !t.shielded
@@ -1125,6 +1225,7 @@ impl Interpreter {
             }
             if owner_pending {
                 t.pending_cancelled = true;
+                self.cancel_safepoints_active = true;
                 if !t.shielded {
                     t.cancel_at_start = true;
                 }
@@ -1362,17 +1463,51 @@ impl Interpreter {
     /// (an awaited task's cached error) go through the same handler
     /// machinery as ordinary runtime errors.
     fn vm_run_segment(&mut self, base: usize) -> SliceResult {
+        let mut dispatch = VmDispatch::new(self);
         loop {
-            match self.vm_step() {
-                Ok(Step::Continue) => {}
-                Ok(Step::Suspended) => return SliceResult::Suspended,
+            let (start_ip, result) = match dispatch.as_mut() {
+                Some(d) => (d.ip, self.vm_step(&d.proto, &mut d.ip)),
+                None => return SliceResult::Failed(err_kind(0, "value", "internal error: empty VM stack")),
+            };
+            match result {
+                Ok(Step::Continue) => {
+                    if let Some(d) = dispatch.as_mut() {
+                        if self.vm_frames.len() != d.depth {
+                            d.refresh(self);
+                        }
+                    }
+                }
+                Ok(Step::Suspended) => {
+                    if let Some(d) = dispatch.as_mut() {
+                        if self.vm_frames.len() == d.depth {
+                            if let Some(frame) = self.vm_frames.last_mut() {
+                                frame.last_ip = start_ip;
+                                frame.ip = d.ip;
+                            }
+                        }
+                    }
+                    return SliceResult::Suspended;
+                }
                 Ok(Step::Finished(value)) => return SliceResult::Finished(value),
                 Err(err) => {
+                    if let Some(d) = dispatch.as_mut() {
+                        if self.vm_frames.len() == d.depth {
+                            if let Some(frame) = self.vm_frames.last_mut() {
+                                frame.last_ip = start_ip;
+                                frame.ip = d.ip;
+                            }
+                        }
+                    }
                     if self.vm_frames.len() <= base {
                         return SliceResult::Failed(err);
                     }
                     match self.vm_handle_error(err, base) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            match dispatch.as_mut() {
+                                Some(d) => d.refresh(self),
+                                None => dispatch = VmDispatch::new(self),
+                            }
+                        }
                         Err(err) => return SliceResult::Failed(err),
                     }
                 }
@@ -2462,43 +2597,24 @@ impl Interpreter {
     }
 
     #[inline(always)]
-    fn vm_step(&mut self) -> IResult<Step> {
+    fn vm_step(&mut self, proto: &Proto, ip: &mut usize) -> IResult<Step> {
         let depth = self.vm_frames.len();
         if depth == 0 {
             return Err(err_kind(0, "value", "internal error: empty VM stack"));
         }
         let fi = depth - 1;
-        let proto_id = self.vm_frames[fi].proto_id;
-        let proto = self.vm_protos[proto_id].clone();
-        let start_ip = self.vm_frames[fi].ip;
-        let (op, a, b, c, next_ip) = decode_instruction(&proto.code, start_ip)?;
+        let start_ip = *ip;
+        let (op, a, b, c, next_ip, word) = decode_instruction(&proto.code, start_ip)?;
         #[cfg(feature = "vm-counters")]
         self.exec_counters.record_step(op);
-        self.vm_frames[fi].last_ip = start_ip;
-        self.vm_frames[fi].ip = next_ip;
+        *ip = next_ip;
         let line = proto.line_for(start_ip);
         let actual_ip = next_ip - 1;
-        let word = proto.code[actual_ip];
-        // VM cancellation safepoints (SPEC 6.7): loop back-edges
-        // (`OP_LOOP_JUMP`: loop-body end and direct `continue`) and
-        // synchronous VM-function call boundaries deliver a pending
-        // unmasked cancellation error here — delivery only, never
-        // scheduling, yielding, or ready-queue reordering. Lazy async
-        // calls and builtin/native/method calls are not VM-frame
-        // boundaries (a synchronous native call is observed at the
-        // next safepoint, or earlier via `HostContext::check_cancelled`).
-        let is_back_edge = op == OP_LOOP_JUMP;
-        let is_sync_call = op == OP_CALL
-            && matches!(
-                self.vm_frames[fi].registers.get(a as usize),
-                Some(Some(Value::VmFunction(f)))
-                    if !self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false)
-            );
-        if is_back_edge || is_sync_call {
-            self.vm_check_safepoint(line)?;
-        }
-        // Metadata tables are borrowed from the local proto Rc; cloning
-        // them per instruction is a major cost in hot loops.
+        // Frame `ip`/`last_ip` stay in the dispatch loop's local cursor
+        // during straight-line execution; they are synchronized when a
+        // frame is pushed/popped, suspended, or reports an error.
+        // VM cancellation safepoints (SPEC 6.7) are checked inside
+        // `OP_LOOP_JUMP` and synchronous `OP_CALL` only.
 
         match op {
             OP_LOAD_CONST => {
@@ -2656,12 +2772,17 @@ impl Interpreter {
                 self.vm_frames[fi].registers[a as usize] = Some(Value::Bool(out));
             }
             OP_JUMP | OP_LOOP_JUMP => {
+                if op == OP_LOOP_JUMP {
+                    // Loop back-edge cancellation safepoint (SPEC 6.7):
+                    // delivery only, before the jump is applied.
+                    self.vm_check_safepoint(line)?;
+                }
                 let delta = sign_extend24(word >> 8);
                 let target = actual_ip as isize + delta as isize;
                 if target < 0 || target as usize > proto.code.len() {
                     return Err(err_kind(line, "value", "internal error: invalid jump target"));
                 }
-                self.vm_frames[fi].ip = target as usize;
+                *ip = target as usize;
             }
             OP_JUMP_IF_FALSE => {
                 let truthy = match &self.vm_frames[fi].registers[a as usize] {
@@ -2671,14 +2792,14 @@ impl Interpreter {
                 if !truthy {
                     let delta = sign_extend16(word >> 16);
                     let target = actual_ip as isize + delta as isize;
-                    self.vm_frames[fi].ip = target as usize;
+                    *ip = target as usize;
                 }
             }
             OP_JUMP_IF_BOUND => {
                 if self.vm_frames[fi].bound_params.get(a as usize).copied().unwrap_or(false) {
                     let delta = sign_extend16(word >> 16);
                     let target = actual_ip as isize + delta as isize;
-                    self.vm_frames[fi].ip = target as usize;
+                    *ip = target as usize;
                 }
             }
             OP_JUMP_IF_FALSE_ABS => {
@@ -2687,16 +2808,16 @@ impl Interpreter {
                     None => return Err(err_kind(line, "value", "internal error: unset VM register")),
                 };
                 if !truthy {
-                    self.vm_frames[fi].ip = proto.code[actual_ip + 1] as usize;
+                    *ip = proto.code[actual_ip + 1] as usize;
                 } else {
-                    self.vm_frames[fi].ip = actual_ip + 2;
+                    *ip = actual_ip + 2;
                 }
             }
             OP_JUMP_IF_BOUND_ABS => {
                 if self.vm_frames[fi].bound_params.get(a as usize).copied().unwrap_or(false) {
-                    self.vm_frames[fi].ip = proto.code[actual_ip + 1] as usize;
+                    *ip = proto.code[actual_ip + 1] as usize;
                 } else {
-                    self.vm_frames[fi].ip = actual_ip + 2;
+                    *ip = actual_ip + 2;
                 }
             }
             OP_MAKE_LIST => {
@@ -2764,10 +2885,15 @@ impl Interpreter {
                 }
                 let module_id = self.vm_frames[fi].module_id;
                 let module_identity = self.modules.get(module_id).map(|env| env.identity.clone());
+                let captures = if captures.is_empty() {
+                    self.empty_captures.clone()
+                } else {
+                    Rc::from(captures)
+                };
                 let func = VmFunctionVal {
                     name: child.name.clone(),
                     proto_id: child_id,
-                    captures: Rc::from(captures),
+                    captures,
                     module_id,
                     module_identity,
                     interpreter_id: self.id,
@@ -2837,10 +2963,17 @@ impl Interpreter {
                 match &callee {
                     Value::VmFunction(f) => {
                         let f = f.clone();
+                        let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
+                        if !is_async {
+                            // Synchronous VM-function call boundary is a
+                            // cancellation safepoint (SPEC 6.7): check
+                            // before interpreter/arity validation, as the
+                            // old prologue did.
+                            self.vm_check_safepoint(line)?;
+                        }
                         if f.interpreter_id != 0 && f.interpreter_id != self.id {
                             return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
                         }
-                        let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
                         if is_async {
                             // Lazy call (SPEC 6.7): build_callee validates
                             // binding steps 1-3 against the caller's
@@ -2851,6 +2984,12 @@ impl Interpreter {
                             self.reg_set(fi, dest as u32, task);
                         } else {
                             let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, Some(dest), false)?;
+                            // Returning into the caller resumes at the
+                            // instruction after the call; if the callee
+                            // fails unhandled, handler lookup in the
+                            // caller uses the call instruction's ip.
+                            self.vm_frames[fi].last_ip = start_ip;
+                            self.vm_frames[fi].ip = next_ip;
                             self.vm_frames.push(frame);
                         }
                     }
@@ -2879,6 +3018,26 @@ impl Interpreter {
                         let result = call_builtin_on_stdio(&mut self.stdio, name, args_slice, line, &self.script_args)?;
                         self.reg_set(fi, dest as u32, result);
                     }
+                    Value::NativeFunction(nf) if meta.keywords.is_empty() => {
+                        let argc = meta.arg_count as usize;
+                        let mut stack = [Value::None, Value::None, Value::None, Value::None];
+                        let vec_args;
+                        let args_slice: &[Value] = if argc <= 4 {
+                            for i in 0..argc {
+                                stack[i] = self.reg_get(fi, meta.arg_base as u32 + i as u32)?;
+                            }
+                            &stack[..argc]
+                        } else {
+                            let mut v = Vec::with_capacity(argc);
+                            for i in 0..argc {
+                                v.push(self.reg_get(fi, meta.arg_base as u32 + i as u32)?);
+                            }
+                            vec_args = v;
+                            &vec_args
+                        };
+                        let result = self.call_native_function_slice(nf, args_slice, line)?;
+                        self.reg_set(fi, dest as u32, result);
+                    }
                     _ => {
                         let args = self.vm_build_args(fi, meta)?;
                         let result = self.call_value_with_args(&callee, args, line)?;
@@ -2893,20 +3052,20 @@ impl Interpreter {
                 }
                 let dest = a as u16;
                 let meta = &proto.methods[b as usize];
-                self.vm_method_call(fi, &proto, meta, dest, line)?;
+                self.vm_method_call(fi, proto, meta, dest, line)?;
             }
             OP_ASSIGN_PLACE => {
                 let meta = &proto.assigns[a as usize];
-                self.vm_assign_place(fi, &proto, meta, line)?;
+                self.vm_assign_place(fi, proto, meta, line)?;
             }
             OP_BIND_PATTERN => {
                 let value = self.reg_get(fi, b)?;
                 let desc = &proto.patterns[a as usize];
-                self.vm_bind_destructure(fi, &proto, desc, &value, line)?;
+                self.vm_bind_destructure(fi, proto, desc, &value, line)?;
             }
             OP_CONSTRUCT => {
                 let meta = &proto.constructs[b as usize];
-                let value = self.vm_construct(fi, &proto, meta, line)?;
+                let value = self.vm_construct(fi, proto, meta, line)?;
                 self.reg_set(fi, a, value);
             }
             OP_CONSTRUCT_PREPARE => {
@@ -3017,7 +3176,7 @@ impl Interpreter {
                 let value = self.reg_get(fi, b)?;
                 let desc = &proto.patterns[a as usize];
                 let mut bindings = Vec::new();
-                let matched = self.vm_match_pattern(fi, &proto, desc, &value, &mut bindings, line)?;
+                let matched = self.vm_match_pattern(fi, proto, desc, &value, &mut bindings, line)?;
                 if matched {
                     for (target, val) in bindings {
                         self.vm_assign_binding(fi, &target, val, line)?;
@@ -3077,7 +3236,7 @@ impl Interpreter {
                 };
                 match completion {
                     Completion::Normal => {
-                        self.vm_frames[fi].ip = meta.after_ip as usize;
+                        *ip = meta.after_ip as usize;
                     }
                     Completion::Return => {
                         if let Some(outer) = &meta.outer {
@@ -3087,11 +3246,11 @@ impl Interpreter {
                             state.value = Some(value);
                             state.error = None;
                             state.line = state_line;
-                            self.vm_frames[fi].ip = outer.finally_ip as usize;
+                            *ip = outer.finally_ip as usize;
                         } else if proto.is_function {
                             return self.vm_return_frame(value.unwrap_or(Value::None));
                         } else {
-                            let err = self.vm_flow_error(VmFlow::Return, state_line, &proto);
+                            let err = self.vm_flow_error(VmFlow::Return, state_line, proto);
                             return Err(err);
                         }
                     }
@@ -3110,7 +3269,7 @@ impl Interpreter {
                             state.error = None;
                             state.line = state_line;
                             state.from_finally = from_finally;
-                            self.vm_frames[fi].ip = outer.finally_ip as usize;
+                            *ip = outer.finally_ip as usize;
                         } else if let Some(t) = target {
                             // Final dispatch resume. A continue resume
                             // is a loop back-edge: deliver pending
@@ -3124,10 +3283,10 @@ impl Interpreter {
                             if !is_break && !from_finally {
                                 self.vm_check_safepoint(state_line)?;
                             }
-                            self.vm_frames[fi].ip = t as usize;
+                            *ip = t as usize;
                         } else {
                             let flow = if is_break { VmFlow::Break } else { VmFlow::Continue };
-                            let err = self.vm_flow_error(flow, state_line, &proto);
+                            let err = self.vm_flow_error(flow, state_line, proto);
                             return Err(err);
                         }
                     }
@@ -3180,15 +3339,15 @@ impl Interpreter {
                 return self.vm_return_frame(Value::None);
             }
             OP_FLOW_BREAK => {
-                let err = self.vm_flow_error(VmFlow::Break, line, &proto);
+                let err = self.vm_flow_error(VmFlow::Break, line, proto);
                 return Err(err);
             }
             OP_FLOW_CONTINUE => {
-                let err = self.vm_flow_error(VmFlow::Continue, line, &proto);
+                let err = self.vm_flow_error(VmFlow::Continue, line, proto);
                 return Err(err);
             }
             OP_FLOW_RETURN => {
-                let err = self.vm_flow_error(VmFlow::Return, line, &proto);
+                let err = self.vm_flow_error(VmFlow::Return, line, proto);
                 return Err(err);
             }
             OP_RAISE => {
@@ -3207,42 +3366,125 @@ impl Interpreter {
                 let base = a as usize;
                 let iter_val = self.reg_get(fi, base as u32)?;
                 let is_iter_host = matches!(&iter_val, Value::Host(h) if h.descriptor().is_iterator());
+                if !is_iter_host
+                    && !matches!(
+                        &iter_val,
+                        Value::List(_) | Value::Map(_) | Value::Str(_) | Value::Bytes(_)
+                    )
+                {
+                    return Err(err_kind(line, "type", format!("cannot iterate over {}", iter_val.type_name())));
+                }
+                let frame = &mut self.vm_frames[fi];
                 if is_iter_host {
-                    self.reg_set(fi, (base + 1) as u32, Value::None);
-                    self.reg_set(fi, (base + 2) as u32, Value::int(0));
-                    self.reg_set(fi, (base + 3) as u32, Value::None);
+                    frame.registers[base + 1] = Some(Value::None);
+                    frame.registers[base + 2] = Some(Value::int(0));
+                    frame.registers[base + 3] = Some(Value::None);
                 } else {
-                    let items = self.iter_items(&iter_val, line)?;
-                    self.reg_set(fi, (base + 1) as u32, Value::list(items));
-                    self.reg_set(fi, (base + 2) as u32, Value::int(0));
-                    self.reg_set(fi, (base + 3) as u32, Value::None);
+                    // Snapshot containers by cloning their COW handle:
+                    // every mutation goes through Rc::make_mut, so the
+                    // snapshot observes exactly the values present when
+                    // the loop began without materializing a copy (and
+                    // without pre-expanding strings/bytes/map keys).
+                    frame.registers[base] = Some(Value::None);
+                    frame.registers[base + 1] = Some(iter_val);
+                    frame.registers[base + 2] = Some(Value::int(0));
+                    frame.registers[base + 3] = Some(Value::None);
+                }
+            }
+            OP_FOR_RANGE_PREPARE => {
+                let base = a as usize;
+                let arg_base = b as usize;
+                let argc = c as usize;
+                let mut vals = [Value::None, Value::None, Value::None];
+                for i in 0..argc.min(3) {
+                    vals[i] = self.reg_get(fi, (arg_base + i) as u32)?;
+                }
+                let spec = range_spec(&vals[..argc.min(3)], line)?;
+                let frame = &mut self.vm_frames[fi];
+                frame.registers[base] = Some(Value::int(spec.start));
+                frame.registers[base + 1] = Some(Value::int(spec.step));
+                frame.registers[base + 2] = Some(Value::int(spec.count as i64));
+                frame.registers[base + 3] = Some(Value::None);
+            }
+            OP_FOR_RANGE_NEXT => {
+                let base = a as usize;
+                let meta = &proto.for_metas[b as usize];
+                let (remaining, cur, step) = {
+                    let frame = &self.vm_frames[fi];
+                    let num = |slot: usize| -> i64 {
+                        match frame.registers.get(slot).and_then(|v| v.as_ref()) {
+                            Some(Value::Number(n)) => n.to_i64().unwrap_or(0),
+                            _ => 0,
+                        }
+                    };
+                    (num(base + 2), num(base), num(base + 1))
+                };
+                if remaining <= 0 {
+                    *ip = meta.done_ip as usize;
+                } else {
+                    let next_remaining = remaining - 1;
+                    let frame = &mut self.vm_frames[fi];
+                    frame.registers[base + 3] = Some(Value::int(cur));
+                    frame.registers[base + 2] = Some(Value::int(next_remaining));
+                    if next_remaining > 0 {
+                        frame.registers[base] =
+                            Some(Value::int(((cur as i128) + (step as i128)) as i64));
+                    }
                 }
             }
             OP_FOR_NEXT => {
                 let base = a as usize;
                 let meta = &proto.for_metas[b as usize];
-                let iter_val = self.reg_get(fi, base as u32)?;
-                if matches!(&iter_val, Value::Host(h) if h.descriptor().is_iterator()) {
+                let is_host = matches!(
+                    self.vm_frames[fi].registers.get(base).and_then(|v| v.as_ref()),
+                    Some(Value::Host(h)) if h.descriptor().is_iterator()
+                );
+                if is_host {
+                    let iter_val = self.reg_get(fi, base as u32)?;
                     match self.host_iterator_step(&iter_val, line)? {
-                        Some(item) => self.reg_set(fi, (base + 3) as u32, item),
-                        None => self.vm_frames[fi].ip = meta.done_ip as usize,
+                        Some(item) => {
+                            self.vm_frames[fi].registers[base + 3] = Some(item);
+                        }
+                        None => *ip = meta.done_ip as usize,
                     }
                 } else {
-                    let snapshot = self.reg_get(fi, (base + 1) as u32)?;
-                    let idx_val = self.reg_get(fi, (base + 2) as u32)?;
-                    let idx = match idx_val {
-                        Value::Number(n) => n.to_i64().unwrap_or(0) as usize,
-                        _ => 0,
-                    };
-                    let next_item = match &snapshot {
-                        Value::List(items) => items.get(idx).cloned(),
-                        _ => None,
-                    };
-                    if let Some(item) = next_item {
-                        self.reg_set(fi, (base + 2) as u32, Value::int((idx + 1) as i64));
-                        self.reg_set(fi, (base + 3) as u32, item);
+                    let mut next: Option<(Value, u64)> = None;
+                    {
+                        let frame = &self.vm_frames[fi];
+                        let idx = match frame.registers.get(base + 2).and_then(|v| v.as_ref()) {
+                            Some(Value::Number(n)) => n.to_i64().unwrap_or(0) as usize,
+                            _ => 0,
+                        };
+                        match frame.registers.get(base + 1).and_then(|v| v.as_ref()) {
+                            Some(Value::List(items)) => {
+                                if let Some(item) = items.get(idx).cloned() {
+                                    next = Some((item, (idx + 1) as u64));
+                                }
+                            }
+                            Some(Value::Map(pairs)) => {
+                                if let Some((key, _)) = pairs.get(idx) {
+                                    next = Some((key.clone(), (idx + 1) as u64));
+                                }
+                            }
+                            Some(Value::Bytes(data)) => {
+                                if let Some(byte) = data.get(idx) {
+                                    next = Some((Value::int(i64::from(*byte)), (idx + 1) as u64));
+                                }
+                            }
+                            Some(Value::Str(s)) => {
+                                if let Some(ch) = s.get(idx..).and_then(|rest| rest.chars().next()) {
+                                    next = Some((Value::str(ch.to_string()), (idx + ch.len_utf8()) as u64));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some((item, next_state)) = next {
+                        let frame = &mut self.vm_frames[fi];
+                        frame.registers[base + 2] = Some(Value::int(next_state as i64));
+                        frame.registers[base + 3] = Some(item);
                     } else {
-                        self.vm_frames[fi].ip = meta.done_ip as usize;
+                        *ip = meta.done_ip as usize;
                     }
                 }
             }

@@ -98,6 +98,8 @@ pub const OP_JUMP_IF_FALSE_ABS: u8 = 74;  // a=cond, next word = absolute target
 pub const OP_JUMP_IF_BOUND_ABS: u8 = 75;  // a=param, next word = absolute target ip
 pub const OP_AWAIT: u8 = 76;             // a=dest b=src (task suspension, SPEC 6.7)
 pub const OP_LOOP_JUMP: u8 = 77;         // signed 24-bit relative, loop back-edge (VM cancellation safepoint, SPEC 6.7)
+pub const OP_FOR_RANGE_PREPARE: u8 = 78; // a=base reg (4-reg block) b=arg_base c=arg_count (1..=3)
+pub const OP_FOR_RANGE_NEXT: u8 = 79;    // a=base reg b=for_meta_idx
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -180,6 +182,8 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_JUMP_IF_BOUND_ABS => "JUMP_IF_BOUND_ABS",
         OP_AWAIT => "AWAIT",
         OP_LOOP_JUMP => "LOOP_JUMP",
+        OP_FOR_RANGE_PREPARE => "FOR_RANGE_PREPARE",
+        OP_FOR_RANGE_NEXT => "FOR_RANGE_NEXT",
         _ => "UNKNOWN",
     }
 }
@@ -246,6 +250,9 @@ pub struct VariantHeadMeta {
 pub struct CallMeta {
     pub arg_base: u16,
     pub arg_count: u16,
+    /// Number of leading positional arguments (call-site invariant,
+    /// precomputed at compile time so VM calls avoid rescanning).
+    pub positional_count: u16,
     pub keywords: Vec<(u16, String)>,
 }
 

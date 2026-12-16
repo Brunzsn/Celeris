@@ -10,6 +10,47 @@ pub fn is_builtin(name: &str) -> bool {
     builtin_static(name).is_some()
 }
 
+/// Validated arithmetic-sequence shape produced by `range()` and used by
+/// the VM's counted range-loop fast path. Validation and error text match
+/// the `range` builtin exactly (SPEC §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeSpec {
+    pub start: i64,
+    pub step: i64,
+    pub count: usize,
+}
+
+pub fn range_spec(args: &[Value], line: usize) -> IResult<RangeSpec> {
+    arity("range()", args, &[1, 2, 3], line)?;
+    let first = to_i64(&args[0], line, "range() argument")?;
+    let (start, stop, step) = match args.len() {
+        1 => (0, first, 1),
+        2 => {
+            let second = to_i64(&args[1], line, "range() argument")?;
+            (first, second, 1)
+        }
+        _ => {
+            let second = to_i64(&args[1], line, "range() argument")?;
+            let third = to_i64(&args[2], line, "range() argument")?;
+            (first, second, third)
+        }
+    };
+    if step == 0 {
+        return Err(err_kind(line, "value", "range() step must not be zero"));
+    }
+    if (step > 0 && start >= stop) || (step < 0 && start <= stop) {
+        return Ok(RangeSpec { start, step, count: 0 });
+    }
+    // Overflow-safe count in i128: ceil(|stop - start| / |step|).
+    let diff = (stop as i128 - start as i128).unsigned_abs();
+    let step_abs = (step as i128).unsigned_abs();
+    let count = (diff + step_abs - 1) / step_abs;
+    if count > 10_000_000 {
+        return Err(err_kind(line, "value", "range() is too large"));
+    }
+    Ok(RangeSpec { start, step, count: count as usize })
+}
+
 /// Static builtin name lookup (interned builtin values used by bytecode).
 pub fn builtin_static(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -108,21 +149,15 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             Ok(Value::list(items.into_iter().enumerate().map(|(i, v)| Value::list(vec![Value::int(i as i64), v])).collect()))
         }
         "range" => {
-            arity("range()", args, &[1, 2, 3], line)?;
-            let nums: Vec<i64> = args.iter().map(|a| to_i64(a, line, "range() argument")).collect::<Result<_, _>>()?;
-            let (start, stop, step) = match nums.len() { 1 => (0, nums[0], 1), 2 => (nums[0], nums[1], 1), _ => (nums[0], nums[1], nums[2]) };
-            if step == 0 { return Err(err_kind(line, "value", "range() step must not be zero")); }
-            if (step > 0 && start >= stop) || (step < 0 && start <= stop) { return Ok(Value::list(vec![])); }
-            // Overflow-safe count in i128: ceil(|stop - start| / |step|).
-            let diff = (stop as i128 - start as i128).unsigned_abs();
-            let step_abs = (step as i128).unsigned_abs();
-            let count = (diff + step_abs - 1) / step_abs;
-            if count > 10_000_000 { return Err(err_kind(line, "value", "range() is too large")); }
-            let mut out = Vec::with_capacity(count as usize);
-            let mut cur = start as i128;
-            for _ in 0..count {
+            let spec = range_spec(args, line)?;
+            if spec.count == 0 {
+                return Ok(Value::list(vec![]));
+            }
+            let mut out = Vec::with_capacity(spec.count);
+            let mut cur = spec.start as i128;
+            for _ in 0..spec.count {
                 out.push(Value::int(cur as i64));
-                cur += step as i128;
+                cur += spec.step as i128;
             }
             Ok(Value::list(out))
         }

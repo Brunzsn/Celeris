@@ -79,3 +79,78 @@ fn cell_capturing_closure_cycle_is_collected() {
     assert_eq!(vm.collect_cell_cycles(), 1);
     assert_eq!(vm.live_cell_count(), 0);
 }
+
+#[test]
+fn entry_module_range_loops_and_snapshots() {
+    let src = r#"
+function collect() {
+  r = []
+  for i in range(3) { r.append(i) }
+  for i in range(5, 0, -2) { r.append(i) }
+  for i in range(3, 1) { r.append(99) }
+  s = 0
+  for i in range(4) {
+    if i == 3 { break }
+    if i == 1 { continue }
+    s += i
+  }
+  xs = [1, 2, 3]
+  seen = []
+  for x in xs {
+    seen.append(x)
+    xs.append(9)
+    xs[0] = 0
+  }
+  return [r, s, seen, xs]
+}
+result = collect()
+"#;
+    let mut vm = Interpreter::new();
+    vm.run_parsed_source(&parsed(src), "entry-range").expect("run entry");
+    let result = vm.get_global("result").expect("result global");
+    assert_eq!(
+        result.repr(),
+        "[[0, 1, 2, 5, 3, 1], 2, [1, 2, 3], [0, 2, 3, 9, 9, 9]]"
+    );
+}
+
+#[test]
+fn entry_module_range_loop_shadowing_and_errors() {
+    let mut vm = Interpreter::new();
+    vm.run_parsed_source(
+        &parsed("range = (n) => [7, 8]\nr = []\nfor i in range(2) { r.append(i) }\nresult = r\n"),
+        "entry-shadow",
+    )
+    .expect("run shadowed range");
+    assert_eq!(vm.get_global("result").expect("result").repr(), "[7, 8]");
+
+    let mut vm = Interpreter::new();
+    vm.run_parsed_source(
+        &parsed(
+            "function f() {\n  try { for i in range(3, 2, 0) { } } catch e { return [e.kind, e.message] }\n}\nresult = f()\n",
+        ),
+        "entry-range-error",
+    )
+    .expect("run range error");
+    assert_eq!(
+        vm.get_global("result").expect("result").repr(),
+        "[\"value\", \"range() step must not be zero\"]"
+    );
+}
+
+#[cfg(feature = "vm-counters")]
+#[test]
+fn entry_module_range_loop_uses_counted_opcodes() {
+    use levitas_executor::vm::bytecode::{
+        OP_BIND_PATTERN, OP_FOR_NEXT, OP_FOR_PREPARE, OP_FOR_RANGE_NEXT, OP_FOR_RANGE_PREPARE,
+    };
+    let mut vm = Interpreter::new();
+    vm.run_parsed_source(&parsed("s = 0\nfor i in range(4) { s += i }\n"), "entry-steps")
+        .expect("run");
+    let counts = vm.vm_counters();
+    assert_eq!(counts.opcodes[OP_FOR_RANGE_PREPARE as usize], 1);
+    assert!(counts.opcodes[OP_FOR_RANGE_NEXT as usize] >= 4);
+    assert_eq!(counts.opcodes[OP_FOR_PREPARE as usize], 0);
+    assert_eq!(counts.opcodes[OP_FOR_NEXT as usize], 0);
+    assert_eq!(counts.opcodes[OP_BIND_PATTERN as usize], 0);
+}
