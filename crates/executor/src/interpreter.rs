@@ -367,6 +367,15 @@ pub struct Interpreter {
     // Task creations since the last scoped sweep (same bounded trigger
     // policy as cells, SPEC 10.5/10.7): mere handle uses never count.
     task_creations_since_sweep: usize,
+    // Non-internal task registrations ever performed by this isolate
+    // (#85): bumped only at the single registration chokepoint
+    // (`vm_register_task`) for `!internal` tasks, so internal
+    // root/wrapper tasks (the ModuleInit root, await wrappers, child
+    // roots, external-sync entry scopes) never count. The deep-scan
+    // gate consults this counter in place of `tasks.is_empty()`,
+    // which the ever-present internal ModuleInit root made
+    // permanently false during scripts.
+    user_task_registrations: u64,
     // Channel handles adopted by this isolate (SPEC 10.7), keyed by
     // shared-core allocation. Empty — and never scanned beyond the
     // empty check — for channel-free scripts, which therefore pay
@@ -536,6 +545,7 @@ impl Interpreter {
             cell_creation_epoch_seen: 0,
             cell_sweep_count: 0,
             task_creations_since_sweep: 0,
+            user_task_registrations: 0,
             live_channels: HashMap::new(),
             channels_ever_existed: false,
             channel_creation_epoch_seen: 0,
@@ -1129,8 +1139,11 @@ impl Interpreter {
     /// and builtins never pay for the scan. Zero-cost gate (SPEC 13.3):
     /// a top-level cell/channel registers in O(1) with no allocation, and
     /// container scans run only once some cell/channel has ever existed
-    /// (cells_ever_existed/channels_ever_existed) - cell/channel-free
-    /// native/host results allocate no Vec/HashSet and are not traversed.
+    /// (cells_ever_existed/channels_ever_existed), a cell/channel was
+    /// constructed on this thread since the last scan (creation epochs),
+    /// or a user task has ever been registered here
+    /// (user_task_registrations, #85) - handle-free native/host results
+    /// allocate no Vec/HashSet and are not traversed.
     fn register_cells_deep(&mut self, value: &Value) {
         let mut seen: HashSet<usize> = HashSet::new();
         let mut stack: Vec<Value> = Vec::new();
@@ -1218,17 +1231,25 @@ impl Interpreter {
                 return;
             }
             Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::VmFunction(_) => {
-                // If no cell/channel has ever been registered and none
-                // has been constructed anywhere on this thread, a
-                // container cannot contain one: keep cell/channel-free
-                // native/host calls allocation-free. (Task handles
-                // nested in a container are registered on await/spawn
-                // if this gate skips; once any cell/task/channel
-                // exists the scan tracks them too.)
+                // If no cell/channel has ever been registered, none has
+                // been constructed anywhere on this thread, and no user
+                // (non-internal) task has ever been registered here, a
+                // container cannot contain a handle needing registration:
+                // keep cell/channel/user-task-free native/host calls
+                // allocation-free. Internal root/wrapper tasks (the
+                // ModuleInit root present for every script, await
+                // wrappers, child roots) deliberately do not open this
+                // gate (#85); they are tracked by `user_task_registrations`,
+                // bumped only for `!internal` registrations at
+                // `vm_register_task`. (Bare task handles nested in a
+                // container are registered on await/spawn if this gate
+                // skips; once any cell/channel/user task exists here, or
+                // a cell/channel was constructed on this thread since
+                // the last scan, the scan tracks nested handles too.)
                 if !force {
                     let epoch = levitas_core::value::cell_creation_epoch();
                     let channel_epoch = levitas_core::value::channel_creation_epoch();
-                    if !self.cells_ever_existed && !self.channels_ever_existed && epoch == self.cell_creation_epoch_seen && channel_epoch == self.channel_creation_epoch_seen && self.tasks.is_empty() {
+                    if !self.cells_ever_existed && !self.channels_ever_existed && epoch == self.cell_creation_epoch_seen && channel_epoch == self.channel_creation_epoch_seen && self.user_task_registrations == 0 {
                         return;
                     }
                 }
@@ -6080,6 +6101,95 @@ p
         interp.register_cell_value(&known);
         interp.register_cell_value(&known);
         assert_eq!(interp.cell_creations_since_sweep, creations);
+    }
+
+    #[test]
+    fn internal_module_init_task_does_not_open_deep_scan_gate() {
+        // #85: the internal ModuleInit root task lives in `tasks` for
+        // the whole script, so gating on `tasks.is_empty()` forced a
+        // deep scan (HashSet + Vec growth) of every compound native/
+        // host result. With only that internal task present, container
+        // results must not be scanned at all: the #61 pop counter is
+        // the deterministic witness (the scan loop is the only place
+        // the scratch seen set/stack grow).
+        let mut interp = Interpreter::new();
+        let _root = interp.vm_make_task(vm::TaskKind::ModuleInit, true);
+        assert!(!interp.tasks.is_empty(), "internal root task is registered");
+        assert!(!interp.has_user_tasks(), "internal tasks never count as user tasks");
+        assert_eq!(interp.user_task_registrations, 0);
+        interp.register_cells_deep(&Value::list(vec![Value::int(1), Value::list(vec![Value::int(2)])]));
+        interp.register_cells_deep(&Value::str("x"));
+        assert_eq!(interp.deep_registration_nodes_visited(), 0, "no scan ran for a handle-free container");
+        assert!(interp.live_cells.is_empty());
+    }
+
+    #[test]
+    fn user_task_registration_opens_deep_scan_and_registers_nested_handles() {
+        // #85 correctness: once a user task exists, compound results
+        // are scanned again and nested bare tasks are registered at
+        // the boundary exactly as before the gate fix.
+        let mut interp = Interpreter::new();
+        let _user = interp.vm_make_task(vm::TaskKind::YieldNow, false);
+        assert_eq!(interp.user_task_registrations, 1);
+        assert!(interp.has_user_tasks());
+        assert_eq!(interp.live_task_count(), 1);
+        let bare = Value::task(987_654_321);
+        let nested = Value::list(vec![Value::int(1), bare]);
+        let before = interp.deep_registration_nodes_visited();
+        interp.register_cells_deep(&nested);
+        assert!(interp.deep_registration_nodes_visited() > before, "scan ran once a user task exists");
+        assert_eq!(interp.live_task_count(), 2, "nested bare task registered as an orphan shell");
+        // A native-returned cell nested in a container registers too.
+        let cell = Value::cell(Value::int(7));
+        let with_cell = Value::list(vec![cell]);
+        interp.register_cells_deep(&with_cell);
+        assert_eq!(interp.live_cell_count(), 1);
+        drop(with_cell);
+    }
+
+    #[test]
+    fn cell_and_channel_nested_in_native_result_register_via_epoch_gate() {
+        // #85 correctness for the epoch path: a first cell/channel
+        // arriving nested inside a native/host container (none ever
+        // registered here, no user tasks) still registers, because
+        // construction on this thread bumped the creation epoch.
+        let mut interp = Interpreter::new();
+        assert_eq!(interp.user_task_registrations, 0);
+        let cell = Value::cell(Value::int(3));
+        let with_cell = Value::list(vec![Value::list(vec![cell])]);
+        interp.register_cells_deep(&with_cell);
+        assert_eq!(interp.live_cell_count(), 1);
+        assert!(interp.cells_ever_existed);
+        drop(with_cell);
+        let ch = Value::channel_with_capacity(987_660, 1);
+        let shared = ch.as_channel_shared().expect("channel shared core");
+        assert_eq!(shared.external_ref_count(), 1, "creation charge only");
+        let with_ch = Value::list(vec![ch]);
+        interp.register_cells_deep(&with_ch);
+        assert!(interp.channels_ever_existed);
+        assert_eq!(interp.live_channels.len(), 1);
+        assert_eq!(shared.external_ref_count(), 1, "native-boundary noting never charges an external reference");
+    }
+
+    #[test]
+    fn divmod_loop_script_correct_and_scan_free() {
+        // #85 trigger script: no cells/channels/user tasks, so the
+        // 10,000 compound divmod results must not deep-scan. Warm up
+        // first so one-time import/module work is outside the delta.
+        let mut interp = Interpreter::new();
+        interp.register_bundled_modules().expect("bundled modules");
+        let run = |interp: &mut Interpreter, src: &str| {
+            let tokens = lexer::lex(src).expect("lex");
+            let stmts = parser::parse(tokens).expect("parse");
+            interp.run_repl(&stmts).expect("run")
+        };
+        let _ = run(&mut interp, "from std.math import divmod\ns = 0\nfor i in range(3) { pair = divmod(i + 1, 3); s += pair[0] + pair[1] }\ns");
+        let before = interp.deep_registration_nodes_visited();
+        let value = run(&mut interp, "s = 0\nfor i in range(10000) { pair = divmod(i + 1, 3); s += pair[0] + pair[1] }\ns").expect("trailing value");
+        let expected: i64 = (1..=10_000).map(|i: i64| i / 3 + i % 3).sum();
+        assert_eq!(value, Value::int(expected));
+        assert_eq!(interp.user_task_registrations, 0);
+        assert_eq!(interp.deep_registration_nodes_visited(), before, "divmod results were not deep-scanned");
     }
 
     #[test]
