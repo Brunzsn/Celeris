@@ -393,6 +393,11 @@ pub struct Interpreter {
     promoted_nodes: HashSet<usize>,
     nursery_sweep_count: u64,
     collector_nodes_visited: u64,
+    // Deep boundary-scan node visits (#61 scaling diagnostic): one
+    // per value popped by `register_values_deep_inner`'s scan loop.
+    // Roots-batch adoption shares one seen set, so aliased roots
+    // cost O(1) root pops instead of rescanning the shared graph.
+    deep_registration_nodes_visited: u64,
     // Per-owner incomplete-child key sets (#51 F1): owner -> keys
     // whose ChildEntry is still incomplete. Maintained at attach,
     // completion, mark-observed, and bookkeeping pruning so the
@@ -541,6 +546,7 @@ impl Interpreter {
             promoted_nodes: HashSet::new(),
             nursery_sweep_count: 0,
             collector_nodes_visited: 0,
+            deep_registration_nodes_visited: 0,
             incomplete_owned_children: HashMap::new(),
             nursery_evictable_evaluations: 0,
             nursery_evictable_owner_steps: 0,
@@ -1120,18 +1126,46 @@ impl Interpreter {
     /// (cells_ever_existed/channels_ever_existed) - cell/channel-free
     /// native/host results allocate no Vec/HashSet and are not traversed.
     fn register_cells_deep(&mut self, value: &Value) {
-        self.register_values_deep_inner(value, false, false);
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<Value> = Vec::new();
+        self.register_values_deep_inner(value, false, false, &mut seen, &mut stack);
     }
 
-    /// Charged deep adoption for values this interpreter just
-    /// materialized from a transfer snapshot (isolate spawn/module
-    /// environments): unlike native-boundary registration, channel
-    /// wrappers here were never charged by a producer, so each new
-    /// wrapper is charged one external reference (see
-    /// `adopt_channel_value`). The scan is forced: a fresh
-    /// destination isolate has no creation-epoch history to gate on.
-    pub(crate) fn adopt_values_deep(&mut self, value: &Value) {
-        self.register_values_deep_inner(value, true, true);
+    /// Charged deep adoption of every root of ONE materialization
+    /// (module globals/exports, callable, and args), sharing a
+    /// single seen set and stack across all roots (#61). Unlike
+    /// native-boundary registration, channel wrappers here were
+    /// never charged by a producer, so each new wrapper is charged
+    /// one external reference (see adopt_channel_value). The scan
+    /// is forced: a fresh destination isolate has no
+    /// creation-epoch history to gate on.
+    ///
+    /// Exactly-once charging argument: one materialization universe
+    /// (TransferSnapshot::materialize_roots) memoizes per snapshot
+    /// node, so aliased roots contain clones of the SAME Rc
+    /// allocations — a source channel node becomes one destination
+    /// wrapper object, shared by every alias. The shared seen set
+    /// (keyed by Rc allocation address) therefore skips
+    /// re-expansion only for allocations already fully expanded in
+    /// this batch; their children were pushed (and their
+    /// cells/tasks/channels registered or charged) on that first
+    /// expansion. A DISTINCT wrapper has a distinct allocation and
+    /// is reachable only through a distinct parent expansion or as
+    /// a bare root, so it cannot be skipped — and channel/task
+    /// leaves are still visited per encounter from distinct expanded
+    /// parents, where track_channel_value's already-tracked check
+    /// (keyed by wrapper allocation) makes the same wrapper charge
+    /// exactly once and register_task_value/register_cell_value
+    /// are insert-if-absent. Bare channel/cell/task roots keep the
+    /// same per-root pre-loop handling as the single-value path.
+    /// One empty HashSet/Vec serve the whole batch (no heap
+    /// allocation until the first trackable node is scanned).
+    pub(crate) fn adopt_values_deep_roots(&mut self, roots: &[&Value]) {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<Value> = Vec::new();
+        for root in roots {
+            self.register_values_deep_inner(root, true, true, &mut seen, &mut stack);
+        }
     }
 
     /// Forced deep noting for values this interpreter just
@@ -1142,10 +1176,12 @@ impl Interpreter {
     /// the scan is forced so bare-cell/container roots on this
     /// thread cannot be epoch-gated away.
     pub(crate) fn note_values_deep(&mut self, value: &Value) {
-        self.register_values_deep_inner(value, false, true);
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<Value> = Vec::new();
+        self.register_values_deep_inner(value, false, true, &mut seen, &mut stack);
     }
 
-    fn register_values_deep_inner(&mut self, value: &Value, charge_channels: bool, force: bool) {
+    fn register_values_deep_inner(&mut self, value: &Value, charge_channels: bool, force: bool, seen: &mut HashSet<usize>, stack: &mut Vec<Value>) {
         match value {
             Value::Cell(_) => {
                 self.register_cell_value(value);
@@ -1195,9 +1231,9 @@ impl Interpreter {
         }
         let epoch = levitas_core::value::cell_creation_epoch();
         let channel_epoch = levitas_core::value::channel_creation_epoch();
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<Value> = vec![value.clone()];
+        stack.push(value.clone());
         while let Some(current) = stack.pop() {
+            self.deep_registration_nodes_visited += 1;
             match &current {
                 Value::Cell(cell) => {
                     self.register_cell_value(&current);
@@ -1277,6 +1313,15 @@ impl Interpreter {
     /// full sweep made this quadratic for retained handles).
     pub fn scoped_collector_nodes_visited(&self) -> u64 {
         self.collector_nodes_visited
+    }
+
+    /// Deterministic total of values popped by deep boundary scans
+    /// (register_values_deep_inner, #61 scaling diagnostic). Batch
+    /// adoption via adopt_values_deep_roots shares one seen set
+    /// across all roots of a materialization, so R aliased roots over
+    /// an N-node shared graph visit O(N + R) nodes, not O(R x N).
+    pub fn deep_registration_nodes_visited(&self) -> u64 {
+        self.deep_registration_nodes_visited
     }
 
     /// How many garbage-task evictable checks nursery sweeps ran (#51 F1).
@@ -6014,6 +6059,64 @@ p
         interp.register_cell_value(&known);
         interp.register_cell_value(&known);
         assert_eq!(interp.cell_creations_since_sweep, creations);
+    }
+
+    #[test]
+    fn adopt_roots_shares_seen_across_aliased_roots_and_charges_once() {
+        // #61: R roots aliasing one shared graph must be adopted in
+        // O(distinct nodes + roots), with each distinct channel
+        // wrapper charged exactly once and every distinct cell
+        // registered, however many roots reach it.
+        let mut interp = Interpreter::new();
+        let ch = Value::channel_with_capacity(987_654, 1);
+        let shared_ch = ch.as_channel_shared().expect("channel shared core");
+        assert_eq!(shared_ch.external_ref_count(), 1, "creation charge only");
+        let ch2 = Value::channel_with_capacity(987_655, 1);
+        let shared_ch2 = ch2.as_channel_shared().expect("channel shared core");
+        // Shared graph: 64 scalars + cell(ch) + ch itself.
+        let cell_a = Value::cell(ch.clone());
+        let mut items: Vec<Value> = (0..64).map(Value::int).collect();
+        items.push(cell_a.clone());
+        items.push(ch.clone());
+        let shared = Value::list(items);
+        // Distinct cell wrapping a DISTINCT channel wrapper.
+        let cell_b = Value::cell(ch2.clone());
+
+        // 32 aliased roots of the shared graph, a bare-cell root
+        // whose interior the shared graph already covers, a bare
+        // channel root, the distinct cell, and one more alias
+        // standing in for the callable/arg roots of a transfer.
+        let mut roots: Vec<&Value> = Vec::new();
+        for _ in 0..32 {
+            roots.push(&shared);
+        }
+        roots.push(&cell_a);
+        roots.push(&ch);
+        roots.push(&cell_b);
+        roots.push(&shared);
+        interp.adopt_values_deep_roots(&roots);
+
+        // Exactly one charge per distinct wrapper despite the
+        // aliasing; both distinct cells registered.
+        assert_eq!(shared_ch.external_ref_count(), 2, "aliased wrapper charged once");
+        assert_eq!(shared_ch2.external_ref_count(), 2, "distinct wrapper charged once");
+        assert_eq!(interp.live_channel_count(), 2);
+        assert_eq!(interp.live_cell_count(), 2);
+        // Exact scan work: first shared root pops the list, its 66
+        // children, and cell_a's interior channel (68); each further
+        // aliased list root pops once (31 + final 1); the bare-cell
+        // root pops once (interior already seen); the bare channel
+        // root pops nothing; cell_b pops itself + interior (2).
+        // Total 68 + 32 + 1 + 0 + 2 = 103. Per-root adoption would
+        // have rescanned the 68-node graph for every aliased root.
+        assert_eq!(interp.deep_registration_nodes_visited(), 103);
+        assert!(interp.deep_registration_nodes_visited() < 68 * 32 / 4);
+
+        // Interpreter drop releases each charge exactly once; the
+        // creation charges held by these test values remain.
+        drop(interp);
+        assert_eq!(shared_ch.external_ref_count(), 1);
+        assert_eq!(shared_ch2.external_ref_count(), 1);
     }
 
     #[test]
