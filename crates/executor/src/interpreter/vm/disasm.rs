@@ -361,6 +361,8 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
             let target = ins.op_word_ip as i64 + delta as i64;
             format!("param#{a}, -> ip {target}")
         }
+        OP_JUMP_IF_CMP => cmp_branch_meta(proto, a),
+        OP_DEFAULT_CONST => format!("param#{a}, default={}", konst(proto, b)),
         OP_JUMP_IF_FALSE_ABS => {
             let target = ins
                 .abs_target
@@ -384,13 +386,20 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         ),
         OP_VALIDATE_MAP_KEY => reg(a),
         OP_MAKE_CLOSURE => format!("{}, proto#{b}", reg(a)),
+        OP_BINARY_SRC => format!("{}, {}", reg(a), binary_src_meta(proto, b)),
         OP_GET_ATTR => format!("{}, {}, {}", reg(a), reg(b), name_ref(proto, c)),
+        OP_GET_ATTR_PATH => format!("{}, {}, {}", reg(a), reg(b), attr_path_meta(proto, c)),
         OP_GET_INDEX => format!("{}, {}, {}", reg(a), reg(b), reg(c)),
+        OP_GET_INDEX_CONST => format!("{}, {}, {}", reg(a), reg(b), konst(proto, c)),
+        OP_GET_INDEX_COMPUTED => format!("{}, {}, {}", reg(a), reg(b), index_computed_meta(proto, c)),
         OP_SLICE => format!("{}, {}, {}", reg(a), reg(b), slice_meta(proto, c)),
         OP_FORMAT => format!("{}, {}", reg(a), format_meta(proto, b)),
         OP_CALL => format!("{}, -> {}, {}", reg(a), reg(b), call_meta(proto, c)),
+        OP_CALL_STATIC => format!("-> {}, {}", reg(a), call_meta(proto, b)),
         OP_METHOD_CALL => format!("-> {}, {}", reg(a), method_meta(proto, b)),
         OP_ASSIGN_PLACE => assign_meta(proto, a),
+        OP_BIND_LOCALS => bind_locals_meta(proto, a),
+        OP_COMPOUND_GLOBAL => compound_global_meta(proto, globals, a),
         OP_BIND_PATTERN => format!("{}, {}", pattern_desc(proto, globals, a), reg(b)),
         OP_CONSTRUCT => format!("{}, {}", reg(a), construct_meta(proto, b)),
         OP_RESOLVE_VARIANT_HEAD => format!("{}, {}", reg(a), variant_head(proto, b)),
@@ -400,6 +409,19 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
             reg(b),
             reg(c)
         ),
+        OP_TEST_PATTERN_JUMP => {
+            let target = proto
+                .pattern_branches
+                .get(c as usize)
+                .map(|m| m.target_ip.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            format!(
+                "{}, {}, if mismatch -> ip {}",
+                pattern_desc(proto, globals, a),
+                reg(b),
+                target
+            )
+        }
         OP_NO_MATCH => format!("{}", reg(a)),
         OP_SET_TRY_NORMAL => format!("try#{a}"),
         OP_SET_TRY_RETURN => format!("try#{a}, {}", reg(b)),
@@ -416,6 +438,7 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         OP_BIND_CAUGHT_LOCAL => local(proto, a),
         OP_BIND_CAUGHT_GLOBAL => global_ref(globals, a),
         OP_THROW | OP_RETURN => reg(a),
+        OP_RETURN_CONST => konst(proto, a),
         OP_RAISE => raise_meta(proto, a),
         OP_FOR_PREPARE => format!("base={} (4-reg block)", reg(a)),
         OP_FOR_NEXT => format!("{}, {}", reg(a), for_meta(proto, b)),
@@ -440,6 +463,71 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         }
         OP_CONSTRUCT_CHECK => reg(a),
         _ => format!("a={a} b={b} c={c}"),
+    }
+}
+
+fn binary_op_text(op: levitas_syntax::ast::BinaryOp) -> &'static str {
+    match op {
+        levitas_syntax::ast::BinaryOp::Add => "+",
+        levitas_syntax::ast::BinaryOp::Sub => "-",
+        levitas_syntax::ast::BinaryOp::Mul => "*",
+        levitas_syntax::ast::BinaryOp::Div => "/",
+        levitas_syntax::ast::BinaryOp::Rem => "%",
+        levitas_syntax::ast::BinaryOp::Pow => "**",
+        levitas_syntax::ast::BinaryOp::BitAnd => "&",
+        levitas_syntax::ast::BinaryOp::BitOr => "|",
+        levitas_syntax::ast::BinaryOp::BitXor => "^",
+        levitas_syntax::ast::BinaryOp::Shl => "<<",
+        levitas_syntax::ast::BinaryOp::Shr => ">>",
+        levitas_syntax::ast::BinaryOp::Eq => "==",
+        levitas_syntax::ast::BinaryOp::NotEq => "!=",
+        levitas_syntax::ast::BinaryOp::Lt => "<",
+        levitas_syntax::ast::BinaryOp::LtEq => "<=",
+        levitas_syntax::ast::BinaryOp::Gt => ">",
+        levitas_syntax::ast::BinaryOp::GtEq => ">=",
+        levitas_syntax::ast::BinaryOp::In => "in",
+        levitas_syntax::ast::BinaryOp::And => "and",
+        levitas_syntax::ast::BinaryOp::Or => "or",
+    }
+}
+
+fn attr_path_meta(proto: &Proto, idx: u32) -> String {
+    match proto.attr_paths.get(idx as usize) {
+        Some(m) => {
+            let steps: Vec<String> = m
+                .steps
+                .iter()
+                .map(|s| format!("{}@L{}", s.name, s.line))
+                .collect();
+            format!("path#{}[{}]", idx, steps.join("."))
+        }
+        None => format!("path#{idx}"),
+    }
+}
+
+fn cmp_branch_meta(proto: &Proto, idx: u32) -> String {
+    match proto.cmp_branches.get(idx as usize) {
+        Some(m) => {
+            let lhs = match m.lhs {
+                CmpLhs::Reg(r) => reg(r as u32),
+                CmpLhs::BinaryConst { op, reg: r, k, .. } => {
+                    format!("({} {} {})", reg(r as u32), binary_op_text(op), konst(proto, k))
+                }
+            };
+            let rhs = match m.rhs {
+                CmpRhs::Reg(r) => reg(r as u32),
+                CmpRhs::Const(k) => konst(proto, k),
+            };
+            format!(
+                "{} {} {} {} -> ip {}",
+                lhs,
+                binary_op_text(m.op),
+                rhs,
+                if m.jump_if_true { "if true" } else { "if false" },
+                m.target_ip
+            )
+        }
+        None => format!("cmp#{idx}"),
     }
 }
 
@@ -564,14 +652,53 @@ fn pattern_text(proto: &Proto, globals: &[String], p: &PatternDesc) -> String {
     }
 }
 
+fn arg_source(proto: &Proto, src: &ArgSource) -> String {
+    match src {
+        ArgSource::Reg(r) => reg(*r as u32),
+        ArgSource::Const(k) => konst(proto, *k),
+        ArgSource::Local { slot, .. } => local(proto, *slot as u32),
+        ArgSource::Capture { idx, .. } => capture(proto, *idx as u32),
+    }
+}
+
+fn args_text(proto: &Proto, args: &[ArgSource], keywords: &[(u16, String)]) -> String {
+    let mut s = String::new();
+    if args.is_empty() {
+        return s;
+    }
+    let listed: Vec<String> = args.iter().enumerate().map(|(i, a)| {
+        let text = arg_source(proto, a);
+        if keywords.iter().any(|(pos, _)| *pos as usize == i) {
+            format!("kw:{text}")
+        } else {
+            text
+        }
+    }).collect();
+    let _ = write!(s, " args[{}]", listed.join(", "));
+    s
+}
+
 fn call_meta(proto: &Proto, idx: u32) -> String {
     match proto.calls.get(idx as usize) {
         Some(m) => {
             let mut s = format!("call#{idx}");
-            if m.arg_count > 0 {
-                let last = m.arg_base as u32 + m.arg_count as u32 - 1;
-                let _ = write!(s, " args=r{}..r{}({})", m.arg_base, last, m.arg_count);
+            if let Some(callee) = &m.callee {
+                match callee {
+                    StaticCallee::BuiltinRef(name) => {
+                        let _ = write!(s, " builtin={name}");
+                    }
+                    StaticCallee::Import(name) => {
+                        let _ = write!(s, " import={name}");
+                    }
+                    StaticCallee::Local(slot) => {
+                        let _ = write!(s, " local={}", local(proto, *slot as u32));
+                    }
+                    StaticCallee::Global(slot) => {
+                        let _ = write!(s, " global=g{slot}");
+                    }
+                }
             }
+            s.push_str(&args_text(proto, &m.args, &m.keywords));
             if !m.keywords.is_empty() {
                 let kws: Vec<String> = m
                     .keywords
@@ -594,10 +721,7 @@ fn method_meta(proto: &Proto, idx: u32) -> String {
                 MethodReceiver::Place(p) => place_ref(proto, p),
             };
             let mut s = format!("{recv}.{}", m.method);
-            if m.arg_count > 0 {
-                let last = m.arg_base as u32 + m.arg_count as u32 - 1;
-                let _ = write!(s, " args=r{}..r{}({})", m.arg_base, last, m.arg_count);
-            }
+            s.push_str(&args_text(proto, &m.args, &m.keywords));
             if !m.keywords.is_empty() {
                 let kws: Vec<String> = m
                     .keywords
@@ -610,6 +734,82 @@ fn method_meta(proto: &Proto, idx: u32) -> String {
             s
         }
         None => format!("method#{idx}"),
+    }
+}
+
+fn compound_global_meta(proto: &Proto, globals: &[String], idx: u32) -> String {
+    match proto.compound_globals.get(idx as usize) {
+        Some(m) => {
+            let op = match m.op {
+                levitas_syntax::ast::BinaryOp::Add => "+",
+                levitas_syntax::ast::BinaryOp::Sub => "-",
+                levitas_syntax::ast::BinaryOp::Mul => "*",
+                levitas_syntax::ast::BinaryOp::Div => "/",
+                levitas_syntax::ast::BinaryOp::Rem => "%",
+                levitas_syntax::ast::BinaryOp::Pow => "**",
+                levitas_syntax::ast::BinaryOp::BitAnd => "&",
+                levitas_syntax::ast::BinaryOp::BitOr => "|",
+                levitas_syntax::ast::BinaryOp::BitXor => "^",
+                levitas_syntax::ast::BinaryOp::Shl => "<<",
+                levitas_syntax::ast::BinaryOp::Shr => ">>",
+                _ => "?",
+            };
+            let rhs = match m.rhs {
+                GlobalRhs::Const(k) => konst(proto, k),
+                GlobalRhs::Reg(r) => reg(r as u32),
+            };
+            format!("{} {}= {} [compound#{idx}]", global_ref(globals, m.slot as u32), op, rhs)
+        }
+        None => format!("compound#{idx}"),
+    }
+}
+
+fn value_source_text(proto: &Proto, src: &ValueSource) -> String {
+    match src {
+        ValueSource::Reg(r) => reg(*r as u32),
+        ValueSource::Const(k) => konst(proto, *k),
+        ValueSource::Capture { idx, .. } => capture(proto, *idx as u32),
+        ValueSource::Global { slot, .. } => format!("global=g{}", slot),
+        ValueSource::Import { name, .. } => name_ref(proto, *name),
+    }
+}
+
+fn binary_src_meta(proto: &Proto, idx: u32) -> String {
+    match proto.binary_srcs.get(idx as usize) {
+        Some(m) => format!(
+            "{} {} {}{}",
+            value_source_text(proto, &m.lhs),
+            binary_op_text(m.op),
+            value_source_text(proto, &m.rhs),
+            if m.rhs_first { " (rhs-first)" } else { "" }
+        ),
+        None => format!("bsrc#{idx}"),
+    }
+}
+
+fn index_computed_meta(proto: &Proto, idx: u32) -> String {
+    match proto.index_computed.get(idx as usize) {
+        Some(m) => format!(
+            "{} {} {}",
+            reg(m.lhs as u32),
+            binary_op_text(m.op),
+            konst(proto, m.k)
+        ),
+        None => format!("index#{idx}"),
+    }
+}
+
+fn bind_locals_meta(proto: &Proto, idx: u32) -> String {
+    match proto.bind_locals.get(idx as usize) {
+        Some(m) => {
+            let pairs: Vec<String> = m
+                .targets
+                .iter()
+                .map(|(slot, src)| format!("{} <- {}", local(proto, *slot as u32), arg_source(proto, src)))
+                .collect();
+            format!("bind#{}[{}]", idx, pairs.join(", "))
+        }
+        None => format!("bind#{}", idx),
     }
 }
 
@@ -693,10 +893,26 @@ fn raise_meta(proto: &Proto, idx: u32) -> String {
 
 fn for_meta(proto: &Proto, idx: u32) -> String {
     match proto.for_metas.get(idx as usize) {
-        Some(m) => match m.target_slot {
-            Some(slot) => format!("for#{idx}(done_ip={}, target={})", m.done_ip, local(proto, slot as u32)),
-            None => format!("for#{idx}(done_ip={})", m.done_ip),
-        },
+        Some(m) => {
+            let mut s = match m.target_slot {
+                Some(slot) => format!("for#{idx}(done_ip={}, target={}", m.done_ip, local(proto, slot as u32)),
+                None => format!("for#{idx}(done_ip={}", m.done_ip),
+            };
+            if let Some(loop_ip) = m.loop_ip {
+                let _ = write!(s, ", loop_ip={}", loop_ip);
+            }
+            if m.backedge_safepoint {
+                let _ = write!(s, ", safepoint");
+            }
+            if let Some(global) = m.target_global {
+                let _ = write!(s, ", target_global=g{}", global);
+            }
+            if let Some(clear_base) = m.clear_base {
+                let _ = write!(s, ", clear_from={}", local(proto, clear_base as u32));
+            }
+            s.push(')');
+            s
+        }
         None => format!("for#{idx}"),
     }
 }
@@ -726,7 +942,14 @@ fn finally_meta(proto: &Proto, idx: u32) -> String {
 
 fn variant_head(proto: &Proto, idx: u32) -> String {
     match proto.variant_heads.get(idx as usize) {
-        Some(m) => format!("variant#{idx}({}, fields=[{}])", m.variant, m.fields.join(",")),
+        Some(m) => {
+            let checks: Vec<String> = m
+                .checks
+                .iter()
+                .map(|c| format!("{} fields=[{}]", c.variant, c.fields.join(",")))
+                .collect();
+            format!("variant#{idx}({})", checks.join("; "))
+        }
         None => format!("variant#{idx}"),
     }
 }

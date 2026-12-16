@@ -118,6 +118,17 @@ pub const OP_LT_EQ_CONST: u8 = 94;
 pub const OP_GT_CONST: u8 = 95;
 pub const OP_GT_EQ_CONST: u8 = 96;
 pub const OP_IN_CONST: u8 = 97;
+pub const OP_JUMP_IF_CMP: u8 = 98;      // a=cmp_branch_idx (fused compare + branch)
+pub const OP_CALL_STATIC: u8 = 99;     // a=dest b=call_meta_idx (statically resolved builtin/import callee)
+pub const OP_TEST_PATTERN_JUMP: u8 = 100; // a=pattern_idx b=value_reg c=pattern_branch_idx (branch on mismatch)
+pub const OP_DEFAULT_CONST: u8 = 101;   // a=param_idx b=const_idx (bind constant default only if omitted)
+pub const OP_COMPOUND_GLOBAL: u8 = 102; // a=compound_global_meta_idx (global op= rhs in one dispatch)
+pub const OP_GET_INDEX_CONST: u8 = 103; // a=dest b=obj c=const_idx
+pub const OP_GET_ATTR_PATH: u8 = 104;   // a=dest b=obj c=attr_path_meta_idx
+pub const OP_RETURN_CONST: u8 = 105;    // a=const_idx (return a constant literal value)
+pub const OP_BIND_LOCALS: u8 = 106;     // a=bind_locals_meta_idx (assign evaluated destructure leaves to local slots)
+pub const OP_GET_INDEX_COMPUTED: u8 = 107; // a=dest b=obj c=index_computed_meta_idx
+pub const OP_BINARY_SRC: u8 = 108;      // a=dest b=binary_src_meta_idx (generic operand-source binary op)
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -220,6 +231,17 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_GT_CONST => "GT_CONST",
         OP_GT_EQ_CONST => "GT_EQ_CONST",
         OP_IN_CONST => "IN_CONST",
+        OP_JUMP_IF_CMP => "JUMP_IF_CMP",
+        OP_CALL_STATIC => "CALL_STATIC",
+        OP_TEST_PATTERN_JUMP => "TEST_PATTERN_JUMP",
+        OP_DEFAULT_CONST => "DEFAULT_CONST",
+        OP_COMPOUND_GLOBAL => "COMPOUND_GLOBAL",
+        OP_GET_INDEX_CONST => "GET_INDEX_CONST",
+        OP_GET_ATTR_PATH => "GET_ATTR_PATH",
+        OP_RETURN_CONST => "RETURN_CONST",
+        OP_BIND_LOCALS => "BIND_LOCALS",
+        OP_GET_INDEX_COMPUTED => "GET_INDEX_COMPUTED",
+        OP_BINARY_SRC => "BINARY_SRC",
         _ => "UNKNOWN",
     }
 }
@@ -277,15 +299,108 @@ pub enum PatternDesc {
 }
 
 #[derive(Debug, Clone)]
-pub struct VariantHeadMeta {
+pub struct VariantCheck {
     pub variant: String,
     pub fields: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
+pub struct VariantHeadMeta {
+    pub checks: Vec<VariantCheck>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CmpRhs {
+    Reg(u16),
+    Const(u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum GlobalRhs {
+    Const(u32),
+    Reg(u16),
+}
+
+#[derive(Debug, Clone)]
+pub struct CompoundGlobalMeta {
+    pub slot: u16,
+    pub op: BinaryOp,
+    pub rhs: GlobalRhs,
+}
+
+#[derive(Debug, Clone)]
+pub struct PatternBranchMeta {
+    pub target_ip: u32,
+    pub read_line: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CmpLhs {
+    Reg(u16),
+    /// Inline computed left operand: evaluate `reg op const` before the
+    /// outer comparison (e.g. `i % 2 == 0`) without a temp/destination.
+    BinaryConst { op: BinaryOp, reg: u16, k: u32, line: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct AttrStep {
+    pub name: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttrPathMeta {
+    pub steps: Vec<AttrStep>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CmpBranchMeta {
+    pub op: BinaryOp,
+    pub lhs: CmpLhs,
+    pub rhs: CmpRhs,
+    /// True: branch when the comparison is truthy (jump-if-true).
+    /// False: branch when it is falsy (jump-if-false).
+    pub jump_if_true: bool,
+    pub target_ip: u32,
+}
+
+/// One argument value source: an already-evaluated register/temporary,
+/// a constant-pool entry, or (for the last argument only) a deferred direct
+/// read of a local/capture with its original evaluation line. Deferring a
+/// trailing local read cannot reorder side effects, and constants have no
+/// runtime work at all.
+#[derive(Debug, Clone, Copy)]
+pub enum ArgSource {
+    Reg(u16),
+    Const(u32),
+    Local { slot: u16, line: u32 },
+    Capture { idx: u16, line: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub enum StaticCallee {
+    BuiltinRef(&'static str),
+    Import(String),
+    /// Parameter/self local that is guaranteed bound for the whole body;
+    /// line/error metadata still comes from CallMeta.callee_line.
+    Local(u16),
+    /// Module-global slot read at call time; only emitted when all
+    /// arguments are deferred pure reads/constants so global fetch errors
+    /// keep their before-arguments ordering.
+    Global(u16),
+}
+
+#[derive(Debug, Clone)]
 pub struct CallMeta {
-    pub arg_base: u16,
-    pub arg_count: u16,
+    /// Present for OP_CALL_STATIC: the callee is resolved without loading
+    /// it into a register first. Dynamic OP_CALL leaves this None.
+    pub callee: Option<StaticCallee>,
+    pub callee_line: u32,
+    pub args: Vec<ArgSource>,
+    /// True when any argument source is a deferred local/capture read that
+    /// must be validated before callee arity checks (preserving argument
+    /// evaluation error precedence).
+    pub has_deferred_args: bool,
     /// Number of leading positional arguments (call-site invariant,
     /// precomputed at compile time so VM calls avoid rescanning).
     pub positional_count: u16,
@@ -301,10 +416,39 @@ pub enum MethodReceiver {
 #[derive(Debug, Clone)]
 pub struct MethodMeta {
     pub method: String,
-    pub arg_base: u16,
-    pub arg_count: u16,
+    pub args: Vec<ArgSource>,
     pub keywords: Vec<(u16, String)>,
     pub receiver: MethodReceiver,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ValueSource {
+    Reg(u16),
+    Const(u32),
+    Capture { idx: u16, line: u32 },
+    Global { slot: u16, line: u32 },
+    Import { name: u32, line: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct BinarySrcMeta {
+    pub op: BinaryOp,
+    pub lhs: ValueSource,
+    pub rhs: ValueSource,
+    pub rhs_first: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexComputedMeta {
+    pub op: BinaryOp,
+    pub lhs: u16,
+    pub k: u32,
+    pub inner_line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BindLocalsMeta {
+    pub targets: Vec<(u16, ArgSource)>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +501,20 @@ pub struct ForMeta {
     /// Optional direct loop-variable local slot written by FOR_NEXT /
     /// FOR_RANGE_NEXT instead of the generic base+3 result register.
     pub target_slot: Option<u16>,
+    /// Optional direct loop-variable module-global slot written instead of
+    /// base+3 (top-level loops with a module-global loop variable).
+    pub target_global: Option<u16>,
+    /// For the bottom-of-loop next op: jump back into the loop body after
+    /// producing the next value. `None` is the loop-entry next.
+    pub loop_ip: Option<u32>,
+    /// Whether this bottom-of-loop next is the loop back-edge cancellation
+    /// safepoint. The second (no-safepoint) bottom next is the target of
+    /// continues that originate lexically inside a `finally` and override
+    /// pending cancellation.
+    pub backedge_safepoint: bool,
+    /// Optional fused statement-end temp clear (register base). Runs before
+    /// the back-edge cancellation check, matching CLEAR_TEMPS + LOOP_JUMP.
+    pub clear_base: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -419,6 +577,10 @@ pub struct Proto {
     pub max_registers: u16,
     pub try_count: u16,
     pub exception_table: Vec<ExceptionHandler>,
+    pub cmp_branches: Vec<CmpBranchMeta>,
+    pub pattern_branches: Vec<PatternBranchMeta>,
+    pub compound_globals: Vec<CompoundGlobalMeta>,
+    pub bind_locals: Vec<BindLocalsMeta>,
     pub calls: Vec<CallMeta>,
     pub methods: Vec<MethodMeta>,
     pub assigns: Vec<AssignMeta>,
@@ -426,6 +588,9 @@ pub struct Proto {
     pub prepares: Vec<String>,
     pub slices: Vec<SliceMeta>,
     pub formats: Vec<FormatMeta>,
+    pub attr_paths: Vec<AttrPathMeta>,
+    pub index_computed: Vec<IndexComputedMeta>,
+    pub binary_srcs: Vec<BinarySrcMeta>,
     pub raises: Vec<RaiseMeta>,
     pub patterns: Vec<PatternDesc>,
     pub variant_heads: Vec<VariantHeadMeta>,
@@ -563,6 +728,10 @@ pub struct SharedProto {
     pub max_registers: u16,
     pub try_count: u16,
     pub exception_table: Vec<ExceptionHandler>,
+    pub cmp_branches: Vec<CmpBranchMeta>,
+    pub pattern_branches: Vec<PatternBranchMeta>,
+    pub compound_globals: Vec<CompoundGlobalMeta>,
+    pub bind_locals: Vec<BindLocalsMeta>,
     pub calls: Vec<CallMeta>,
     pub methods: Vec<MethodMeta>,
     pub assigns: Vec<AssignMeta>,
@@ -570,6 +739,9 @@ pub struct SharedProto {
     pub prepares: Vec<String>,
     pub slices: Vec<SliceMeta>,
     pub formats: Vec<FormatMeta>,
+    pub attr_paths: Vec<AttrPathMeta>,
+    pub index_computed: Vec<IndexComputedMeta>,
+    pub binary_srcs: Vec<BinarySrcMeta>,
     pub raises: Vec<RaiseMeta>,
     pub patterns: Vec<SharedPatternDesc>,
     pub variant_heads: Vec<VariantHeadMeta>,
@@ -600,6 +772,10 @@ impl Proto {
             max_registers: self.max_registers,
             try_count: self.try_count,
             exception_table: self.exception_table.clone(),
+            cmp_branches: self.cmp_branches.clone(),
+            pattern_branches: self.pattern_branches.clone(),
+            compound_globals: self.compound_globals.clone(),
+            bind_locals: self.bind_locals.clone(),
             calls: self.calls.clone(),
             methods: self.methods.clone(),
             assigns: self.assigns.clone(),
@@ -607,6 +783,9 @@ impl Proto {
             prepares: self.prepares.clone(),
             slices: self.slices.clone(),
             formats: self.formats.clone(),
+            attr_paths: self.attr_paths.clone(),
+            index_computed: self.index_computed.clone(),
+            binary_srcs: self.binary_srcs.clone(),
             raises: self.raises.clone(),
             patterns: self.patterns.iter().map(SharedPatternDesc::from_pattern).collect(),
             variant_heads: self.variant_heads.clone(),
@@ -639,6 +818,10 @@ impl SharedProto {
             max_registers: self.max_registers,
             try_count: self.try_count,
             exception_table: self.exception_table,
+            cmp_branches: self.cmp_branches,
+            pattern_branches: self.pattern_branches,
+            compound_globals: self.compound_globals,
+            bind_locals: self.bind_locals,
             calls: self.calls,
             methods: self.methods,
             assigns: self.assigns,
@@ -646,6 +829,9 @@ impl SharedProto {
             prepares: self.prepares,
             slices: self.slices,
             formats: self.formats,
+            attr_paths: self.attr_paths,
+            index_computed: self.index_computed,
+            binary_srcs: self.binary_srcs,
             raises: self.raises,
             patterns: self.patterns.into_iter().map(SharedPatternDesc::to_pattern).collect(),
             variant_heads: self.variant_heads,

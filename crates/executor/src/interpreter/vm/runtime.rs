@@ -567,6 +567,7 @@ impl Interpreter {
         &mut self,
         f: &Rc<VmFunctionVal>,
         caller_fi: usize,
+        caller_proto: &Proto,
         meta: &CallMeta,
         line: usize,
         return_reg: Option<u16>,
@@ -613,13 +614,13 @@ impl Interpreter {
             frame.registers[slot as usize] = Some(Value::VmFunction(f.clone()));
         }
         for i in 0..positional_count {
-            let arg = self.reg_get(caller_fi, meta.arg_base as u32 + i as u32)?;
+            let arg = self.vm_arg_value(caller_fi, caller_proto, &meta.args[i], line)?;
             let pm = &proto.params[i];
             frame.registers[pm.slot as usize] = Some(arg);
             frame.bound_params[i] = true;
         }
         for (pos, keyword) in &meta.keywords {
-            let value = self.reg_get(caller_fi, meta.arg_base as u32 + *pos as u32)?;
+            let value = self.vm_arg_value(caller_fi, caller_proto, &meta.args[*pos as usize], line)?;
             let Some(idx) = proto.params.iter().position(|p| p.name == *keyword) else {
                 return Err(err_kind(
                     line,
@@ -2735,18 +2736,7 @@ impl Interpreter {
                 return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
             }
             OP_CLEAR_TEMPS => {
-                let base = a as usize;
-                let registers = &mut self.vm_frames[fi].registers;
-                if base < registers.len() {
-                    for slot in &mut registers[base..] {
-                        *slot = None;
-                    }
-                }
-                // Statement-boundary safepoint (SPEC 10.7): scoped
-                // cell/task cycle collection plus channel-wrapper
-                // pruning and guarded channel-graph collection when
-                // due; a no-op for shared-handle-free scripts.
-                self.scoped_cycle_safepoint();
+                self.vm_clear_temps_at(fi, a as usize);
             }
             OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
                 let uop = match op {
@@ -2831,12 +2821,59 @@ impl Interpreter {
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(out);
             }
+            OP_BINARY_SRC => {
+                let meta = &proto.binary_srcs[b as usize];
+                let out = if meta.rhs_first {
+                    let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
+                    let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
+                    apply_binary(meta.op, &lhs, &rhs, line)?
+                } else {
+                    let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
+                    let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
+                    apply_binary(meta.op, &lhs, &rhs, line)?
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(out);
+            }
             OP_TRUTHY => {
                 let out = match &self.vm_frames[fi].registers[b as usize] {
                     Some(v) => v.truthy(),
                     None => return Err(unset_reg_error(proto, b, line)),
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(Value::Bool(out));
+            }
+            OP_JUMP_IF_CMP => {
+                let meta = &proto.cmp_branches[a as usize];
+                let result = {
+                    let frame = &self.vm_frames[fi];
+                    let lhs_computed: Value;
+                    let l = match &meta.lhs {
+                        CmpLhs::Reg(reg) => frame.registers[*reg as usize]
+                            .as_ref()
+                            .ok_or_else(|| unset_reg_error(proto, *reg as u32, line))?,
+                        CmpLhs::BinaryConst { op, reg, k, line: inner_line } => {
+                            let left = frame.registers[*reg as usize].as_ref().ok_or_else(|| {
+                                unset_reg_error(proto, *reg as u32, *inner_line as usize)
+                            })?;
+                            lhs_computed = apply_binary(
+                                *op,
+                                left,
+                                &proto.constants[*k as usize],
+                                *inner_line as usize,
+                            )?;
+                            &lhs_computed
+                        }
+                    };
+                    let r = match &meta.rhs {
+                        CmpRhs::Reg(reg) => frame.registers[*reg as usize]
+                            .as_ref()
+                            .ok_or_else(|| unset_reg_error(proto, *reg as u32, line))?,
+                        CmpRhs::Const(idx) => &proto.constants[*idx as usize],
+                    };
+                    apply_binary(meta.op, l, r, line)?
+                };
+                if result.truthy() == meta.jump_if_true {
+                    *ip = meta.target_ip as usize;
+                }
             }
             OP_JUMP | OP_LOOP_JUMP => {
                 if op == OP_LOOP_JUMP {
@@ -2885,6 +2922,14 @@ impl Interpreter {
                     *ip = proto.code[actual_ip + 1] as usize;
                 } else {
                     *ip = actual_ip + 2;
+                }
+            }
+            OP_DEFAULT_CONST => {
+                let param_idx = a as usize;
+                if !self.vm_frames[fi].bound_params.get(param_idx).copied().unwrap_or(false) {
+                    let slot = proto.params[param_idx].slot as usize;
+                    let value = proto.constants[b as usize].clone();
+                    self.vm_frames[fi].registers[slot] = Some(value);
                 }
             }
             OP_MAKE_LIST => {
@@ -2967,6 +3012,15 @@ impl Interpreter {
                 };
                 self.reg_set(fi, a, Value::VmFunction(Rc::new(func)));
             }
+            OP_GET_ATTR_PATH => {
+                let meta = &proto.attr_paths[c as usize];
+                let first_line = meta.steps.first().map(|s| s.line as usize).unwrap_or(line);
+                let mut value = self.reg_get_named(fi, proto, b, first_line)?;
+                for step in &meta.steps {
+                    value = self.vm_attr_lookup(value, &step.name, step.line as usize)?;
+                }
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
             OP_GET_ATTR => {
                 let name = &proto.names[c as usize];
                 let value = match &self.vm_frames[fi].registers[b as usize] {
@@ -2983,15 +3037,37 @@ impl Interpreter {
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(value);
             }
-            OP_GET_INDEX => {
+            OP_GET_INDEX_COMPUTED => {
+                let meta = &proto.index_computed[c as usize];
+                let key = {
+                    let frame = &self.vm_frames[fi];
+                    let l = frame.registers[meta.lhs as usize].as_ref().ok_or_else(|| {
+                        unset_reg_error(proto, meta.lhs as u32, meta.inner_line as usize)
+                    })?;
+                    apply_binary(
+                        meta.op,
+                        l,
+                        &proto.constants[meta.k as usize],
+                        meta.inner_line as usize,
+                    )?
+                };
+                let base = self.reg_get_named(fi, proto, b, line)?;
+                let value = index_value(&base, &key, line)?;
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
+            OP_GET_INDEX | OP_GET_INDEX_CONST => {
                 let value = {
                     let frame = &self.vm_frames[fi];
                     let base = frame.registers[b as usize]
                         .as_ref()
                         .ok_or_else(|| unset_reg_error(proto, b, line))?;
-                    let key = frame.registers[c as usize]
-                        .as_ref()
-                        .ok_or_else(|| unset_reg_error(proto, c, line))?;
+                    let key = if op == OP_GET_INDEX {
+                        frame.registers[c as usize]
+                            .as_ref()
+                            .ok_or_else(|| unset_reg_error(proto, c, line))?
+                    } else {
+                        &proto.constants[c as usize]
+                    };
                     index_value(base, key, line)?
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(value);
@@ -3019,14 +3095,71 @@ impl Interpreter {
                 }
                 self.reg_set(fi, a, Value::str(out));
             }
-            OP_CALL => {
+            OP_CALL | OP_CALL_STATIC => {
                 #[cfg(feature = "vm-counters")]
                 {
                     self.exec_counters.calls += 1;
                 }
-                let callee = self.reg_get(fi, a)?;
-                let dest = b as u16;
-                let meta = &proto.calls[c as usize];
+                let (callee, dest, meta) = if op == OP_CALL {
+                    let callee = self.reg_get(fi, a)?;
+                    let dest = b as u16;
+                    let meta = &proto.calls[c as usize];
+                    (callee, dest, meta)
+                } else {
+                    let dest = a as u16;
+                    let meta = &proto.calls[b as usize];
+                    let callee = match meta.callee.as_ref().expect("static call metadata") {
+                        StaticCallee::BuiltinRef(name) => Value::BuiltinRef(name),
+                        StaticCallee::Local(slot) => self.vm_frames[fi]
+                            .registers
+                            .get(*slot as usize)
+                            .and_then(|v| v.clone())
+                            .ok_or_else(|| {
+                                unset_reg_error(proto, *slot as u32, meta.callee_line as usize)
+                            })?,
+                        StaticCallee::Global(slot) => {
+                            let module_id = self.vm_frames[fi].module_id;
+                            let value = self
+                                .modules
+                                .get(module_id)
+                                .and_then(|env| env.global_slots.get(*slot as usize))
+                                .and_then(|v| v.clone());
+                            match value {
+                                Some(value) => value,
+                                None => {
+                                    let name = self
+                                        .modules
+                                        .get(module_id)
+                                        .and_then(|env| env.global_names.get(*slot as usize))
+                                        .cloned()
+                                        .unwrap_or_else(|| "<global>".to_string());
+                                    return Err(err_kind(
+                                        meta.callee_line as usize,
+                                        "undefined",
+                                        format!("undefined variable '{}'", name),
+                                    ));
+                                }
+                            }
+                        }
+                        StaticCallee::Import(name) => {
+                            let module_id = self.vm_frames[fi].module_id;
+                            match self.modules.get(module_id).and_then(|env| env.imports.get(name).cloned()) {
+                                Some(value) => value,
+                                None => {
+                                    return Err(err_kind(
+                                        meta.callee_line as usize,
+                                        "undefined",
+                                        format!("undefined variable '{}'", name),
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                    (callee, dest, meta)
+                };
+                if meta.has_deferred_args {
+                    self.vm_validate_deferred_args(fi, proto, &meta.args)?;
+                }
                 match &callee {
                     Value::VmFunction(f) => {
                         let f = f.clone();
@@ -3046,11 +3179,11 @@ impl Interpreter {
                             // binding steps 1-3 against the caller's
                             // registers now; the frame itself (defaults
                             // prologue included) runs only at task start.
-                            let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, None, false)?;
+                            let frame = self.vm_build_callee_frame_from_meta(&f, fi, proto, meta, line, None, false)?;
                             let task = self.vm_make_task(TaskKind::VmFrame(frame), false);
                             self.reg_set(fi, dest as u32, task);
                         } else {
-                            let frame = self.vm_build_callee_frame_from_meta(&f, fi, meta, line, Some(dest), false)?;
+                            let frame = self.vm_build_callee_frame_from_meta(&f, fi, proto, meta, line, Some(dest), false)?;
                             // Returning into the caller resumes at the
                             // instruction after the call; if the callee
                             // fails unhandled, handler lookup in the
@@ -3066,18 +3199,18 @@ impl Interpreter {
                             Value::Builtin(n) => n.as_str(),
                             _ => unreachable!(),
                         };
-                        let argc = meta.arg_count as usize;
+                        let argc = meta.args.len();
                         let mut stack = [Value::None, Value::None, Value::None, Value::None];
                         let vec_args;
                         let args_slice: &[Value] = if argc <= 4 {
                             for i in 0..argc {
-                                stack[i] = self.reg_get(fi, meta.arg_base as u32 + i as u32)?;
+                                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
                             }
                             &stack[..argc]
                         } else {
                             let mut v = Vec::with_capacity(argc);
-                            for i in 0..argc {
-                                v.push(self.reg_get(fi, meta.arg_base as u32 + i as u32)?);
+                            for arg in &meta.args {
+                                v.push(self.vm_arg_value(fi, proto, arg, line)?);
                             }
                             vec_args = v;
                             &vec_args
@@ -3086,18 +3219,18 @@ impl Interpreter {
                         self.reg_set(fi, dest as u32, result);
                     }
                     Value::NativeFunction(nf) if meta.keywords.is_empty() => {
-                        let argc = meta.arg_count as usize;
+                        let argc = meta.args.len();
                         let mut stack = [Value::None, Value::None, Value::None, Value::None];
                         let vec_args;
                         let args_slice: &[Value] = if argc <= 4 {
                             for i in 0..argc {
-                                stack[i] = self.reg_get(fi, meta.arg_base as u32 + i as u32)?;
+                                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
                             }
                             &stack[..argc]
                         } else {
                             let mut v = Vec::with_capacity(argc);
-                            for i in 0..argc {
-                                v.push(self.reg_get(fi, meta.arg_base as u32 + i as u32)?);
+                            for arg in &meta.args {
+                                v.push(self.vm_arg_value(fi, proto, arg, line)?);
                             }
                             vec_args = v;
                             &vec_args
@@ -3106,7 +3239,7 @@ impl Interpreter {
                         self.reg_set(fi, dest as u32, result);
                     }
                     _ => {
-                        let args = self.vm_build_args(fi, meta)?;
+                        let args = self.vm_build_args(fi, proto, meta, line)?;
                         let result = self.call_value_with_args(&callee, args, line)?;
                         self.reg_set(fi, dest as u32, result);
                     }
@@ -3120,6 +3253,39 @@ impl Interpreter {
                 let dest = a as u16;
                 let meta = &proto.methods[b as usize];
                 self.vm_method_call(fi, proto, meta, dest, line)?;
+            }
+            OP_COMPOUND_GLOBAL => {
+                let meta = &proto.compound_globals[a as usize];
+                let module_id = self.vm_frames[fi].module_id;
+                let slot = meta.slot as usize;
+                let old = match self.modules[module_id].global_slots.get(slot).and_then(|v| v.clone()) {
+                    Some(v) => v,
+                    None => {
+                        let name = self.modules[module_id]
+                            .global_names
+                            .get(slot)
+                            .cloned()
+                            .unwrap_or_else(|| "<global>".to_string());
+                        return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
+                    }
+                };
+                let rhs = match meta.rhs {
+                    GlobalRhs::Const(idx) => proto.constants[idx as usize].clone(),
+                    GlobalRhs::Reg(reg) => self.reg_get_named(fi, proto, reg as u32, line)?,
+                };
+                let out = apply_binary(meta.op, &old, &rhs, line)?;
+                let slots = &mut self.modules[module_id].global_slots;
+                if slot >= slots.len() {
+                    return Err(err_kind(line, "value", "internal error: global slot out of range"));
+                }
+                slots[slot] = Some(out);
+            }
+            OP_BIND_LOCALS => {
+                let meta = &proto.bind_locals[a as usize];
+                for (slot, source) in &meta.targets {
+                    let value = self.vm_arg_value(fi, proto, source, line)?;
+                    self.vm_frames[fi].registers[*slot as usize] = Some(value);
+                }
             }
             OP_ASSIGN_PLACE => {
                 let meta = &proto.assigns[a as usize];
@@ -3222,20 +3388,22 @@ impl Interpreter {
                         ),
                     ));
                 };
-                let Some(vdecl) = decl.variant(&meta.variant) else {
-                    return Err(err_kind(
-                        line,
-                        "type",
-                        format!("enum {} has no variant '{}'", decl.name, meta.variant),
-                    ));
-                };
-                for fname in &meta.fields {
-                    if !vdecl.fields.contains(fname) {
+                for check in &meta.checks {
+                    let Some(vdecl) = decl.variant(&check.variant) else {
                         return Err(err_kind(
                             line,
                             "type",
-                            format!("variant {}.{} has no field '{}'", decl.name, meta.variant, fname),
+                            format!("enum {} has no variant '{}'", decl.name, check.variant),
                         ));
+                    };
+                    for fname in &check.fields {
+                        if !vdecl.fields.contains(fname) {
+                            return Err(err_kind(
+                                line,
+                                "type",
+                                format!("variant {}.{} has no field '{}'", decl.name, check.variant, fname),
+                            ));
+                        }
                     }
                 }
             }
@@ -3250,6 +3418,20 @@ impl Interpreter {
                     }
                 }
                 self.reg_set(fi, c, Value::Bool(matched));
+            }
+            OP_TEST_PATTERN_JUMP => {
+                let meta = &proto.pattern_branches[c as usize];
+                let value = self.reg_get_named(fi, proto, b, meta.read_line as usize)?;
+                let desc = &proto.patterns[a as usize];
+                let mut bindings = Vec::new();
+                let matched = self.vm_match_pattern(fi, proto, desc, &value, &mut bindings, line)?;
+                if matched {
+                    for (target, val) in bindings {
+                        self.vm_assign_binding(fi, &target, val, line)?;
+                    }
+                } else {
+                    *ip = meta.target_ip as usize;
+                }
             }
             OP_NO_MATCH => {
                 let value = self.reg_get(fi, a)?;
@@ -3402,6 +3584,10 @@ impl Interpreter {
                 let value = self.reg_get_named(fi, proto, a, line)?;
                 return self.vm_return_frame(value);
             }
+            OP_RETURN_CONST => {
+                let value = proto.constants[a as usize].clone();
+                return self.vm_return_frame(value);
+            }
             OP_RETURN_NONE => {
                 return self.vm_return_frame(Value::None);
             }
@@ -3476,6 +3662,14 @@ impl Interpreter {
             OP_FOR_RANGE_NEXT => {
                 let base = a as usize;
                 let meta = &proto.for_metas[b as usize];
+                if let Some(clear_base) = meta.clear_base {
+                    self.vm_clear_temps_at(fi, clear_base as usize);
+                }
+                if meta.backedge_safepoint {
+                    // Bottom-of-loop next is the back-edge safepoint
+                    // (equivalent to the old body-end LOOP_JUMP).
+                    self.vm_check_safepoint(line)?;
+                }
                 let (remaining, cur, step) = {
                     let frame = &self.vm_frames[fi];
                     let num = |slot: usize| -> i64 {
@@ -3490,20 +3684,27 @@ impl Interpreter {
                     *ip = meta.done_ip as usize;
                 } else {
                     let next_remaining = remaining - 1;
-                    let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                    self.vm_write_loop_target(fi, meta, base, Value::int(cur), line)?;
                     let frame = &mut self.vm_frames[fi];
-                    frame.registers[target] = Some(Value::int(cur));
                     frame.registers[base + 2] = Some(Value::int(next_remaining));
                     if next_remaining > 0 {
                         frame.registers[base] =
                             Some(Value::int(((cur as i128) + (step as i128)) as i64));
+                    }
+                    if let Some(loop_ip) = meta.loop_ip {
+                        *ip = loop_ip as usize;
                     }
                 }
             }
             OP_FOR_NEXT => {
                 let base = a as usize;
                 let meta = &proto.for_metas[b as usize];
-                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                if let Some(clear_base) = meta.clear_base {
+                    self.vm_clear_temps_at(fi, clear_base as usize);
+                }
+                if meta.backedge_safepoint {
+                    self.vm_check_safepoint(line)?;
+                }
                 let is_host = matches!(
                     self.vm_frames[fi].registers.get(base).and_then(|v| v.as_ref()),
                     Some(Value::Host(h)) if h.descriptor().is_iterator()
@@ -3512,7 +3713,10 @@ impl Interpreter {
                     let iter_val = self.reg_get(fi, base as u32)?;
                     match self.host_iterator_step(&iter_val, line)? {
                         Some(item) => {
-                            self.vm_frames[fi].registers[target] = Some(item);
+                            self.vm_write_loop_target(fi, meta, base, item, line)?;
+                            if let Some(loop_ip) = meta.loop_ip {
+                                *ip = loop_ip as usize;
+                            }
                         }
                         None => *ip = meta.done_ip as usize,
                     }
@@ -3549,9 +3753,12 @@ impl Interpreter {
                         }
                     }
                     if let Some((item, next_state)) = next {
+                        self.vm_write_loop_target(fi, meta, base, item, line)?;
                         let frame = &mut self.vm_frames[fi];
                         frame.registers[base + 2] = Some(Value::int(next_state as i64));
-                        frame.registers[target] = Some(item);
+                        if let Some(loop_ip) = meta.loop_ip {
+                            *ip = loop_ip as usize;
+                        }
                     } else {
                         *ip = meta.done_ip as usize;
                     }
@@ -3566,12 +3773,178 @@ impl Interpreter {
 
     // ---- shared VM helpers -------------------------------------------------
 
-    fn vm_build_args(&self, fi: usize, meta: &CallMeta) -> IResult<EvaluatedArgs> {
+    fn vm_write_loop_target(
+        &mut self,
+        fi: usize,
+        meta: &ForMeta,
+        base: usize,
+        value: Value,
+        line: usize,
+    ) -> IResult<()> {
+        if let Some(slot) = meta.target_global {
+            let module_id = self.vm_frames[fi].module_id;
+            let slots = &mut self.modules[module_id].global_slots;
+            let slot_idx = slot as usize;
+            if slot_idx >= slots.len() {
+                return Err(err_kind(line, "value", "internal error: global slot out of range"));
+            }
+            slots[slot_idx] = Some(value);
+        } else {
+            let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+            self.vm_frames[fi].registers[target] = Some(value);
+        }
+        Ok(())
+    }
+
+    /// Clear temporaries from `base` upward and run the statement-boundary
+    /// cycle collector safepoint (shared by CLEAR_TEMPS and fused loop
+    /// bottoms).
+    fn vm_clear_temps_at(&mut self, fi: usize, base: usize) {
+        let registers = &mut self.vm_frames[fi].registers;
+        if base < registers.len() {
+            for slot in &mut registers[base..] {
+                *slot = None;
+            }
+        }
+        // Statement-boundary safepoint (SPEC 10.7): scoped
+        // cell/task cycle collection plus channel-wrapper
+        // pruning and guarded channel-graph collection when
+        // due; a no-op for shared-handle-free scripts.
+        self.scoped_cycle_safepoint();
+    }
+
+    fn vm_value_source(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        source: &ValueSource,
+        op_line: usize,
+    ) -> IResult<Value> {
+        match source {
+            ValueSource::Reg(reg) => self.reg_get_named(fi, proto, *reg as u32, op_line),
+            ValueSource::Const(idx) => Ok(proto.constants[*idx as usize].clone()),
+            ValueSource::Capture { idx, line } => self.vm_frames[fi]
+                .captures
+                .get(*idx as usize)
+                .and_then(|v| v.clone())
+                .ok_or_else(|| {
+                    uninitialized_error(
+                        *line as usize,
+                        proto.capture_names.get(*idx as usize).map(|s| s.as_str()).unwrap_or("<capture>"),
+                    )
+                }),
+            ValueSource::Global { slot, line } => {
+                let module_id = self.vm_frames[fi].module_id;
+                match self.modules[module_id].global_slots.get(*slot as usize).and_then(|v| v.clone()) {
+                    Some(v) => Ok(v),
+                    None => {
+                        let name = self.modules[module_id]
+                            .global_names
+                            .get(*slot as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "<global>".to_string());
+                        Err(err_kind(*line as usize, "undefined", format!("undefined variable '{}'", name)))
+                    }
+                }
+            }
+            ValueSource::Import { name, line } => {
+                let name = &proto.names[*name as usize];
+                let module_id = self.vm_frames[fi].module_id;
+                self.modules[module_id]
+                    .imports
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| err_kind(*line as usize, "undefined", format!("undefined variable '{}'", name)))
+            }
+        }
+    }
+
+    fn vm_arg_value(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        arg: &ArgSource,
+        line: usize,
+    ) -> IResult<Value> {
+        match arg {
+            ArgSource::Reg(reg) => self.reg_get_named(fi, proto, *reg as u32, line),
+            ArgSource::Const(idx) => Ok(proto.constants[*idx as usize].clone()),
+            ArgSource::Local { slot, line: arg_line } => {
+                self.reg_get_named(fi, proto, *slot as u32, *arg_line as usize)
+            }
+            ArgSource::Capture { idx, line: arg_line } => self.vm_frames[fi]
+                .captures
+                .get(*idx as usize)
+                .and_then(|v| v.clone())
+                .ok_or_else(|| {
+                    uninitialized_error(
+                        *arg_line as usize,
+                        proto.capture_names.get(*idx as usize).map(|s| s.as_str()).unwrap_or("<capture>"),
+                    )
+                }),
+        }
+    }
+
+    fn vm_attr_lookup(&mut self, value: Value, name: &str, line: usize) -> IResult<Value> {
+        if let Value::Module(mv) = &value {
+            return self.module_export_value(mv, name, line);
+        }
+        if matches!(&value, Value::Host(_)) {
+            return self.host_property(&value, name, line);
+        }
+        get_attribute(&value, name, line)
+    }
+
+    fn vm_validate_deferred_args(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        args: &[ArgSource],
+    ) -> IResult<()> {
+        for arg in args {
+            match arg {
+                ArgSource::Local { slot, line } => {
+                    if self.vm_frames[fi]
+                        .registers
+                        .get(*slot as usize)
+                        .and_then(|v| v.as_ref())
+                        .is_none()
+                    {
+                        return Err(unset_reg_error(proto, *slot as u32, *line as usize));
+                    }
+                }
+                ArgSource::Capture { idx, line } => {
+                    if self.vm_frames[fi]
+                        .captures
+                        .get(*idx as usize)
+                        .and_then(|v| v.as_ref())
+                        .is_none()
+                    {
+                        return Err(uninitialized_error(
+                            *line as usize,
+                            proto.capture_names.get(*idx as usize).map(|s| s.as_str()).unwrap_or("<capture>"),
+                        ));
+                    }
+                }
+                ArgSource::Reg(_) | ArgSource::Const(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn vm_collect_args(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        arg_sources: &[ArgSource],
+        kw_specs: &[(u16, String)],
+        line: usize,
+    ) -> IResult<EvaluatedArgs> {
         let mut positional = Vec::new();
         let mut keywords = Vec::new();
-        for i in 0..meta.arg_count {
-            let value = self.reg_get(fi, meta.arg_base as u32 + i as u32)?;
-            if let Some((_, name)) = meta.keywords.iter().find(|(pos, _)| *pos == i) {
+        for (i, arg) in arg_sources.iter().enumerate() {
+            let value = self.vm_arg_value(fi, proto, arg, line)?;
+            if let Some((_, name)) = kw_specs.iter().find(|(pos, _)| *pos as usize == i) {
                 keywords.push((name.clone(), value));
             } else {
                 positional.push(value);
@@ -3580,24 +3953,8 @@ impl Interpreter {
         Ok(EvaluatedArgs { positional, keywords })
     }
 
-    fn vm_build_args_raw(
-        &self,
-        fi: usize,
-        arg_base: u16,
-        arg_count: u16,
-        keywords: &[(u16, String)],
-    ) -> IResult<EvaluatedArgs> {
-        let mut positional = Vec::new();
-        let mut kws = Vec::new();
-        for i in 0..arg_count {
-            let value = self.reg_get(fi, arg_base as u32 + i as u32)?;
-            if let Some((_, name)) = keywords.iter().find(|(pos, _)| *pos == i) {
-                kws.push((name.clone(), value));
-            } else {
-                positional.push(value);
-            }
-        }
-        Ok(EvaluatedArgs { positional, keywords: kws })
+    fn vm_build_args(&self, fi: usize, proto: &Proto, meta: &CallMeta, line: usize) -> IResult<EvaluatedArgs> {
+        self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)
     }
 
     fn vm_root_info(&self, fi: usize, proto: &Proto, root: &RootRef) -> RootInfo {
@@ -4214,25 +4571,25 @@ impl Interpreter {
                 if place.segments.is_empty() {
                     if let RootRef::Local(slot) = place.root {
                         let slot = slot as usize;
-                        let Some(probe) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.clone()) else {
-                            let name = proto.local_names.get(slot).cloned().unwrap_or_else(|| "<local>".to_string());
-                            return Err(uninitialized_error(line, &name));
-                        };
-                        let argc = meta.arg_count as usize;
+                        let argc = meta.args.len();
                         let mut stack = [Value::None, Value::None, Value::None, Value::None];
                         let args_vec;
                         let args_slice: &[Value] = if argc <= 4 {
                             for i in 0..argc {
-                                stack[i] = self.reg_get(fi, meta.arg_base as u32 + i as u32)?;
+                                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
                             }
                             &stack[..argc]
                         } else {
                             let mut v = Vec::with_capacity(argc);
-                            for i in 0..argc {
-                                v.push(self.reg_get(fi, meta.arg_base as u32 + i as u32)?);
+                            for arg in &meta.args {
+                                v.push(self.vm_arg_value(fi, proto, arg, line)?);
                             }
                             args_vec = v;
                             &args_vec
+                        };
+                        let Some(probe) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.clone()) else {
+                            let name = proto.local_names.get(slot).cloned().unwrap_or_else(|| "<local>".to_string());
+                            return Err(uninitialized_error(line, &name));
                         };
                         if matches!(probe, Value::Module(_)) && method != "copy" {
                             let out = self.vm_call_module_export(&probe, method, EvaluatedArgs { positional: args_slice.to_vec(), keywords: Vec::new() }, line)?;
@@ -4265,7 +4622,7 @@ impl Interpreter {
                 }
             }
         }
-        let args = self.vm_build_args_raw(fi, meta.arg_base, meta.arg_count, &meta.keywords)?;
+        let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
         if method == "sort" {
             return self.vm_sort_call(fi, proto, &meta.receiver, args, dest, line);
         }

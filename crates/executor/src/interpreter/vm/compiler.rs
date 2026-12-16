@@ -29,7 +29,12 @@ pub struct RootOptions {
 /// for anything with effects, non-scalar literals, or operations that would
 /// error (those fall back to runtime so line/error behavior is unchanged).
 fn try_const_eval(expr: &Expr) -> Option<Value> {
-    let scalar_ok = |v: &Value| matches!(v, Value::Number(_) | Value::Bool(_) | Value::None);
+    let scalar_ok = |v: &Value| {
+        matches!(
+            v,
+            Value::Number(_) | Value::Bool(_) | Value::None | Value::Str(_) | Value::Bytes(_)
+        )
+    };
     match &expr.kind {
         ExprKind::NoneLit => Some(Value::None),
         ExprKind::BoolLit(b) => Some(Value::Bool(*b)),
@@ -510,6 +515,35 @@ struct JumpFixup {
 struct CForMeta {
     done_label: usize,
     target_slot: Option<u16>,
+    target_global: Option<u16>,
+    loop_label: Option<usize>,
+    backedge_safepoint: bool,
+    clear_base: Option<u16>,
+}
+
+struct CCmpBranch {
+    op: BinaryOp,
+    lhs: CmpLhs,
+    rhs: CmpRhs,
+    jump_if_true: bool,
+    target_label: usize,
+}
+
+struct CPatternBranch {
+    target_label: usize,
+    read_line: u32,
+}
+
+#[derive(Clone, Copy)]
+enum MatchSink {
+    Reg(u16),
+    Return(usize),
+}
+
+struct MatchHeadState {
+    path_regs: HashMap<Vec<String>, u16>,
+    resolved: HashMap<(Vec<String>, String, Vec<String>), u16>,
+    last_resolve: Option<(Vec<String>, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -541,15 +575,30 @@ struct FinallyCtx {
     finally_label: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ForContinueCtx {
+    next_op: u8,
+    base: u16,
+    target_slot: Option<u16>,
+    target_global: Option<u16>,
+    done_label: usize,
+    loop_label: usize,
+}
+
 struct LoopCtx {
     break_label: usize,
     continue_label: usize,
     finally_depth: usize,
+    for_continue: Option<ForContinueCtx>,
 }
 
 struct FnCompiler<'a> {
     graph: &'a ScopeGraph,
     scope_id: usize,
+    /// Parameter and self slots bound on frame entry; direct calls through
+    /// them cannot observe an uninitialized read in function body code.
+    direct_call_locals: Vec<u16>,
+    safe_locals_ready: bool,
     module: &'a ModuleContext,
     base_proto_id: usize,
     protos: &'a mut Vec<Option<Proto>>,
@@ -564,6 +613,10 @@ struct FnCompiler<'a> {
     fixups: Vec<JumpFixup>,
     constants: Vec<Value>,
     names: Vec<String>,
+    cmp_branches: Vec<CCmpBranch>,
+    pattern_branches: Vec<CPatternBranch>,
+    compound_globals: Vec<CompoundGlobalMeta>,
+    bind_locals: Vec<BindLocalsMeta>,
     calls: Vec<CallMeta>,
     methods: Vec<MethodMeta>,
     assigns: Vec<AssignMeta>,
@@ -571,6 +624,9 @@ struct FnCompiler<'a> {
     prepares: Vec<String>,
     slices: Vec<SliceMeta>,
     formats: Vec<FormatMeta>,
+    attr_paths: Vec<AttrPathMeta>,
+    index_computed: Vec<IndexComputedMeta>,
+    binary_srcs: Vec<BinarySrcMeta>,
     raises: Vec<RaiseMeta>,
     patterns: Vec<PatternDesc>,
     variant_heads: Vec<VariantHeadMeta>,
@@ -586,6 +642,10 @@ struct FnCompiler<'a> {
     long_jumps: bool,
     root_flow_line: usize,
     loops: Vec<LoopCtx>,
+    /// Last emitted instruction if it is a compact single-word
+    /// CLEAR_TEMPS: (word position, temp base). Used to fuse a loop-body
+    /// statement-end clear into the bottom loop-next op.
+    trailing_clear: Option<(usize, u16)>,
     finally_stack: Vec<FinallyCtx>,
     /// Loop-stack depths at entry to each `finally` body currently
     /// being compiled: a `continue` compiled at the recorded depth
@@ -632,9 +692,17 @@ fn compile_proto(
     let capacity = (node_est * 2 + 8).min(2048);
     let local_id = protos.len();
     protos.push(None);
+    let mut direct_call_locals: Vec<u16> = param_metas.iter().map(|p| p.slot).collect();
+    if let Some(slot) = scope.self_slot {
+        if !direct_call_locals.contains(&slot) {
+            direct_call_locals.push(slot);
+        }
+    }
     let mut c = FnCompiler {
         graph,
         scope_id,
+        direct_call_locals,
+        safe_locals_ready: false,
         module,
         base_proto_id,
         protos,
@@ -648,6 +716,10 @@ fn compile_proto(
         fixups: Vec::with_capacity((node_est / 16).max(2)),
         constants: Vec::with_capacity((node_est / 8).max(4)),
         names: Vec::with_capacity((node_est / 32).max(1)),
+        cmp_branches: Vec::new(),
+        pattern_branches: Vec::new(),
+        compound_globals: Vec::new(),
+        bind_locals: Vec::new(),
         calls: Vec::with_capacity((node_est / 10).max(1)),
         methods: Vec::new(),
         assigns: Vec::with_capacity((node_est / 32).max(1)),
@@ -655,6 +727,9 @@ fn compile_proto(
         prepares: Vec::with_capacity((node_est / 16).max(1)),
         slices: Vec::with_capacity((node_est / 16).max(1)),
         formats: Vec::with_capacity((node_est / 16).max(1)),
+        attr_paths: Vec::new(),
+        index_computed: Vec::new(),
+        binary_srcs: Vec::new(),
         raises: Vec::new(),
         patterns: Vec::with_capacity((node_est / 16).max(1)),
         variant_heads: Vec::new(),
@@ -669,6 +744,7 @@ fn compile_proto(
         long_jumps: node_est > 2000,
         root_flow_line: 0,
         loops: Vec::new(),
+        trailing_clear: None,
         finally_stack: Vec::new(),
         finally_body_loop_depths: Vec::new(),
     };
@@ -701,6 +777,7 @@ impl<'a> FnCompiler<'a> {
     fn push_word(&mut self, word: u32, line: usize) {
         self.code.push(word);
         self.raw_lines.push(line as u32);
+        self.trailing_clear = None;
     }
 
     #[inline]
@@ -716,10 +793,16 @@ impl<'a> FnCompiler<'a> {
                     let last_base = (last >> 8) & 0xFF;
                     let merged = last_base.min(a);
                     self.code[len - 1] = compact_word(OP_CLEAR_TEMPS, merged, 0, 0);
+                    self.trailing_clear = Some((len - 1, merged as u16));
                     return;
                 }
             }
+            self.code.push(compact_word(op, a, 0, 0));
+            self.raw_lines.push(line as u32);
+            self.trailing_clear = Some((self.code.len() - 1, a as u16));
+            return;
         }
+        self.trailing_clear = None;
         if a <= 0xFF && b <= 0xFF && c <= 0xFF {
             self.push_word(compact_word(op, a, b, c), line);
             return;
@@ -735,6 +818,21 @@ impl<'a> FnCompiler<'a> {
         let cb = if b > 0xFF { 0 } else { b };
         let cc = if c > 0xFF { 0 } else { c };
         self.push_word(compact_word(op, ca, cb, cc), line);
+    }
+
+    /// Remove a trailing compact CLEAR_TEMPS and return its temp base so the
+    /// loop bottom op can perform the same clear + statement-boundary
+    /// safepoint in the same dispatch. Any label pinned to that word now
+    /// targets the replacement instruction (which clears identically).
+    fn take_trailing_clear(&mut self) -> Option<u16> {
+        let (pos, base) = self.trailing_clear?;
+        if pos + 1 != self.code.len() {
+            return None;
+        }
+        self.code.pop();
+        self.raw_lines.pop();
+        self.trailing_clear = None;
+        Some(base)
     }
 
     fn emit_jump(&mut self, label: usize, line: usize) {
@@ -791,6 +889,9 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Unary(UnaryOp::Not, inner) => {
                 return self.compile_jump_if_true(shared, inner, target, line);
             }
+            ExprKind::Binary(op, left, right) => {
+                return self.compile_cmp_branch(shared, *op, left, right, target, false, expr.line);
+            }
             _ => {}
         }
         let mark = self.next_reg;
@@ -829,6 +930,9 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Unary(UnaryOp::Not, inner) => {
                 return self.compile_jump_if_false(shared, inner, target, line);
             }
+            ExprKind::Binary(op, left, right) => {
+                return self.compile_cmp_branch(shared, *op, left, right, target, true, expr.line);
+            }
             _ => {}
         }
         let mark = self.next_reg;
@@ -837,6 +941,72 @@ impl<'a> FnCompiler<'a> {
         self.emit_jump_if_false(v, skip, line);
         self.emit_jump(target, line);
         self.place_label(skip);
+        self.release_to(mark);
+        Ok(())
+    }
+
+    /// Lower a comparison directly to a conditional branch, avoiding a
+    /// boolean destination register plus a separate JUMP_IF_FALSE/TRUE.
+    fn compile_cmp_branch(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        target: usize,
+        jump_if_true: bool,
+        line: usize,
+    ) -> IResult<()> {
+        let mark = self.next_reg;
+        let mut left_e = left;
+        while let ExprKind::Paren(inner) = &left_e.kind {
+            left_e = inner;
+        }
+        let rhs_is_pure = try_const_eval(right).is_some() || {
+            let mut e = right;
+            while let ExprKind::Paren(inner) = &e.kind {
+                e = inner;
+            }
+            matches!(&e.kind, ExprKind::Var(name) if shared.scope.local_slot(name).is_some())
+        };
+        let lhs = if rhs_is_pure {
+            if let ExprKind::Binary(inner_op, inner_left, inner_right) = &left_e.kind {
+                if !matches!(inner_op, BinaryOp::And | BinaryOp::Or) {
+                    if let Some(value) = try_const_eval(inner_right) {
+                        let reg = self.compile_operand(shared, inner_left)?;
+                        let k = self.add_const(value);
+                        CmpLhs::BinaryConst {
+                            op: *inner_op,
+                            reg,
+                            k,
+                            line: left_e.line as u32,
+                        }
+                    } else {
+                        CmpLhs::Reg(self.compile_operand(shared, left)?)
+                    }
+                } else {
+                    CmpLhs::Reg(self.compile_operand(shared, left)?)
+                }
+            } else {
+                CmpLhs::Reg(self.compile_operand(shared, left)?)
+            }
+        } else {
+            CmpLhs::Reg(self.compile_operand(shared, left)?)
+        };
+        let rhs = if let Some(value) = try_const_eval(right) {
+            CmpRhs::Const(self.add_const(value))
+        } else {
+            CmpRhs::Reg(self.compile_operand(shared, right)?)
+        };
+        let idx = self.cmp_branches.len();
+        self.cmp_branches.push(CCmpBranch {
+            op,
+            lhs,
+            rhs,
+            jump_if_true,
+            target_label: target,
+        });
+        self.emit(OP_JUMP_IF_CMP, idx as u32, 0, 0, line);
         self.release_to(mark);
         Ok(())
     }
@@ -956,6 +1126,50 @@ impl<'a> FnCompiler<'a> {
         Ok(r)
     }
 
+    /// Classify a pure operand expression into a value source without
+    /// emitting instructions. Only literals/constants, locals, captures,
+    /// imports, and globals qualify; anything else returns None.
+    fn simple_value_source(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> Option<ValueSource> {
+        if let Some(value) = try_const_eval(expr) {
+            return Some(ValueSource::Const(self.add_const(value)));
+        }
+        let mut e = expr;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        let ExprKind::Var(name) = &e.kind else {
+            return None;
+        };
+        if let Some(slot) = shared.scope.local_slot(name) {
+            return Some(ValueSource::Reg(slot));
+        }
+        if let Some(idx) = shared.scope.capture_map.get(name) {
+            return Some(ValueSource::Capture { idx: *idx, line: e.line as u32 });
+        }
+        if shared.module.imports.contains(name) {
+            let name_idx = self.add_name(name);
+            return Some(ValueSource::Import { name: name_idx, line: e.line as u32 });
+        }
+        if let Some(slot) = shared.module.globals.get(name) {
+            return Some(ValueSource::Global { slot: *slot, line: e.line as u32 });
+        }
+        None
+    }
+
+    fn emit_binary_src(
+        &mut self,
+        dest: u16,
+        op: BinaryOp,
+        lhs: ValueSource,
+        rhs: ValueSource,
+        rhs_first: bool,
+        line: usize,
+    ) {
+        let meta_idx = self.binary_srcs.len() as u32;
+        self.binary_srcs.push(BinarySrcMeta { op, lhs, rhs, rhs_first });
+        self.emit(OP_BINARY_SRC, dest as u32, meta_idx, 0, line);
+    }
+
     fn emit_load_name(&mut self, shared: &SharedCtx<'_>, name: &str, dest: u16, line: usize) -> IResult<()> {
         if let Some(slot) = shared.scope.local_slot(name) {
             self.emit(OP_LOAD_LOCAL, dest as u32, slot as u32, 0, line);
@@ -1066,6 +1280,11 @@ impl<'a> FnCompiler<'a> {
         };
         for (idx, param) in params.iter().enumerate() {
             if let Some(default) = &param.default {
+                if let Some(value) = try_const_eval(default) {
+                    let cidx = self.add_const(value);
+                    self.emit(OP_DEFAULT_CONST, idx as u32, cidx, 0, default.line);
+                    continue;
+                }
                 let skip = self.add_label();
                 self.emit_jump_if_bound(idx, skip, default.line);
                 let slot = shared.scope.local_slot(&param.name).expect("param local");
@@ -1073,6 +1292,7 @@ impl<'a> FnCompiler<'a> {
                 self.place_label(skip);
             }
         }
+        self.safe_locals_ready = true;
         let falls = self.compile_block(&shared, body)?;
         if falls {
             let last_line = body.last().map(|s| s.line).unwrap_or(0);
@@ -1102,7 +1322,10 @@ impl<'a> FnCompiler<'a> {
         self.stmt_used_temp = false;
         let falls = self.compile_stmt_inner(shared, stmt)?;
         let used = self.stmt_used_temp;
-        self.stmt_used_temp = outer_used || used;
+        // Child statements already cleared their own temporaries (or
+        // terminated), so only temporaries allocated directly by this
+        // statement remain dirty for the parent's fallthrough path.
+        self.stmt_used_temp = outer_used;
         debug_assert_eq!(self.next_reg, base, "statement leaked temporaries");
         if falls && used {
             self.emit(OP_CLEAR_TEMPS, base, 0, 0, stmt.line);
@@ -1153,6 +1376,7 @@ impl<'a> FnCompiler<'a> {
                     break_label: end,
                     continue_label: start,
                     finally_depth: self.finally_stack.len(),
+                    for_continue: None,
                 });
                 let body_falls = self.compile_block(shared, body)?;
                 self.loops.pop();
@@ -1191,34 +1415,82 @@ impl<'a> FnCompiler<'a> {
                     self.emit(OP_FOR_PREPARE, base as u32, 0, 0, line);
                 }
                 self.stmt_used_temp = outer_used || self.stmt_used_temp;
-                let start = self.add_label();
-                self.place_label(start);
                 let end = self.add_label();
-                let direct_slot = if let Some(name) = simple_binding_name(pattern) {
+                let bind_label = self.add_label();
+                let next_back_label = self.add_label();
+                let next_nosafepoint_label = self.add_label();
+                let (direct_slot, direct_global) = if let Some(name) = simple_binding_name(pattern) {
                     match shared.bound_target(name)? {
-                        BindingTarget::Local(slot) => Some(slot),
-                        _ => None,
+                        BindingTarget::Local(slot) => (Some(slot), None),
+                        BindingTarget::Global(slot) => (None, Some(slot)),
+                        BindingTarget::Imported(_) => (None, None),
                     }
                 } else {
-                    None
+                    (None, None)
                 };
-                let meta_idx = self.for_metas.len();
-                self.for_metas.push(CForMeta { done_label: end, target_slot: direct_slot });
                 let next_op = if is_range { OP_FOR_RANGE_NEXT } else { OP_FOR_NEXT };
-                self.emit(next_op, base as u32, meta_idx as u32, 0, line);
-                if direct_slot.is_none() {
+                // Loop-entry next: fetch the first value and fall into the
+                // body; it carries no back-edge safepoint.
+                let entry_meta = self.for_metas.len();
+                self.for_metas.push(CForMeta {
+                    done_label: end,
+                    target_slot: direct_slot,
+                    target_global: direct_global,
+                    loop_label: None,
+                    backedge_safepoint: false,
+                    clear_base: None,
+                });
+                self.emit(next_op, base as u32, entry_meta as u32, 0, line);
+                self.place_label(bind_label);
+                if direct_slot.is_none() && direct_global.is_none() {
                     self.compile_loop_binding(shared, pattern, base, line)?;
                 }
                 self.loops.push(LoopCtx {
                     break_label: end,
-                    continue_label: start,
+                    continue_label: next_nosafepoint_label,
                     finally_depth: self.finally_stack.len(),
+                    for_continue: Some(ForContinueCtx {
+                        next_op,
+                        base: base as u16,
+                        target_slot: direct_slot,
+                        target_global: direct_global,
+                        done_label: end,
+                        loop_label: bind_label,
+                    }),
                 });
-                let body_falls = self.compile_block(shared, body)?;
+                let _body_falls = self.compile_block(shared, body)?;
                 self.loops.pop();
-                if body_falls {
-                    self.emit_loop_jump(start, line);
-                }
+                // Bottom next fuses the body-end clear and back-edge
+                // cancellation safepoint, then advances and jumps back into
+                // the body (or exits at end on exhaustion).
+                let clear_base = self.take_trailing_clear();
+                let back_meta = self.for_metas.len();
+                self.for_metas.push(CForMeta {
+                    done_label: end,
+                    target_slot: direct_slot,
+                    target_global: direct_global,
+                    loop_label: Some(bind_label),
+                    backedge_safepoint: true,
+                    clear_base,
+                });
+                self.place_label(next_back_label);
+                self.emit(next_op, base as u32, back_meta as u32, 0, line);
+                // Continue target: advance without a cancellation check so a
+                // continue lexically inside a finally overrides pending
+                // cancellation (SPEC 6.7); other continue paths run their
+                // own safepoint (OP_LOOP_JUMP / finally dispatch) before
+                // reaching this instruction.
+                let nosafe_meta = self.for_metas.len();
+                self.for_metas.push(CForMeta {
+                    done_label: end,
+                    target_slot: direct_slot,
+                    target_global: direct_global,
+                    loop_label: Some(bind_label),
+                    backedge_safepoint: false,
+                    clear_base: None,
+                });
+                self.place_label(next_nosafepoint_label);
+                self.emit(next_op, base as u32, nosafe_meta as u32, 0, line);
                 self.place_label(end);
                 self.release_to(mark);
                 return Ok(true);
@@ -1275,8 +1547,21 @@ impl<'a> FnCompiler<'a> {
                 } else if self.is_function {
                     match expr {
                         Some(e) => {
-                            let val_reg = self.compile_operand(shared, e)?;
-                            self.emit(OP_RETURN, val_reg as u32, 0, 0, flow_line);
+                            let mut norm = e;
+                            while let ExprKind::Paren(inner) = &norm.kind {
+                                norm = inner;
+                            }
+                            if let ExprKind::Match { scrutinee, arms } = &norm.kind {
+                                self.compile_match_sink(
+                                    shared,
+                                    scrutinee,
+                                    arms,
+                                    norm.line,
+                                    MatchSink::Return(flow_line),
+                                )?;
+                            } else {
+                                self.emit_return_expr(shared, e, flow_line)?;
+                            }
                         }
                         None => {
                             self.emit(OP_RETURN_NONE, 0, 0, 0, flow_line);
@@ -1314,6 +1599,7 @@ impl<'a> FnCompiler<'a> {
                 };
                 let flow_op = if is_break { OP_FLOW_BREAK } else { OP_FLOW_CONTINUE };
                 let flow_line = if self.is_function { line } else { self.root_flow_line };
+                let for_continue = self.loops.last().and_then(|l| l.for_continue);
                 if let Some(loop_ctx) = self.loops.last() {
                     let crosses = self.finally_stack.len() > loop_ctx.finally_depth;
                     if crosses {
@@ -1331,7 +1617,34 @@ impl<'a> FnCompiler<'a> {
                         // `continue` inside the finally body it belongs
                         // to overrides pending cancellation (SPEC 6.7);
                         // it is not a loop-back-edge safepoint.
-                        self.emit_jump(loop_ctx.continue_label, flow_line);
+                        if let Some(fc) = for_continue {
+                            let meta_idx = self.for_metas.len() as u32;
+                            self.for_metas.push(CForMeta {
+                                done_label: fc.done_label,
+                                target_slot: fc.target_slot,
+                                target_global: fc.target_global,
+                                loop_label: Some(fc.loop_label),
+                                backedge_safepoint: false,
+                                clear_base: None,
+                            });
+                            self.emit(fc.next_op, fc.base as u32, meta_idx, 0, flow_line);
+                        } else {
+                            self.emit_jump(loop_ctx.continue_label, flow_line);
+                        }
+                    } else if let Some(fc) = for_continue {
+                        // Advance-and-continue in one dispatch: the next op
+                        // performs the back-edge safepoint then advances and
+                        // jumps to the body binder/start.
+                        let meta_idx = self.for_metas.len() as u32;
+                        self.for_metas.push(CForMeta {
+                            done_label: fc.done_label,
+                            target_slot: fc.target_slot,
+                            target_global: fc.target_global,
+                            loop_label: Some(fc.loop_label),
+                            backedge_safepoint: true,
+                            clear_base: None,
+                        });
+                        self.emit(fc.next_op, fc.base as u32, meta_idx, 0, flow_line);
                     } else {
                         self.emit_loop_jump(loop_ctx.continue_label, flow_line);
                     }
@@ -1429,6 +1742,38 @@ impl<'a> FnCompiler<'a> {
         Some((args.as_slice(), expr.line))
     }
 
+    fn flatten_list_bind<'b>(
+        &self,
+        shared: &SharedCtx<'_>,
+        target: &'b Expr,
+        value: &'b Expr,
+        out: &mut Vec<(u16, &'b Expr)>,
+    ) -> bool {
+        let mut t = target;
+        while let ExprKind::Paren(inner) = &t.kind {
+            t = inner;
+        }
+        let mut v = value;
+        while let ExprKind::Paren(inner) = &v.kind {
+            v = inner;
+        }
+        match (&t.kind, &v.kind) {
+            (ExprKind::List(ts), ExprKind::List(vs)) if ts.len() == vs.len() => ts
+                .iter()
+                .zip(vs.iter())
+                .all(|(t, v)| self.flatten_list_bind(shared, t, v, out)),
+            (ExprKind::Var(name), _) => {
+                if let Some(slot) = shared.scope.local_slot(name) {
+                    out.push((slot, v));
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn compile_assign(
         &mut self,
         shared: &SharedCtx<'_>,
@@ -1439,6 +1784,29 @@ impl<'a> FnCompiler<'a> {
     ) -> IResult<()> {
         let mark = self.next_reg;
         if let ExprKind::List(_) = &target.kind {
+            // Destructuring a matching list literal into local slots can
+            // write each destination directly (no transient list or
+            // pattern binding dispatch) when the RHS cannot observe any of
+            // the target locals.
+            let mut leaves = Vec::new();
+            if self.flatten_list_bind(shared, target, value, &mut leaves) {
+                let mut targets = Vec::with_capacity(leaves.len());
+                for (slot, expr) in leaves {
+                    let source = if let Some(rhs_val) = try_const_eval(expr) {
+                        ArgSource::Const(self.add_const(rhs_val))
+                    } else {
+                        let r = self.alloc_temp();
+                        self.compile_expr(shared, expr, r)?;
+                        ArgSource::Reg(r)
+                    };
+                    targets.push((slot, source));
+                }
+                let meta_idx = self.bind_locals.len() as u32;
+                self.bind_locals.push(BindLocalsMeta { targets });
+                self.emit(OP_BIND_LOCALS, meta_idx, 0, 0, line);
+                self.release_to(mark);
+                return Ok(());
+            }
             let rhs = self.alloc_temp();
             self.compile_expr(shared, value, rhs)?;
             let temp_before = self.next_reg;
@@ -1458,6 +1826,23 @@ impl<'a> FnCompiler<'a> {
                         let cidx = self.add_const(rhs_val);
                         let opcode = binary_const_opcode(bop).expect("compound op is binary");
                         self.emit(opcode, slot as u32, slot as u32, cidx, line);
+                    } else if let Some(rhs_src) = self.simple_value_source(shared, value) {
+                        match rhs_src {
+                            ValueSource::Reg(r) => {
+                                let opcode = binary_opcode(bop).expect("compound op is binary");
+                                self.emit(opcode, slot as u32, slot as u32, r as u32, line);
+                            }
+                            other => {
+                                self.emit_binary_src(
+                                    slot,
+                                    bop,
+                                    ValueSource::Reg(slot),
+                                    other,
+                                    true,
+                                    line,
+                                );
+                            }
+                        }
                     } else {
                         let rhs = self.compile_operand(shared, value)?;
                         let opcode = binary_opcode(bop).expect("compound op is binary");
@@ -1472,6 +1857,20 @@ impl<'a> FnCompiler<'a> {
                 return Ok(());
             }
             if let Some(bop) = op.binary() {
+                if let BindingTarget::Global(slot) = shared.bound_target(name)? {
+                    let rhs = if let Some(rhs_val) = try_const_eval(value) {
+                        GlobalRhs::Const(self.add_const(rhs_val))
+                    } else {
+                        let r = self.alloc_temp();
+                        self.compile_expr(shared, value, r)?;
+                        GlobalRhs::Reg(r)
+                    };
+                    let meta_idx = self.compound_globals.len() as u32;
+                    self.compound_globals.push(CompoundGlobalMeta { slot, op: bop, rhs });
+                    self.emit(OP_COMPOUND_GLOBAL, meta_idx, 0, 0, line);
+                    self.release_to(mark);
+                    return Ok(());
+                }
                 if let Some(rhs_val) = try_const_eval(value) {
                     let old = self.alloc_temp();
                     self.emit_load_name(shared, name, old, line)?;
@@ -1837,16 +2236,50 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Binary(op, left, right) => {
                 let mark = self.next_reg;
-                if let Some(rhs_val) = try_const_eval(right) {
-                    let l = self.compile_operand(shared, left)?;
-                    let cidx = self.add_const(rhs_val);
-                    let opc = binary_const_opcode(*op).expect("short-circuit handled");
-                    self.emit(opc, dest as u32, l as u32, cidx, line);
+                let right_src = self.simple_value_source(shared, right);
+                let left_src = if right_src.is_some() {
+                    self.simple_value_source(shared, left)
                 } else {
-                    let l = self.compile_operand(shared, left)?;
-                    let r = self.compile_operand(shared, right)?;
-                    let opc = binary_opcode(*op).expect("short-circuit handled");
-                    self.emit(opc, dest as u32, l as u32, r as u32, line);
+                    None
+                };
+                match (right_src, left_src) {
+                    (Some(ValueSource::Const(cidx)), Some(ValueSource::Reg(l))) => {
+                        let opc = binary_const_opcode(*op).expect("short-circuit handled");
+                        self.emit(opc, dest as u32, l as u32, cidx, line);
+                    }
+                    (Some(ValueSource::Const(cidx)), Some(ls)) => {
+                        self.emit_binary_src(dest, *op, ls, ValueSource::Const(cidx), false, line);
+                    }
+                    (Some(ValueSource::Const(cidx)), None) => {
+                        let l = self.compile_operand(shared, left)?;
+                        let opc = binary_const_opcode(*op).expect("short-circuit handled");
+                        self.emit(opc, dest as u32, l as u32, cidx, line);
+                    }
+                    (Some(ValueSource::Reg(r)), Some(ValueSource::Reg(l))) => {
+                        let opc = binary_opcode(*op).expect("short-circuit handled");
+                        self.emit(opc, dest as u32, l as u32, r as u32, line);
+                    }
+                    (Some(ValueSource::Reg(r)), Some(ls)) => {
+                        self.emit_binary_src(dest, *op, ls, ValueSource::Reg(r), false, line);
+                    }
+                    (Some(ValueSource::Reg(r)), None) => {
+                        let l = self.compile_operand(shared, left)?;
+                        let opc = binary_opcode(*op).expect("short-circuit handled");
+                        self.emit(opc, dest as u32, l as u32, r as u32, line);
+                    }
+                    (Some(rs), Some(ls)) => {
+                        self.emit_binary_src(dest, *op, ls, rs, false, line);
+                    }
+                    (Some(rs), None) => {
+                        let l = self.compile_operand(shared, left)?;
+                        self.emit_binary_src(dest, *op, ValueSource::Reg(l), rs, false, line);
+                    }
+                    (None, _) => {
+                        let l = self.compile_operand(shared, left)?;
+                        let r = self.compile_operand(shared, right)?;
+                        let opc = binary_opcode(*op).expect("short-circuit handled");
+                        self.emit(opc, dest as u32, l as u32, r as u32, line);
+                    }
                 }
                 self.release_to(mark);
             }
@@ -1866,8 +2299,39 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Index(obj, idx) => {
                 let mark = self.next_reg;
                 let o = self.compile_operand(shared, obj)?;
-                let i = self.compile_operand(shared, idx)?;
-                self.emit(OP_GET_INDEX, dest as u32, o as u32, i as u32, line);
+                if let Some(value) = try_const_eval(idx) {
+                    let cidx = self.add_const(value);
+                    self.emit(OP_GET_INDEX_CONST, dest as u32, o as u32, cidx, line);
+                } else {
+                    let mut idx_e = idx;
+                    while let ExprKind::Paren(inner) = &idx_e.kind {
+                        idx_e = inner;
+                    }
+                    let computed = if let ExprKind::Binary(inner_op, inner_left, inner_right) = &idx_e.kind {
+                        if !matches!(inner_op, BinaryOp::And | BinaryOp::Or) {
+                            try_const_eval(inner_right).map(|value| (*inner_op, inner_left, value))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((inner_op, inner_left, value)) = computed {
+                        let lhs = self.compile_operand(shared, inner_left)?;
+                        let k = self.add_const(value);
+                        let meta_idx = self.index_computed.len() as u32;
+                        self.index_computed.push(IndexComputedMeta {
+                            op: inner_op,
+                            lhs,
+                            k,
+                            inner_line: idx_e.line as u32,
+                        });
+                        self.emit(OP_GET_INDEX_COMPUTED, dest as u32, o as u32, meta_idx, line);
+                    } else {
+                        let i = self.compile_operand(shared, idx)?;
+                        self.emit(OP_GET_INDEX, dest as u32, o as u32, i as u32, line);
+                    }
+                }
                 self.release_to(mark);
             }
             ExprKind::Slice { object, start, stop, step } => {
@@ -1889,9 +2353,23 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Get(obj, name) => {
                 let mark = self.next_reg;
-                let o = self.compile_operand(shared, obj)?;
-                let n = self.add_name(name);
-                self.emit(OP_GET_ATTR, dest as u32, o as u32, n, line);
+                let mut steps = Vec::new();
+                let mut cur = expr;
+                while let ExprKind::Get(inner, seg) = &cur.kind {
+                    steps.push(AttrStep { name: seg.clone(), line: cur.line as u32 });
+                    cur = inner;
+                }
+                if steps.len() >= 2 {
+                    let o = self.compile_operand(shared, cur)?;
+                    steps.reverse();
+                    let idx = self.attr_paths.len() as u32;
+                    self.attr_paths.push(AttrPathMeta { steps });
+                    self.emit(OP_GET_ATTR_PATH, dest as u32, o as u32, idx, line);
+                } else {
+                    let o = self.compile_operand(shared, obj)?;
+                    let n = self.add_name(name);
+                    self.emit(OP_GET_ATTR, dest as u32, o as u32, n, line);
+                }
                 self.release_to(mark);
             }
             ExprKind::Function { name, params, body, is_async } => {
@@ -1919,22 +2397,140 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn compile_call(&mut self, shared: &SharedCtx<'_>, callee: &Expr, args: &[CallArg], line: usize, dest: u16) -> IResult<()> {
-        let mark = self.next_reg;
-        let callee_reg = self.alloc_temp();
-        self.compile_expr(shared, callee, callee_reg)?;
-        let arg_base = if args.is_empty() { self.next_reg as u16 } else { self.alloc_temps(args.len()) };
+    /// Statically resolved callees whose load is pure and always defined:
+    /// builtins and already-bound imports. Locals/captures/globals are left
+    /// dynamic so their uninitialized/undefined errors keep exact
+    /// left-to-right ordering before argument evaluation.
+    fn static_callee(
+        &self,
+        shared: &SharedCtx<'_>,
+        callee: &Expr,
+        allow_global: bool,
+    ) -> Option<StaticCallee> {
+        let mut e = callee;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        let ExprKind::Var(name) = &e.kind else {
+            return None;
+        };
+        if let Some(slot) = shared.scope.local_slot(name) {
+            if self.safe_locals_ready && self.direct_call_locals.contains(&slot) {
+                return Some(StaticCallee::Local(slot));
+            }
+            return None;
+        }
+        if shared.scope.capture_map.contains_key(name) {
+            return None;
+        }
+        if shared.module.imports.contains(name) {
+            return Some(StaticCallee::Import(name.clone()));
+        }
+        if let Some(slot) = shared.module.globals.get(name) {
+            if allow_global {
+                return Some(StaticCallee::Global(*slot));
+            }
+            return None;
+        }
+        builtin_static(name).map(StaticCallee::BuiltinRef)
+    }
+
+    fn arg_pure_read(&self, shared: &SharedCtx<'_>, expr: &Expr) -> bool {
+        if try_const_eval(expr).is_some() {
+            return true;
+        }
+        let mut e = expr;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        if let ExprKind::Var(name) = &e.kind {
+            shared.scope.local_slot(name).is_some()
+                || shared.scope.capture_map.contains_key(name)
+        } else {
+            false
+        }
+    }
+
+    /// Compile call arguments to compact value sources. Constant expressions
+    /// and a trailing plain local/capture read emit no instruction at all;
+    /// all other expressions evaluate into temporaries left-to-right.
+    fn compile_call_args(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        args: &[CallArg],
+        allow_defer_locals: bool,
+    ) -> IResult<(Vec<ArgSource>, Vec<(u16, String)>)> {
+        let mut sources = Vec::with_capacity(args.len());
         let mut keywords = Vec::new();
+        let last = args.len().saturating_sub(1);
+        // When every argument is a constant or a direct local/capture read,
+        // no argument emits instructions, so deferring all reads to the call
+        // preserves evaluation order (including container mutations between
+        // arguments) and avoids argument temp copies.
+        let all_pure = allow_defer_locals
+            && args.iter().all(|arg| self.arg_pure_read(shared, &arg.expr));
         for (i, arg) in args.iter().enumerate() {
             if let Some(k) = &arg.keyword {
                 keywords.push((i as u16, k.clone()));
             }
-            self.compile_expr(shared, &arg.expr, arg_base + i as u16)?;
+            if let Some(value) = try_const_eval(&arg.expr) {
+                sources.push(ArgSource::Const(self.add_const(value)));
+                continue;
+            }
+            if allow_defer_locals && (all_pure || i == last) {
+                let mut e = &arg.expr;
+                while let ExprKind::Paren(inner) = &e.kind {
+                    e = inner;
+                }
+                if let ExprKind::Var(name) = &e.kind {
+                    if let Some(slot) = shared.scope.local_slot(name) {
+                        sources.push(ArgSource::Local { slot, line: arg.expr.line as u32 });
+                        continue;
+                    }
+                    if let Some(idx) = shared.scope.capture_map.get(name) {
+                        sources.push(ArgSource::Capture { idx: *idx, line: arg.expr.line as u32 });
+                        continue;
+                    }
+                }
+            }
+            let r = self.alloc_temp();
+            self.compile_expr(shared, &arg.expr, r)?;
+            sources.push(ArgSource::Reg(r));
         }
+        Ok((sources, keywords))
+    }
+
+    fn compile_call(&mut self, shared: &SharedCtx<'_>, callee: &Expr, args: &[CallArg], line: usize, dest: u16) -> IResult<()> {
+        let mark = self.next_reg;
+        let all_pure_args = args.iter().all(|arg| self.arg_pure_read(shared, &arg.expr));
+        let callee_src = self.static_callee(shared, callee, all_pure_args);
+        let callee_reg = if callee_src.is_some() {
+            0
+        } else {
+            let r = self.alloc_temp();
+            self.compile_expr(shared, callee, r)?;
+            r
+        };
+        let (arg_sources, keywords) = self.compile_call_args(shared, args, true)?;
         let meta_idx = self.calls.len() as u32;
-        let positional_count = (args.len() - keywords.len()) as u16;
-        self.calls.push(CallMeta { arg_base, arg_count: args.len() as u16, positional_count, keywords });
-        self.emit(OP_CALL, callee_reg as u32, dest as u32, meta_idx, line);
+        let positional_count = (arg_sources.len() - keywords.len()) as u16;
+        let is_static = callee_src.is_some();
+        let has_deferred_args = arg_sources
+            .iter()
+            .any(|a| matches!(a, ArgSource::Local { .. } | ArgSource::Capture { .. }));
+        self.calls.push(CallMeta {
+            callee: callee_src,
+            callee_line: callee.line as u32,
+            args: arg_sources,
+            has_deferred_args,
+            positional_count,
+            keywords,
+        });
+        if is_static {
+            self.emit(OP_CALL_STATIC, dest as u32, meta_idx, 0, line);
+        } else {
+            self.emit(OP_CALL, callee_reg as u32, dest as u32, meta_idx, line);
+        }
         self.release_to(mark);
         Ok(())
     }
@@ -1949,14 +2545,10 @@ impl<'a> FnCompiler<'a> {
         dest: u16,
     ) -> IResult<()> {
         let mark = self.next_reg;
-        let arg_base = if args.is_empty() { self.next_reg as u16 } else { self.alloc_temps(args.len()) };
-        let mut keywords = Vec::new();
-        for (i, arg) in args.iter().enumerate() {
-            if let Some(k) = &arg.keyword {
-                keywords.push((i as u16, k.clone()));
-            }
-            self.compile_expr(shared, &arg.expr, arg_base + i as u16)?;
-        }
+        let simple_place_receiver = decompose_place_target(receiver)
+            .map(|(_, raw)| raw.is_empty())
+            .unwrap_or(false);
+        let (arg_sources, keywords) = self.compile_call_args(shared, args, simple_place_receiver)?;
         let receiver_meta = if let Some((root, raw)) = decompose_place_target(receiver) {
             let mut segments = Vec::with_capacity(raw.len());
             for seg in raw {
@@ -1979,8 +2571,7 @@ impl<'a> FnCompiler<'a> {
         let meta_idx = self.methods.len() as u32;
         self.methods.push(MethodMeta {
             method: method.to_string(),
-            arg_base,
-            arg_count: args.len() as u16,
+            args: arg_sources,
             keywords,
             receiver: receiver_meta,
         });
@@ -2036,6 +2627,28 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    fn emit_return_expr(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        expr: &Expr,
+        flow_line: usize,
+    ) -> IResult<()> {
+        let mut norm = expr;
+        while let ExprKind::Paren(inner) = &norm.kind {
+            norm = inner;
+        }
+        if matches!(norm.kind, ExprKind::NoneLit) {
+            self.emit(OP_RETURN_NONE, 0, 0, 0, flow_line);
+        } else if let Some(value) = try_const_eval(expr) {
+            let idx = self.add_const(value);
+            self.emit(OP_RETURN_CONST, idx, 0, 0, flow_line);
+        } else {
+            let val_reg = self.compile_operand(shared, expr)?;
+            self.emit(OP_RETURN, val_reg as u32, 0, 0, flow_line);
+        }
+        Ok(())
+    }
+
     fn compile_match(
         &mut self,
         shared: &SharedCtx<'_>,
@@ -2044,16 +2657,54 @@ impl<'a> FnCompiler<'a> {
         line: usize,
         dest: u16,
     ) -> IResult<()> {
+        self.compile_match_sink(shared, scrutinee, arms, line, MatchSink::Reg(dest))
+    }
+
+    fn compile_match_sink(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        line: usize,
+        sink: MatchSink,
+    ) -> IResult<()> {
         let mark = self.next_reg;
-        let scrut_reg = self.alloc_temp();
-        self.compile_expr(shared, scrutinee, scrut_reg)?;
+        let mut direct_scrut = None;
+        let mut norm_scrut = scrutinee;
+        while let ExprKind::Paren(inner) = &norm_scrut.kind {
+            norm_scrut = inner;
+        }
+        if let ExprKind::Var(name) = &norm_scrut.kind {
+            if let Some(slot) = shared.scope.local_slot(name) {
+                if self.safe_locals_ready
+                    && self.direct_call_locals.contains(&slot)
+                    && arms.iter().all(|arm| arm.guard.is_none())
+                    && !arms
+                        .iter()
+                        .any(|arm| self.pattern_binds_slot(shared, &arm.pattern, slot))
+                {
+                    direct_scrut = Some(slot);
+                }
+            }
+        }
+        let scrut_reg = if let Some(slot) = direct_scrut {
+            slot
+        } else {
+            let r = self.alloc_temp();
+            self.compile_expr(shared, scrutinee, r)?;
+            r
+        };
         // Resolve every pattern head and build pattern descriptors before any
         // arm is tested (matching the specified error precedence). Identical
         // variant-head resolutions within one match share a single register.
-        let mut head_cache: HashMap<(Vec<String>, String, Vec<String>), u16> = HashMap::new();
+        let mut head_state = MatchHeadState {
+            path_regs: HashMap::new(),
+            resolved: HashMap::new(),
+            last_resolve: None,
+        };
         let mut pat_indices = Vec::with_capacity(arms.len());
         for arm in arms {
-            let desc = self.compile_match_pattern(shared, &arm.pattern, scrut_reg, line, &mut head_cache)?;
+            let desc = self.compile_match_pattern(shared, &arm.pattern, scrutinee.line, line, &mut head_state)?;
             pat_indices.push(self.push_pattern(desc));
         }
         let end = self.add_label();
@@ -2074,11 +2725,12 @@ impl<'a> FnCompiler<'a> {
                     self.emit(OP_STORE_LOCAL, *slot as u32, scrut_reg as u32, 0, line);
                 }
                 _ => {
-                    let bool_mark = self.next_reg;
-                    let bool_reg = self.alloc_temp();
-                    self.emit(OP_TEST_PATTERN, pat_idx, scrut_reg as u32, bool_reg as u32, line);
-                    self.emit_jump_if_false(bool_reg, next, line);
-                    self.release_to(bool_mark);
+                    let branch_idx = self.pattern_branches.len() as u32;
+                    self.pattern_branches.push(CPatternBranch {
+                        target_label: next,
+                        read_line: scrutinee.line as u32,
+                    });
+                    self.emit(OP_TEST_PATTERN_JUMP, pat_idx, scrut_reg as u32, branch_idx, line);
                 }
             }
             if let Some(guard) = &arm.guard {
@@ -2086,18 +2738,29 @@ impl<'a> FnCompiler<'a> {
                 self.compile_jump_if_false(shared, guard, next, line)?;
                 self.release_to(gmark);
             }
-            let body_falls = match &arm.body {
-                MatchBody::Expr(e) => {
+            let body_falls = match (&arm.body, sink) {
+                (MatchBody::Expr(e), MatchSink::Reg(dest)) => {
                     self.compile_expr(shared, e, dest)?;
                     true
                 }
-                MatchBody::Block(stmts) => {
+                (MatchBody::Expr(e), MatchSink::Return(flow_line)) => {
+                    self.emit_return_expr(shared, e, flow_line)?;
+                    false
+                }
+                (MatchBody::Block(stmts), MatchSink::Reg(dest)) => {
                     let falls = self.compile_block(shared, stmts)?;
                     if falls {
                         let l = stmts.last().map(|s| s.line).unwrap_or(line);
                         self.emit(OP_LOAD_NONE, dest as u32, 0, 0, l);
                     }
                     falls
+                }
+                (MatchBody::Block(stmts), MatchSink::Return(flow_line)) => {
+                    let falls = self.compile_block(shared, stmts)?;
+                    if falls {
+                        self.emit(OP_RETURN_NONE, 0, 0, 0, flow_line);
+                    }
+                    false
                 }
             };
             let final_arm = always_matches && arm.guard.is_none();
@@ -2117,15 +2780,24 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    fn pattern_binds_slot(&self, shared: &SharedCtx<'_>, pat: &Pattern, slot: u16) -> bool {
+        match pat {
+            Pattern::Binding(name) => shared.scope.local_slot(name) == Some(slot),
+            Pattern::Variant { fields, .. } => fields
+                .iter()
+                .any(|(_, sub)| self.pattern_binds_slot(shared, sub, slot)),
+            _ => false,
+        }
+    }
+
     fn compile_match_pattern(
         &mut self,
         shared: &SharedCtx<'_>,
         pat: &Pattern,
-        scrut_reg: u16,
+        _scrut_line: usize,
         line: usize,
-        head_cache: &mut HashMap<(Vec<String>, String, Vec<String>), u16>,
+        head_state: &mut MatchHeadState,
     ) -> IResult<PatternDesc> {
-        let _ = scrut_reg;
         match pat {
             Pattern::Wildcard => Ok(PatternDesc::Wildcard),
             Pattern::Binding(name) => Ok(PatternDesc::Binding {
@@ -2139,20 +2811,34 @@ impl<'a> FnCompiler<'a> {
             Pattern::Variant { head, variant, fields } => {
                 let field_names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
                 let key = (head.clone(), variant.clone(), field_names.clone());
-                let head_reg = if let Some(existing) = head_cache.get(&key) {
+                let head_reg = if let Some(existing) = head_state.resolved.get(&key) {
                     *existing
                 } else {
-                    let r = self.alloc_temp();
-                    self.emit_head_path(shared, head, r, line)?;
-                    let meta_idx = self.variant_heads.len() as u32;
-                    self.variant_heads.push(VariantHeadMeta { variant: variant.clone(), fields: field_names });
-                    self.emit(OP_RESOLVE_VARIANT_HEAD, r as u32, meta_idx, 0, line);
-                    head_cache.insert(key, r);
+                    let r = if let Some(existing) = head_state.path_regs.get(head) {
+                        *existing
+                    } else {
+                        let r = self.alloc_temp();
+                        self.emit_head_path(shared, head, r, line)?;
+                        head_state.path_regs.insert(head.clone(), r);
+                        r
+                    };
+                    let check = VariantCheck { variant: variant.clone(), fields: field_names };
+                    let same_path = matches!(&head_state.last_resolve, Some((h, _)) if h == head);
+                    if same_path {
+                        let (_, meta_idx) = head_state.last_resolve.as_ref().expect("checked");
+                        self.variant_heads[*meta_idx].checks.push(check);
+                    } else {
+                        let meta_idx = self.variant_heads.len();
+                        self.variant_heads.push(VariantHeadMeta { checks: vec![check] });
+                        self.emit(OP_RESOLVE_VARIANT_HEAD, r as u32, meta_idx as u32, 0, line);
+                        head_state.last_resolve = Some((head.clone(), meta_idx));
+                    }
+                    head_state.resolved.insert(key, r);
                     r
                 };
                 let mut sub = Vec::with_capacity(fields.len());
                 for (fname, subpat) in fields {
-                    let d = self.compile_match_pattern(shared, subpat, scrut_reg, line, head_cache)?;
+                    let d = self.compile_match_pattern(shared, subpat, _scrut_line, line, head_state)?;
                     sub.push((fname.clone(), d));
                 }
                 Ok(PatternDesc::Variant { head_reg, variant: variant.clone(), fields: sub })
@@ -2246,6 +2932,13 @@ impl<'a> FnCompiler<'a> {
             for_metas.push(ForMeta {
                 done_ip: label_pos(&self.labels, m.done_label)?,
                 target_slot: m.target_slot,
+                target_global: m.target_global,
+                loop_ip: match m.loop_label {
+                    Some(l) => Some(label_pos(&self.labels, l)?),
+                    None => None,
+                },
+                backedge_safepoint: m.backedge_safepoint,
+                clear_base: m.clear_base,
             });
         }
         let resolve_outer = |o: &Option<CFinallyOuter>| -> IResult<Option<FinallyOuter>> {
@@ -2284,6 +2977,23 @@ impl<'a> FnCompiler<'a> {
                 waterline: h.waterline,
             });
         }
+        let mut cmp_branches = Vec::with_capacity(self.cmp_branches.len());
+        for m in &self.cmp_branches {
+            cmp_branches.push(CmpBranchMeta {
+                op: m.op,
+                lhs: m.lhs,
+                rhs: m.rhs,
+                jump_if_true: m.jump_if_true,
+                target_ip: label_pos(&self.labels, m.target_label)?,
+            });
+        }
+        let mut pattern_branches = Vec::with_capacity(self.pattern_branches.len());
+        for m in &self.pattern_branches {
+            pattern_branches.push(PatternBranchMeta {
+                target_ip: label_pos(&self.labels, m.target_label)?,
+                read_line: m.read_line,
+            });
+        }
         // Compress the raw line-per-word track into runs.
         let mut line_runs: Vec<(u32, u32)> = Vec::new();
         for (i, line) in self.raw_lines.iter().enumerate() {
@@ -2312,6 +3022,10 @@ impl<'a> FnCompiler<'a> {
             max_registers: self.max_regs as u16,
             try_count: self.try_count,
             exception_table,
+            cmp_branches,
+            pattern_branches,
+            compound_globals: self.compound_globals,
+            bind_locals: self.bind_locals,
             calls: self.calls,
             methods: self.methods,
             assigns: self.assigns,
@@ -2319,6 +3033,9 @@ impl<'a> FnCompiler<'a> {
             prepares: self.prepares,
             slices: self.slices,
             formats: self.formats,
+            attr_paths: self.attr_paths,
+            index_computed: self.index_computed,
+            binary_srcs: self.binary_srcs,
             raises: self.raises,
             patterns: self.patterns,
             variant_heads: self.variant_heads,
