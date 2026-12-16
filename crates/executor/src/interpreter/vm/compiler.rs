@@ -2,7 +2,8 @@
 
 use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::error::{err_kind, IResult};
-use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
+use levitas_core::ops::{apply_binary, apply_unary};
+use levitas_core::value::{validate_map_key, EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
 use levitas_stdlib::builtin_static;
 use levitas_syntax::ast::*;
 use std::cell::RefCell;
@@ -22,6 +23,59 @@ pub struct ModuleContext {
 pub struct RootOptions {
     pub flow_line_zero: bool,
     pub repl_result: bool,
+}
+
+/// Compile-time evaluation of pure scalar literal expressions. Returns None
+/// for anything with effects, non-scalar literals, or operations that would
+/// error (those fall back to runtime so line/error behavior is unchanged).
+fn try_const_eval(expr: &Expr) -> Option<Value> {
+    let scalar_ok = |v: &Value| matches!(v, Value::Number(_) | Value::Bool(_) | Value::None);
+    match &expr.kind {
+        ExprKind::NoneLit => Some(Value::None),
+        ExprKind::BoolLit(b) => Some(Value::Bool(*b)),
+        ExprKind::NumberLit(n) => Some(Value::Number(*n)),
+        ExprKind::StrLit(s) => Some(Value::str(s.clone())),
+        ExprKind::BytesLit(data) => Some(Value::bytes(data.clone())),
+        ExprKind::Paren(inner) => try_const_eval(inner),
+        ExprKind::Unary(op, operand) if !matches!(op, UnaryOp::Await) => {
+            let v = try_const_eval(operand)?;
+            if !scalar_ok(&v) {
+                return None;
+            }
+            apply_unary(*op, &v, expr.line).ok()
+        }
+        ExprKind::Binary(op, left, right) if !matches!(op, BinaryOp::And | BinaryOp::Or) => {
+            let l = try_const_eval(left)?;
+            let r = try_const_eval(right)?;
+            if !scalar_ok(&l) || !scalar_ok(&r) {
+                return None;
+            }
+            apply_binary(*op, &l, &r, expr.line).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Whether an expression is statically known to produce a boolean value.
+fn is_known_bool_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::BoolLit(_) => true,
+        ExprKind::Paren(inner) => is_known_bool_expr(inner),
+        ExprKind::Unary(UnaryOp::Not, _) => true,
+        ExprKind::Binary(op, _, _) => matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::In
+                | BinaryOp::And
+                | BinaryOp::Or
+        ),
+        _ => false,
+    }
 }
 
 /// Compile a whole module/snippet into immutable protos. Proto ids are
@@ -390,6 +444,30 @@ impl ScopeGraph {
 
 // ---- compiler -------------------------------------------------------------
 
+fn binary_const_opcode(op: BinaryOp) -> Option<u8> {
+    Some(match op {
+        BinaryOp::Add => OP_ADD_CONST,
+        BinaryOp::Sub => OP_SUB_CONST,
+        BinaryOp::Mul => OP_MUL_CONST,
+        BinaryOp::Div => OP_DIV_CONST,
+        BinaryOp::Rem => OP_REM_CONST,
+        BinaryOp::Pow => OP_POW_CONST,
+        BinaryOp::BitAnd => OP_BITAND_CONST,
+        BinaryOp::BitOr => OP_BITOR_CONST,
+        BinaryOp::BitXor => OP_BITXOR_CONST,
+        BinaryOp::Shl => OP_SHL_CONST,
+        BinaryOp::Shr => OP_SHR_CONST,
+        BinaryOp::Eq => OP_EQ_CONST,
+        BinaryOp::NotEq => OP_NOT_EQ_CONST,
+        BinaryOp::Lt => OP_LT_CONST,
+        BinaryOp::LtEq => OP_LT_EQ_CONST,
+        BinaryOp::Gt => OP_GT_CONST,
+        BinaryOp::GtEq => OP_GT_EQ_CONST,
+        BinaryOp::In => OP_IN_CONST,
+        BinaryOp::And | BinaryOp::Or => return None,
+    })
+}
+
 fn binary_opcode(op: BinaryOp) -> Option<u8> {
     Some(match op {
         BinaryOp::Add => OP_ADD,
@@ -431,6 +509,7 @@ struct JumpFixup {
 
 struct CForMeta {
     done_label: usize,
+    target_slot: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -626,6 +705,21 @@ impl<'a> FnCompiler<'a> {
 
     #[inline]
     fn emit(&mut self, op: u8, a: u32, b: u32, c: u32, line: usize) {
+        if op == OP_CLEAR_TEMPS && a <= 0xFF && b == 0 && c == 0 {
+            let len = self.code.len();
+            if len > 0 {
+                let last = self.code[len - 1];
+                let last_op = (last & 0xFF) as u8;
+                let last_is_wide_clear = len >= 2 && (self.code[len - 2] & 0xFF) as u8 == OP_WIDE;
+                let label_at_end = self.labels.iter().any(|l| *l == Some(len as u32));
+                if last_op == OP_CLEAR_TEMPS && !last_is_wide_clear && !label_at_end {
+                    let last_base = (last >> 8) & 0xFF;
+                    let merged = last_base.min(a);
+                    self.code[len - 1] = compact_word(OP_CLEAR_TEMPS, merged, 0, 0);
+                    return;
+                }
+            }
+        }
         if a <= 0xFF && b <= 0xFF && c <= 0xFF {
             self.push_word(compact_word(op, a, b, c), line);
             return;
@@ -664,6 +758,87 @@ impl<'a> FnCompiler<'a> {
             self.push_word(wide_prefix(0), line);
             self.push_word(value, line);
         }
+    }
+
+    /// Lower a condition expression directly to conditional branches,
+    /// short-circuiting and/or without materializing booleans.
+    fn compile_jump_if_false(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        expr: &Expr,
+        target: usize,
+        line: usize,
+    ) -> IResult<()> {
+        if let Some(value) = try_const_eval(expr) {
+            if !value.truthy() {
+                self.emit_jump(target, line);
+            }
+            return Ok(());
+        }
+        match &expr.kind {
+            ExprKind::Paren(inner) => return self.compile_jump_if_false(shared, inner, target, line),
+            ExprKind::Binary(BinaryOp::And, left, right) => {
+                self.compile_jump_if_false(shared, left, target, line)?;
+                return self.compile_jump_if_false(shared, right, target, line);
+            }
+            ExprKind::Binary(BinaryOp::Or, left, right) => {
+                let skip = self.add_label();
+                self.compile_jump_if_true(shared, left, skip, line)?;
+                self.compile_jump_if_false(shared, right, target, line)?;
+                self.place_label(skip);
+                return Ok(());
+            }
+            ExprKind::Unary(UnaryOp::Not, inner) => {
+                return self.compile_jump_if_true(shared, inner, target, line);
+            }
+            _ => {}
+        }
+        let mark = self.next_reg;
+        let v = self.compile_operand(shared, expr)?;
+        self.emit_jump_if_false(v, target, line);
+        self.release_to(mark);
+        Ok(())
+    }
+
+    fn compile_jump_if_true(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        expr: &Expr,
+        target: usize,
+        line: usize,
+    ) -> IResult<()> {
+        if let Some(value) = try_const_eval(expr) {
+            if value.truthy() {
+                self.emit_jump(target, line);
+            }
+            return Ok(());
+        }
+        match &expr.kind {
+            ExprKind::Paren(inner) => return self.compile_jump_if_true(shared, inner, target, line),
+            ExprKind::Binary(BinaryOp::And, left, right) => {
+                let done = self.add_label();
+                self.compile_jump_if_false(shared, left, done, line)?;
+                self.compile_jump_if_true(shared, right, target, line)?;
+                self.place_label(done);
+                return Ok(());
+            }
+            ExprKind::Binary(BinaryOp::Or, left, right) => {
+                self.compile_jump_if_true(shared, left, target, line)?;
+                return self.compile_jump_if_true(shared, right, target, line);
+            }
+            ExprKind::Unary(UnaryOp::Not, inner) => {
+                return self.compile_jump_if_false(shared, inner, target, line);
+            }
+            _ => {}
+        }
+        let mark = self.next_reg;
+        let v = self.compile_operand(shared, expr)?;
+        let skip = self.add_label();
+        self.emit_jump_if_false(v, skip, line);
+        self.emit_jump(target, line);
+        self.place_label(skip);
+        self.release_to(mark);
+        Ok(())
     }
 
     fn emit_jump_if_false(&mut self, reg: u16, label: usize, line: usize) {
@@ -763,6 +938,24 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    /// Compile a read-only expression into either a direct local slot (no
+    /// copy) or a freshly allocated temporary register. The caller releases
+    /// back to its saved mark after consuming the operand.
+    fn compile_operand(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> IResult<u16> {
+        let mut e = expr;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        if let ExprKind::Var(name) = &e.kind {
+            if let Some(slot) = shared.scope.local_slot(name) {
+                return Ok(slot);
+            }
+        }
+        let r = self.alloc_temp();
+        self.compile_expr(shared, expr, r)?;
+        Ok(r)
+    }
+
     fn emit_load_name(&mut self, shared: &SharedCtx<'_>, name: &str, dest: u16, line: usize) -> IResult<()> {
         if let Some(slot) = shared.scope.local_slot(name) {
             self.emit(OP_LOAD_LOCAL, dest as u32, slot as u32, 0, line);
@@ -819,7 +1012,11 @@ impl<'a> FnCompiler<'a> {
             module,
             base_proto_id: self.base_proto_id,
         };
+        let mut falls = true;
         for stmt in stmts {
+            if !falls {
+                break;
+            }
             let line = stmt.line;
             self.root_flow_line = line;
             let is_expr = matches!(stmt.kind, StmtKind::Expr(_));
@@ -836,21 +1033,24 @@ impl<'a> FnCompiler<'a> {
                     self.emit(OP_CLEAR_TEMPS, base, 0, 0, line);
                 }
                 debug_assert_eq!(self.next_reg, base);
+                falls = true;
             } else {
-                self.compile_stmt(&shared, stmt)?;
-                if self.has_repl_result {
+                falls = self.compile_stmt(&shared, stmt)?;
+                if self.has_repl_result && falls {
                     self.emit(OP_LOAD_NONE, 0, 0, 0, line);
                 }
             }
         }
         let last_line = stmts.last().map(|s| s.line).unwrap_or(0);
         if self.has_repl_result {
-            let trailing_expr = stmts.last().map(|s| matches!(s.kind, StmtKind::Expr(_))).unwrap_or(false);
-            if !trailing_expr {
-                self.emit(OP_LOAD_NONE, 0, 0, 0, last_line);
+            if falls {
+                let trailing_expr = stmts.last().map(|s| matches!(s.kind, StmtKind::Expr(_))).unwrap_or(false);
+                if !trailing_expr {
+                    self.emit(OP_LOAD_NONE, 0, 0, 0, last_line);
+                }
+                self.emit(OP_RETURN, 0, 0, 0, last_line);
             }
-            self.emit(OP_RETURN, 0, 0, 0, last_line);
-        } else {
+        } else if falls {
             self.emit(OP_RETURN_NONE, 0, 0, 0, last_line);
         }
         Ok(())
@@ -873,36 +1073,44 @@ impl<'a> FnCompiler<'a> {
                 self.place_label(skip);
             }
         }
-        self.compile_block(&shared, body)?;
-        let last_line = body.last().map(|s| s.line).unwrap_or(0);
-        self.emit(OP_RETURN_NONE, 0, 0, 0, last_line);
+        let falls = self.compile_block(&shared, body)?;
+        if falls {
+            let last_line = body.last().map(|s| s.line).unwrap_or(0);
+            self.emit(OP_RETURN_NONE, 0, 0, 0, last_line);
+        }
         Ok(())
     }
 
     // ---- statements --------------------------------------------------------
 
-    fn compile_block(&mut self, shared: &SharedCtx<'_>, stmts: &[Stmt]) -> IResult<()> {
+    /// Compile a statement list; returns whether normal execution can fall
+    /// through past the list (false when every path terminates).
+    fn compile_block(&mut self, shared: &SharedCtx<'_>, stmts: &[Stmt]) -> IResult<bool> {
+        let mut falls = true;
         for stmt in stmts {
-            self.compile_stmt(shared, stmt)?;
+            if !falls {
+                break;
+            }
+            falls = self.compile_stmt(shared, stmt)?;
         }
-        Ok(())
+        Ok(falls)
     }
 
-    fn compile_stmt(&mut self, shared: &SharedCtx<'_>, stmt: &Stmt) -> IResult<()> {
+    fn compile_stmt(&mut self, shared: &SharedCtx<'_>, stmt: &Stmt) -> IResult<bool> {
         let base = self.next_reg;
         let outer_used = self.stmt_used_temp;
         self.stmt_used_temp = false;
-        self.compile_stmt_inner(shared, stmt)?;
+        let falls = self.compile_stmt_inner(shared, stmt)?;
         let used = self.stmt_used_temp;
         self.stmt_used_temp = outer_used || used;
         debug_assert_eq!(self.next_reg, base, "statement leaked temporaries");
-        if used {
+        if falls && used {
             self.emit(OP_CLEAR_TEMPS, base, 0, 0, stmt.line);
         }
-        Ok(())
+        Ok(falls)
     }
 
-    fn compile_stmt_inner(&mut self, shared: &SharedCtx<'_>, stmt: &Stmt) -> IResult<()> {
+    fn compile_stmt_inner(&mut self, shared: &SharedCtx<'_>, stmt: &Stmt) -> IResult<bool> {
         let line = stmt.line;
         match &stmt.kind {
             StmtKind::Expr(expr) => {
@@ -910,42 +1118,50 @@ impl<'a> FnCompiler<'a> {
                 let dest = self.alloc_temp();
                 self.compile_expr(shared, expr, dest)?;
                 self.release_to(mark);
+                return Ok(true);
             }
             StmtKind::Assign { target, op, value } => {
                 self.compile_assign(shared, target, *op, value, line)?;
+                return Ok(true);
             }
             StmtKind::If { cond, then_body, else_body } => {
                 let mark = self.next_reg;
-                let cond_reg = self.alloc_temp();
-                self.compile_expr(shared, cond, cond_reg)?;
                 let else_label = self.add_label();
-                self.emit_jump_if_false(cond_reg, else_label, line);
-                self.compile_block(shared, then_body)?;
+                self.compile_jump_if_false(shared, cond, else_label, line)?;
+                self.release_to(mark);
+                let then_falls = self.compile_block(shared, then_body)?;
                 let end_label = self.add_label();
-                self.emit_jump(end_label, line);
+                // With no else body the then branch can simply fall through
+                // to the merge point; only a non-empty else needs a jump.
+                if then_falls && !else_body.is_empty() {
+                    self.emit_jump(end_label, line);
+                }
                 self.place_label(else_label);
-                self.compile_block(shared, else_body)?;
+                let else_falls = self.compile_block(shared, else_body)?;
                 self.place_label(end_label);
                 self.release_to(mark);
+                return Ok(then_falls || else_falls);
             }
             StmtKind::While { cond, body } => {
                 let mark = self.next_reg;
-                let cond_reg = self.alloc_temp();
                 let start = self.add_label();
                 self.place_label(start);
-                self.compile_expr(shared, cond, cond_reg)?;
                 let end = self.add_label();
-                self.emit_jump_if_false(cond_reg, end, line);
+                self.compile_jump_if_false(shared, cond, end, line)?;
+                self.release_to(mark);
                 self.loops.push(LoopCtx {
                     break_label: end,
                     continue_label: start,
                     finally_depth: self.finally_stack.len(),
                 });
-                self.compile_block(shared, body)?;
+                let body_falls = self.compile_block(shared, body)?;
                 self.loops.pop();
-                self.emit_loop_jump(start, line);
+                if body_falls {
+                    self.emit_loop_jump(start, line);
+                }
                 self.place_label(end);
                 self.release_to(mark);
+                return Ok(true);
             }
             StmtKind::For { pattern, iter, body } => {
                 let mark = self.next_reg;
@@ -966,6 +1182,10 @@ impl<'a> FnCompiler<'a> {
                         range_args.len() as u32,
                         range_line,
                     );
+                    // OP_FOR_RANGE_PREPARE consumes the argument registers;
+                    // reclaim them before compiling the loop body so body
+                    // temporaries start at base+4 and waterlines stay low.
+                    self.release_to(base as u32 + 4);
                 } else {
                     self.compile_expr(shared, iter, base)?;
                     self.emit(OP_FOR_PREPARE, base as u32, 0, 0, line);
@@ -974,21 +1194,34 @@ impl<'a> FnCompiler<'a> {
                 let start = self.add_label();
                 self.place_label(start);
                 let end = self.add_label();
+                let direct_slot = if let Some(name) = simple_binding_name(pattern) {
+                    match shared.bound_target(name)? {
+                        BindingTarget::Local(slot) => Some(slot),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let meta_idx = self.for_metas.len();
-                self.for_metas.push(CForMeta { done_label: end });
+                self.for_metas.push(CForMeta { done_label: end, target_slot: direct_slot });
                 let next_op = if is_range { OP_FOR_RANGE_NEXT } else { OP_FOR_NEXT };
                 self.emit(next_op, base as u32, meta_idx as u32, 0, line);
-                self.compile_loop_binding(shared, pattern, base, line)?;
+                if direct_slot.is_none() {
+                    self.compile_loop_binding(shared, pattern, base, line)?;
+                }
                 self.loops.push(LoopCtx {
                     break_label: end,
                     continue_label: start,
                     finally_depth: self.finally_stack.len(),
                 });
-                self.compile_block(shared, body)?;
+                let body_falls = self.compile_block(shared, body)?;
                 self.loops.pop();
-                self.emit_loop_jump(start, line);
+                if body_falls {
+                    self.emit_loop_jump(start, line);
+                }
                 self.place_label(end);
                 self.release_to(mark);
+                return Ok(true);
             }
             StmtKind::FnDef { name, params, body, is_async } => {
                 let mark = self.next_reg;
@@ -999,6 +1232,7 @@ impl<'a> FnCompiler<'a> {
                 self.emit(OP_MAKE_CLOSURE, dest as u32, global_child, 0, line);
                 self.emit_store_binding(shared, name, dest, line)?;
                 self.release_to(mark);
+                return Ok(true);
             }
             StmtKind::EnumDecl { name, variants } => {
                 let decl = EnumTypeVal {
@@ -1013,6 +1247,7 @@ impl<'a> FnCompiler<'a> {
                 self.load_const(dest, Value::EnumType(Rc::new(decl)), line);
                 self.emit_store_binding(shared, name, dest, line)?;
                 self.release_to(mark);
+                return Ok(true);
             }
             StmtKind::RecordDecl { name, fields } => {
                 let typ = RecordTypeVal { name: name.clone(), fields: fields.clone() };
@@ -1021,24 +1256,43 @@ impl<'a> FnCompiler<'a> {
                 self.load_const(dest, Value::RecordType(Rc::new(typ)), line);
                 self.emit_store_binding(shared, name, dest, line)?;
                 self.release_to(mark);
+                return Ok(true);
             }
             StmtKind::Return(expr) => {
                 let mark = self.next_reg;
-                let val_reg = self.alloc_temp();
-                match expr {
-                    Some(e) => self.compile_expr(shared, e, val_reg)?,
-                    None => self.emit(OP_LOAD_NONE, val_reg as u32, 0, 0, line),
-                }
                 let flow_line = if self.is_function { line } else { self.root_flow_line };
                 if let Some(ctx) = self.finally_stack.last().cloned() {
+                    let val_reg = match expr {
+                        Some(e) => self.compile_operand(shared, e)?,
+                        None => {
+                            let r = self.alloc_temp();
+                            self.emit(OP_LOAD_NONE, r as u32, 0, 0, line);
+                            r
+                        }
+                    };
                     self.emit(OP_SET_TRY_RETURN, ctx.try_id as u32, val_reg as u32, 0, flow_line);
                     self.emit_jump(ctx.finally_label, flow_line);
                 } else if self.is_function {
-                    self.emit(OP_RETURN, val_reg as u32, 0, 0, flow_line);
+                    match expr {
+                        Some(e) => {
+                            let val_reg = self.compile_operand(shared, e)?;
+                            self.emit(OP_RETURN, val_reg as u32, 0, 0, flow_line);
+                        }
+                        None => {
+                            self.emit(OP_RETURN_NONE, 0, 0, 0, flow_line);
+                        }
+                    }
                 } else {
+                    // Top-level return: evaluate the operand for errors and
+                    // side effects, then raise the flow-return signal.
+                    if let Some(e) = expr {
+                        let val_reg = self.alloc_temp();
+                        self.compile_expr(shared, e, val_reg)?;
+                    }
                     self.emit(OP_FLOW_RETURN, 0, 0, 0, flow_line);
                 }
                 self.release_to(mark);
+                return Ok(false);
             }
             StmtKind::Break | StmtKind::Continue => {
                 let is_break = matches!(stmt.kind, StmtKind::Break);
@@ -1087,20 +1341,23 @@ impl<'a> FnCompiler<'a> {
                 } else {
                     self.emit(flow_op, 0, 0, 0, flow_line);
                 }
+                return Ok(false);
             }
             StmtKind::Try { try_body, catch_binding, catch_body, finally_body } => {
-                self.compile_try(shared, try_body, catch_binding.as_deref(), catch_body.as_deref(), finally_body.as_deref(), line)?;
+                let falls = self.compile_try(shared, try_body, catch_binding.as_deref(), catch_body.as_deref(), finally_body.as_deref(), line)?;
+                return Ok(falls);
             }
             StmtKind::Throw(expr) => {
                 let mark = self.next_reg;
-                let val_reg = self.alloc_temp();
-                self.compile_expr(shared, expr, val_reg)?;
+                let val_reg = self.compile_operand(shared, expr)?;
                 self.emit(OP_THROW, val_reg as u32, 0, 0, line);
                 self.release_to(mark);
+                return Ok(false);
             }
-            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {}
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {
+                return Ok(true);
+            }
         }
-        Ok(())
     }
 
     fn push_pattern(&mut self, desc: PatternDesc) -> u32 {
@@ -1191,6 +1448,41 @@ impl<'a> FnCompiler<'a> {
             return Ok(());
         }
         if let ExprKind::Var(name) = &target.kind {
+            if let BindingTarget::Local(slot) = shared.bound_target(name)? {
+                if let Some(bop) = op.binary() {
+                    // Evaluate the RHS first (matching the existing order),
+                    // then update the local register in place. The VM computes
+                    // the binary result before writing the destination, so
+                    // dest == left operand is safe.
+                    if let Some(rhs_val) = try_const_eval(value) {
+                        let cidx = self.add_const(rhs_val);
+                        let opcode = binary_const_opcode(bop).expect("compound op is binary");
+                        self.emit(opcode, slot as u32, slot as u32, cidx, line);
+                    } else {
+                        let rhs = self.compile_operand(shared, value)?;
+                        let opcode = binary_opcode(bop).expect("compound op is binary");
+                        self.emit(opcode, slot as u32, slot as u32, rhs as u32, line);
+                    }
+                } else {
+                    // Destination-directed: write the value straight into the
+                    // local slot instead of temp -> STORE_LOCAL.
+                    self.compile_expr(shared, value, slot)?;
+                }
+                self.release_to(mark);
+                return Ok(());
+            }
+            if let Some(bop) = op.binary() {
+                if let Some(rhs_val) = try_const_eval(value) {
+                    let old = self.alloc_temp();
+                    self.emit_load_name(shared, name, old, line)?;
+                    let cidx = self.add_const(rhs_val);
+                    let opcode = binary_const_opcode(bop).expect("compound op is binary");
+                    self.emit(opcode, old as u32, old as u32, cidx, line);
+                    self.emit_store_binding(shared, name, old, line)?;
+                    self.release_to(mark);
+                    return Ok(());
+                }
+            }
             let rhs = self.alloc_temp();
             self.compile_expr(shared, value, rhs)?;
             if let Some(bop) = op.binary() {
@@ -1273,23 +1565,27 @@ impl<'a> FnCompiler<'a> {
         catch_body: Option<&[Stmt]>,
         finally_body: Option<&[Stmt]>,
         line: usize,
-    ) -> IResult<()> {
+    ) -> IResult<bool> {
         if finally_body.is_none() {
             let waterline = self.next_reg as u16;
             let try_start = self.code.len() as u32;
-            self.compile_block(shared, try_body)?;
+            let try_falls = self.compile_block(shared, try_body)?;
             let try_end = self.code.len() as u32;
             let skip = self.add_label();
-            self.emit_jump(skip, line);
+            if try_falls {
+                self.emit_jump(skip, line);
+            }
             let catch_label = self.add_label();
             self.place_label(catch_label);
             if let Some(name) = catch_binding {
                 self.emit_bind_caught(shared, name, line)?;
             }
             self.emit(OP_CLEAR_CAUGHT, 0, 0, 0, line);
-            if let Some(body) = catch_body {
-                self.compile_block(shared, body)?;
-            }
+            let catch_falls = if let Some(body) = catch_body {
+                self.compile_block(shared, body)?
+            } else {
+                true
+            };
             self.place_label(skip);
             self.handlers.push(CHandler {
                 start: try_start,
@@ -1298,7 +1594,7 @@ impl<'a> FnCompiler<'a> {
                 action: HandlerAction::Catch,
                 waterline,
             });
-            return Ok(());
+            return Ok(try_falls || catch_falls);
         }
 
         let try_id = self.try_count;
@@ -1315,12 +1611,19 @@ impl<'a> FnCompiler<'a> {
         self.finally_stack.push(FinallyCtx { try_id, finally_label });
 
         let try_start = self.code.len() as u32;
-        self.compile_block(shared, try_body)?;
+        let try_falls = self.compile_block(shared, try_body)?;
         let try_end = self.code.len() as u32;
-        self.emit(OP_SET_TRY_NORMAL, try_id as u32, 0, 0, line);
-        self.emit_jump(finally_label, line);
+        if try_falls {
+            self.emit(OP_SET_TRY_NORMAL, try_id as u32, 0, 0, line);
+            // Without a catch block the finally body immediately follows;
+            // otherwise jump over the catch block to reach it.
+            if catch_body.is_some() {
+                self.emit_jump(finally_label, line);
+            }
+        }
 
         let mut catch_range = None;
+        let mut catch_falls = false;
         if let Some(body) = catch_body {
             let catch_label = self.add_label();
             self.place_label(catch_label);
@@ -1329,34 +1632,39 @@ impl<'a> FnCompiler<'a> {
                 self.emit_bind_caught(shared, name, line)?;
             }
             self.emit(OP_CLEAR_CAUGHT, 0, 0, 0, line);
-            self.compile_block(shared, body)?;
+            catch_falls = self.compile_block(shared, body)?;
             let catch_end = self.code.len() as u32;
-            self.emit(OP_SET_TRY_NORMAL, try_id as u32, 0, 0, line);
-            self.emit_jump(finally_label, line);
+            if catch_falls {
+                // The finally body is laid out immediately after the catch
+                // block, so normal catch completion falls straight through.
+                self.emit(OP_SET_TRY_NORMAL, try_id as u32, 0, 0, line);
+            }
             catch_range = Some((catch_start, catch_end, catch_label));
         }
 
         self.finally_stack.pop();
         self.finally_body_loop_depths.push(self.loops.len());
         self.place_label(finally_label);
-        self.compile_block(shared, finally_body.expect("finally present"))?;
+        let finally_falls = self.compile_block(shared, finally_body.expect("finally present"))?;
         self.finally_body_loop_depths.pop();
 
-        let target_depth = loop_info.map(|(_, _, d)| d).unwrap_or(0);
-        let route_outer_jump = ctx_index > target_depth && outer.is_some();
-        let outer_jump = if route_outer_jump { outer } else { None };
-        let break_target = if route_outer_jump { None } else { loop_info.map(|(b, _, _)| b) };
-        let continue_target = if route_outer_jump { None } else { loop_info.map(|(_, c, _)| c) };
-        let meta_idx = self.finally_metas.len() as u32;
-        self.finally_metas.push(CFinallyMeta {
-            try_id,
-            after_label,
-            outer,
-            outer_jump,
-            break_target,
-            continue_target,
-        });
-        self.emit(OP_DISPATCH_FINALLY, meta_idx, 0, 0, line);
+        if finally_falls {
+            let target_depth = loop_info.map(|(_, _, d)| d).unwrap_or(0);
+            let route_outer_jump = ctx_index > target_depth && outer.is_some();
+            let outer_jump = if route_outer_jump { outer } else { None };
+            let break_target = if route_outer_jump { None } else { loop_info.map(|(b, _, _)| b) };
+            let continue_target = if route_outer_jump { None } else { loop_info.map(|(_, c, _)| c) };
+            let meta_idx = self.finally_metas.len() as u32;
+            self.finally_metas.push(CFinallyMeta {
+                try_id,
+                after_label,
+                outer,
+                outer_jump,
+                break_target,
+                continue_target,
+            });
+            self.emit(OP_DISPATCH_FINALLY, meta_idx, 0, 0, line);
+        }
         self.place_label(after_label);
 
         // Handlers: try body -> catch (if present) else finally; catch -> finally.
@@ -1384,7 +1692,7 @@ impl<'a> FnCompiler<'a> {
                 waterline,
             });
         }
-        Ok(())
+        Ok(finally_falls && (try_falls || catch_falls))
     }
 
     fn emit_bind_caught(&mut self, shared: &SharedCtx<'_>, name: &str, line: usize) -> IResult<()> {
@@ -1403,6 +1711,12 @@ impl<'a> FnCompiler<'a> {
 
     fn compile_expr(&mut self, shared: &SharedCtx<'_>, expr: &Expr, dest: u16) -> IResult<()> {
         let line = expr.line;
+        if matches!(&expr.kind, ExprKind::Unary(_, _) | ExprKind::Binary(_, _, _) | ExprKind::Paren(_)) {
+            if let Some(value) = try_const_eval(expr) {
+                self.load_const(dest, value, line);
+                return Ok(());
+            }
+        }
         match &expr.kind {
             ExprKind::NoneLit => self.emit(OP_LOAD_NONE, dest as u32, 0, 0, line),
             ExprKind::BoolLit(b) => {
@@ -1419,8 +1733,7 @@ impl<'a> FnCompiler<'a> {
                     match part {
                         FormattedPart::Text(t) => metas.push(FormatPartMeta::Text(t.clone())),
                         FormattedPart::Expr(e) => {
-                            let r = self.alloc_temp();
-                            self.compile_expr(shared, e, r)?;
+                            let r = self.compile_operand(shared, e)?;
                             metas.push(FormatPartMeta::Reg(r));
                         }
                     }
@@ -1457,7 +1770,12 @@ impl<'a> FnCompiler<'a> {
                         let kreg = base + (i * 2) as u16;
                         let vreg = kreg + 1;
                         self.compile_expr(shared, k, kreg)?;
-                        self.emit(OP_VALIDATE_MAP_KEY, kreg as u32, 0, 0, k.line);
+                        let key_is_valid_literal = try_const_eval(k)
+                            .map(|key| validate_map_key(&key, k.line).is_ok())
+                            .unwrap_or(false);
+                        if !key_is_valid_literal {
+                            self.emit(OP_VALIDATE_MAP_KEY, kreg as u32, 0, 0, k.line);
+                        }
                         self.compile_expr(shared, v, vreg)?;
                     }
                     self.emit(OP_MAKE_MAP, dest as u32, base as u32, pairs.len() as u32, line);
@@ -1466,15 +1784,14 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Unary(op, operand) => {
                 let mark = self.next_reg;
-                let r = self.alloc_temp();
-                self.compile_expr(shared, operand, r)?;
+                // Suspension point (SPEC 6.7): the scheduler saves the whole
+                // frame segment and resumes at the next instruction once the
+                // target task completes.
+                let r = self.compile_operand(shared, operand)?;
                 let opc = match op {
                     UnaryOp::Neg => OP_UNARY_NEG,
                     UnaryOp::Not => OP_UNARY_NOT,
                     UnaryOp::BitNot => OP_UNARY_BITNOT,
-                    // Suspension point (SPEC 6.7): the scheduler saves
-                    // the whole frame segment and resumes at the next
-                    // instruction once the target task completes.
                     UnaryOp::Await => OP_AWAIT,
                 };
                 self.emit(opc, dest as u32, r as u32, 0, line);
@@ -1482,14 +1799,17 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Binary(BinaryOp::And, left, right) => {
                 let mark = self.next_reg;
-                let l = self.alloc_temp();
-                self.compile_expr(shared, left, l)?;
+                let l = self.compile_operand(shared, left)?;
                 let false_label = self.add_label();
                 let end = self.add_label();
                 self.emit_jump_if_false(l, false_label, line);
-                let r = self.alloc_temp();
-                self.compile_expr(shared, right, r)?;
-                self.emit(OP_TRUTHY, dest as u32, r as u32, 0, line);
+                if is_known_bool_expr(right) {
+                    self.compile_expr(shared, right, dest)?;
+                } else {
+                    let r = self.alloc_temp();
+                    self.compile_expr(shared, right, r)?;
+                    self.emit(OP_TRUTHY, dest as u32, r as u32, 0, line);
+                }
                 self.emit_jump(end, line);
                 self.place_label(false_label);
                 self.emit(OP_LOAD_FALSE, dest as u32, 0, 0, line);
@@ -1498,37 +1818,44 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Binary(BinaryOp::Or, left, right) => {
                 let mark = self.next_reg;
-                let l = self.alloc_temp();
-                self.compile_expr(shared, left, l)?;
+                let l = self.compile_operand(shared, left)?;
                 let right_label = self.add_label();
                 let end = self.add_label();
                 self.emit_jump_if_false(l, right_label, line);
                 self.emit(OP_LOAD_TRUE, dest as u32, 0, 0, line);
                 self.emit_jump(end, line);
                 self.place_label(right_label);
-                let r = self.alloc_temp();
-                self.compile_expr(shared, right, r)?;
-                self.emit(OP_TRUTHY, dest as u32, r as u32, 0, line);
+                if is_known_bool_expr(right) {
+                    self.compile_expr(shared, right, dest)?;
+                } else {
+                    let r = self.alloc_temp();
+                    self.compile_expr(shared, right, r)?;
+                    self.emit(OP_TRUTHY, dest as u32, r as u32, 0, line);
+                }
                 self.place_label(end);
                 self.release_to(mark);
             }
             ExprKind::Binary(op, left, right) => {
                 let mark = self.next_reg;
-                let l = self.alloc_temp();
-                self.compile_expr(shared, left, l)?;
-                let r = self.alloc_temp();
-                self.compile_expr(shared, right, r)?;
-                let opc = binary_opcode(*op).expect("short-circuit handled");
-                self.emit(opc, dest as u32, l as u32, r as u32, line);
+                if let Some(rhs_val) = try_const_eval(right) {
+                    let l = self.compile_operand(shared, left)?;
+                    let cidx = self.add_const(rhs_val);
+                    let opc = binary_const_opcode(*op).expect("short-circuit handled");
+                    self.emit(opc, dest as u32, l as u32, cidx, line);
+                } else {
+                    let l = self.compile_operand(shared, left)?;
+                    let r = self.compile_operand(shared, right)?;
+                    let opc = binary_opcode(*op).expect("short-circuit handled");
+                    self.emit(opc, dest as u32, l as u32, r as u32, line);
+                }
                 self.release_to(mark);
             }
             ExprKind::IfExpr { cond, then_expr, else_expr } => {
                 let mark = self.next_reg;
-                let c = self.alloc_temp();
-                self.compile_expr(shared, cond, c)?;
                 let else_label = self.add_label();
                 let end = self.add_label();
-                self.emit_jump_if_false(c, else_label, line);
+                self.compile_jump_if_false(shared, cond, else_label, line)?;
+                self.release_to(mark);
                 self.compile_expr(shared, then_expr, dest)?;
                 self.emit_jump(end, line);
                 self.place_label(else_label);
@@ -1538,24 +1865,17 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Index(obj, idx) => {
                 let mark = self.next_reg;
-                let o = self.alloc_temp();
-                self.compile_expr(shared, obj, o)?;
-                let i = self.alloc_temp();
-                self.compile_expr(shared, idx, i)?;
+                let o = self.compile_operand(shared, obj)?;
+                let i = self.compile_operand(shared, idx)?;
                 self.emit(OP_GET_INDEX, dest as u32, o as u32, i as u32, line);
                 self.release_to(mark);
             }
             ExprKind::Slice { object, start, stop, step } => {
                 let mark = self.next_reg;
-                let o = self.alloc_temp();
-                self.compile_expr(shared, object, o)?;
+                let o = self.compile_operand(shared, object)?;
                 let eval = |c: &mut Self, e: &Option<Box<Expr>>| -> IResult<Option<u16>> {
                     match e {
-                        Some(e) => {
-                            let r = c.alloc_temp();
-                            c.compile_expr(shared, e, r)?;
-                            Ok(Some(r))
-                        }
+                        Some(e) => Ok(Some(c.compile_operand(shared, e)?)),
                         None => Ok(None),
                     }
                 };
@@ -1569,8 +1889,7 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Get(obj, name) => {
                 let mark = self.next_reg;
-                let o = self.alloc_temp();
-                self.compile_expr(shared, obj, o)?;
+                let o = self.compile_operand(shared, obj)?;
                 let n = self.add_name(name);
                 self.emit(OP_GET_ATTR, dest as u32, o as u32, n, line);
                 self.release_to(mark);
@@ -1729,39 +2048,70 @@ impl<'a> FnCompiler<'a> {
         let scrut_reg = self.alloc_temp();
         self.compile_expr(shared, scrutinee, scrut_reg)?;
         // Resolve every pattern head and build pattern descriptors before any
-        // arm is tested (matching the specified error precedence).
+        // arm is tested (matching the specified error precedence). Identical
+        // variant-head resolutions within one match share a single register.
+        let mut head_cache: HashMap<(Vec<String>, String, Vec<String>), u16> = HashMap::new();
         let mut pat_indices = Vec::with_capacity(arms.len());
         for arm in arms {
-            let desc = self.compile_match_pattern(shared, &arm.pattern, scrut_reg, line)?;
+            let desc = self.compile_match_pattern(shared, &arm.pattern, scrut_reg, line, &mut head_cache)?;
             pat_indices.push(self.push_pattern(desc));
         }
         let end = self.add_label();
+        let mut exhaustive = false;
         for (arm, pat_idx) in arms.iter().zip(pat_indices.into_iter()) {
-            let next = self.add_label();
-            let bool_reg = self.alloc_temp();
-            self.emit(OP_TEST_PATTERN, pat_idx, scrut_reg as u32, bool_reg as u32, line);
-            self.emit_jump_if_false(bool_reg, next, line);
-            self.release_to(self.next_reg - 1);
-            if let Some(guard) = &arm.guard {
-                let g = self.alloc_temp();
-                self.compile_expr(shared, guard, g)?;
-                self.emit_jump_if_false(g, next, line);
-                self.release_to(self.next_reg - 1);
+            if exhaustive {
+                break;
             }
-            match &arm.body {
+            let next = self.add_label();
+            let desc = self.patterns[pat_idx as usize].clone();
+            let always_matches = matches!(&desc, PatternDesc::Wildcard | PatternDesc::Binding { .. });
+            match &desc {
+                PatternDesc::Wildcard => {}
+                PatternDesc::Binding { target: BindingTarget::Local(slot) } => {
+                    // A binding pattern always succeeds; clone the scrutinee
+                    // straight into the local instead of running the generic
+                    // pattern tester + boolean branch.
+                    self.emit(OP_STORE_LOCAL, *slot as u32, scrut_reg as u32, 0, line);
+                }
+                _ => {
+                    let bool_mark = self.next_reg;
+                    let bool_reg = self.alloc_temp();
+                    self.emit(OP_TEST_PATTERN, pat_idx, scrut_reg as u32, bool_reg as u32, line);
+                    self.emit_jump_if_false(bool_reg, next, line);
+                    self.release_to(bool_mark);
+                }
+            }
+            if let Some(guard) = &arm.guard {
+                let gmark = self.next_reg;
+                self.compile_jump_if_false(shared, guard, next, line)?;
+                self.release_to(gmark);
+            }
+            let body_falls = match &arm.body {
                 MatchBody::Expr(e) => {
                     self.compile_expr(shared, e, dest)?;
+                    true
                 }
                 MatchBody::Block(stmts) => {
-                    self.compile_block(shared, stmts)?;
-                    let l = stmts.last().map(|s| s.line).unwrap_or(line);
-                    self.emit(OP_LOAD_NONE, dest as u32, 0, 0, l);
+                    let falls = self.compile_block(shared, stmts)?;
+                    if falls {
+                        let l = stmts.last().map(|s| s.line).unwrap_or(line);
+                        self.emit(OP_LOAD_NONE, dest as u32, 0, 0, l);
+                    }
+                    falls
                 }
+            };
+            let final_arm = always_matches && arm.guard.is_none();
+            if body_falls && !final_arm {
+                self.emit_jump(end, line);
             }
-            self.emit_jump(end, line);
+            if final_arm {
+                exhaustive = true;
+            }
             self.place_label(next);
         }
-        self.emit(OP_NO_MATCH, scrut_reg as u32, 0, 0, line);
+        if !exhaustive {
+            self.emit(OP_NO_MATCH, scrut_reg as u32, 0, 0, line);
+        }
         self.place_label(end);
         self.release_to(mark);
         Ok(())
@@ -1773,6 +2123,7 @@ impl<'a> FnCompiler<'a> {
         pat: &Pattern,
         scrut_reg: u16,
         line: usize,
+        head_cache: &mut HashMap<(Vec<String>, String, Vec<String>), u16>,
     ) -> IResult<PatternDesc> {
         let _ = scrut_reg;
         match pat {
@@ -1786,15 +2137,22 @@ impl<'a> FnCompiler<'a> {
             Pattern::StrLit(s) => Ok(PatternDesc::Literal(Value::str(s.clone()))),
             Pattern::BytesLit(d) => Ok(PatternDesc::Literal(Value::bytes(d.clone()))),
             Pattern::Variant { head, variant, fields } => {
-                let head_reg = self.alloc_temp();
-                self.emit_head_path(shared, head, head_reg, line)?;
                 let field_names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
-                let meta_idx = self.variant_heads.len() as u32;
-                self.variant_heads.push(VariantHeadMeta { variant: variant.clone(), fields: field_names });
-                self.emit(OP_RESOLVE_VARIANT_HEAD, head_reg as u32, meta_idx, 0, line);
+                let key = (head.clone(), variant.clone(), field_names.clone());
+                let head_reg = if let Some(existing) = head_cache.get(&key) {
+                    *existing
+                } else {
+                    let r = self.alloc_temp();
+                    self.emit_head_path(shared, head, r, line)?;
+                    let meta_idx = self.variant_heads.len() as u32;
+                    self.variant_heads.push(VariantHeadMeta { variant: variant.clone(), fields: field_names });
+                    self.emit(OP_RESOLVE_VARIANT_HEAD, r as u32, meta_idx, 0, line);
+                    head_cache.insert(key, r);
+                    r
+                };
                 let mut sub = Vec::with_capacity(fields.len());
                 for (fname, subpat) in fields {
-                    let d = self.compile_match_pattern(shared, subpat, scrut_reg, line)?;
+                    let d = self.compile_match_pattern(shared, subpat, scrut_reg, line, head_cache)?;
                     sub.push((fname.clone(), d));
                 }
                 Ok(PatternDesc::Variant { head_reg, variant: variant.clone(), fields: sub })
@@ -1885,7 +2243,10 @@ impl<'a> FnCompiler<'a> {
         }
         let mut for_metas = Vec::with_capacity(self.for_metas.len());
         for m in &self.for_metas {
-            for_metas.push(ForMeta { done_ip: label_pos(&self.labels, m.done_label)? });
+            for_metas.push(ForMeta {
+                done_ip: label_pos(&self.labels, m.done_label)?,
+                target_slot: m.target_slot,
+            });
         }
         let resolve_outer = |o: &Option<CFinallyOuter>| -> IResult<Option<FinallyOuter>> {
             match o {

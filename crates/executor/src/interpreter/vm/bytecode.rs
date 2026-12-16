@@ -100,6 +100,24 @@ pub const OP_AWAIT: u8 = 76;             // a=dest b=src (task suspension, SPEC 
 pub const OP_LOOP_JUMP: u8 = 77;         // signed 24-bit relative, loop back-edge (VM cancellation safepoint, SPEC 6.7)
 pub const OP_FOR_RANGE_PREPARE: u8 = 78; // a=base reg (4-reg block) b=arg_base c=arg_count (1..=3)
 pub const OP_FOR_RANGE_NEXT: u8 = 79;    // a=base reg b=for_meta_idx
+pub const OP_ADD_CONST: u8 = 80;        // a=dest b=left c=const_idx
+pub const OP_SUB_CONST: u8 = 81;
+pub const OP_MUL_CONST: u8 = 82;
+pub const OP_DIV_CONST: u8 = 83;
+pub const OP_REM_CONST: u8 = 84;
+pub const OP_POW_CONST: u8 = 85;
+pub const OP_BITAND_CONST: u8 = 86;
+pub const OP_BITOR_CONST: u8 = 87;
+pub const OP_BITXOR_CONST: u8 = 88;
+pub const OP_SHL_CONST: u8 = 89;
+pub const OP_SHR_CONST: u8 = 90;
+pub const OP_EQ_CONST: u8 = 91;
+pub const OP_NOT_EQ_CONST: u8 = 92;
+pub const OP_LT_CONST: u8 = 93;
+pub const OP_LT_EQ_CONST: u8 = 94;
+pub const OP_GT_CONST: u8 = 95;
+pub const OP_GT_EQ_CONST: u8 = 96;
+pub const OP_IN_CONST: u8 = 97;
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -184,6 +202,24 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_LOOP_JUMP => "LOOP_JUMP",
         OP_FOR_RANGE_PREPARE => "FOR_RANGE_PREPARE",
         OP_FOR_RANGE_NEXT => "FOR_RANGE_NEXT",
+        OP_ADD_CONST => "ADD_CONST",
+        OP_SUB_CONST => "SUB_CONST",
+        OP_MUL_CONST => "MUL_CONST",
+        OP_DIV_CONST => "DIV_CONST",
+        OP_REM_CONST => "REM_CONST",
+        OP_POW_CONST => "POW_CONST",
+        OP_BITAND_CONST => "BITAND_CONST",
+        OP_BITOR_CONST => "BITOR_CONST",
+        OP_BITXOR_CONST => "BITXOR_CONST",
+        OP_SHL_CONST => "SHL_CONST",
+        OP_SHR_CONST => "SHR_CONST",
+        OP_EQ_CONST => "EQ_CONST",
+        OP_NOT_EQ_CONST => "NOT_EQ_CONST",
+        OP_LT_CONST => "LT_CONST",
+        OP_LT_EQ_CONST => "LT_EQ_CONST",
+        OP_GT_CONST => "GT_CONST",
+        OP_GT_EQ_CONST => "GT_EQ_CONST",
+        OP_IN_CONST => "IN_CONST",
         _ => "UNKNOWN",
     }
 }
@@ -318,6 +354,9 @@ pub struct RaiseMeta {
 #[derive(Debug, Clone)]
 pub struct ForMeta {
     pub done_ip: u32,
+    /// Optional direct loop-variable local slot written by FOR_NEXT /
+    /// FOR_RANGE_NEXT instead of the generic base+3 result register.
+    pub target_slot: Option<u16>,
 }
 
 #[derive(Debug, Clone)]

@@ -341,6 +341,11 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_REM | OP_POW | OP_BITAND | OP_BITOR
         | OP_BITXOR | OP_SHL | OP_SHR | OP_EQ | OP_NOT_EQ | OP_LT | OP_LT_EQ | OP_GT
         | OP_GT_EQ | OP_IN => format!("{}, {}, {}", reg(a), reg(b), reg(c)),
+        OP_ADD_CONST | OP_SUB_CONST | OP_MUL_CONST | OP_DIV_CONST | OP_REM_CONST
+        | OP_POW_CONST | OP_BITAND_CONST | OP_BITOR_CONST | OP_BITXOR_CONST
+        | OP_SHL_CONST | OP_SHR_CONST | OP_EQ_CONST | OP_NOT_EQ_CONST
+        | OP_LT_CONST | OP_LT_EQ_CONST | OP_GT_CONST | OP_GT_EQ_CONST
+        | OP_IN_CONST => format!("{}, {}, {}", reg(a), reg(b), konst(proto, c)),
         OP_JUMP | OP_LOOP_JUMP => {
             let delta = sign_extend24(word >> 8);
             let target = ins.op_word_ip as i64 + delta as i64;
@@ -688,7 +693,10 @@ fn raise_meta(proto: &Proto, idx: u32) -> String {
 
 fn for_meta(proto: &Proto, idx: u32) -> String {
     match proto.for_metas.get(idx as usize) {
-        Some(m) => format!("for#{idx}(done_ip={})", m.done_ip),
+        Some(m) => match m.target_slot {
+            Some(slot) => format!("for#{idx}(done_ip={}, target={})", m.done_ip, local(proto, slot as u32)),
+            None => format!("for#{idx}(done_ip={})", m.done_ip),
+        },
         None => format!("for#{idx}"),
     }
 }
@@ -742,6 +750,37 @@ mod tests {
         assert!(text.contains("FOR_RANGE_PREPARE"));
         assert!(text.contains("FOR_RANGE_NEXT"));
         assert!(text.contains("(x)"));
+    }
+
+    #[test]
+    fn folds_constants_and_uses_direct_local_ops() {
+        let stmts = levitas_syntax::parse_source(
+            "function f(a) {\n  x = 10 + 20 - 3 * 4 / 2\n  a += 1\n  return a < 10\n}\n",
+        )
+        .unwrap();
+        let (protos, globals) = compile_for_disassembly(&stmts).unwrap();
+        let text = disassemble_protos(&protos, &globals);
+        let fn_proto = text.split("proto #1").nth(1).unwrap();
+        assert!(fn_proto.contains("LOAD_CONST") && fn_proto.contains("24"), "{fn_proto}");
+        assert!(fn_proto.contains("ADD_CONST"), "{fn_proto}");
+        assert!(fn_proto.contains("LT_CONST"), "{fn_proto}");
+        assert!(!fn_proto.contains("STORE_LOCAL"), "{fn_proto}");
+        assert!(!fn_proto.contains("CLEAR_TEMPS"), "{fn_proto}");
+    }
+
+    #[test]
+    fn removes_dead_code_and_match_boilerplate() {
+        let stmts = levitas_syntax::parse_source(
+            "function f(v) {\n  r = match v {\n    n if n > 10 => n\n    _ => 0\n  }\n  return r\n}\n",
+        )
+        .unwrap();
+        let (protos, globals) = compile_for_disassembly(&stmts).unwrap();
+        let text = disassemble_protos(&protos, &globals);
+        assert!(!text.contains("NO_MATCH"), "{text}");
+        assert!(text.contains("STORE_LOCAL"), "{text}"); // direct binding arm
+        // Explicit return: no unreachable implicit return tail.
+        let fn_proto = text.split("proto #1").nth(1).unwrap();
+        assert!(!fn_proto.contains("RETURN_NONE"), "{fn_proto}");
     }
 
     #[test]

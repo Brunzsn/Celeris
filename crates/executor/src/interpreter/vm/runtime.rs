@@ -191,6 +191,23 @@ pub(super) fn sign_extend16(raw: u32) -> i32 {
     }
 }
 
+/// Error for reading an unset register. Local slots are directly addressable
+/// operands in optimized bytecode, so an uninitialized local used as an
+/// operand must still report the standard undefined-local error instead of
+/// an internal register error.
+#[cold]
+fn unset_reg_error(proto: &Proto, reg: u32, line: usize) -> RuntimeError {
+    let idx = reg as usize;
+    if idx < proto.local_count as usize {
+        uninitialized_error(
+            line,
+            proto.local_names.get(idx).map(|s| s.as_str()).unwrap_or("<local>"),
+        )
+    } else {
+        err_kind(line, "value", "internal error: unset VM register")
+    }
+}
+
 impl Interpreter {
     // ---- compilation / entry points ---------------------------------------
 
@@ -748,10 +765,26 @@ impl Interpreter {
             .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
     }
 
-    fn reg_get_opt(&self, fi: usize, idx: Option<u16>) -> IResult<Option<Value>> {
+    /// Checked register read for operands that may be direct local slots.
+    #[inline]
+    fn reg_get_named(&self, fi: usize, proto: &Proto, idx: u32, line: usize) -> IResult<Value> {
+        self.vm_frames[fi]
+            .registers
+            .get(idx as usize)
+            .and_then(|v| v.clone())
+            .ok_or_else(|| unset_reg_error(proto, idx, line))
+    }
+
+    fn reg_get_opt_named(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        idx: Option<u16>,
+        line: usize,
+    ) -> IResult<Option<Value>> {
         match idx {
             None => Ok(None),
-            Some(r) => Ok(Some(self.reg_get(fi, r as u32)?)),
+            Some(r) => Ok(Some(self.reg_get_named(fi, proto, r as u32, line)?)),
         }
     }
 
@@ -2724,7 +2757,7 @@ impl Interpreter {
                 let out = {
                     let v = self.vm_frames[fi].registers[b as usize]
                         .as_ref()
-                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                        .ok_or_else(|| unset_reg_error(proto, b, line))?;
                     apply_unary(uop, v, line)?
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(out);
@@ -2756,10 +2789,44 @@ impl Interpreter {
                     let frame = &self.vm_frames[fi];
                     let l = frame.registers[b as usize]
                         .as_ref()
-                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                        .ok_or_else(|| unset_reg_error(proto, b, line))?;
                     let r = frame.registers[c as usize]
                         .as_ref()
-                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                        .ok_or_else(|| unset_reg_error(proto, c, line))?;
+                    apply_binary(bop, l, r, line)?
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(out);
+            }
+            OP_ADD_CONST | OP_SUB_CONST | OP_MUL_CONST | OP_DIV_CONST | OP_REM_CONST
+            | OP_POW_CONST | OP_BITAND_CONST | OP_BITOR_CONST | OP_BITXOR_CONST
+            | OP_SHL_CONST | OP_SHR_CONST | OP_EQ_CONST | OP_NOT_EQ_CONST | OP_LT_CONST
+            | OP_LT_EQ_CONST | OP_GT_CONST | OP_GT_EQ_CONST | OP_IN_CONST => {
+                let bop = match op {
+                    OP_ADD_CONST => BinaryOp::Add,
+                    OP_SUB_CONST => BinaryOp::Sub,
+                    OP_MUL_CONST => BinaryOp::Mul,
+                    OP_DIV_CONST => BinaryOp::Div,
+                    OP_REM_CONST => BinaryOp::Rem,
+                    OP_POW_CONST => BinaryOp::Pow,
+                    OP_BITAND_CONST => BinaryOp::BitAnd,
+                    OP_BITOR_CONST => BinaryOp::BitOr,
+                    OP_BITXOR_CONST => BinaryOp::BitXor,
+                    OP_SHL_CONST => BinaryOp::Shl,
+                    OP_SHR_CONST => BinaryOp::Shr,
+                    OP_EQ_CONST => BinaryOp::Eq,
+                    OP_NOT_EQ_CONST => BinaryOp::NotEq,
+                    OP_LT_CONST => BinaryOp::Lt,
+                    OP_LT_EQ_CONST => BinaryOp::LtEq,
+                    OP_GT_CONST => BinaryOp::Gt,
+                    OP_GT_EQ_CONST => BinaryOp::GtEq,
+                    _ => BinaryOp::In,
+                };
+                let out = {
+                    let frame = &self.vm_frames[fi];
+                    let l = frame.registers[b as usize]
+                        .as_ref()
+                        .ok_or_else(|| unset_reg_error(proto, b, line))?;
+                    let r = &proto.constants[c as usize];
                     apply_binary(bop, l, r, line)?
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(out);
@@ -2767,7 +2834,7 @@ impl Interpreter {
             OP_TRUTHY => {
                 let out = match &self.vm_frames[fi].registers[b as usize] {
                     Some(v) => v.truthy(),
-                    None => return Err(err_kind(line, "value", "internal error: unset VM register")),
+                    None => return Err(unset_reg_error(proto, b, line)),
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(Value::Bool(out));
             }
@@ -2787,7 +2854,7 @@ impl Interpreter {
             OP_JUMP_IF_FALSE => {
                 let truthy = match &self.vm_frames[fi].registers[a as usize] {
                     Some(v) => v.truthy(),
-                    None => return Err(err_kind(line, "value", "internal error: unset VM register")),
+                    None => return Err(unset_reg_error(proto, a, line)),
                 };
                 if !truthy {
                     let delta = sign_extend16(word >> 16);
@@ -2805,7 +2872,7 @@ impl Interpreter {
             OP_JUMP_IF_FALSE_ABS => {
                 let truthy = match &self.vm_frames[fi].registers[a as usize] {
                     Some(v) => v.truthy(),
-                    None => return Err(err_kind(line, "value", "internal error: unset VM register")),
+                    None => return Err(unset_reg_error(proto, a, line)),
                 };
                 if !truthy {
                     *ip = proto.code[actual_ip + 1] as usize;
@@ -2912,7 +2979,7 @@ impl Interpreter {
                         self.host_property(&base, name, line)?
                     }
                     Some(base) => get_attribute(base, name, line)?,
-                    None => return Err(err_kind(line, "value", "internal error: unset VM register")),
+                    None => return Err(unset_reg_error(proto, b, line)),
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(value);
             }
@@ -2921,20 +2988,20 @@ impl Interpreter {
                     let frame = &self.vm_frames[fi];
                     let base = frame.registers[b as usize]
                         .as_ref()
-                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                        .ok_or_else(|| unset_reg_error(proto, b, line))?;
                     let key = frame.registers[c as usize]
                         .as_ref()
-                        .ok_or_else(|| err_kind(line, "value", "internal error: unset VM register"))?;
+                        .ok_or_else(|| unset_reg_error(proto, c, line))?;
                     index_value(base, key, line)?
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(value);
             }
             OP_SLICE => {
                 let meta = &proto.slices[c as usize];
-                let base = self.reg_get(fi, b)?;
-                let start = self.reg_get_opt(fi, meta.start)?;
-                let stop = self.reg_get_opt(fi, meta.stop)?;
-                let step = self.reg_get_opt(fi, meta.step)?;
+                let base = self.reg_get_named(fi, proto, b, line)?;
+                let start = self.reg_get_opt_named(fi, proto, meta.start, line)?;
+                let stop = self.reg_get_opt_named(fi, proto, meta.stop, line)?;
+                let step = self.reg_get_opt_named(fi, proto, meta.step, line)?;
                 let value = index_slice(&base, start.as_ref(), stop.as_ref(), step.as_ref(), line)?;
                 self.reg_set(fi, a, value);
             }
@@ -2945,7 +3012,7 @@ impl Interpreter {
                     match part {
                         FormatPartMeta::Text(t) => out.push_str(t),
                         FormatPartMeta::Reg(r) => {
-                            let v = self.reg_get(fi, *r as u32)?;
+                            let v = self.reg_get_named(fi, proto, *r as u32, line)?;
                             out.push_str(&format!("{}", v));
                         }
                     }
@@ -3199,7 +3266,7 @@ impl Interpreter {
             }
             OP_SET_TRY_RETURN => {
                 let tid = a as usize;
-                let value = self.reg_get(fi, b)?;
+                let value = self.reg_get_named(fi, proto, b, line)?;
                 let state = &mut self.vm_frames[fi].try_states[tid];
                 state.completion = Completion::Return;
                 state.value = Some(value);
@@ -3324,7 +3391,7 @@ impl Interpreter {
                 return Err(err_kind(line, "immutable", format!("cannot assign to imported binding '{}'", name)));
             }
             OP_THROW => {
-                let value = self.reg_get(fi, a)?;
+                let value = self.reg_get_named(fi, proto, a, line)?;
                 return Err(match &value {
                     Value::Error(_) => RuntimeError::from_value(&value, line).expect("error checked"),
                     Value::Str(s) => err_kind(line, "user", (**s).clone()),
@@ -3332,7 +3399,7 @@ impl Interpreter {
                 });
             }
             OP_RETURN => {
-                let value = self.reg_get(fi, a)?;
+                let value = self.reg_get_named(fi, proto, a, line)?;
                 return self.vm_return_frame(value);
             }
             OP_RETURN_NONE => {
@@ -3359,7 +3426,7 @@ impl Interpreter {
                 {
                     self.exec_counters.awaits += 1;
                 }
-                let target = self.reg_get(fi, b)?;
+                let target = self.reg_get_named(fi, proto, b, line)?;
                 return self.vm_op_await(fi, a as u16, &target, line);
             }
             OP_FOR_PREPARE => {
@@ -3423,8 +3490,9 @@ impl Interpreter {
                     *ip = meta.done_ip as usize;
                 } else {
                     let next_remaining = remaining - 1;
+                    let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
                     let frame = &mut self.vm_frames[fi];
-                    frame.registers[base + 3] = Some(Value::int(cur));
+                    frame.registers[target] = Some(Value::int(cur));
                     frame.registers[base + 2] = Some(Value::int(next_remaining));
                     if next_remaining > 0 {
                         frame.registers[base] =
@@ -3435,6 +3503,7 @@ impl Interpreter {
             OP_FOR_NEXT => {
                 let base = a as usize;
                 let meta = &proto.for_metas[b as usize];
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
                 let is_host = matches!(
                     self.vm_frames[fi].registers.get(base).and_then(|v| v.as_ref()),
                     Some(Value::Host(h)) if h.descriptor().is_iterator()
@@ -3443,7 +3512,7 @@ impl Interpreter {
                     let iter_val = self.reg_get(fi, base as u32)?;
                     match self.host_iterator_step(&iter_val, line)? {
                         Some(item) => {
-                            self.vm_frames[fi].registers[base + 3] = Some(item);
+                            self.vm_frames[fi].registers[target] = Some(item);
                         }
                         None => *ip = meta.done_ip as usize,
                     }
@@ -3482,7 +3551,7 @@ impl Interpreter {
                     if let Some((item, next_state)) = next {
                         let frame = &mut self.vm_frames[fi];
                         frame.registers[base + 2] = Some(Value::int(next_state as i64));
-                        frame.registers[base + 3] = Some(item);
+                        frame.registers[target] = Some(item);
                     } else {
                         *ip = meta.done_ip as usize;
                     }
