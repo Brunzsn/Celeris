@@ -319,7 +319,8 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             // Iterate the source directly into a pre-sized outer Vec: no
             // intermediate items Vec and no clone of a list source. The
             // per-pair lists (Vec buffer + Rc box) -- and, for strings,
-            // each one-char Value::str (String buffer + Rc box) -- are
+            // each one-char Value::str (the Rc<str> box from the char
+            // slice) -- are
             // inherent to the returned representation.
             let out: Vec<Value> = match &args[0] {
                 Value::List(items) => {
@@ -379,7 +380,7 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             }
         }
         "now" => { arity("now()", args, &[0], line)?; Ok(Value::float(now_ms())) }
-        "args" => { arity("args()", args, &[0], line)?; Ok(Value::list(script_args.iter().cloned().map(Value::str_owned).collect())) }
+        "args" => { arity("args()", args, &[0], line)?; Ok(Value::list(script_args.iter().map(|s| Value::str(s)).collect())) }
         "exit" => {
             arity("exit()", args, &[0, 1], line)?;
             let code = if args.is_empty() { 0 } else { to_i64(&args[0], line, "exit() argument")? as i32 };

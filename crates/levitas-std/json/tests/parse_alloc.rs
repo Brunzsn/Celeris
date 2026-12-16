@@ -40,7 +40,7 @@ static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static SIZE_COUNT: AtomicUsize = AtomicUsize::new(0);
 // Allocation sizes seen while counting (every window below allocates
-// at most 128 times; the medium-shaped window is the largest at 99).
+// at most 128 times; the medium-shaped window is the largest at 67).
 static SIZES: [AtomicUsize; 128] = [
     AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
     AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),

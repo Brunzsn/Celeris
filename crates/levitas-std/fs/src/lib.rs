@@ -138,12 +138,14 @@ fn join_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     }
     // Every input is a valid-UTF-8 &str and push adds only
     // separators, so into_string succeeds and reuses the PathBuf
-    // buffer as the result String (no second copy). The lossy arm
-    // is unreachable from &str inputs but preserves the previous
+    // buffer as a temporary String, which str_owned then copies
+    // into the exact-fit Rc<str> box (buffer + box = 2 allocations
+    // in total, with no PathBuf growth). The lossy arm is
+    // unreachable from &str inputs but preserves the previous
     // lossy behaviour for any non-UTF-8 OS string.
     match out.into_os_string().into_string() {
         Ok(text) => Ok(Value::str_owned(text)),
-                Err(os) => Ok(Value::str_owned(os.to_string_lossy().into_owned())),
+        Err(os) => Ok(Value::str_owned(os.to_string_lossy().into_owned())),
     }
 }
 

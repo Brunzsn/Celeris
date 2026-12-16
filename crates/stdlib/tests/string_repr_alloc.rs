@@ -16,13 +16,25 @@
 //!   to_string() plus box was 2).
 //! - join() over string elements: 2 allocations (the pre-sized
 //!   output buffer plus the Rc<str> box from str_owned).
+//! - args(): 1 allocation per script argument (Rc<str> box from
+//!   the borrowed &String slice, #91 F1), plus the result list's
+//!   Vec buffer and Rc box.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use levitas_core::host::ScriptStdio;
 use levitas_core::Value;
-use levitas_stdlib::call_method_on_value;
+use levitas_stdlib::{call_builtin_with_stdio, call_method_on_value};
+
+struct SinkStdio;
+
+impl ScriptStdio for SinkStdio {
+    fn read_line(&mut self, _buf: &mut String) -> Result<usize, std::io::Error> { Ok(0) }
+    fn write(&mut self, _text: &str) -> Result<(), std::io::Error> { Ok(()) }
+    fn flush(&mut self) -> Result<(), std::io::Error> { Ok(()) }
+}
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -221,6 +233,23 @@ fn string_method_result_allocation_counts() {
         }
     });
     check("join", &s, 2, ITERATIONS);
+
+    // args(): 1 allocation per script argument (Rc<str> box from
+    // the borrowed &String slice) + result Vec buffer + list Rc
+    // box = 5 per call for 3 arguments, 0 reallocs.
+    let script_args: Vec<String> = vec!["one".to_string(), "two".to_string(), "three".to_string()];
+    let mut stdio = SinkStdio;
+    black_box(call_builtin_with_stdio("args", &[], 1, &script_args, &mut stdio).unwrap());
+    let (s, _) = measure(|| {
+        for _ in 0..ITERATIONS {
+            black_box(call_builtin_with_stdio("args", &[], 1, &script_args, &mut stdio).unwrap());
+        }
+    });
+    check("args", &s, 5, ITERATIONS);
+    assert_eq!(
+        call_builtin_with_stdio("args", &[], 1, &script_args, &mut stdio).unwrap(),
+        Value::list(vec![Value::str("one"), Value::str("two"), Value::str("three")])
+    );
 
     // Result contents (outside counting windows).
     let mut recv = spaced.clone();
