@@ -67,10 +67,12 @@
 //! to the guarded sweep's revalidation under that lock.
 //! `ChannelGraph` marks from externally referenced channels
 //! following `internal_channel_handles()` edges, then sweeps
-//! each candidate only after revalidating (under the candidate's
-//! lock: no external refs, no waiters, nothing in flight, internal
-//! count exactly the edges enumerated from the candidate set),
-//! repeating passes until a pass sweeps nothing.
+//! each candidate only after revalidating under all candidate
+//! locks simultaneously (no external refs, no waiters, nothing
+//! in flight, internal count exactly the edges enumerated from
+//! the candidate set in one pass over its snapshots), processing
+//! cascade releases through a worklist over those recorded
+//! candidate edges instead of restarting full passes.
 //!
 //! Fixed lock ordering (never inverted anywhere in this module):
 //! 1. `ChannelGraph` registry lock — never held while locking a
@@ -1901,9 +1903,12 @@ impl ChannelShared {
             .iter()
             .chain(state.senders.iter().map(|sender| &sender.snapshot))
         {
-            for target in snapshot.channel_handles() {
-                if seen.insert(Arc::as_ptr(&target) as usize) {
-                    out.push(target);
+            // Borrowed distinct handles: clone an Arc only when this
+            // channel first references that target (no strong-count
+            // churn for discarded duplicates).
+            for target in snapshot.channel_handle_refs() {
+                if seen.insert(Arc::as_ptr(target) as usize) {
+                    out.push(target.clone());
                 }
             }
         }
@@ -2195,27 +2200,35 @@ impl ChannelGraph {
     /// anywhere; dead weak entries are pruned.
     pub fn live_channels(&self) -> Vec<Arc<ChannelShared>> {
         let mut channels = lock(&self.channels);
-        channels.retain(|_, weak| weak.upgrade().is_some());
-        channels
-            .values()
-            .filter_map(|weak| weak.upgrade())
-            .collect()
+        let mut out = Vec::with_capacity(channels.len());
+        // One upgrade per entry: collect live strong handles and
+        // prune dead weak entries in the same pass.
+        channels.retain(|_, weak| match weak.upgrade() {
+            Some(shared) => {
+                out.push(shared);
+                true
+            }
+            None => false,
+        });
+        out
     }
 
     pub fn registered_count(&self) -> usize {
         self.live_channels().len()
     }
 
-    /// Mark phase: allocation keys of every channel reachable from a
-    /// channel with a positive external reference count, following
+    /// Mark phase over an already-collected live-channel list:
+    /// allocation keys of every channel reachable from a channel
+    /// with a positive external reference count, following
     /// internal edges. Unregistered targets reached by an edge are
     /// included and traversed (their own edges are read directly).
-    pub fn mark_reachable(&self) -> HashSet<usize> {
-        let mut visited: HashSet<usize> = HashSet::new();
+    /// Each visited channel's snapshots are enumerated once.
+    fn mark_reachable_from(live: &[Arc<ChannelShared>]) -> HashSet<usize> {
+        let mut visited: HashSet<usize> = HashSet::with_capacity(live.len());
         let mut pending: VecDeque<Arc<ChannelShared>> = VecDeque::new();
-        for channel in self.live_channels() {
-            if channel.external_ref_count() > 0 && visited.insert(Self::key(&channel)) {
-                pending.push_back(channel);
+        for channel in live {
+            if channel.external_ref_count() > 0 && visited.insert(Self::key(channel)) {
+                pending.push_back(channel.clone());
             }
         }
         while let Some(channel) = pending.pop_front() {
@@ -2228,6 +2241,34 @@ impl ChannelGraph {
         visited
     }
 
+    /// Mark phase: allocation keys of every channel reachable from a
+    /// channel with a positive external reference count, following
+    /// internal edges. Unregistered targets reached by an edge are
+    /// included and traversed (their own edges are read directly).
+    pub fn mark_reachable(&self) -> HashSet<usize> {
+        Self::mark_reachable_from(&self.live_channels())
+    }
+
+    /// Guarded-sweep revalidation for one candidate, evaluated
+    /// under all candidate locks from counters captured at the
+    /// start of the locked epoch (and, for worklist dependents,
+    /// predicted counters after subtracting the swept
+    /// predecessors' recorded edges from both sides).
+    fn candidate_still_unreachable(
+        state: &ChannelState,
+        external_refs: u64,
+        in_flight_edges: u64,
+        internal_refs: i64,
+        expected_internal_from_candidates: i64,
+    ) -> bool {
+        !state.swept
+            && external_refs == 0
+            && in_flight_edges == 0
+            && state.senders.is_empty()
+            && state.receivers.is_empty()
+            && internal_refs == expected_internal_from_candidates
+    }
+
     pub fn is_reachable(&self, shared: &Arc<ChannelShared>) -> bool {
         self.mark_reachable().contains(&Self::key(shared))
     }
@@ -2237,93 +2278,162 @@ impl ChannelGraph {
     /// them. Channels with live waiters are never swept: a waiting
     /// entry holds an external reference, so such channels mark.
     ///
-    /// Each pass locks *all* candidates simultaneously (fixed
-    /// inner-address order — the same order multi-endpoint
-    /// registration uses), revalidates every candidate under all of
-    /// those locks (external refs zero, no waiters, no delivery in
-    /// flight, internal-ref count exactly the edges enumerated from
-    /// the candidate set's queued/waiting snapshots), and clears the
-    /// still-unreachable ones before releasing any lock. No waiter
+    /// One mark over one live-channel list, then one locked epoch:
+    /// all candidates are locked simultaneously (fixed
+    /// inner-address order, the same order multi-endpoint
+    /// registration uses). Candidate-to-candidate edge counts are
+    /// computed in a single pass over every candidate queued and
+    /// waiting snapshot (distinct handles per snapshot, looked up
+    /// in O(1) by allocation identity, recorded as outgoing
+    /// edges), instead of rescanning every snapshot once per
+    /// candidate. Every candidate is revalidated under all of
+    /// those locks (external refs zero, no waiters, no delivery
+    /// in flight, internal-ref count exactly the edges enumerated
+    /// from the candidate set), and the still-unreachable ones
+    /// are cleared before any lock is released, through a
+    /// worklist seeded in lock order: sweeping a candidate
+    /// subtracts its recorded edges from each dependent predicted
+    /// internal and expected counts and revalidates that dependent
+    /// under the same locks, so cascade releases are processed in
+    /// place, one recorded edge per dependent visit, instead of
+    /// restarting a full mark-and-scan pass per layer. No waiter
     /// registration, delivery pop, or edge conversion on any
     /// candidate can interleave with the check-and-clear, so a
     /// channel that became live after the mark is never swept.
-    /// Passes repeat until a pass sweeps nothing, so releases from
-    /// one pass unblock candidates in the next.
+    /// Deferred edge releases, snapshot drops, and unregistering
+    /// run after all candidate locks are released, in the
+    /// original clear order.
     pub fn sweep_unreachable(&self) -> ChannelGraphSweepReport {
         let mut report = ChannelGraphSweepReport::default();
-        loop {
-            let live = self.live_channels();
-            let reachable = self.mark_reachable();
-            let mut candidates: Vec<Arc<ChannelShared>> = live
-                .into_iter()
-                .filter(|channel| !reachable.contains(&Self::key(channel)))
+        let live = self.live_channels();
+        let reachable = Self::mark_reachable_from(&live);
+        let mut candidates: Vec<Arc<ChannelShared>> = live
+            .into_iter()
+            .filter(|channel| !reachable.contains(&Self::key(channel)))
+            .collect();
+        if candidates.is_empty() {
+            return report;
+        }
+        candidates.sort_by_key(|channel| Arc::as_ptr(&channel.inner) as usize);
+        let candidate_count = candidates.len();
+        let candidate_index_by_key: HashMap<usize, usize> = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, channel)| (Self::key(channel), index))
+            .collect();
+        let swept: Vec<Arc<ChannelShared>> = {
+            let mut guards: Vec<MutexGuard<'_, ChannelState>> = candidates
+                .iter()
+                .map(|channel| lock(&channel.inner.state))
                 .collect();
-            if candidates.is_empty() {
-                break;
-            }
-            candidates.sort_by_key(|channel| Arc::as_ptr(&channel.inner) as usize);
-            let swept: Vec<Arc<ChannelShared>> = {
-                let mut guards: Vec<MutexGuard<'_, ChannelState>> = candidates
+            // One pass over all candidate snapshots: count distinct
+            // candidate-to-candidate edges per target and record
+            // each source candidate outgoing target indexes (one
+            // entry per (snapshot, target) incidence) for the
+            // worklist. i64 counters let a dependent predicted
+            // internal and expected counts move together when a
+            // predecessor is swept, preserving the equality check
+            // exactly without saturation artifacts.
+            let mut expected: Vec<i64> = vec![0; candidate_count];
+            let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); candidate_count];
+            for (source, state) in guards.iter().enumerate() {
+                let snapshots = state
+                    .queue
                     .iter()
-                    .map(|channel| lock(&channel.inner.state))
-                    .collect();
-                let mut effects = Effects::default();
-                let mut to_sweep: Vec<usize> = Vec::new();
-                for (index, channel) in candidates.iter().enumerate() {
-                    // Edges into this candidate from the candidate
-                    // set, enumerated under all candidate locks.
-                    let expected: u64 = guards
-                        .iter()
-                        .flat_map(|state| {
-                            state
-                                .queue
-                                .iter()
-                                .chain(state.senders.iter().map(|sender| &sender.snapshot))
-                        })
-                        .filter(|snapshot| snapshot.contains_channel(channel))
-                        .count() as u64;
-                    let state = &*guards[index];
-                    let still_unreachable = !state.swept
-                        && channel.inner.external_refs.load(SeqCst) == 0
-                        && channel.inner.in_flight_edges.load(SeqCst) == 0
-                        && state.senders.is_empty()
-                        && state.receivers.is_empty()
-                        && channel.inner.internal_refs.load(SeqCst) == expected;
-                    if still_unreachable {
-                        to_sweep.push(index);
+                    .chain(state.senders.iter().map(|sender| &sender.snapshot));
+                for snapshot in snapshots {
+                    for target in snapshot.channel_handle_refs() {
+                        if let Some(&target_index) =
+                            candidate_index_by_key.get(&(Arc::as_ptr(target) as usize))
+                        {
+                            expected[target_index] += 1;
+                            outgoing[source].push(target_index);
+                        }
                     }
                 }
-                if to_sweep.is_empty() {
-                    Vec::new()
-                } else {
-                    for &index in &to_sweep {
-                        let swept_one = clear_locked(
-                            &candidates[index].inner,
-                            &mut *guards[index],
-                            &mut effects,
-                        );
-                        report.channels_swept += 1;
-                        report.buffered_dropped += swept_one.buffered_dropped;
-                        report.waiting_senders_dropped += swept_one.waiting_senders_dropped;
-                        report.waiting_receivers_dropped += swept_one.waiting_receivers_dropped;
-                        report.internal_edges_released += swept_one.internal_edges_released;
-                        candidates[index].inner.changed.notify_all();
-                    }
-                    let swept_arcs: Vec<Arc<ChannelShared>> = to_sweep
-                        .iter()
-                        .map(|&index| candidates[index].clone())
-                        .collect();
-                    drop(guards);
-                    finish_effects(effects);
-                    swept_arcs
+            }
+            // Counter snapshot for this locked epoch. External,
+            // internal, waiter, and swept state can only change
+            // under these locks (all held), so only lock-free
+            // in-flight claims can move concurrently, exactly as
+            // with the previous per-candidate loads.
+            let mut external_refs: Vec<u64> = Vec::with_capacity(candidate_count);
+            let mut in_flight: Vec<u64> = Vec::with_capacity(candidate_count);
+            let mut internal_refs: Vec<i64> = Vec::with_capacity(candidate_count);
+            for channel in &candidates {
+                external_refs.push(channel.inner.external_refs.load(SeqCst));
+                in_flight.push(channel.inner.in_flight_edges.load(SeqCst));
+                internal_refs.push(channel.inner.internal_refs.load(SeqCst) as i64);
+            }
+            let mut effects = Effects::default();
+            let mut swept_arcs: Vec<Arc<ChannelShared>> = Vec::new();
+            let mut swept_flag: Vec<bool> = vec![false; candidate_count];
+            let mut enqueued: Vec<bool> = vec![false; candidate_count];
+            let mut worklist: VecDeque<usize> = VecDeque::new();
+            for index in 0..candidate_count {
+                if Self::candidate_still_unreachable(
+                    &guards[index],
+                    external_refs[index],
+                    in_flight[index],
+                    internal_refs[index],
+                    expected[index],
+                ) {
+                    enqueued[index] = true;
+                    worklist.push_back(index);
                 }
-            };
-            if swept.is_empty() {
-                break;
             }
-            for channel in &swept {
-                self.unregister(channel);
+            while let Some(index) = worklist.pop_front() {
+                if swept_flag[index] {
+                    continue;
+                }
+                swept_flag[index] = true;
+                let swept_one =
+                    clear_locked(&candidates[index].inner, &mut guards[index], &mut effects);
+                report.channels_swept += 1;
+                report.buffered_dropped += swept_one.buffered_dropped;
+                report.waiting_senders_dropped += swept_one.waiting_senders_dropped;
+                report.waiting_receivers_dropped += swept_one.waiting_receivers_dropped;
+                report.internal_edges_released += swept_one.internal_edges_released;
+                candidates[index].inner.changed.notify_all();
+                swept_arcs.push(candidates[index].clone());
+                // Cascade: this candidate queued and waiting
+                // snapshots are being dropped, so each dependent
+                // actual internal count will fall by its recorded
+                // edges from here (deferred release, applied
+                // after the locks drop) and its expected count
+                // falls by the same amount. Revalidate dependents
+                // in place under the still-held locks instead of
+                // restarting the scan.
+                for target_index in std::mem::take(&mut outgoing[index]) {
+                    if swept_flag[target_index] {
+                        continue;
+                    }
+                    internal_refs[target_index] -= 1;
+                    expected[target_index] -= 1;
+                    if !enqueued[target_index]
+                        && Self::candidate_still_unreachable(
+                            &guards[target_index],
+                            external_refs[target_index],
+                            in_flight[target_index],
+                            internal_refs[target_index],
+                            expected[target_index],
+                        )
+                    {
+                        enqueued[target_index] = true;
+                        worklist.push_back(target_index);
+                    }
+                }
             }
+            if swept_arcs.is_empty() {
+                Vec::new()
+            } else {
+                drop(guards);
+                finish_effects(effects);
+                swept_arcs
+            }
+        };
+        for channel in &swept {
+            self.unregister(channel);
         }
         report
     }
@@ -2885,5 +2995,246 @@ mod tests {
             other => panic!("expected Received from last endpoint, got {other:?}"),
         }
         assert_eq!(channels[last].external_ref_count(), 1);
+    }
+
+    /// Channel-graph sweep must scale near-linearly in the
+    /// unreachable candidate count C (#50): the previous sweep
+    /// recomputed the expected internal count of every candidate
+    /// by rescanning every candidate queued and waiting snapshot
+    /// (O(C*C*Q) per pass) and restarted full mark/scan passes
+    /// after sweeping, so per-candidate sweep cost grew with C.
+    /// Best-of-many timings (the minimum is robust to scheduler
+    /// pauses) for N and 4N candidates, each channel queueing
+    /// several messages referencing the next channel in a cycle,
+    /// must have comparable per-candidate cost: a one-pass count
+    /// plus worklist predicts a ratio near 1, while the previous
+    /// per-candidate rescan predicts roughly 4.
+    #[test]
+    fn channel_graph_sweep_scales_near_linearly_in_candidates() {
+        use std::time::{Duration, Instant};
+
+        const SMALL: usize = 1024;
+        const LARGE: usize = 4096;
+        const MESSAGES: usize = 2;
+        const WARMUP_REPS: usize = 2;
+        const REPS: usize = 11;
+
+        // A registered cycle: each channel queues MESSAGES snapshots
+        // referencing the next channel, then every creation
+        // external reference is released, so the whole cycle is one
+        // unreachable candidate set with N*MESSAGES buffered
+        // snapshots and internal edges.
+        let build_cycle =
+            |n: usize, messages: usize, id_base: u64| -> (ChannelGraph, Vec<Arc<ChannelShared>>) {
+                let graph = ChannelGraph::new();
+                let channels: Vec<Arc<ChannelShared>> = (0..n)
+                    .map(|index| {
+                        Arc::new(ChannelShared::new_with_capacity(
+                            id_base + index as u64,
+                            messages,
+                        ))
+                    })
+                    .collect();
+                for channel in &channels {
+                    graph.register(channel);
+                }
+                for (index, channel) in channels.iter().enumerate() {
+                    let target = &channels[(index + 1) % n];
+                    for message in 0..messages {
+                        let held = Value::list(vec![
+                            Value::int(message as i64),
+                            Value::channel_with_shared(target.clone()),
+                        ]);
+                        assert!(matches!(
+                            channel.try_send(snap_value(&held), false),
+                            Ok(TrySend::Committed)
+                        ));
+                    }
+                }
+                for channel in &channels {
+                    assert!(channel.release_external_ref().reached_zero);
+                }
+                (graph, channels)
+            };
+
+        let timed_sweep = |n: usize, messages: usize, reps: usize| -> Duration {
+            let mut best = Duration::MAX;
+            for rep in 0..reps {
+                let (graph, channels) = build_cycle(n, messages, 900_000 + rep as u64 * 10_000);
+                let start = Instant::now();
+                let report = graph.sweep_unreachable();
+                let elapsed = start.elapsed();
+                assert_eq!(report.channels_swept, n);
+                assert_eq!(report.buffered_dropped, n * messages);
+                assert_eq!(report.internal_edges_released, n * messages);
+                assert_eq!(report.waiting_senders_dropped, 0);
+                assert_eq!(report.waiting_receivers_dropped, 0);
+                for channel in &channels {
+                    assert!(channel.is_swept());
+                    assert_eq!(channel.internal_ref_count(), 0);
+                }
+                assert_eq!(graph.registered_count(), 0);
+                best = best.min(elapsed);
+            }
+            best
+        };
+
+        timed_sweep(SMALL, MESSAGES, WARMUP_REPS);
+        timed_sweep(LARGE, MESSAGES, WARMUP_REPS);
+        let small_best = timed_sweep(SMALL, MESSAGES, REPS);
+        let large_best = timed_sweep(LARGE, MESSAGES, REPS);
+        let small_per_candidate = small_best / SMALL as u32;
+        let large_per_candidate = large_best / LARGE as u32;
+        eprintln!(
+            "channel graph sweep: N={SMALL} best={small_best:?} ({small_per_candidate:?}/candidate), N={LARGE} best={large_best:?} ({large_per_candidate:?}/candidate)"
+        );
+        assert!(
+            large_per_candidate <= small_per_candidate * 2,
+            "per-candidate sweep cost grew superlinearly: N={SMALL} {small_per_candidate:?}/candidate vs N={LARGE} {large_per_candidate:?}/candidate"
+        );
+
+        // Exact deterministic end state on a fresh cycle, including
+        // no leaked strong references once the test handles drop.
+        let (graph, channels) = build_cycle(128, 3, 700_000);
+        let weaks: Vec<_> = channels
+            .iter()
+            .map(|channel| Arc::downgrade(channel))
+            .collect();
+        let report = graph.sweep_unreachable();
+        assert_eq!(report.channels_swept, 128);
+        assert_eq!(report.buffered_dropped, 384);
+        assert_eq!(report.internal_edges_released, 384);
+        assert_eq!(graph.registered_count(), 0);
+        drop(channels);
+        for weak in &weaks {
+            assert!(weak.upgrade().is_none(), "swept cycle leaked a strong ref");
+        }
+    }
+
+    /// Graph-level guarded revalidation: a candidate cycle whose
+    /// channels gain in-flight delivery claims (simulated directly,
+    /// as in the single-channel guarded tests) is refused under
+    /// the candidate locks, untouched; once the claims settle the
+    /// same sweep sweeps the whole cycle with exact counts.
+    #[test]
+    fn graph_sweep_refuses_candidates_with_in_flight_edges() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let graph = ChannelGraph::new();
+        let a = Arc::new(ChannelShared::new_with_capacity(41, 1));
+        let b = Arc::new(ChannelShared::new_with_capacity(42, 1));
+        graph.register(&a);
+        graph.register(&b);
+        a.try_send(snap_value(&Value::channel_with_shared(b.clone())), false)
+            .expect("a queues b");
+        b.try_send(snap_value(&Value::channel_with_shared(a.clone())), false)
+            .expect("b queues a");
+        assert!(a.release_external_ref().reached_zero);
+        assert!(b.release_external_ref().reached_zero);
+
+        atomic_inc(&a.inner.in_flight_edges);
+        atomic_inc(&b.inner.in_flight_edges);
+        assert_eq!(a.inner.in_flight_edges.load(SeqCst), 1);
+        assert_eq!(b.inner.in_flight_edges.load(SeqCst), 1);
+        let refused = graph.sweep_unreachable();
+        assert_eq!(refused.channels_swept, 0);
+        assert_eq!(refused.buffered_dropped, 0);
+        assert_eq!(refused.internal_edges_released, 0);
+        assert!(!a.is_swept() && !b.is_swept());
+        assert_eq!(a.queued_count(), 1);
+        assert_eq!(b.queued_count(), 1);
+        assert_eq!(graph.registered_count(), 2);
+
+        atomic_dec(&a.inner.in_flight_edges);
+        atomic_dec(&b.inner.in_flight_edges);
+        let report = graph.sweep_unreachable();
+        assert_eq!(report.channels_swept, 2);
+        assert_eq!(report.buffered_dropped, 2);
+        assert_eq!(report.internal_edges_released, 2);
+        assert!(a.is_swept() && b.is_swept());
+        assert_eq!(a.internal_ref_count(), 0);
+        assert_eq!(b.internal_ref_count(), 0);
+        assert_eq!(graph.registered_count(), 0);
+    }
+
+    /// Graph-level guarded revalidation: a candidate with a live
+    /// waiter entry is refused under the candidate locks even when
+    /// its external count reads zero (the entry state is rechecked
+    /// directly, isolating the no-waiters condition). Its
+    /// unreachable predecessor still sweeps exactly; cancelling
+    /// the waiter then lets the candidate sweep.
+    #[test]
+    fn graph_sweep_refuses_candidate_with_waiter_entry() {
+        let graph = ChannelGraph::new();
+        let a = Arc::new(ChannelShared::new_with_capacity(51, 1));
+        let b = Arc::new(ChannelShared::new_with_capacity(52, 1));
+        graph.register(&a);
+        graph.register(&b);
+        // a queues a snapshot referencing b; b itself is empty.
+        a.try_send(snap_value(&Value::channel_with_shared(b.clone())), false)
+            .expect("a queues b");
+        assert!(a.release_external_ref().reached_zero);
+        assert!(b.release_external_ref().reached_zero);
+
+        let waiter = match b.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        assert_eq!(b.waiting_receiver_count(), 1);
+        // Isolate the waiter-entry check: drop the waiter-held
+        // external reference directly so the mark phase sees zero
+        // while the entry remains registered.
+        assert!(b.release_external_ref().reached_zero);
+        assert_eq!(b.external_ref_count(), 0);
+
+        let refused = graph.sweep_unreachable();
+        assert_eq!(refused.channels_swept, 1, "only the predecessor sweeps");
+        assert_eq!(refused.buffered_dropped, 1);
+        assert_eq!(refused.internal_edges_released, 1);
+        assert!(a.is_swept());
+        assert!(!b.is_swept(), "waiter entry must refuse the candidate");
+        assert_eq!(b.internal_ref_count(), 0, "predecessor edge released");
+        assert_eq!(b.waiting_receiver_count(), 1);
+
+        assert!(matches!(waiter.cancel(), UnregisterOutcome::Removed));
+        assert_eq!(b.waiting_receiver_count(), 0);
+        let report = graph.sweep_unreachable();
+        assert_eq!(report.channels_swept, 1);
+        assert_eq!(report.buffered_dropped, 0);
+        assert_eq!(report.internal_edges_released, 0);
+        assert!(b.is_swept());
+        assert_eq!(graph.registered_count(), 0);
+    }
+
+    /// Graph-level external-reference refusal: while any cycle
+    /// member retains an external reference the whole cycle marks
+    /// and nothing sweeps; releasing the last one sweeps it all
+    /// with exact counts.
+    #[test]
+    fn graph_sweep_refuses_externally_referenced_cycle() {
+        let graph = ChannelGraph::new();
+        let a = Arc::new(ChannelShared::new_with_capacity(61, 1));
+        let b = Arc::new(ChannelShared::new_with_capacity(62, 1));
+        graph.register(&a);
+        graph.register(&b);
+        a.try_send(snap_value(&Value::channel_with_shared(b.clone())), false)
+            .expect("a queues b");
+        b.try_send(snap_value(&Value::channel_with_shared(a.clone())), false)
+            .expect("b queues a");
+        assert!(a.release_external_ref().reached_zero);
+        // b retains its creation external reference.
+        let refused = graph.sweep_unreachable();
+        assert_eq!(refused.channels_swept, 0);
+        assert!(!a.is_swept() && !b.is_swept());
+        assert_eq!(a.queued_count(), 1);
+        assert_eq!(b.queued_count(), 1);
+
+        assert!(b.release_external_ref().reached_zero);
+        let report = graph.sweep_unreachable();
+        assert_eq!(report.channels_swept, 2);
+        assert_eq!(report.buffered_dropped, 2);
+        assert_eq!(report.internal_edges_released, 2);
+        assert!(a.is_swept() && b.is_swept());
+        assert_eq!(graph.registered_count(), 0);
     }
 }
