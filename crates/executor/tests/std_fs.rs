@@ -199,6 +199,110 @@ fn path_helpers_and_namespace_are_frozen_and_stable() {
     assert_eq!(seen[6].0, "key");
 }
 
+#[cfg(windows)]
+#[test]
+fn path_helpers_windows_exact_outputs() {
+    let mut interp = interp();
+    let value = eval(
+        &mut interp,
+        r#"import std.fs
+        [
+          fs.join("root", "dir", "file.txt"), fs.join("solo"), fs.join("a", ""),
+          fs.join("", "b"), fs.join("", ""), fs.join("a/", "b"), fs.join("a", "b/"),
+          fs.join("a", "/b"), fs.join("a", "C:\\b"), fs.join("a", "C:b"),
+          fs.join("a", "\\b"), fs.join("a", "..", "b"), fs.join("a", ".", "b"),
+          fs.join(".", "a"), fs.join("..", "a"), fs.join("a", "."), fs.join("/", "a"),
+          fs.join("C:\\root", "dir"), fs.join("C:\\root", "\\dir"),
+          fs.join("C:\\root", "D:\\dir"), fs.join("root", "", "file"),
+          fs.join("a\\", "b"),
+          fs.basename(""), fs.basename("/"), fs.basename("\\"),
+          fs.basename("C:\\"), fs.basename("a/b.txt"), fs.basename("a\\b.txt"),
+          fs.basename("dir/"), fs.basename("dir\\"), fs.basename("plain"),
+          fs.basename("."), fs.basename(".."), fs.basename("./"), fs.basename("a/."),
+          fs.basename("a/.."), fs.basename("./a"), fs.basename("a/./b"),
+          fs.basename("/a"), fs.basename("C:\\a"), fs.basename("C:a"),
+          fs.basename(".hidden"),
+          fs.dirname(""), fs.dirname("/"), fs.dirname("\\"),
+          fs.dirname("C:\\"), fs.dirname("a/b.txt"), fs.dirname("a\\b.txt"),
+          fs.dirname("plain"), fs.dirname("a/b/"), fs.dirname("dir/"), fs.dirname("."),
+          fs.dirname(".."), fs.dirname("./a"), fs.dirname("../a"), fs.dirname("a/./b"),
+          fs.dirname("a/../b"), fs.dirname("/a"), fs.dirname("\\a"),
+          fs.dirname("C:\\a"), fs.dirname("C:a"),
+          fs.extension(""), fs.extension("a.tar.gz"), fs.extension("noext"),
+          fs.extension(".hidden"), fs.extension("a."), fs.extension("a/.hidden"),
+          fs.extension("a/.hidden.txt"), fs.extension("..hidden"), fs.extension("..."),
+          fs.extension("..txt"), fs.extension("a..b"), fs.extension("dir/"),
+          fs.extension(".hidden.txt")
+        ]
+"#,
+    );
+    let expected: Vec<String> = [
+        "root\\dir\\file.txt", "solo", "a\\", "b", "",
+        "a/b", "a\\b/", "/b", "C:\\b", "C:b", "\\b",
+        "a\\..\\b", "a\\.\\b", ".\\a", "..\\a",
+        "a\\.", "/a", "C:\\root\\dir", "C:\\dir",
+        "D:\\dir", "root\\file", "a\\b",
+        "", "", "", "", "b.txt", "b.txt", "dir", "dir", "plain", ".", "..", ".",
+        "a", "..", "a", "b", "a", "a", "a", ".hidden",
+        "", "/", "\\", "C:\\", "a", "a", "", "a", "", "", "", ".",
+        "..", "a", "a/..", "/", "\\", "C:\\", "C:",
+        "", "gz", "", "", "", "", "txt", "hidden", "", "txt", "b", "", "txt",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(string_items(&value), expected);
+}
+
+#[test]
+fn path_helpers_portable_edge_outputs() {
+    let mut interp = interp();
+    let value = eval(
+        &mut interp,
+        r#"import std.fs
+        [fs.join("a/", "b"), fs.join("a", "/b"), fs.join("/", "a"), fs.join("solo"),
+         fs.join("a", "b/"),
+         fs.basename(""), fs.basename("/"), fs.basename("a/b.txt"), fs.basename("dir/"),
+         fs.basename("plain"), fs.basename("."), fs.basename(".."), fs.basename("a/."),
+         fs.basename("a/.."), fs.basename("./a"),
+         fs.dirname(""), fs.dirname("/"), fs.dirname("a/b.txt"), fs.dirname("plain"),
+         fs.dirname("a/b/"), fs.dirname("./a"), fs.dirname("/a"),
+         fs.extension("a.tar.gz"), fs.extension(".hidden"), fs.extension("a."),
+         fs.extension("a/.hidden.txt"), fs.extension("..hidden"), fs.extension("noext")]
+"#,
+    );
+    let expected: Vec<String> = [
+        "a/b", "/b", "/a", "solo",
+        "", "", "b.txt", "dir", "plain", ".", "..", "a", "..", "a",
+        "", "/", "a", "", "a", ".", "/",
+        "gz", "", "", "txt", "hidden", "",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    // join("a", "b/") inserts the platform separator; it is pinned
+    // literally in the Windows test above and computed here.
+    let mut items = string_items(&value);
+    let joined_trailing = items[4].clone();
+    assert_eq!(joined_trailing, Path::new("a").join("b/").to_string_lossy());
+    items.remove(4);
+    assert_eq!(items, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn list_dir_non_utf8_names_are_lossy() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = TempDir::new("lossy");
+    let bad_name = std::ffi::OsString::from_vec(vec![0xff, b'x', b'.', b't', b'x', b't']);
+    let bad = dir.path.join(bad_name);
+    std::fs::write(&bad, "x").unwrap();
+    let mut interp = interp();
+    let src = format!("import std.fs\nfs.list_dir({})\n", lv_path(&dir.path));
+    let value = eval(&mut interp, &src);
+    assert_eq!(string_items(&value), vec!["\u{fffd}x.txt".to_string()]);
+}
+
 #[test]
 fn text_and_binary_whole_file_operations_round_trip() {
     let dir = TempDir::new("text");
