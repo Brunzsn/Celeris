@@ -1319,6 +1319,46 @@ pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
     }
 }
 
+/// Borrowed-string-key lookup (#88): the `&str` analogue of
+/// `map_get(pairs, &Value::str(key))` without allocating the temporary
+/// `String`/`Rc<String>` key.
+///
+/// Semantics are identical: `Value` equality matches `Str` only against
+/// `Str` (by content — see `PartialEq for Value`); every cross-variant
+/// comparison is false (`numbers_eq` applies only to `Number`/`Number`),
+/// so a non-string map key (number, bool, bytes, ...) can never equal a
+/// string name, and only `Value::Str` keys can match. The scan keeps
+/// `map_get`'s first-match rule, so duplicate string keys resolve to the
+/// first entry exactly as `map_get(pairs, &Value::str(key))` does.
+pub fn map_get_str<'a>(pairs: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
+    pairs
+        .iter()
+        .find(|(k, _)| matches!(k, Value::Str(s) if s.as_str() == key))
+        .map(|(_, v)| v)
+}
+
+/// Borrowed-string-key position: see `map_get_str`.
+pub fn map_position_str(pairs: &[(Value, Value)], key: &str) -> Option<usize> {
+    pairs
+        .iter()
+        .position(|(k, _)| matches!(k, Value::Str(s) if s.as_str() == key))
+}
+
+/// Insert or replace by borrowed string key (#88): the `&str` analogue
+/// of `map_insert(pairs, Value::str(key), value)`. On a hit only the
+/// value is replaced — the existing key `Value` stays in place, exactly
+/// as `map_insert` leaves it (string keys compare by content, so
+/// retaining the old `Rc<String>` is unobservable) — and no key
+/// allocation happens. A fresh `Value::str(key)` is allocated only when
+/// appending a genuinely new key, preserving insertion order.
+pub fn map_insert_str(pairs: &mut Vec<(Value, Value)>, key: &str, value: Value) {
+    if let Some(pos) = map_position_str(pairs, key) {
+        pairs[pos].1 = value;
+    } else {
+        pairs.push((Value::str(key), value));
+    }
+}
+
 /// The original checked construction fold (#66 reference semantics):
 /// per pair, deep-NaN-check the key, then `map_insert`. Small maps and
 /// every fallback in `Value::map` run exactly this, so their behaviour
@@ -1507,6 +1547,73 @@ mod tests {
         let mut big: Vec<(Value, Value)> = Vec::new();
         map_insert(&mut big, Value::int(9007199254740993), Value::str("a"));
         assert_eq!(map_get(&big, &Value::float(9007199254740992.0)), None);
+    }
+
+    #[test]
+    fn borrowed_str_keys_match_only_string_keys_by_content() {
+        // Raw pairs (not `Value::map`): duplicate string keys and
+        // non-string keys coexist, so first-match and cross-variant
+        // rules are exercised exactly as `map_get` sees them.
+        let pairs: Vec<(Value, Value)> = vec![
+            (Value::int(1), Value::str("one")),
+            (Value::str("x"), Value::int(10)),
+            (Value::Bool(true), Value::str("yes")),
+            (Value::bytes(b"x".to_vec()), Value::str("bytes-x")),
+            (Value::str("1"), Value::int(11)),
+            (Value::str("x"), Value::int(99)), // duplicate: first match wins
+            (Value::None, Value::str("nil")),
+        ];
+        // Borrowed lookup is identical to allocating a temporary
+        // `Value::str(name)` key for every candidate name.
+        for name in ["x", "1", "true", "", "y", "one"] {
+            let temp = Value::str(name);
+            assert_eq!(map_get_str(&pairs, name), map_get(&pairs, &temp), "get {name:?}");
+            assert_eq!(map_position_str(&pairs, name), map_position(&pairs, &temp), "pos {name:?}");
+        }
+        // Numeric/bool/bytes keys whose text looks like a name never match it.
+        assert_eq!(map_get_str(&pairs, "x"), Some(&Value::int(10)));
+        assert_eq!(map_position_str(&pairs, "x"), Some(1));
+        assert_eq!(map_get_str(&pairs, "true"), None);
+        assert_eq!(map_get_str(&pairs, "one"), None);
+    }
+
+    #[test]
+    fn map_insert_str_updates_in_place_and_appends_new_keys() {
+        let mut pairs: Vec<(Value, Value)> = vec![
+            (Value::int(1), Value::str("one")),
+            (Value::str("x"), Value::int(10)),
+            (Value::Bool(true), Value::str("yes")),
+        ];
+        let key_ptr = |pairs: &[(Value, Value)], pos: usize| -> usize {
+            match &pairs[pos].0 {
+                Value::Str(s) => Rc::as_ptr(s) as usize,
+                other => panic!("expected string key at {pos}, got {}", other.repr()),
+            }
+        };
+        // Existing string key: only the value is replaced — the key
+        // object, length, order, and non-string keys are untouched.
+        let before = key_ptr(&pairs, 1);
+        map_insert_str(&mut pairs, "x", Value::int(20));
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(key_ptr(&pairs, 1), before);
+        assert_eq!(pairs[1].1, Value::int(20));
+        assert_eq!(pairs[0], (Value::int(1), Value::str("one")));
+        assert_eq!(pairs[2], (Value::Bool(true), Value::str("yes")));
+        // "1" is a new string key even though int 1 exists: appended last.
+        map_insert_str(&mut pairs, "1", Value::int(11));
+        assert_eq!(pairs.len(), 4);
+        assert_eq!(pairs[3], (Value::str("1"), Value::int(11)));
+        // Duplicate string keys: first entry updated (map_insert's
+        // first-match rule), later duplicate untouched.
+        let mut dup: Vec<(Value, Value)> = vec![
+            (Value::str("x"), Value::int(1)),
+            (Value::str("x"), Value::int(99)),
+        ];
+        map_insert_str(&mut dup, "x", Value::int(7));
+        assert_eq!(
+            dup,
+            vec![(Value::str("x"), Value::int(7)), (Value::str("x"), Value::int(99))]
+        );
     }
 
     fn nan() -> Value { Value::float(f64::NAN) }
