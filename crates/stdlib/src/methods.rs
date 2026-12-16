@@ -142,7 +142,28 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
         "values" => { arity("values()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(_, v)| v.clone()).collect())) }
         "items" => {
             arity("items()", args, &[0], line)?;
-            Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(k, v)| Value::list(vec![k.clone(), v.clone()])).collect()))
+            // #94: presize the outer list to the exact entry count (no
+            // growth reallocs) and each pair list to its exact capacity
+            // of 2. The remaining allocations are intrinsic to the
+            // current representation: each fresh pair list is an owned
+            // Value::List(Rc<Vec<Value>>), i.e. one Vec buffer plus
+            // one Rc box per pair, plus the outer Vec buffer and Rc box
+            // (2 + 2*N allocations for N entries; counted exactly in
+            // tests/map_items_allocations.rs). Sharing or caching pair
+            // lists would alias mutable returned lists across calls, so
+            // every call materializes fresh pairs. A compact inline
+            // pair variant was rejected: an inline [Value; 2] payload
+            // would at least double size_of::<Value>() for every
+            // value workspace-wide (see the counting test).
+            let pairs = receiver.map_pairs().unwrap();
+            let mut outer = Vec::with_capacity(pairs.len());
+            for (key, value) in pairs.iter() {
+                let mut pair = Vec::with_capacity(2);
+                pair.push(key.clone());
+                pair.push(value.clone());
+                outer.push(Value::list(pair));
+            }
+            Ok(Value::list(outer))
         }
         "get" => {
             arity("get()", args, &[1, 2], line)?;
@@ -622,5 +643,77 @@ mod tests {
         let mut receiver = Value::str("  hi  ");
         assert_eq!(call_method_on_value(&mut receiver, "strip", &[], 1).unwrap(), Value::str("hi"));
         assert_eq!(call_method_on_value(&mut receiver, "trim", &[], 1).unwrap(), Value::str("hi"));
+    }
+
+    #[test]
+    fn map_items_preserves_order_and_returns_independent_pairs() {
+        // #94: items() returns a fresh outer list of fresh pair lists in
+        // insertion order, for mixed key types; mutating a returned
+        // pair (or the outer list) must not change the map, the other
+        // pairs, or a later items() call. Arity error is unchanged.
+        let original = Value::map(vec![
+            (Value::str("b"), Value::int(2)),
+            (Value::int(1), Value::str("one")),
+            (Value::Bool(true), Value::float(1.5)),
+            (Value::str("a"), Value::list(vec![Value::int(9)])),
+        ]).unwrap();
+        let expected = Value::list(vec![
+            Value::list(vec![Value::str("b"), Value::int(2)]),
+            Value::list(vec![Value::int(1), Value::str("one")]),
+            Value::list(vec![Value::Bool(true), Value::float(1.5)]),
+            Value::list(vec![Value::str("a"), Value::list(vec![Value::int(9)])]),
+        ]);
+
+        let mut receiver = original.clone();
+        let mut items = call_method_on_value(&mut receiver, "items", &[], 5).unwrap();
+        assert_eq!(items, expected);
+        assert_eq!(receiver, original, "items() must not mutate the map");
+
+        // Fresh outer and pair identities on every call.
+        let second = call_method_on_value(&mut receiver, "items", &[], 5).unwrap();
+        assert_eq!(second, expected);
+        match (&items, &second) {
+            (Value::List(a), Value::List(b)) => {
+                assert!(!Rc::ptr_eq(a, b), "outer lists must be fresh per call");
+                let (Value::List(pa), Value::List(pb)) = (&a[0], &b[0]) else { panic!("pair must be a list") };
+                assert!(!Rc::ptr_eq(pa, pb), "pair lists must be fresh per call");
+            }
+            _ => panic!("items() must return a list"),
+        }
+
+        // Mutating a returned pair in place (append through the pair
+        // held by the outer list) changes only that returned list.
+        {
+            let outer = items.make_list_mut().unwrap();
+            let pair = &mut outer[0];
+            call_method_on_value(pair, "append", &[Value::str("extra")], 5).unwrap();
+        }
+        let mut mutated_expected = expected.clone();
+        mutated_expected.make_list_mut().unwrap()[0]
+            .make_list_mut().unwrap().push(Value::str("extra"));
+        assert_eq!(items, mutated_expected, "returned pair stays independently mutable");
+        assert_eq!(receiver, original, "mutating a returned pair must not mutate the map");
+        assert_eq!(
+            call_method_on_value(&mut receiver, "items", &[], 5).unwrap(),
+            expected,
+            "mutating a returned pair must not affect a later items() call"
+        );
+
+        // Mutating an extracted pair clone (COW) also leaves the map,
+        // the sibling pairs, and later calls untouched.
+        let mut pair_clone = items.list_items().unwrap()[1].clone();
+        pair_clone.make_list_mut().unwrap()[0] = Value::str("changed");
+        assert_eq!(pair_clone, Value::list(vec![Value::str("changed"), Value::str("one")]));
+        assert_eq!(receiver, original);
+        assert_eq!(call_method_on_value(&mut receiver, "items", &[], 5).unwrap(), expected);
+
+        // Empty map returns an empty list.
+        let mut empty = Value::map(vec![]).unwrap();
+        assert_eq!(call_method_on_value(&mut empty, "items", &[], 5).unwrap(), Value::list(vec![]));
+
+        // Arity error stays exact.
+        let e = call_method_on_value(&mut receiver, "items", &[Value::int(1)], 7).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "items() expects 0 argument(s), got 1", 7));
+        assert_eq!(receiver, original, "failed items() must not mutate the map");
     }
 }
