@@ -629,6 +629,8 @@ fn shared_reentrancy_via_callback_does_not_deadlock() {
 
 #[test]
 fn callback_origin_is_recorded_and_checked() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Callback>();
     let scope: Rc<CallbackScope> = Rc::new(RefCell::new(HashMap::new()));
     // Foreign thread id, obtained from a real spawned thread.
     let (tx, rx) = std::sync::mpsc::channel();

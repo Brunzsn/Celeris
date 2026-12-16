@@ -52,6 +52,7 @@ fn vm_function(
         proto_id,
         captures: Rc::from(captures),
         module_id,
+        module_identity: None,
         interpreter_id,
     }))
 }
@@ -537,6 +538,7 @@ impl TransferResolver for MappingVmIdentityResolver {
             name: func.name.clone(),
             proto_id: func.proto_id + 1000,
             module_id: func.module_id,
+            module_identity: func.module_identity.clone(),
             source_interpreter_id: func.interpreter_id,
         })
     }

@@ -658,6 +658,15 @@ impl Interpreter {
     pub fn call_function(&mut self, value: &Value, args: &[Value]) -> NativeResult {
         self.inner.call_function(value, args)
     }
+
+    /// Await and drive a task value from Rust (SPEC 10.6 embedding
+    /// API): starts an unstarted task, drives the isolate scheduler
+    /// until the task and its owned scope complete, and returns its
+    /// result or error as a catchable 'HostError'. Awaiting an
+    /// already-completed task returns its cached outcome.
+    pub fn await_task(&mut self, task: &Value) -> NativeResult {
+        self.inner.await_task(task)
+    }
 }
 
 #[cfg(test)]

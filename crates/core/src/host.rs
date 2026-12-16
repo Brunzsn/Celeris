@@ -29,7 +29,7 @@ use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -762,9 +762,38 @@ impl ScriptStdio for BoxedStdio {
 
 pub type CallbackScope = RefCell<HashMap<u64, Value>>;
 
+thread_local! {
+    /// Thread-local registry of callback scopes created on this thread.
+    /// A Callback is a Send + Sync token so it may be stored inside a
+    /// Shared host value (SPEC 10.6/10.7), while the actual script
+    /// callees stay isolate-thread-local values: resolve() looks the
+    /// token up only on the originating thread, and callbacks invoked
+    /// from another thread/isolate fail with a catchable host error.
+    static CALLBACK_SCOPES: RefCell<HashMap<u64, Weak<CallbackScope>>> =
+        RefCell::new(HashMap::new());
+}
+
+static NEXT_CALLBACK_SCOPE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn register_callback_scope(scope: Weak<CallbackScope>) -> u64 {
+    let token = NEXT_CALLBACK_SCOPE_TOKEN.fetch_add(1, Ordering::SeqCst);
+    CALLBACK_SCOPES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        map.retain(|_, weak| weak.upgrade().is_some());
+        map.insert(token, scope);
+    });
+    token
+}
+
+fn callback_scope_dead() -> HostError {
+    HostError::host("callback scope is no longer alive")
+}
+
 #[derive(Debug, Clone)]
 pub struct Callback {
-    scope: Weak<CallbackScope>,
+    /// Thread-local scope token registered on the origin thread; no
+    /// local Rc/RefCell reference lives in the Callback itself.
+    scope_token: u64,
     interpreter_id: u64,
     id: u64,
     origin_thread: std::thread::ThreadId,
@@ -773,11 +802,21 @@ pub struct Callback {
 impl Callback {
     #[doc(hidden)]
     pub fn scope_owned(scope: Weak<CallbackScope>, interpreter_id: u64, id: u64) -> Callback {
-        Callback { scope, interpreter_id, id, origin_thread: std::thread::current().id() }
+        Callback {
+            scope_token: register_callback_scope(scope),
+            interpreter_id,
+            id,
+            origin_thread: std::thread::current().id(),
+        }
     }
     #[doc(hidden)]
     pub fn scope_owned_with_thread(scope: Weak<CallbackScope>, interpreter_id: u64, id: u64, origin_thread: std::thread::ThreadId) -> Callback {
-        Callback { scope, interpreter_id, id, origin_thread }
+        Callback {
+            scope_token: register_callback_scope(scope),
+            interpreter_id,
+            id,
+            origin_thread,
+        }
     }
     pub fn interpreter_id(&self) -> u64 { self.interpreter_id }
     pub fn origin_thread_id(&self) -> std::thread::ThreadId { self.origin_thread }
@@ -798,9 +837,16 @@ impl Callback {
         self.check_origin_thread()
     }
     pub fn resolve(&self) -> Result<Value, HostError> {
-        let scope = self.scope.upgrade().ok_or_else(|| HostError::host("callback scope is no longer alive"))?;
-        let map = scope.borrow();
-        map.get(&self.id).cloned().ok_or_else(|| HostError::host("callback scope is no longer alive"))
+        if self.origin_thread != std::thread::current().id() {
+            return Err(HostError::host("callback belongs to a different thread"));
+        }
+        CALLBACK_SCOPES.with(|cell| {
+            let map = cell.borrow();
+            let weak = map.get(&self.scope_token).ok_or_else(callback_scope_dead)?;
+            let scope = weak.upgrade().ok_or_else(callback_scope_dead)?;
+            let borrowed = scope.borrow();
+            borrowed.get(&self.id).cloned().ok_or_else(callback_scope_dead)
+        })
     }
 }
 

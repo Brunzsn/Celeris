@@ -472,6 +472,7 @@ impl TransferResolver for DestResolver<'_> {
             proto_id: identity.proto_id,
             captures: Rc::from(Vec::<Option<Value>>::new()),
             module_id: dest_module,
+            module_identity: identity.module_identity.clone(),
             interpreter_id: self.dest_interpreter_id,
         }));
         self.canonical.borrow_mut().insert(key, value.clone());
@@ -491,6 +492,7 @@ impl TransferResolver for DestResolver<'_> {
             proto_id: identity.proto_id,
             captures: Rc::from(captures),
             module_id: dest_module,
+            module_identity: identity.module_identity.clone(),
             interpreter_id: self.dest_interpreter_id,
         })))
     }

@@ -74,6 +74,10 @@ pub(crate) enum TaskKind {
     /// fresh structured scope. If the invocation returns a task value,
     /// the invoking task awaits and adopts that task as its result.
     Invoke { callable: Value, args: Vec<Value> },
+    /// Internal embedder wrapper (`Interpreter::await_task`): awaits
+    /// and adopts one target task as its body result. Never exposed to
+    /// script code.
+    AwaitTask(Value),
     /// An async host operation (SPEC 10.6): calling an async native
     /// module function or an async host method returns a new unstarted
     /// lazy task of this kind. Nothing (no producer) runs until the task
@@ -254,6 +258,10 @@ pub(crate) struct ChildEntry {
 /// `yield_now` requeue), and consumed at the head of the next slice.
 pub(crate) struct PendingAwait {
     pub target: usize,
+    /// Whether the awaited target was shielded when the await began;
+    /// used at resumption so a completed target runtime can be evicted
+    /// as soon as no handle remains reachable.
+    pub target_shielded: bool,
     pub frame_pos: usize,
     pub dest: u16,
     pub delivery: Option<Result<Value, RuntimeError>>,

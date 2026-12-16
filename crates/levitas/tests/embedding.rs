@@ -799,13 +799,23 @@ fn call_function_on_async_returns_unstarted_task_without_running_body() {
     assert_eq!(task.type_name(), "task");
     assert_eq!(format!("{}", task), "<task>");
     assert_eq!(out.text(), "", "async body must not run at call time");
-    // Driving the task (here: spawning it from a synchronous function
-    // called through the same boundary, whose scope drains ownership)
-    // runs the deferred defaults and body exactly once.
-    let spawn_it = interp.get_global("spawn_it").expect("spawn_it global");
-    let driven = interp.call_function(&spawn_it, &[task]).expect("drive");
-    assert_eq!(driven, Value::None);
+    // The embedding await_task entry point drives the unstarted task
+    // to completion, running deferred defaults and body exactly once.
+    let result = interp.await_task(&task).expect("await task");
+    assert_eq!(result, Value::int(15));
     assert_eq!(out.text(), "af-body 15\n");
+    // Awaiting the completed task again returns the cached result
+    // without running the body again.
+    let cached = interp.await_task(&task).expect("cached result");
+    assert_eq!(cached, Value::int(15));
+    assert_eq!(out.text(), "af-body 15\n");
+    // A task produced through the script helper still drives via spawn
+    // and drains its owned scope as before.
+    let task2 = interp.call_function(&af, &[Value::int(7)]).expect("second async call");
+    let spawn_it = interp.get_global("spawn_it").expect("spawn_it global");
+    let driven = interp.call_function(&spawn_it, &[task2]).expect("drive");
+    assert_eq!(driven, Value::None);
+    assert_eq!(out.text(), "af-body 15\naf-body 17\n");
 }
 
 #[test]

@@ -8,8 +8,8 @@
 //! a bounded timeout that fails the test instead of hanging.
 
 use levitas_core::host::{
-    AsyncNativeStart, HostContext, HostDescriptor, HostError, HostType, NativeExport, NativeModule,
-    NativeResult,
+    AsyncNativeStart, Callback, HostContext, HostDescriptor, HostError, HostType, NativeExport,
+    NativeModule, NativeResult,
 };
 use levitas_core::value::CellVal;
 use levitas_core::{
@@ -102,6 +102,36 @@ fn counter_fetch_now(_ctx: &mut dyn HostContext, c: &SharedCounter, _args: &[Val
     let n = if args.is_empty() { 0 } else { args[0].as_i64()? };
     let desc = shared_counter_descriptor()?;
     desc.wrap_shared_arc(Arc::new(SharedCounter { value: Mutex::new(n), changed: Condvar::new() }))
+}
+
+// ---- shared host callback holder --------------------------------------------
+
+struct SharedCallbackHolder {
+    callback: Mutex<Option<Callback>>,
+}
+fn holder_store_callback(ctx: &mut dyn HostContext, h: &SharedCallbackHolder, args: &[Value]) -> NativeResult {
+    let cb = ctx.callback(&args[0]);
+    *h.callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    Ok(Value::None)
+}
+fn holder_invoke(ctx: &mut dyn HostContext, h: &SharedCallbackHolder, _args: &[Value]) -> NativeResult {
+    let cb = h.callback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match cb {
+        Some(cb) => ctx.invoke(&cb, &[]),
+        None => Err(HostError::host("no callback stored")),
+    }
+}
+fn shared_callback_holder_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<SharedCallbackHolder>::new("isocallbacks")
+        .shared()
+        .display(|_| "<isocallbacks>".to_string())
+        .mutating_method("store", Arity::exact(1), holder_store_callback)
+        .read_only_method("invoke", Arity::exact(0), holder_invoke)
+        .build()
+}
+fn make_callback_holder(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    shared_callback_holder_descriptor()?
+        .wrap_shared_arc(Arc::new(SharedCallbackHolder { callback: Mutex::new(None) }))
 }
 
 // ---- local / transfer counters ----------------------------------------------
@@ -227,6 +257,7 @@ fn iso_module() -> NativeModule {
         .function("panicker", Arity::exact(0), panicker_fn)
         .async_function("async_inc", Arity::exact(1), async_inc_fn)
         .function("make_channel", Arity::exact(0), make_channel_fn)
+        .function("make_callback_holder", Arity::exact(0), make_callback_holder)
         .host_type(local_descriptor().expect("local descriptor"))
         .host_type(transfer_descriptor().expect("transfer descriptor"))
         .host_type(restorefail_descriptor().expect("restorefail descriptor"))
@@ -1738,6 +1769,8 @@ result = await main()\n",
 fn transfer_restore_failure_fails_spawn_and_leaves_source_intact() {
     let _serial = serial_lock();
     let mut interp = repl_interp();
+    let calls = Arc::new(AtomicUsize::new(0));
+    interp.set_isolate_spawner(Some(Arc::new(CountingSpawner { calls: calls.clone() })));
     let v = eval_repr(
         &mut interp,
         r#"
@@ -1747,13 +1780,44 @@ function ident(x) { return x.get() }
 async function main() {
     h = make_restorefail_counter(9)
     out = []
-    try { await spawn(ident, h) } catch e { out.append([e.kind, e.message]) }
-    return [out, h.get()]
+    t = none
+    try { t = spawn(ident, h) } catch e { out.append([e.kind, e.message]) }
+    return [out, t == none, h.get()]
 }
 await main()
 "#,
     );
-    assert_eq!(v, "[[[\"value\", \"restore boom\"]], 9]");
+    assert_eq!(v, "[[[\"value\", \"restore boom\"]], true, 9]");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "restore failure must not create a thread");
+}
+
+#[test]
+fn shared_host_callback_stays_origin_bound_across_isolates() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.iso import make_callback_holder
+function child(h) { return h.invoke() }
+async function main() {
+    h = make_callback_holder()
+    h.store(() => 5)
+    parent = h.invoke()
+    child_out = ""
+    try {
+        r = await spawn(child, h)
+        child_out = "ok:" + string(r)
+    } catch e {
+        child_out = e.kind + ":" + e.message
+    }
+    return [parent, child_out]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[5, \"host:callback belongs to a different interpreter\"]");
 }
 
 #[test]
@@ -2029,7 +2093,7 @@ await main()
 }
 
 #[test]
-fn child_stdio_fallback_when_parent_stdio_is_not_send() {
+fn child_spawn_rejects_non_send_stdio_atomically() {
     let _serial = serial_lock();
     struct RcStdio {
         out: Rc<RefCell<Vec<u8>>>,
@@ -2047,11 +2111,13 @@ fn child_stdio_fallback_when_parent_stdio_is_not_send() {
         }
     }
     // Rc-based stdio is !Send and cannot cross to the child thread;
-    // the child falls back to process stdio (documented in
-    // configure_child) and the spawn still succeeds.
+    // spawn must fail atomically instead of silently substituting
+    // different handles (SPEC 10.7 child configuration inheritance).
     let captured = Rc::new(RefCell::new(Vec::new()));
     let mut interp = repl_interp();
+    let calls = Arc::new(AtomicUsize::new(0));
     interp.set_stdio(Box::new(RcStdio { out: captured.clone() }));
+    interp.set_isolate_spawner(Some(Arc::new(CountingSpawner { calls: calls.clone() })));
     let v = eval_repr(
         &mut interp,
         r#"
@@ -2059,13 +2125,20 @@ from std.isolate import spawn
 function say() { print("child-out"); return 7 }
 async function main() {
     print("parent-out")
-    return await spawn(say)
+    out = []
+    t = none
+    try { t = spawn(say) } catch e { out.append([e.kind, e.message]) }
+    return [out, t == none]
 }
 await main()
 "#,
     );
-    assert_eq!(v, "7");
+    assert_eq!(
+        v,
+        "[[[\"host\", \"standard I/O is not thread-safe and cannot be inherited by a child isolate\"]], true]"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "stdio failure must be atomic before thread creation");
     let text = String::from_utf8(captured.borrow().clone()).expect("utf8");
     assert!(text.contains("parent-out"), "parent stdio captured: {:?}", text);
-    assert!(!text.contains("child-out"), "non-Send stdio must not reach the child: {:?}", text);
+    assert!(!text.contains("child-out"), "fallback must not print to process stdio: {:?}", text);
 }

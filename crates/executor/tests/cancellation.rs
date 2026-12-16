@@ -971,22 +971,35 @@ kw = await scope(() => needs(a = 3))
 }
 
 #[test]
-fn direct_cancel_of_unstarted_shield_completes_cancelled() {
+fn direct_cancel_of_unstarted_shield_records_request_masked_and_runs() {
     let mut interp = interp();
     let v = eval_repr(
         &mut interp,
         r#"
-from std.task import cancel, shield
+from std.task import cancel, shield, spawn, yield_now
 log = []
-async function body() { log.append("ran"); return 1 }
+async function body() {
+    log.append("ran")
+    await yield_now()
+    log.append("after-yield")
+    return 1
+}
 t = shield(body)
-cancel(t)
+r = cancel(t)
 outcome = ""
-try { await t } catch e { outcome = e.kind + "|" + e.message }
-[outcome, log]
+try { outcome = await t } catch e { outcome = e.kind + "|" + e.message }
+t2 = shield(body)
+cancel(t2)
+spawn(t2)
+outcome2 = ""
+try { outcome2 = await t2 } catch e { outcome2 = e.kind + "|" + e.message }
+[r == none, outcome, outcome2, log]
 "#,
     );
-    assert_eq!(v, "[\"cancelled|task cancelled\", []]");
+    assert_eq!(
+        v,
+        "[true, 1, 1, [\"ran\", \"after-yield\", \"ran\", \"after-yield\"]]"
+    );
 }
 
 #[test]

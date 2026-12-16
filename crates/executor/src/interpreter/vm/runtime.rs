@@ -1033,7 +1033,7 @@ impl Interpreter {
             if !seen.insert(key) {
                 continue;
             }
-            let (child_keys, unstarted, external_signal) = {
+            let (child_keys, unstarted, shielded, external_signal) = {
                 let runtime = match self.tasks.get(&key) {
                     Some(r) => r.clone(),
                     None => continue,
@@ -1052,8 +1052,9 @@ impl Interpreter {
                     t.cancelled_during_close = true;
                 }
                 let child_keys: Vec<usize> = t.children.iter().filter(|c| !c.completed).map(|c| c.key).collect();
+                let shielded = t.shielded;
                 let external_signal = t.external.as_ref().map(|e| e.signal.clone());
-                (child_keys, unstarted, external_signal)
+                (child_keys, unstarted, shielded, external_signal)
             };
             // Cross-isolate cancellation (SPEC 10.7): forward the
             // sticky request to the child isolate thread (and, in the
@@ -1061,12 +1062,23 @@ impl Interpreter {
             if let Some(signal) = &external_signal {
                 signal.request_cancel();
             }
-            if unstarted {
+            if unstarted && !shielded {
                 // Directly cancelled before ever starting (or a
                 // defensive unstarted descendant): complete cancelled
                 // without running defaults or body. Completion also
                 // drives the owner's scope closing re-entrantly.
                 self.vm_complete_task(key, Err(Self::vm_cancelled_error(0)));
+                continue;
+            }
+            if unstarted && shielded {
+                // Shielded tasks record the sticky request but delivery
+                // is masked for their lifetime: an unstarted shield task
+                // still runs and reports its normal result or ordinary
+                // error (SPEC 6.7 Shielding). Propagate to any children
+                // defensively, though an unstarted task normally has none.
+                for child in child_keys.iter().rev() {
+                    stack.push(*child);
+                }
                 continue;
             }
             self.vm_wake_cancelled_waiter(key);
@@ -1181,6 +1193,7 @@ impl Interpreter {
             t.external = None;
             t.close_final = None;
             t.cancel_at_start = false;
+            t.pending_cancelled = false;
             let frames = std::mem::take(&mut t.frames);
             (t.owner, std::mem::take(&mut t.waiters), frames, pending_host_op)
         };
@@ -1373,6 +1386,7 @@ impl Interpreter {
             Init(ModuleInitProgress),
             Instant(Result<Value, RuntimeError>),
             Invoke { callable: Value, args: Vec<Value> },
+            AwaitTask(Value),
             HostOp(HostOpStart),
             HostOpResume,
             Adopt,
@@ -1425,6 +1439,9 @@ impl Interpreter {
                     TaskKind::HostOp(start) => (Start::HostOp(start), Vec::new(), pending, cancel_at_start),
                     TaskKind::Invoke { callable, args } => {
                         (Start::Invoke { callable, args }, Vec::new(), pending, cancel_at_start)
+                    }
+                    TaskKind::AwaitTask(target) => {
+                        (Start::AwaitTask(target), Vec::new(), pending, cancel_at_start)
                     }
                     TaskKind::ModuleInit => (Start::Instant(Err(err_kind(0, "task", "internal error: module init task without progress"))), Vec::new(), pending, cancel_at_start),
                     TaskKind::YieldNow | TaskKind::Orphan => (Start::Instant(Ok(Value::None)), Vec::new(), pending, cancel_at_start),
@@ -1540,11 +1557,7 @@ impl Interpreter {
             // deciding whether this await resumption is a cancellation
             // point (SPEC 6.7).
             self.apply_external_cancel();
-            let target_shielded = self
-                .tasks
-                .get(&p.target)
-                .map(|r| r.borrow().shielded)
-                .unwrap_or(false);
+            let target_shielded = p.target_shielded;
             // A suspended await is a cancellation point on resumption
             // when the waiter has an unmasked pending request and the
             // target is not shielded (SPEC 6.7): the pending operation
@@ -1631,6 +1644,7 @@ impl Interpreter {
                     }
                 }
             }
+            Start::AwaitTask(target) => self.vm_adopt_invocation_result(key, &target),
             Start::HostOp(start) => self.vm_run_host_op_start(key, start),
             Start::HostOpResume => self.vm_poll_host_op(key),
             Start::Adopt => unreachable!("adoption resumption handled above"),
@@ -1857,6 +1871,7 @@ impl Interpreter {
                 let mut t = runtime.borrow_mut();
                 t.pending_await = Some(PendingAwait {
                     target: target_key,
+                    target_shielded,
                     frame_pos: 0,
                     dest: 0,
                     delivery: Some(Ok(Value::None)),
@@ -1891,6 +1906,7 @@ impl Interpreter {
             let mut t = runtime.borrow_mut();
             t.pending_await = Some(PendingAwait {
                 target: target_key,
+                target_shielded,
                 frame_pos: 0,
                 dest: 0,
                 delivery: None,
@@ -2136,7 +2152,7 @@ impl Interpreter {
                 {
                     let runtime = self.vm_task_runtime(current_key);
                     let mut t = runtime.borrow_mut();
-                    t.pending_await = Some(PendingAwait { target: target_key, frame_pos, dest, delivery: Some(Ok(Value::None)), adopt: false, line });
+                    t.pending_await = Some(PendingAwait { target: target_key, target_shielded, frame_pos, dest, delivery: Some(Ok(Value::None)), adopt: false, line });
                 }
                 self.vm_enqueue_task(current_key);
                 Ok(Step::Suspended)
@@ -2164,7 +2180,7 @@ impl Interpreter {
                 {
                     let runtime = self.vm_task_runtime(current_key);
                     let mut t = runtime.borrow_mut();
-                    t.pending_await = Some(PendingAwait { target: target_key, frame_pos, dest, delivery: None, adopt: false, line });
+                    t.pending_await = Some(PendingAwait { target: target_key, target_shielded, frame_pos, dest, delivery: None, adopt: false, line });
                 }
                 Ok(Step::Suspended)
             }
@@ -2393,8 +2409,10 @@ impl Interpreter {
 
     /// Engine side of `std.task.cancel` (SPEC 6.7): record a sticky
     /// pending request on the task and all owned descendants. An
-    /// unstarted task completes cancelled without running; a completed
-    /// task is an idempotent no-op. Returns `none`.
+    /// unstarted non-shielded task completes cancelled without running;
+    /// an unstarted shielded task records the masked request and runs
+    /// normally when started; a completed task is an idempotent no-op.
+    /// Returns `none`.
     pub(in crate::interpreter) fn engine_task_cancel(&mut self, task: &Value) -> NativeResult {
         let Value::Task(_) = task else {
             return Err(HostError::type_error(format!(
@@ -2743,11 +2761,13 @@ impl Interpreter {
                     }
                 }
                 let module_id = self.vm_frames[fi].module_id;
+                let module_identity = self.modules.get(module_id).map(|env| env.identity.clone());
                 let func = VmFunctionVal {
                     name: child.name.clone(),
                     proto_id: child_id,
                     captures: Rc::from(captures),
                     module_id,
+                    module_identity,
                     interpreter_id: self.id,
                 };
                 self.reg_set(fi, a, Value::VmFunction(Rc::new(func)));

@@ -23,8 +23,8 @@ use levitas_core::host::{
     NativeInitFn, NativeModule, NativeResult,
 };
 use levitas_core::transfer::{
-    EnumTypeKey, NativeFunctionIdentity, RecordTypeKey, TransferNode, TransferResolver, TransferSnapshot,
-    VmFunctionIdentity,
+    DefaultTransferResolver, EnumTypeKey, HostTransferSnapshot, NativeFunctionIdentity, RecordTypeKey,
+    TransferNode, TransferResolver, TransferSnapshot, VmFunctionIdentity,
 };
 use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value, VmFunctionVal};
 use levitas_core::{
@@ -171,11 +171,6 @@ pub(crate) struct ExternalEvent {
     /// Child module id -> parent module id (for rebounding returned
     /// functions through the parent's module environments).
     pub(crate) reverse_modules: HashMap<usize, usize>,
-    /// The child interpreter that produced this event (0 when
-    /// unknown): keys cross-isolate module aliases so functions
-    /// arriving later over shared channels -- outside any isolate
-    /// result handoff -- rebind by (source interpreter, module).
-    pub(crate) child_interpreter_id: u64,
 }
 
 #[derive(Default)]
@@ -394,12 +389,6 @@ pub(crate) struct IsolateChildConfig {
     /// cross-isolate channel cycles mark/sweep against one graph
     /// no matter which isolate releases the last external reference.
     channel_graph: Arc<ChannelGraph>,
-    /// The spawn tree's shared module-alias registry: the child
-    /// records its parent->child steps into the same registry the
-    /// parent (and any grandparent) reads, so alias resolution can
-    /// follow a function handed across multiple isolate hops over a
-    /// shared channel back to the receiving isolate's environment.
-    module_aliases: Arc<Mutex<HashMap<(u64, usize, u64), usize>>>,
 }
 
 impl Interpreter {
@@ -417,7 +406,6 @@ impl Interpreter {
             stdio: self.stdio.shared_arc(),
             isolate_spawner: self.isolate_spawner.clone(),
             channel_graph: self.channel_graph(),
-            module_aliases: self.module_aliases.clone(),
         }
     }
 
@@ -430,14 +418,14 @@ impl Interpreter {
         }
         match config.stdio {
             Some(arc) => dest.set_stdio_shared_arc(arc),
-            // Non-Send parent stdio cannot cross threads; the child
-            // falls back to its default process stdio.
+            // Spawn validates that the parent stdio is thread-shareable
+            // before creating the child; this fallback is unreachable for
+            // normal spawns and only guards custom in-process configuration.
             None => dest.stdio = StdioHandle::process(),
         }
         dest.set_host_async_driver(config.host_async_driver);
         dest.set_isolate_spawner(config.isolate_spawner);
         dest.set_channel_graph(config.channel_graph);
-        dest.module_aliases = config.module_aliases;
         for shared in config.native_modules {
             let module = shared.into_native_module();
             if module.name().starts_with("std.") {
@@ -501,19 +489,6 @@ impl Interpreter {
                 }
                 event.shared.join_thread();
                 continue;
-            }
-            // Record cross-isolate module aliases for this child so
-            // functions arriving later over shared channels rebind
-            // through the parent's copied module environments.
-            if event.child_interpreter_id != 0 {
-                for (child_mod, parent_mod) in &event.reverse_modules {
-                    self.record_module_alias(
-                        event.child_interpreter_id,
-                        *child_mod,
-                        self.id,
-                        *parent_mod,
-                    );
-                }
             }
             let outcome: Result<Value, RuntimeError> = match event.outcome {
                 ExternalOutcome::Error { kind, message } => Err(err_kind(0, &kind, message)),
@@ -660,6 +635,20 @@ impl Interpreter {
     /// rejection/thread failure) no isolate and no task handle exist.
     pub(crate) fn engine_isolate_spawn(&mut self, callable: &Value, args: &[Value]) -> NativeResult {
         let mut prepared = self.prepare_module_transfer(callable, args)?;
+        // Validate every Transfer host restore before creating any
+        // isolate or consulting the spawner (SPEC 10.7 whole-transfer
+        // atomicity): the probe is a throwaway destination value built
+        // with the same default resolver restore path the child uses;
+        // a restore HostError aborts atomically here. Transfer
+        // snapshots are designed to materialize repeatedly into
+        // independent copies, so the child's real materialization
+        // still owns its own fresh handle.
+        validate_spawn_host_restores(prepared.snapshot())?;
+        if !self.stdio.is_shareable() {
+            return Err(HostError::host(
+                "standard I/O is not thread-safe and cannot be inherited by a child isolate",
+            ));
+        }
         // Protect channels inside the spawn transfer snapshot as
         // internal graph edges while the snapshot is in flight to the
         // child thread (SPEC 10.7); Drop releases them on spawner
@@ -670,8 +659,14 @@ impl Interpreter {
         // the owner's pending/shielded state, so a child spawned by an
         // already-cancelled owner inherits it at attachment.
         self.apply_external_cancel();
-        let shared_program: Vec<SharedProto> =
-            self.vm_protos.iter().map(|p| p.to_shared()).collect();
+        let shared_program: Arc<Vec<SharedProto>> = match &self.shared_program_cache {
+            Some((len, cached)) if *len == self.vm_protos.len() => cached.clone(),
+            _ => {
+                let built = Arc::new(self.vm_protos.iter().map(|p| p.to_shared()).collect::<Vec<_>>());
+                self.shared_program_cache = Some((self.vm_protos.len(), built.clone()));
+                built
+            }
+        };
         let config = self.build_child_config();
         let owner_key = self.current_task;
         let (owner_pending, owner_shielded) = owner_key
@@ -698,34 +693,7 @@ impl Interpreter {
         let job_signal = signal.clone();
         let initial_shielded = owner_shielded;
         let initial_masked_pending = owner_pending && owner_shielded;
-        let parent_interpreter_id = self.id;
-        // Allocate the child interpreter id up front and predict
-        // its module ids: materialize_into allocates destination
-        // environments in PreparedModuleTransfer order (ascending
-        // source id) into a fresh child holding only its root
-        // module, so dest ids are 1..=n in source_module_ids()
-        // order. Recording them now lets functions the child sends
-        // over shared channels BEFORE its completion event is
-        // processed rebind correctly; the authoritative
-        // reverse_modules at completion overwrite these entries.
-        // Both directions are recorded, keyed by destination isolate
-        // as well as source: with the destination in the key the two
-        // directions (and later hops to grandchildren) cannot collide
-        // even though source ids and predicted dest ids overlap
-        // numerically. A spawner failure removes the entries again
-        // (below), so a failed spawn leaves no stale aliases behind.
         let child_interpreter_id = super::next_interpreter_id();
-        for (index, source_id) in prepared.source_module_ids().iter().enumerate() {
-            // Both directions, keyed by the predicted child module id:
-            // functions the child sends back over shared channels
-            // before its completion event is processed resolve through
-            // the parent's copies, and functions the parent sends the
-            // child resolve through the child's copies. The registry
-            // is shared down the spawn tree, so a grandchild's records
-            // extend these chains transitively.
-            self.record_module_alias(child_interpreter_id, index + 1, self.id, *source_id);
-            self.record_module_alias(self.id, *source_id, child_interpreter_id, index + 1);
-        }
         let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
             run_child_isolate(
                 prepared,
@@ -738,7 +706,6 @@ impl Interpreter {
                 job_signal,
                 initial_shielded,
                 initial_masked_pending,
-                parent_interpreter_id,
                 child_interpreter_id,
             );
         });
@@ -746,19 +713,7 @@ impl Interpreter {
             .isolate_spawner
             .clone()
             .unwrap_or_else(|| Arc::new(DedicatedThreadIsolateSpawner));
-        let join_handle = match spawner.spawn_isolate_thread(job) {
-            Ok(handle) => handle,
-            Err(e) => {
-                // Atomic failure: drop the predicted aliases recorded
-                // above so repeated failed spawns cannot grow the map
-                // with entries keyed by never-reused child ids. Edges
-                // are keyed by (source, module, destination), and the
-                // predicted parent->child edges carry the child id as
-                // destination, so retention must exclude both roles.
-                self.clear_module_aliases_for_isolate(child_interpreter_id);
-                return Err(e);
-            }
-        };
+        let join_handle = spawner.spawn_isolate_thread(job)?;
         shared.store_join(join_handle);
         self.external_queue.register_pending();
         let key = self.vm_register_task(handle.clone(), TaskKind::External, false);
@@ -794,7 +749,7 @@ impl Interpreter {
 #[allow(clippy::too_many_arguments)]
 fn run_child_isolate(
     prepared: super::module_transfer::PreparedModuleTransfer,
-    shared_program: Vec<SharedProto>,
+    shared_program: Arc<Vec<SharedProto>>,
     config: IsolateChildConfig,
     parent_queue: Arc<ExternalWakeQueue>,
     parent_task_key: usize,
@@ -803,7 +758,6 @@ fn run_child_isolate(
     signal: Arc<CancelSignal>,
     initial_shielded: bool,
     initial_masked_pending: bool,
-    parent_interpreter_id: u64,
     child_interpreter_id: u64,
 ) {
     let fallback_queue = parent_queue.clone();
@@ -820,7 +774,6 @@ fn run_child_isolate(
             signal,
             initial_shielded,
             initial_masked_pending,
-            parent_interpreter_id,
             child_interpreter_id,
         )
     }));
@@ -833,7 +786,6 @@ fn run_child_isolate(
                 message: "isolate panicked".to_string(),
             },
             reverse_modules: HashMap::new(),
-            child_interpreter_id,
         });
     }
 }
@@ -841,7 +793,7 @@ fn run_child_isolate(
 #[allow(clippy::too_many_arguments)]
 fn run_child_isolate_inner(
     prepared: super::module_transfer::PreparedModuleTransfer,
-    shared_program: Vec<SharedProto>,
+    shared_program: Arc<Vec<SharedProto>>,
     config: IsolateChildConfig,
     parent_queue: Arc<ExternalWakeQueue>,
     parent_task_key: usize,
@@ -850,15 +802,14 @@ fn run_child_isolate_inner(
     signal: Arc<CancelSignal>,
     initial_shielded: bool,
     initial_masked_pending: bool,
-    parent_interpreter_id: u64,
     child_interpreter_id: u64,
 ) {
     let mut child = Interpreter::new();
     child.id = child_interpreter_id;
     Interpreter::configure_child(config, &mut child);
     child.vm_protos = shared_program
-        .into_iter()
-        .map(|proto| Rc::new(proto.into_proto()))
+        .iter()
+        .map(|proto| Rc::new(proto.clone().into_proto()))
         .collect();
     child.external_queue = child_queue;
     child.external_cancel = Some(signal);
@@ -874,7 +825,6 @@ fn run_child_isolate_inner(
                     message: e.message().to_string(),
                 },
                 reverse_modules: HashMap::new(),
-                child_interpreter_id: child.id,
             });
             return;
         }
@@ -882,12 +832,6 @@ fn run_child_isolate_inner(
     let mut reverse_modules: HashMap<usize, usize> = HashMap::new();
     for (source_id, dest_id) in transfer.module_map() {
         reverse_modules.insert(*dest_id, *source_id);
-    }
-    // Record parent->child module aliases so functions the parent
-    // later sends over shared channels rebind through this child's
-    // copied module environments (channel transfer resolver).
-    for (source_id, dest_id) in transfer.module_map() {
-        child.record_module_alias(parent_interpreter_id, *source_id, child.id, *dest_id);
     }
     let (callable, args) = transfer.into_parts();
     let handle = child.vm_make_task(
@@ -935,8 +879,23 @@ fn run_child_isolate_inner(
         shared,
         outcome,
         reverse_modules,
-        child_interpreter_id: child.id,
     });
+}
+
+/// Probe every Transfer host payload in a spawn transfer snapshot
+/// before any child isolate/thread is created (SPEC 10.7 atomic
+/// transfer). The default resolver's restore path is the same one the
+/// destination materializer uses, so a restore failure surfaces here
+/// with the host's exact HostError kind and message.
+fn validate_spawn_host_restores(snapshot: &TransferSnapshot) -> Result<(), HostError> {
+    let resolver = DefaultTransferResolver;
+    for node in snapshot.nodes() {
+        if let TransferNode::Host(host @ HostTransferSnapshot::Transferred(_)) = node {
+            let probe = resolver.resolve_host(host)?;
+            drop(probe);
+        }
+    }
+    Ok(())
 }
 
 fn variants_match(a: &[EnumVariantVal], b: &[EnumVariantVal]) -> bool {
@@ -1017,6 +976,7 @@ impl TransferResolver for ReturnResolver {
             proto_id: identity.proto_id,
             captures: Rc::from(captures),
             module_id,
+            module_identity: identity.module_identity.clone(),
             interpreter_id: self.dest_interpreter_id,
         })))
     }

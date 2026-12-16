@@ -584,6 +584,39 @@ await log[0]
     assert_eq!(v, "9");
 }
 
+#[test]
+fn await_task_entry_point_drives_async_and_preserves_errors() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    reset_statics();
+    let mut interp = interp();
+    eval_repr(
+        &mut interp,
+        r#"
+from myapp.hops import later, fail_now
+later
+"#,
+    );
+    let later_fn = interp.get_global("later").expect("later export");
+    let task = interp.call_function(&later_fn, &[Value::int(21)]).expect("lazy task");
+    assert_eq!(LATER_PROD.load(Ordering::SeqCst), 0);
+    let v = interp.await_task(&task).expect("await drives the task");
+    assert_eq!(v, Value::int(21));
+    assert_eq!(LATER_PROD.load(Ordering::SeqCst), 1);
+    let cached = interp.await_task(&task).expect("completed task cached");
+    assert_eq!(cached, Value::int(21));
+    assert_eq!(LATER_PROD.load(Ordering::SeqCst), 1, "completed task is not re-run");
+
+    let fail_fn = interp.get_global("fail_now").expect("fail_now export");
+    let failing = interp.call_function(&fail_fn, &[]).expect("lazy failing task");
+    let err = interp.await_task(&failing).expect_err("failing task error");
+    assert_eq!(err.kind(), "value");
+    assert_eq!(err.message(), "ready boom");
+
+    let err = interp.await_task(&Value::int(1)).expect_err("non-task");
+    assert_eq!(err.kind(), "type");
+    assert_eq!(err.message(), "await expects a task, got number");
+}
+
 #[derive(Clone, Default)]
 struct ThreadDriver {
     calls: Arc<Mutex<Vec<String>>>,

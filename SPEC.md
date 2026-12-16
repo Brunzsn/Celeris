@@ -308,12 +308,11 @@ to meet first. Each is a consequence of the principles above, not an accident:
 ### 1.5 Specification and implementation status
 
 This document specifies the full Levitas design; the 0.1.0 reference
-implementation implements the non-concurrency language semantics of §§2–11
-and includes the register-based bytecode VM (§13.4) as its execution engine.
-The concurrency design (async/await, tasks, channels, isolates, and async host
-operations; §§6.7, 10.7) is specified ahead of implementation. Some
-standard-library modules and full tooling (§§10.5, 12) remain gaps listed in
-§14.4; the linter,
+implementation implements the language semantics of §§2–11, including the
+concurrency runtime (async/await, tasks, channels, isolates, and async host
+operations; §§6.7, 10.7), and includes the register-based bytecode VM (§13.4)
+as its execution engine. Some standard-library modules and full tooling
+(§§10.5, 12) remain gaps listed in §14.4; the linter,
 test runner, and formatter exist as initial `lint`, `test`, and `fmt`
 subcommands with a small rule/format subset. Where this specification and the
 current interpreter disagree, the specification is authoritative and the
@@ -2423,8 +2422,10 @@ the request.
 - `std.task.cancel(task)` is a synchronous bundled function (§10.7):
   - its argument must be a task (`std.task.cancel() argument must be a task,
     got TYPE`, kind `"type"`);
-  - if the task is unstarted, it transitions directly to completed with the
-    cancellation error and never runs its defaults or body;
+  - if the task is unstarted and not shielded, it transitions directly to
+    completed with the cancellation error and never runs its defaults or body
+    (an unstarted shielded task records the masked request and runs normally
+    when started, per **Shielding** below);
   - if the task is running or suspended, it records a sticky pending
     cancellation request on that task and all owned descendants (recursively);
     requesting cancellation of a task that already has a pending request is an
@@ -3211,11 +3212,11 @@ executes. The order is:
 This section specifies the Rust-backed standard library, native modules, host
 values, cells, the concurrency runtime and modules, and the embedding API. The
 0.1.0 reference interpreter implements the host-value, native-module, and
-embedding APIs (§§10.3, 10.4, 10.6) and the bundled `std.cell`, `std.math`,
-and `std.json` modules (§10.5); the concurrency runtime/modules (async host
-operations, `std.task`, `std.channel`, `std.isolate`; §10.7), `std.test`, and
-the planned modules at the end of §10.5 are specified design not yet
-implemented (§14.4).
+embedding APIs (§§10.3, 10.4, 10.6), the bundled `std.cell`, `std.math`,
+`std.json`, `std.task`, `std.channel`, `std.isolate`, and `std.time` modules
+(§10.5), and the concurrency runtime including its async host-operation ABI
+(§10.7). `std.test` and the planned modules at the end of §10.5 are
+specified design not yet implemented (§14.4).
 
 ### 10.1 Principles
 
@@ -3463,6 +3464,15 @@ and cost nothing when unused.
     root task, and returns a task handle in the caller's isolate representing
     its result or error. The returned task is owned by the caller's current
     task and obeys the same structured scope, `await`, and cancellation rules.
+- **`std.time`** — wall-clock access (`unix`, `unix_ms`) and `sleep(ms)`,
+  because the builtin `now()` is monotonic timing only; date
+  formatting/parsing can be added later. `sleep(ms)` is an asynchronous
+  bundled function returning a lazy task backed by a host async timer
+  operation (not a blocking native call); awaiting it is a cancellation point
+  and cancellation cancels the timer. It is the first concrete async
+  standard-library capability for dogfooding the concurrency runtime; the CLI
+  runtime supplies a small std-only timer driver lazily so no thread runs at
+  startup when no sleep or other async host operation is pending.
 - **`std.test`** — test registration and assertions used by `lv test`
   (§12.5): `from std.test import test, assert, assert_eq`; tests are
   `test("name", function() { ... })` (or an expression-bodied lambda such as
@@ -3606,15 +3616,6 @@ by module in later passes and added here as normative sections.
   stdout, and stderr, with stdout and stderr captured as `bytes` (child
   output need not be valid UTF-8; scripts call `.decode()` when it is text);
   streaming child handles can be added later.
-- `std.time` — wall-clock access (`unix`, `unix_ms`) and `sleep(ms)`, because
-  the builtin `now()` is monotonic timing only; date formatting/parsing can
-  be added later. `sleep(ms)` is an asynchronous bundled function returning
-  a lazy task backed by a host async timer operation (not a blocking native
-  call); awaiting it is a cancellation point and cancellation cancels the
-  timer. It is the first concrete async standard-library capability for
-  dogfooding the concurrency runtime; the CLI runtime supplies a small
-  std-only timer driver lazily so no thread runs at startup when no sleep or
-  other async host operation is pending.
 - `std.random` — random numbers from a per-interpreter RNG created by the
   module init hook (§10.6) (for example `random()`, `integer(lo, hi)`,
   `choice(list)`, `shuffle`).
@@ -5114,8 +5115,8 @@ The following are not expected to change as Levitas grows:
   memory (§13).
 - A single register-based bytecode execution engine whose observable
   semantics conform to the specification.
-- Concurrency architecture (implementation-provisional until the staged
-  concurrency runtime of §14.4 is built and validated): isolates with private
+- Concurrency architecture (settled and implemented, validated by the
+  conformance and leak-regression suites of §13.5): isolates with private
   heaps execute in parallel, each isolate runs a cooperative single-threaded
   FIFO executor, async calls are lazy, tasks are structured under owners with
   persistent cooperative cancellation and explicit shielding, and values cross
@@ -5220,42 +5221,31 @@ requires an explicit spec revision; they are not merely unimplemented:
 
 ### 14.4 Current 0.1.0 implementation status
 
-The 0.1.0 reference implementation implements the non-concurrency language
-semantics of §§2–11 and includes the register-based bytecode VM (§13.4) as its
-execution engine; the concurrency design of §§6.7 and 10.7 is specified ahead
-of implementation. The implemented language and runtime surface includes
-newline-aware parsing, function-wide locals and by-value captures, read-only
+The 0.1.0 reference implementation implements the language semantics of
+§§2–11 and includes the register-based bytecode VM (§13.4) as its execution
+engine. The implemented language and runtime surface includes newline-aware
+parsing, function-wide locals and by-value captures, read-only
 captured/imported bindings and place semantics, exact integer/float numbers and
 bitwise operators, NaN-key rejection, bytes, formatted strings, `elif`,
 defaults and keyword arguments, records, enums, pattern matching, catchable
 errors with `try`/`catch`/`finally`/`throw`, modules and imports with
 project-root resolution, host values and native modules, the embedding API, the
-scoped cycle collector for `std.cell` shared-handle cycles, and the bundled
-`std.math` and `std.json` modules. Features listed under Under consideration
-(§14.2) or as non-goals (§14.3) are not implementation gaps.
+scoped cycle collector for `std.cell`/`task`/`channel` shared-handle cycles,
+the concurrency runtime of §§6.7 and 10.7 (async/await syntax and VM frames,
+per-isolate FIFO task executors and structured scope closing, persistent
+cooperative cancellation and shielding, nested `std.task.scope`/`std.task.shield`
+tasks, bounded channels with atomic multi-wait registration, isolates with
+transfer snapshots and reachable module-environment transfer, the channel-graph
+cycle collector, the async host-operation ABI, and `std.time.sleep`), and the
+bundled `std.cell`, `std.math`, `std.json`, `std.task`, `std.channel`,
+`std.isolate`, and `std.time` modules. Features listed under Under
+consideration (§14.2) or as non-goals (§14.3) are not implementation gaps.
 
 The following gaps remain in 0.1.0; the specification is authoritative.
 
-- **Concurrency runtime:** async/await syntax and VM frames, per-isolate task
-  executors and structured scope closing, persistent cooperative cancellation
-  and shielding, nested `std.task.scope`/`std.task.shield` tasks, bounded
-  channels with atomic multi-wait registration, isolates with transfer
-  snapshots and reachable module-environment transfer, the channel-graph
-  cycle collector, the `std.task`, `std.channel`, and `std.isolate` modules,
-  the async host-operation ABI, and `std.time.sleep` as the first concrete
-  async capability are specified design not yet implemented in 0.1.0.
-  (Specified in §§6.7, 10.6, 10.7, 13.4.) Implementation is staged:
-  (1) single-isolate async frames, tasks, structured scopes, persistent
-  cancellation/shielding, and the FIFO executor; (2) bounded channels and the
-  atomic multi-wait registration primitive; (3) isolates with transfer
-  snapshots, reachable module-environment transfer, and the channel-graph
-  collector; (4) the async host-operation ABI and `std.time.sleep` timer
-  capability. Because this runtime is unimplemented, its API and edge
-  semantics remain provisional until validated by the conformance and
-  leak-regression tests (§15.3, §15.4).
 - **Standard library:** `std.test` and the planned bundled modules (`std.fs`,
-  `std.env`, `std.process`, `std.time`, `std.random`, `std.regex`) are not
-  yet implemented. (Specified in §10.5, §12.5.)
+  `std.env`, `std.process`, `std.random`, `std.regex`) are not yet
+  implemented. (Specified in §10.5, §12.5.)
 - **Tooling:** the runner and REPL are complete. `lint` implements syntax,
   control-flow, and undefined-variable errors plus an initial style warning
   set (`shadowed-builtin`, `empty-block`, `float-equality`) and
@@ -5322,9 +5312,8 @@ namespace/import mutation, async/await semantics, task isolation/structured
 scopes/cancellation, channel capacity/ordering, isolate transfer rules,
 scheduler ordering, the concurrency module APIs, test API, and formatter style)
 are settled and integrated into the relevant sections. Concurrency semantics
-in §§6.7, 10.6, and 10.7 are settled as specified but remain
-implementation-provisional until the staged concurrency runtime of §14.4 is
-built and covered by conformance tests; refinements follow §15.3. The
+in §§6.7, 10.6, and 10.7 are settled and implemented, covered by the
+conformance and leak-regression tests (§13.5); refinements follow §15.3. The
 remaining choices are implementation details that do not change the language
 contract:
 
@@ -5332,10 +5321,10 @@ contract:
   and feedback/specialization thresholds are internal format details; they may
   evolve as long as the locked design and guarantees of §13.4 hold.
 - **Remaining standard-library APIs:** exact exports and signatures of the
-  planned modules `std.fs`, `std.env`, `std.process`, `std.time`,
-  `std.random`, and `std.regex`, and the remaining assertion helper set in
-  `std.test` (§10.5). `std.math`, `std.json`, and the concurrency module
-  APIs `std.task`, `std.channel`, and `std.isolate` (including their
+  planned modules `std.fs`, `std.env`, `std.process`, `std.random`, and
+  `std.regex`, and the remaining assertion helper set in `std.test` (§10.5).
+  `std.math`, `std.json`, `std.time`, and the concurrency module APIs
+  `std.task`, `std.channel`, and `std.isolate` (including their
   settled functions/methods of §§6.7, 10.5, 10.7) are settled; exact Rust
   trait/type names for host async operations and isolate factory hooks remain
   implementation details of §10.6.

@@ -60,6 +60,7 @@ fn closure_value(capture: Value) -> Value {
         proto_id: 0,
         captures: Rc::from(vec![Some(capture)]),
         module_id: 0,
+        module_identity: None,
         interpreter_id: 0,
     }))
 }

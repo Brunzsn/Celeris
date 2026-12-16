@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 pub mod vm;
 pub mod module_transfer;
@@ -36,7 +36,9 @@ fn next_interpreter_id() -> u64 {
 /// behind a per-call Mutex, or a plain local `Box<dyn ScriptStdio>`
 /// (the original `set_stdio` API, unchanged for embedders whose
 /// handles are not `Send`; such stdio cannot cross to a child
-/// thread, and children then fall back to process stdio).
+/// thread; spawning a child isolate with such non-shareable stdio
+/// fails atomically with a catchable host error instead of silently
+/// substituting different handles (SPEC 10.7 configuration inheritance)).
 pub(crate) enum StdioHandle {
     Shared(Arc<std::sync::Mutex<Box<dyn ScriptStdio + Send>>>),
     Local(Box<dyn ScriptStdio>),
@@ -56,6 +58,9 @@ impl StdioHandle {
             StdioHandle::Shared(arc) => Some(arc.clone()),
             StdioHandle::Local(_) => None,
         }
+    }
+    pub(crate) fn is_shareable(&self) -> bool {
+        matches!(self, StdioHandle::Shared(_))
     }
     pub(crate) fn write(&mut self, text: &str) -> Result<(), std::io::Error> {
         match self {
@@ -316,22 +321,20 @@ pub struct Interpreter {
     // initialize the channel collector (SPEC 10.7 zero-cost gate).
     channel_graph: OnceLock<Arc<ChannelGraph>>,
     // std.channel runtime (SPEC 10.7): opaque id labels for fresh
-    // channels, the lazily initialized thread-safe wake sink for
+    // channels and the lazily initialized thread-safe wake sink for
     // channel-operation completions (initialized on first channel
-    // wait, so channel-free scripts pay nothing), and cross-isolate
-    // module-id aliases recorded at isolate-spawn handoffs so channel
-    // messages carrying functions rebind through this isolate's copied
-    // module environments (#26/#30). The registry is shared (by Arc)
-    // with every descendant isolate of a spawn tree; each entry maps
-    // one isolate's (interpreter id, module id) to another isolate's
-    // module id for a named destination isolate, so resolution can
-    // follow a function handed across multiple isolate hops over a
-    // shared channel (grandchild -> grandparent) back to the
-    // receiving isolate's copied module environment.
+    // wait, so channel-free scripts pay nothing). Functions crossing
+    // channels carry their defining module's stable identity string
+    // in the transfer snapshot (VmFunctionVal::module_identity), so
+    // rebinding needs no per-spawn interpreter-id alias registry.
     next_channel_id: u64,
     channel_wakes: OnceLock<Arc<vm::ChannelWakeQueue>>,
-    module_aliases: Arc<Mutex<HashMap<(u64, usize, u64), usize>>>,
     vm_protos: Vec<Rc<vm::Proto>>,
+    /// Cached immutable program snapshot shared read-only by every
+    /// child isolate spawned from this program (SPEC 10.7). Rebuilt
+    /// only when the compiled program table grows; child isolates
+    /// still construct their local Proto wrappers/constants.
+    shared_program_cache: Option<(usize, Arc<Vec<vm::SharedProto>>)>,
     vm_frames: Vec<vm::Frame>,
     vm_frame_pool: Vec<vm::Frame>,
     // Single-isolate task runtime (SPEC 6.7): every task handle this
@@ -428,8 +431,8 @@ impl Interpreter {
             channel_graph: OnceLock::new(),
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
-            module_aliases: Arc::new(Mutex::new(HashMap::new())),
             vm_protos: Vec::new(),
+            shared_program_cache: None,
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
             tasks: HashMap::new(),
@@ -811,8 +814,8 @@ impl Interpreter {
     /// Build the materialize-side channel resolver for one
     /// received snapshot in this isolate: freshly initialize (once)
     /// each referenced native module, resolve each snapshot
-    /// function identity's source module through the recorded
-    /// cross-isolate aliases, and reuse this isolate's existing
+    /// function identity's defining module by its stable module
+    /// identity string, and reuse this isolate's existing
     /// record/enum declarations where they match (the same
     /// destination-environment discipline as isolate results).
     pub(crate) fn channel_materialize_resolver(
@@ -821,7 +824,7 @@ impl Interpreter {
     ) -> Result<ChannelTransferResolver, HostError> {
         use levitas_core::transfer::TransferNode;
         let mut native_names: Vec<String> = Vec::new();
-        let mut module_aliases: HashMap<usize, usize> = HashMap::new();
+        let mut identity_modules: HashMap<String, usize> = HashMap::new();
         let mut env_bound: HashMap<(usize, String, usize), Value> = HashMap::new();
         for node in snapshot.nodes() {
             match node {
@@ -833,13 +836,16 @@ impl Interpreter {
                 TransferNode::VmFunction { identity, captures } => {
                     let dest_module = if identity.source_interpreter_id == self.id {
                         Some(identity.module_id)
+                    } else if let Some(module_identity) = &identity.module_identity {
+                        let resolved = self.resolve_module_identity(module_identity);
+                        if let Some(dest_module) = resolved {
+                            identity_modules.insert(module_identity.clone(), dest_module);
+                        }
+                        resolved
                     } else {
-                        self.resolve_module_alias(identity.source_interpreter_id, identity.module_id)
+                        None
                     };
                     if let Some(dest_module) = dest_module {
-                        if identity.source_interpreter_id != self.id {
-                            module_aliases.insert(identity.module_id, dest_module);
-                        }
                         // A capture-free named function that is bound
                         // in the destination module environment (the
                         // same proto) resolves to that very binding
@@ -869,7 +875,7 @@ impl Interpreter {
         let (record_types, enum_types) = self.parent_type_registry();
         Ok(ChannelTransferResolver {
             dest_interpreter_id: self.id,
-            module_aliases,
+            identity_modules,
             native_exports,
             record_types,
             enum_types,
@@ -877,71 +883,32 @@ impl Interpreter {
         })
     }
 
-    /// Record one spawn-tree module alias step: functions materialized
-    /// from `(src_interpreter, src_module)` in `dst_interpreter`
-    /// rebind through that isolate's `dst_module`. Edges are keyed by
-    /// destination as well as source (one source module legitimately
-    /// rebinds to different copies in different isolates: a child's
-    /// module maps to the parent's copy for parent-bound messages and
-    /// to the grandchild's copy for grandchild-bound ones). The
-    /// registry is shared with descendant isolates, so a step recorded
-    /// by any isolate in the tree is visible to every other isolate.
-    fn record_module_alias(&self, src_interpreter: u64, src_module: usize, dst_interpreter: u64, dst_module: usize) {
-        let mut aliases = self
-            .module_aliases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        aliases.insert((src_interpreter, src_module, dst_interpreter), dst_module);
-    }
-
-    /// Drop every recorded alias step mentioning `interpreter_id` in
-    /// either role (source or destination). Used when a spawn fails
-    /// atomically after predicted edges were recorded: the child id
-    /// is never reused, so retaining its edges would grow the shared
-    /// registry without bound across repeated failed spawns.
-    fn clear_module_aliases_for_isolate(&self, interpreter_id: u64) {
-        self.module_aliases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(src, _, dst), _| *src != interpreter_id && *dst != interpreter_id);
-    }
-
-    /// Resolve a source isolate/module to this isolate's module id by
-    /// searching recorded alias steps for a path whose final step
-    /// lands in this isolate, transitively across the spawn tree
-    /// (child -> parent, grandchild -> child -> parent, ...), with
-    /// visited-node protection against cycles. Returns `None` when no
-    /// recorded path reaches this isolate (the source module is
-    /// outside this isolate's transfer graph).
-    fn resolve_module_alias(&self, src_interpreter: u64, src_module: usize) -> Option<usize> {
-        if src_interpreter == self.id {
-            return Some(src_module);
+    /// Resolve a defining module's stable identity string to this
+    /// isolate's module id (SPEC 10.7 symbolic module rebinding). A
+    /// loaded/copied module's identity is preserved across the spawn
+    /// tree, so functions sent over channels rebind by module identity
+    /// without any per-spawn interpreter-id alias registry. The
+    /// module cache is consulted first (it points at the copied
+    /// module when the fresh child root shares the entry identity);
+    /// otherwise module 0 is preferred only when no non-root module
+    /// shares the identity.
+    fn resolve_module_identity(&self, identity: &str) -> Option<usize> {
+        if let Some(&id) = self.module_cache.get(identity) {
+            return Some(id);
         }
-        let mut visited: HashSet<(u64, usize)> = HashSet::new();
-        let mut stack = vec![(src_interpreter, src_module)];
-        visited.insert((src_interpreter, src_module));
-        while let Some(current) = stack.pop() {
-            let neighbors: Vec<(u64, usize)> = {
-                let aliases = self
-                    .module_aliases
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                aliases
-                    .iter()
-                    .filter(|((si, sm, _), _)| *si == current.0 && *sm == current.1)
-                    .map(|((_, _, di), dm)| (*di, *dm))
-                    .collect()
-            };
-            for next in neighbors {
-                if next.0 == self.id {
-                    return Some(next.1);
-                }
-                if visited.insert(next) {
-                    stack.push(next);
-                }
+        let mut matches = self
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, env)| env.identity == identity)
+            .map(|(id, _)| id);
+        let first = matches.next()?;
+        if first == 0 {
+            if let Some(copied) = matches.next() {
+                return Some(copied);
             }
         }
-        None
+        Some(first)
     }
 
     /// The destination module-environment binding for a capture-free
@@ -2169,6 +2136,34 @@ impl Interpreter {
         result
     }
 
+    /// Await and drive a task value from Rust (SPEC 10.6 embedding API):
+    /// starts an unstarted task, drives the isolate's cooperative
+    /// scheduler until the task and its owned scope complete, and
+    /// returns its result or error crossed as a catchable HostError.
+    /// Awaiting an already-completed task returns its cached outcome
+    /// without re-running it. The target task is adopted by an internal
+    /// root scope so any children it owns drain before completion.
+    pub fn await_task(&mut self, task: &Value) -> NativeResult {
+        let Value::Task(_) = task else {
+            return Err(HostError::type_error(format!(
+                "await expects a task, got {}",
+                task.type_name()
+            )));
+        };
+        if self.driving {
+            return Err(HostError::host("cannot await a task while the scheduler is already driving"));
+        }
+        self.register_cells_deep(task);
+        let handle = self.vm_make_task(vm::TaskKind::AwaitTask(task.clone()), true);
+        let key = Self::vm_task_key_of(&handle);
+        self.vm_enqueue_task(key);
+        let result = self.vm_drive_scheduler(key).map_err(HostError::from);
+        if let Ok(value) = &result {
+            self.register_cells_deep(value);
+        }
+        result
+    }
+
     /// Positional-only internal call (e.g. a `sort` key function): omitted
     /// optional parameters take their call-time defaults normally (§6.3).
     fn call_value(&mut self, func: &Value, args: Vec<Value>, line: usize) -> IResult<Value> {
@@ -2315,19 +2310,20 @@ enum CycleNode {
 /// and cycles/aliasing are preserved by snapshot node identity.
 /// Build-side identity is the core default (function code identity,
 /// native module/export, record/enum descriptors, host policies:
-/// Local rejected, Shared/Transfer via descriptor). Materialize
-/// rebinds through THIS isolate's environments (the #26/#30
-/// destination-environment discipline): user functions resolve
-/// their source module id through the recorded cross-isolate
-/// aliases to this isolate's copied module environment, native
-/// functions to this isolate's freshly initialized exports by
-/// module/export identity, and record/enum types to this
-/// isolate's existing declarations where they match nominally.
+/// Local rejected, Shared/Transfer via descriptor); each user
+/// function also carries its defining module's stable identity
+/// string (VmFunctionVal::module_identity). Materialize rebinds
+/// through THIS isolate's environments: user functions resolve
+/// their defining module identity to this isolate's copied module
+/// environment, native functions to this isolate's freshly
+/// initialized exports by module/export identity, and record/enum
+/// types to this isolate's existing declarations where they match
+/// nominally.
 pub(crate) struct ChannelTransferResolver {
     dest_interpreter_id: u64,
-    /// Snapshot source module id -> this isolate's module id,
-    /// resolved for the snapshot's sender interpreter.
-    module_aliases: HashMap<usize, usize>,
+    /// Defining-module identity string -> this isolate's module id,
+    /// resolved for snapshot functions sent by another isolate.
+    identity_modules: HashMap<String, usize>,
     /// Destination module-environment bindings for capture-free named
     /// functions, keyed by (destination module id, name, proto id):
     /// materializing such a function returns this very value, so the
@@ -2342,7 +2338,7 @@ impl ChannelTransferResolver {
     fn for_build(interpreter_id: u64) -> Self {
         ChannelTransferResolver {
             dest_interpreter_id: interpreter_id,
-            module_aliases: HashMap::new(),
+            identity_modules: HashMap::new(),
             env_bound: HashMap::new(),
             native_exports: HashMap::new(),
             record_types: Vec::new(),
@@ -2390,11 +2386,13 @@ impl TransferResolver for ChannelTransferResolver {
         };
         let dest_module = if identity.source_interpreter_id == self.dest_interpreter_id {
             identity.module_id
-        } else {
-            match self.module_aliases.get(&identity.module_id) {
+        } else if let Some(module_identity) = &identity.module_identity {
+            match self.identity_modules.get(module_identity) {
                 Some(dest) => *dest,
                 None => return Ok(None),
             }
+        } else {
+            return Ok(None);
         };
         Ok(self
             .env_bound
@@ -2409,16 +2407,19 @@ impl TransferResolver for ChannelTransferResolver {
     ) -> Result<Value, HostError> {
         let module_id = if identity.source_interpreter_id == self.dest_interpreter_id {
             identity.module_id
-        } else {
-            self.module_aliases.get(&identity.module_id).copied().ok_or_else(|| {
+        } else if let Some(module_identity) = &identity.module_identity {
+            *self.identity_modules.get(module_identity).ok_or_else(|| {
                 HostError::host("channel message function refers to a module outside the transfer graph")
             })?
+        } else {
+            return Err(HostError::host("channel message function refers to a module outside the transfer graph"));
         };
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
             name: identity.name.clone(),
             proto_id: identity.proto_id,
             captures: Rc::from(captures),
             module_id,
+            module_identity: identity.module_identity.clone(),
             interpreter_id: self.dest_interpreter_id,
         })))
     }
@@ -2585,6 +2586,9 @@ impl CycleNode {
                     for arg in args {
                         f(arg);
                     }
+                }
+                if let vm::TaskKind::AwaitTask(target) = &t.kind {
+                    f(target);
                 }
                 if let vm::TaskKind::ChannelSend { value, .. } = &t.kind {
                     f(value);
@@ -2898,27 +2902,6 @@ mod tests {
     use levitas_core::value::Number;
     use levitas_core::RuntimeError;
     use levitas_syntax::{lexer, parser};
-
-    #[test]
-    fn clear_module_aliases_drops_both_roles_for_failed_child() {
-        // Predicted spawn edges mention the child id as both source
-        // (child -> parent) and destination (parent -> child); a
-        // failed spawn must drop every one of them while leaving
-        // unrelated isolates' edges intact.
-        let interp = Interpreter::new();
-        let parent = interp.id;
-        interp.record_module_alias(9001, 1, parent, 1);
-        interp.record_module_alias(parent, 1, 9001, 1);
-        interp.record_module_alias(9002, 1, parent, 1);
-        interp.record_module_alias(parent, 1, 9002, 1);
-        interp.clear_module_aliases_for_isolate(9001);
-        let aliases = interp.module_aliases.lock().unwrap();
-        assert_eq!(aliases.len(), 2, "only the surviving child's edges remain: {aliases:?}");
-        assert!(aliases.keys().all(|(src, _, dst)| *src == 9002 || *dst == 9002));
-        drop(aliases);
-        assert_eq!(interp.resolve_module_alias(9002, 1), Some(1));
-        assert_eq!(interp.resolve_module_alias(9001, 1), None);
-    }
 
     fn run_source(source: &str) -> IResult<Option<Value>> {
         let tokens = lexer::lex(source).map_err(|e| RuntimeError::new(0, e.to_string()))?;

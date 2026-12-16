@@ -17,6 +17,13 @@ pub struct VmFunctionVal {
     pub proto_id: usize,
     pub captures: Rc<[Option<Value>]>,
     pub module_id: usize,
+    /// Stable identity of the defining module environment (for example
+    /// its canonical path or `repl:root`). Transfer snapshots carry it
+    /// so a function sent across isolates/channels can be rebound to
+    /// the destination's copy of the same module without a per-spawn
+    /// interpreter-id alias registry (SPEC 10.7 module environment
+    /// transfer / symbolic import rebinding).
+    pub module_identity: Option<String>,
     pub interpreter_id: u64,
 }
 

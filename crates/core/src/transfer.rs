@@ -117,6 +117,9 @@ pub struct VmFunctionIdentity {
     pub name: Option<String>,
     pub proto_id: usize,
     pub module_id: usize,
+    /// Defining module's stable identity string carried from the
+    /// source function value (SPEC 10.7).
+    pub module_identity: Option<String>,
     pub source_interpreter_id: u64,
 }
 
@@ -126,6 +129,7 @@ impl VmFunctionIdentity {
             name: func.name.clone(),
             proto_id: func.proto_id,
             module_id: func.module_id,
+            module_identity: func.module_identity.clone(),
             source_interpreter_id: func.interpreter_id,
         }
     }
@@ -365,6 +369,7 @@ pub trait TransferResolver {
             proto_id: identity.proto_id,
             captures: Rc::from(captures),
             module_id: identity.module_id,
+            module_identity: identity.module_identity.clone(),
             interpreter_id: identity.source_interpreter_id,
         })))
     }
