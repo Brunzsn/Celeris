@@ -15,6 +15,7 @@ use levitas_core::host::{
 };
 use levitas_core::value::{Number, Value};
 use std::cell::RefCell;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -100,43 +101,88 @@ fn integer_arg(
 
 // ---- path helpers ---------------------------------------------------------
 
+/// Valid UTF-8 borrows the caller's slice and copies it once into the
+/// result String moved into Value::str; the lossy conversion (one
+/// owned String) runs only for non-UTF-8 OS strings. Path components
+/// and extensions returned by std borrow the input path, so no
+/// intermediate String/Cow copy is needed on the valid path.
+fn os_str_value(part: &OsStr) -> Value {
+    match part.to_str() {
+        Some(text) => Value::str(text),
+        None => Value::str(part.to_string_lossy().into_owned()),
+    }
+}
+
 fn join_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    let mut out = PathBuf::from(string_arg(&args[0], "join", "argument")?);
+    // One argument: PathBuf::from(arg) round-trips to the identical
+    // string, so share the caller's Rc<String> with no allocation.
+    if args.len() == 1 {
+        string_arg(&args[0], "join", "argument")?;
+        return Ok(args[0].clone());
+    }
+    // Pre-size to an upper bound on the final length: the total input
+    // bytes plus one separator byte per push. A push adds at most one
+    // separator; an absolute (or Windows prefixed/rooted) component
+    // replaces the prefix but its bytes are already counted, so the
+    // buffer never reallocates. All pushes keep PathBuf::push
+    // semantics exactly (no hand-built joining).
+    let mut capacity = args.len().saturating_sub(1);
+    for arg in args {
+        capacity = capacity.saturating_add(string_arg(arg, "join", "argument")?.len());
+    }
+    let mut initial = OsString::with_capacity(capacity);
+    initial.push(string_arg(&args[0], "join", "argument")?);
+    let mut out = PathBuf::from(initial);
     for arg in &args[1..] {
         out.push(string_arg(arg, "join", "argument")?);
     }
-    Ok(Value::str(out.to_string_lossy().into_owned()))
+    // Every input is a valid-UTF-8 &str and push adds only
+    // separators, so into_string succeeds and reuses the PathBuf
+    // buffer as the result String (no second copy). The lossy arm
+    // is unreachable from &str inputs but preserves the previous
+    // lossy behaviour for any non-UTF-8 OS string.
+    match out.into_os_string().into_string() {
+        Ok(text) => Ok(Value::str(text)),
+        Err(os) => Ok(Value::str(os.to_string_lossy().into_owned())),
+    }
 }
 
 fn basename_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let path = string_arg(&args[0], "basename", "argument")?;
-    let name = match Path::new(path).components().next_back() {
-        Some(Component::Normal(part)) => part.to_string_lossy().into_owned(),
-        Some(Component::ParentDir) => "..".to_string(),
-        Some(Component::CurDir) => ".".to_string(),
-        _ => String::new(),
-    };
-    Ok(Value::str(name))
+    match Path::new(path).components().next_back() {
+        Some(Component::Normal(part)) => match part.to_str() {
+            // Components borrow subslices of the input &str; equal
+            // pointer + length proves the component is the whole
+            // input (trailing-separator inputs such as "foo/" differ
+            // in length), so the caller's Value can be shared.
+            Some(name) if name.as_ptr() == path.as_ptr() && name.len() == path.len() => {
+                Ok(args[0].clone())
+            }
+            Some(name) => Ok(Value::str(name)),
+            None => Ok(os_str_value(part)),
+        },
+        Some(Component::ParentDir) => Ok(Value::str("..")),
+        Some(Component::CurDir) => Ok(Value::str(".")),
+        _ => Ok(Value::str("")),
+    }
 }
 
 fn dirname_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let path = string_arg(&args[0], "dirname", "argument")?;
     let p = Path::new(path);
-    let dir = match p.parent() {
-        Some(parent) => parent.to_string_lossy().into_owned(),
-        None if p.has_root() => path.to_string(),
-        None => String::new(),
-    };
-    Ok(Value::str(dir))
+    match p.parent() {
+        Some(parent) => Ok(os_str_value(parent.as_os_str())),
+        None if p.has_root() => Ok(Value::str(path)),
+        None => Ok(Value::str("")),
+    }
 }
 
 fn extension_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let path = string_arg(&args[0], "extension", "argument")?;
-    let ext = Path::new(path)
-        .extension()
-        .map(|e| e.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Ok(Value::str(ext))
+    match Path::new(path).extension() {
+        Some(ext) => Ok(os_str_value(ext)),
+        None => Ok(Value::str("")),
+    }
 }
 
 // ---- whole-file operations ------------------------------------------------
@@ -229,7 +275,12 @@ fn list_dir_impl(path: &str, func: &str) -> NativeResult {
     for entry in entries {
         let entry = entry
             .map_err(|e| HostError::io(format!("{}() cannot list '{}': {}", func, path, e)))?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
+        // file_name() is an owned OsString: into_string reuses its
+        // buffer when valid UTF-8; lossy runs only on the fallback.
+        names.push(match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(os) => os.to_string_lossy().into_owned(),
+        });
     }
     names.sort();
     Ok(Value::list(names.into_iter().map(Value::str).collect()))
@@ -260,10 +311,12 @@ fn mkdir_all_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 fn cwd_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     let dir = std::env::current_dir()
         .map_err(|e| HostError::io(format!("cannot get current directory: {}", e)))?;
-    let text = dir
-        .to_str()
-        .ok_or_else(|| HostError::io("current directory is not valid UTF-8"))?;
-    Ok(Value::str(text.to_string()))
+    // Reuse the current_dir buffer as the result String; the
+    // non-UTF-8 error (kind and message) is unchanged.
+    match dir.into_os_string().into_string() {
+        Ok(text) => Ok(Value::str(text)),
+        Err(_) => Err(HostError::io("current directory is not valid UTF-8")),
+    }
 }
 
 // ---- standard error -------------------------------------------------------
