@@ -551,7 +551,11 @@ pub struct ExceptionHandler {
 /// An immutable function (or module-top-level) code object.
 #[derive(Debug, Clone)]
 pub struct Proto {
-    pub name: Option<String>,
+    /// Interned once per proto at compile/program-share time so
+    /// every closure created from this proto clones an Rc bump
+    /// instead of a fresh String (#99). The Send mirror
+    /// SharedProto keeps a plain String.
+    pub name: Option<Rc<str>>,
     pub is_function: bool,
     /// Async callable (SPEC 6.7): calling it returns an unstarted task
     /// instead of entering the frame. Root/module protos are false;
@@ -762,7 +766,7 @@ pub struct SharedProto {
 impl Proto {
     pub fn to_shared(&self) -> SharedProto {
         SharedProto {
-            name: self.name.clone(),
+            name: self.name.as_ref().map(|name| (**name).to_string()),
             is_function: self.is_function,
             is_async: self.is_async,
             flow_line_zero: self.flow_line_zero,
@@ -808,7 +812,7 @@ impl Proto {
 impl SharedProto {
     pub fn into_proto(self) -> Proto {
         Proto {
-            name: self.name,
+            name: self.name.map(|name| Rc::from(name.as_str())),
             is_function: self.is_function,
             is_async: self.is_async,
             flow_line_zero: self.flow_line_zero,

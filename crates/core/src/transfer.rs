@@ -39,7 +39,7 @@
 use crate::host::{HostDescriptor, HostError, HostValue, NativeFn, NativeFnVal, SharedHostHandle, TransferPolicy};
 use crate::value::{
     CellVal, ChannelShared, EnumTypeVal, EnumVal, EnumVariantVal, Number, RecordTypeVal,
-    RecordVal, Value, VmFunctionVal,
+    RecordVal, Value, Captures, VmFunctionVal,
 };
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
@@ -136,10 +136,13 @@ pub struct VmFunctionIdentity {
 impl VmFunctionIdentity {
     pub fn from_function(func: &VmFunctionVal) -> Self {
         VmFunctionIdentity {
-            name: func.name.clone(),
+            // Snapshot identities stay plain owned Strings (Send);
+            // the shared Rc<str> function fields convert here, at
+            // transfer-build time only, never per closure creation.
+            name: func.name.as_ref().map(|name| (**name).to_string()),
             proto_id: func.proto_id,
             module_id: func.module_id,
-            module_identity: func.module_identity.clone(),
+            module_identity: func.module_identity.as_ref().map(|identity| (**identity).to_string()),
             source_interpreter_id: func.interpreter_id,
         }
     }
@@ -375,11 +378,11 @@ pub trait TransferResolver {
         captures: Vec<Option<Value>>,
     ) -> Result<Value, HostError> {
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.clone(),
+            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
             proto_id: identity.proto_id,
-            captures: Rc::from(captures),
+            captures: Captures::from(captures),
             module_id: identity.module_id,
-            module_identity: identity.module_identity.clone(),
+            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: identity.source_interpreter_id,
         })))
     }

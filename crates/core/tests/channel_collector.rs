@@ -9,7 +9,7 @@
 
 use levitas_core::{
     ChannelGraph, ChannelShared, EnumTypeVal, EnumVal, EnumVariantVal, RecordTypeVal, RecordVal,
-    TransferSnapshot, TryReceive, TrySend, UnregisterOutcome, Value, VmFunctionVal,
+    Captures, TransferSnapshot, TryReceive, TrySend, UnregisterOutcome, Value, VmFunctionVal,
 };
 use std::rc::Rc;
 use std::sync::{Arc, Barrier};
@@ -49,7 +49,7 @@ fn closure_value(capture: Value) -> Value {
     Value::VmFunction(Rc::new(VmFunctionVal {
         name: None,
         proto_id: 0,
-        captures: Rc::from(vec![Some(capture)]),
+        captures: Captures::One(Some(capture)),
         module_id: 0,
         module_identity: None,
         interpreter_id: 0,

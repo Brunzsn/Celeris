@@ -15,7 +15,7 @@ use levitas_core::host::{AsyncNativeStart, HostError, HostOpContext, HostWaker, 
 use levitas_core::channel::{ChannelOpError, TryReceive, TrySend, UnregisterOutcome, WaitOutcome, WaitToken, SEND_ON_CLOSED_CHANNEL_MESSAGE};
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::value::{
-    validate_map_key, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
+    validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
 use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
@@ -31,6 +31,87 @@ enum Step {
     /// The running task suspended at `await`; its frame segment stays
     /// on the VM stack for the scheduler slice to save into the task.
     Suspended,
+}
+
+/// Stack-first capture collection for OP_MAKE_CLOSURE (#99).
+///
+/// Capture sources are evaluated in proto order into a fixed stack
+/// array (no heap allocation). Finishing is inline-aware (#99):
+/// zero captures become Captures::Empty and one capture becomes
+/// Captures::One (moved out of the stack slot with mem::take, no
+/// Value clone), so those closures allocate no captures box at
+/// all. Two to eight captures convert with Rc::from(&slice), which
+/// allocates exactly one Rc<[Option<Value>]> box and copies the
+/// handles -- one captures allocation instead of the old temporary
+/// Vec buffer plus Rc copy (two allocations). Both core crates forbid
+/// unsafe_code, so Rc::new_uninit_slice slot writes (which need
+/// unsafe pointer writes, and would leak already-written slots on a
+/// panic mid-fill) are not available; the stack array needs no
+/// unsafe and drops normally on every path -- capture evaluation
+/// here is infallible register/capture reads, and any panic would
+/// unwind through the array with correct drops. Past 8 captures
+/// (rare; the host-compat appends below can also spill) the
+/// collector spills once into a Vec pre-sized from the source count
+/// and finishes through the old Vec -> Rc::from conversion.
+struct CaptureCollector {
+    small: [Option<Value>; 8],
+    len: usize,
+    capacity_hint: usize,
+    large: Option<Vec<Option<Value>>>,
+}
+
+impl CaptureCollector {
+    fn with_capacity_hint(hint: usize) -> Self {
+        CaptureCollector {
+            small: [None, None, None, None, None, None, None, None],
+            len: 0,
+            capacity_hint: hint,
+            large: None,
+        }
+    }
+
+    fn push(&mut self, value: Option<Value>) {
+        if let Some(captures) = &mut self.large {
+            captures.push(value);
+            return;
+        }
+        if self.len < self.small.len() {
+            self.small[self.len] = value;
+            self.len += 1;
+            return;
+        }
+        // Spill: move the stack slots into a Vec sized for the known
+        // capture count (host-compat appends past the hint may still
+        // grow it -- the documented rare fallback).
+        let mut captures = Vec::with_capacity(self.capacity_hint.max(16));
+        for slot in self.small.iter_mut() {
+            captures.push(std::mem::take(slot));
+        }
+        captures.push(value);
+        self.large = Some(captures);
+    }
+
+    fn as_slice(&self) -> &[Option<Value>] {
+        match &self.large {
+            Some(captures) => captures,
+            None => &self.small[..self.len],
+        }
+    }
+
+    fn into_captures(mut self) -> Captures {
+        match self.large.take() {
+            // Spilled Vecs hold at least 9 entries, never empty;
+            // Many keeps the former Vec -> Rc::from conversion.
+            Some(captures) => Captures::Many(Rc::from(captures)),
+            None => match self.len {
+                0 => Captures::Empty,
+                // mem::take moves the single slot out (no Value
+                // clone); the emptied stack slot drops as None.
+                1 => Captures::One(std::mem::take(&mut self.small[0])),
+                _ => Captures::Many(Rc::from(&self.small[..self.len])),
+            },
+        }
+    }
 }
 
 /// Dispatch loop state carried across instructions while the active
@@ -462,7 +543,7 @@ impl Interpreter {
         reg_size: usize,
         bound_len: usize,
         try_count: usize,
-        captures: Rc<[Option<Value>]>,
+        captures: Captures,
         return_reg: Option<u16>,
         call_line: usize,
         external: bool,
@@ -3201,7 +3282,14 @@ impl Interpreter {
                     .get(child_id)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing child proto"))?
                     .clone();
-                let mut captures: Vec<Option<Value>> = Vec::with_capacity(child.capture_sources.len());
+                // Capture sources evaluate in proto order into the
+                // stack-first collector (#99): 0 captures finish as
+                // Captures::Empty and 1 as Captures::One (no captures
+                // allocation at all); 2..=8 finish as one Rc captures
+                // box built from the stack array with no temporary
+                // Vec. The slot values (including None uninitialized
+                // markers) and their order are exactly as before.
+                let mut captures = CaptureCollector::with_capacity_hint(child.capture_sources.len());
                 for source in &child.capture_sources {
                     match source {
                         CaptureSource::ParentLocal(slot) => {
@@ -3216,8 +3304,11 @@ impl Interpreter {
                 // when a closure captures a cell handle, keep host locals of
                 // the defining frame alive inside the closure's capture
                 // snapshot until the cycle is collected (by-value capture of
-                // the defining frame has this effect).
-                if captures.iter().flatten().any(|v| matches!(v, Value::Cell(_))) {
+                // the defining frame has this effect). Appended after the
+                // proto captures, in ascending slot order, skipping hosts
+                // already captured -- unchanged from the Vec version; the
+                // collector spills to its Vec fallback only past 8 total.
+                if captures.as_slice().iter().flatten().any(|v| matches!(v, Value::Cell(_))) {
                     let local_count = proto.local_count as usize;
                     for slot in 0..local_count {
                         let host = match self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) {
@@ -3225,7 +3316,7 @@ impl Interpreter {
                             _ => None,
                         };
                         if let Some(h) = host {
-                            let already = captures.iter().flatten().any(|v| matches!(v, Value::Host(x) if Rc::ptr_eq(x, &h)));
+                            let already = captures.as_slice().iter().flatten().any(|v| matches!(v, Value::Host(x) if Rc::ptr_eq(x, &h)));
                             if !already {
                                 captures.push(Some(Value::Host(h)));
                             }
@@ -3233,12 +3324,11 @@ impl Interpreter {
                     }
                 }
                 let module_id = self.vm_frames[fi].module_id;
+                // Shared module identity/name are Rc<str> clones (refcount
+                // bumps, no allocation): ModuleEnv.identity is interned
+                // per module and Proto.name once per proto (#99).
                 let module_identity = self.modules.get(module_id).map(|env| env.identity.clone());
-                let captures = if captures.is_empty() {
-                    self.empty_captures.clone()
-                } else {
-                    Rc::from(captures)
-                };
+                let captures = captures.into_captures();
                 let func = VmFunctionVal {
                     name: child.name.clone(),
                     proto_id: child_id,
@@ -5375,7 +5465,7 @@ mod tests {
             ip: 0,
             last_ip: 0,
             registers,
-            captures: Rc::from(Vec::<Option<Value>>::new()),
+            captures: Captures::Empty,
             bound_params,
             try_states,
             caught_error: None,
@@ -5490,7 +5580,7 @@ mod tests {
         frame.registers[0] = Some(Value::Bool(true));
         frame.bound_params[0] = true;
         frame.caught_error = Some(Value::Bool(true));
-        frame.captures = Rc::from(vec![Some(Value::Bool(true))]);
+        frame.captures = Captures::One(Some(Value::Bool(true)));
         interp.vm_recycle_frame(frame);
 
         let pooled = interp.vm_frame_pool.last().expect("frame pooled");

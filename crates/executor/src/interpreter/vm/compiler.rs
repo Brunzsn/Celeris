@@ -3051,7 +3051,7 @@ impl<'a> FnCompiler<'a> {
         }
         let lines = std::mem::take(&mut self.raw_lines);
         Ok(Proto {
-            name: name.map(|n| n.to_string()),
+            name: name.map(Rc::from),
             is_function: self.is_function,
             is_async: self.is_async,
             flow_line_zero: self.flow_line_zero,

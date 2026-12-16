@@ -14,7 +14,7 @@ use crate::interpreter::isolates::IsolateShared;
 use levitas_core::error::RuntimeError;
 use levitas_core::channel::{WaitOutcome, WaitToken};
 use levitas_core::host::{BoxedHostOp, HostWaker, NativeFnVal};
-use levitas_core::value::{ChannelShared, EnumTypeVal, RecordTypeVal, Value};
+use levitas_core::value::{Captures, ChannelShared, EnumTypeVal, RecordTypeVal, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -866,7 +866,10 @@ pub struct Frame {
     pub ip: usize,
     pub last_ip: usize,
     pub registers: Vec<Option<Value>>,
-    pub captures: Rc<[Option<Value>]>,
+    /// Capture slots of the callee closure, inline for zero/one
+    /// captures (#99): cloning the closure metadata for a call
+    /// never allocates a captures slice per call.
+    pub captures: Captures,
     pub bound_params: Vec<bool>,
     pub try_states: Vec<TryState>,
     pub caught_error: Option<Value>,
