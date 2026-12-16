@@ -900,6 +900,12 @@ impl Interpreter {
             self.task_creations_since_sweep += 1;
             self.creations_since_full_sweep += 1;
             self.nursery_tasks.insert(key);
+            // #85: the sole user-task registration chokepoint (every
+            // spawn/adopt/root path funnels through here via
+            // `vm_make_task`/`vm_ensure_task`); internal tasks never
+            // bump this, keeping the deep-scan gate closed for
+            // handle-free scripts.
+            self.user_task_registrations += 1;
         }
         key
     }
