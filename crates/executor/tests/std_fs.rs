@@ -88,7 +88,7 @@ fn string_items(value: &Value) -> Vec<String> {
         Value::List(items) => items
             .iter()
             .map(|item| match item {
-                Value::Str(s) => (**s).clone(),
+                Value::Str(s) => (**s).to_owned(),
                 other => panic!("expected string, got {}", other.repr()),
             })
             .collect(),
@@ -112,7 +112,7 @@ fn run_errors(header: &str, snippets: &[&str]) -> Vec<(String, String)> {
             .iter()
             .map(|item| match item {
                 Value::List(pair) => match (pair.first(), pair.get(1)) {
-                    (Some(Value::Str(k)), Some(Value::Str(m))) => ((**k).clone(), (**m).clone()),
+                    (Some(Value::Str(k)), Some(Value::Str(m))) => ((**k).to_owned(), (**m).to_owned()),
                     _ => panic!("expected [kind, message], got {}", item.repr()),
                 },
                 _ => panic!("expected pair, got {}", item.repr()),
@@ -152,7 +152,7 @@ fn path_helpers_and_namespace_are_frozen_and_stable() {
     let strs: Vec<String> = items[5..]
         .iter()
         .map(|v| match v {
-            Value::Str(s) => (**s).clone(),
+            Value::Str(s) => (**s).to_owned(),
             other => panic!("expected string, got {}", other.repr()),
         })
         .collect();
@@ -427,7 +427,7 @@ exists_deep = fs.exists(fs.join(fs.join(root, "nested"), "deep"))
     assert_eq!(string_items(&items[2]), vec!["b.txt", "c.txt", "deep"]);
     assert_eq!(string_items(&items[3]), vec!["b.txt", "deep"]);
     assert_eq!(items[4].repr(), "false");
-    assert_eq!(items[5].repr(), Value::str(std::env::current_dir().unwrap().to_string_lossy().into_owned()).repr());
+    assert_eq!(items[5].repr(), Value::str_owned(std::env::current_dir().unwrap().to_string_lossy().into_owned()).repr());
     assert_eq!(items[6].repr(), "true");
     assert_eq!(items[7].repr(), "\"string\"");
 
@@ -497,7 +497,7 @@ b = fs.read_bytes(p).hex()
     let info = items[0].as_list().expect("info list");
     assert_eq!(info[0].repr(), "\"host\"");
     let display = match &info[1] {
-        Value::Str(s) => (**s).clone(),
+        Value::Str(s) => (**s).to_owned(),
         other => panic!("{}", other.repr()),
     };
     assert!(display.starts_with("<file "), "{display}");

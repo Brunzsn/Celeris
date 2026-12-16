@@ -14,8 +14,8 @@
 //!   temporaries, and no growth reallocs however long the output
 //!   (long plain and escape-heavy strings below).
 //! - Wrapping the result exactly as stringify_native does
-//!   (`Value::str(stringify_json(arg)?)`): 2 allocations (output
-//!   buffer + the Rc<String> box inherent to the current
+//!   (`Value::str_owned(stringify_json(arg)?)`): 2 allocations (output
+//!   buffer + the Rc<str> box inherent to the current
 //!   representation; #91 tracks reducing it) and 0 reallocations.
 //!   stringify_native itself is private to the crate, so this test
 //!   replicates its exact final step at the public API boundary.
@@ -162,8 +162,8 @@ fn json_stringify_allocation_counts() {
     // Single test in this binary: no sibling test can allocate between
     // the counter snapshots.
 
-    // Sanity: the counter really counts — a temporary Value::str is a
-    // String buffer plus an Rc<String> box (2 allocations, 0 reallocs).
+    // Sanity: the counter really counts — a temporary Value::str is
+    // the single Rc<str> allocation (1 allocation, 0 reallocs, #91).
     // The exact deltas below are therefore not vacuous.
     start();
     black_box(Value::str("probe"));
@@ -172,7 +172,7 @@ fn json_stringify_allocation_counts() {
         "probe Value::str: allocs={} reallocs={} bytes={}",
         probe.allocations, probe.reallocations, probe.bytes
     );
-    assert_eq!(probe.allocations, 2);
+    assert_eq!(probe.allocations, 1);
     assert_eq!(probe.reallocations, 0);
 
     // stringify_small bench shape: {"a": 1, "b": [true, false, null],
@@ -227,7 +227,7 @@ fn json_stringify_allocation_counts() {
     assert_eq!(parse_json(&out).expect("reparse medium output"), medium);
 
     // Long plain string (512 chars): one pre-sized buffer, no growth.
-    let plain = Value::str("a".repeat(512));
+    let plain = Value::str_owned("a".repeat(512));
     let out = measure("long plain string", &plain);
     assert_eq!(out.len(), 514);
 
@@ -236,7 +236,7 @@ fn json_stringify_allocation_counts() {
     // pre-sized buffer; escapes are pushed directly, and multi-byte
     // sequences ride inside the plain segments verbatim.
     let unit = "\"\\\u{0001}\u{0008}\n\u{007F}\u{00E9}\u{1F600}";
-    let esc_value = Value::str(unit.repeat(256));
+    let esc_value = Value::str_owned(unit.repeat(256));
     let mut expected = String::from("\"");
     for _ in 0..256 {
         expected.push_str("\\\"\\\\\\u0001\\b\\n");
@@ -257,9 +257,9 @@ fn json_stringify_allocation_counts() {
 
     // The stringify_native step (Value::str(stringify_json(arg)?), see
     // the module docs): buffer + Rc box = 2 allocations, 0 reallocs.
-    black_box(Value::str(stringify_json(&small).expect("warm-up wrap")));
+    black_box(Value::str_owned(stringify_json(&small).expect("warm-up wrap")));
     start();
-    let wrapped = Value::str(stringify_json(&small).expect("measured wrap"));
+    let wrapped = Value::str_owned(stringify_json(&small).expect("measured wrap"));
     let stats = stop();
     println!(
         "native step (buffer + Rc box): allocs={} reallocs={} bytes={}",

@@ -547,7 +547,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 fn format_value(v: &Value) -> String {
     let text = match v {
-        Value::Str(s) => format!("{:?}", s.as_str()),
+        Value::Str(s) => format!("{:?}", &**s),
         Value::Bytes(b) => format!("bytes[{}]", b.len()),
         _ => v.to_string(),
     };

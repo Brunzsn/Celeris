@@ -37,7 +37,7 @@ fn stringify_native(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult 
     let Some(arg) = args.first() else {
         return Err(HostError::arity("stringify() expects 1 argument(s), got 0"));
     };
-    Ok(Value::str(stringify_json(arg)?))
+    Ok(Value::str_owned(stringify_json(arg)?))
 }
 
 /// Parse strict RFC 8259 JSON text into core values only (SPEC 10.5).
@@ -252,17 +252,17 @@ impl<'a> Parser<'a> {
     /// loop's: the first error in input order, at the same position.
     ///
     /// No escapes and no controls: the content is a `&str` slice of
-    /// the input, copied exactly once by `Value::str` (String buffer
-    /// + Rc box — the inherent 2 allocations of the current
-    /// `Rc<String>` representation, and no growth reallocs for long
-    /// strings). With escapes, `decode_string` walks the same bytes
+    /// the input, copied exactly once by `Value::str` (the single
+    /// exact-fit `Rc<str>` allocation of #91, and no growth reallocs
+    /// for long strings). With escapes, `decode_string` walks the same bytes
     /// copying plain ranges between escapes with `push_str` (memcpy)
     /// into a buffer pre-sized to the raw content span, an upper
     /// bound on the decoded length (every escape occupies at least 2
     /// input bytes and produces at most 4 output bytes; `\uXXXX` is
     /// 6 input bytes for at most 3 output bytes), so escaped strings
-    /// allocate once with no growth reallocs — retaining up to the
-    /// span as capacity in the resulting `Rc<String>`.
+    /// allocate once with no growth reallocs — the buffer's spare
+    /// capacity (up to the span) is dropped when it is copied into
+    /// the exact-fit resulting `Rc<str>` by `Value::str_owned` (#91).
     fn parse_string_value(&mut self) -> Result<Value, HostError> {
         let bytes = self.text.as_bytes();
         let total_len = bytes.len();
@@ -302,7 +302,7 @@ impl<'a> Parser<'a> {
             }
             Some(end) => {
                 self.pos = content_start;
-                Ok(Value::str(self.decode_string(end - content_start)?))
+                Ok(Value::str_owned(self.decode_string(end - content_start)?))
             }
             None => {
                 // No closing quote: run the decode pass over the rest
@@ -1166,20 +1166,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_long_strings_capacities_and_large_arrays() {
+    fn parse_long_strings_and_large_arrays() {
         // Long no-escape string: the slice path copies it exactly
-        // once, so the resulting String capacity equals its length
-        // (no growth-doubling slack, no reallocs while parsing).
+        // once into the exact-fit Rc<str> box (#91; no growth-doubling
+        // slack, no reallocs while parsing) — length equals content.
         let plain = "a".repeat(512);
         let text = format!("\"{plain}\"");
         let v = parse_ok(&text);
         assert_eq!(v, Value::str(plain.as_str()));
         let Value::Str(s) = &v else { panic!("expected string") };
         assert_eq!(s.len(), 512);
-        assert_eq!(s.capacity(), 512);
         // Long escaped string: decoded length is half the raw span
-        // here; the buffer is pre-sized to the span (the documented
-        // upper bound) and never grows.
+        // here; the decode buffer is pre-sized to the span (the
+        // documented upper bound) and never grows; its spare
+        // capacity is dropped in the exact-fit Rc<str> box (#91).
         let raw = "\\n".repeat(256);
         let text = format!("\"{raw}\"");
         let v = parse_ok(&text);
@@ -1187,7 +1187,6 @@ mod tests {
         assert_eq!(v, Value::str(expected.as_str()));
         let Value::Str(s) = &v else { panic!("expected string") };
         assert_eq!(s.len(), 256);
-        assert_eq!(s.capacity(), 512);
         // Mixed plain/escaped segments decode identically to the
         // former char-by-char loop.
         assert_eq!(
@@ -1371,7 +1370,7 @@ mod tests {
         );
         for cp in 0x00u32..=0x1Fu32 {
             let c = char::from_u32(cp).expect("control is a scalar");
-            let text = stringify_ok(&Value::str(c.to_string()));
+            let text = stringify_ok(&Value::str_owned(c.to_string()));
             let expected = match c {
                 '\u{0008}' => "\"\\b\"".to_string(),
                 '\u{000C}' => "\"\\f\"".to_string(),
@@ -1381,7 +1380,7 @@ mod tests {
                 _ => format!("\"\\u{:04x}\"", cp),
             };
             assert_eq!(text, expected, "U+{:04X}", cp);
-            assert_eq!(parse_ok(&text), Value::str(c.to_string()));
+            assert_eq!(parse_ok(&text), Value::str_owned(c.to_string()));
         }
         assert_eq!(
             stringify_ok(&Value::str("\u{007F}é\u{1F600}")),

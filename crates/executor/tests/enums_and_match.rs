@@ -38,7 +38,7 @@ fn num(source: &str) -> f64 {
 
 fn string(source: &str) -> String {
     match ok(source) {
-        Value::Str(s) => (*s).clone(),
+        Value::Str(s) => (*s).to_owned(),
         other => panic!("expected string, got {}", other.repr()),
     }
 }

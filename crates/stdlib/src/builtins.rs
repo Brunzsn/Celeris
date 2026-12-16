@@ -272,14 +272,14 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             // writing Display straight into it -- numbers never pass
             // through a format_number temporary, and containers reuse the
             // single-pass repr writer (#64) into this same buffer. The
-            // Rc<String> box inside Value::str is the only other
+            // Rc<str> box inside Value::str_owned is the only other
             // allocation; the capacity estimate only avoids growth.
             if matches!(args[0], Value::Str(_)) {
                 Ok(args[0].clone())
             } else {
                 let mut out = String::with_capacity(display_capacity_estimate(&args[0]));
                 let _ = write!(&mut out, "{}", args[0]);
-                Ok(Value::str(out))
+                Ok(Value::str_owned(out))
             }
         }
         "bytes" => {
@@ -319,7 +319,8 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             // Iterate the source directly into a pre-sized outer Vec: no
             // intermediate items Vec and no clone of a list source. The
             // per-pair lists (Vec buffer + Rc box) -- and, for strings,
-            // each one-char Value::str (String buffer + Rc box) -- are
+            // each one-char Value::str (the Rc<str> box from the char
+            // slice) -- are
             // inherent to the returned representation.
             let out: Vec<Value> = match &args[0] {
                 Value::List(items) => {
@@ -374,12 +375,12 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             }
             let mut buf = String::new();
             match stdio.read_line(&mut buf) {
-                Ok(_) => Ok(Value::str(buf.trim_end_matches(['\n', '\r']).to_string())),
+                Ok(_) => Ok(Value::str(buf.trim_end_matches(['\n', '\r']))),
                 Err(e) => Err(err_kind(line, "io", format!("input() failed: {}", e))),
             }
         }
         "now" => { arity("now()", args, &[0], line)?; Ok(Value::float(now_ms())) }
-        "args" => { arity("args()", args, &[0], line)?; Ok(Value::list(script_args.iter().cloned().map(Value::str).collect())) }
+        "args" => { arity("args()", args, &[0], line)?; Ok(Value::list(script_args.iter().map(|s| Value::str(s)).collect())) }
         "exit" => {
             arity("exit()", args, &[0, 1], line)?;
             let code = if args.is_empty() { 0 } else { to_i64(&args[0], line, "exit() argument")? as i32 };
@@ -648,7 +649,7 @@ mod tests {
     fn string_builtin_all_kinds_exact() {
         let s = |v: &Value| call_builtin("string", &[v.clone()], 1, &[]).unwrap();
         // Strings: raw content identity (no quoting); the result shares
-        // the very same Rc<String> allocation (#90 shortcut).
+        // the very same Rc<str> allocation (#90 shortcut).
         let shared = Value::str("h\u{e9}llo");
         let result = s(&shared);
         assert_eq!(result, Value::str("h\u{e9}llo"));

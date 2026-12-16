@@ -6,7 +6,7 @@
 //! snapshots. It proves:
 //!
 //! - `string(number)`/`string(list)` allocate exactly the result buffer
-//!   plus the `Rc<String>` box (2 per call): the former `format_number`
+//!   plus the `Rc<str>` box (2 per call): the former `format_number`
 //!   String, `format!` String and container `repr()` temporaries are gone;
 //! - `string(str)` allocates nothing (the input Rc is cloned);
 //! - `print(a, b)` allocates exactly one output buffer per call.
@@ -96,7 +96,7 @@ fn string_and_print_direct_writes_allocate_result_only() {
     // Warm up (one-off lazy state), then measure each path separately.
     exercise(&mut stdio, 10);
 
-    // string(number): result String buffer + Rc<String> box = 2/call.
+    // string(number): result String buffer + Rc<str> box = 2/call.
     // No format_number or format! temporary survives.
     let before = allocations();
     for _ in 0..1000 {

@@ -31,7 +31,7 @@ fn closed_file_error(path: &str) -> HostError {
 
 fn string_arg<'a>(value: &'a Value, func: &str, what: &str) -> Result<&'a str, HostError> {
     match value {
-        Value::Str(s) => Ok(s.as_str()),
+        Value::Str(s) => Ok(&**s),
         other => Err(HostError::type_error(format!(
             "{}() {} must be a string, got {}",
             func,
@@ -109,13 +109,13 @@ fn integer_arg(
 fn os_str_value(part: &OsStr) -> Value {
     match part.to_str() {
         Some(text) => Value::str(text),
-        None => Value::str(part.to_string_lossy().into_owned()),
+        None => Value::str_owned(part.to_string_lossy().into_owned()),
     }
 }
 
 fn join_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     // One argument: PathBuf::from(arg) round-trips to the identical
-    // string, so share the caller's Rc<String> with no allocation.
+    // string, so share the caller's Rc<str> with no allocation.
     if args.len() == 1 {
         string_arg(&args[0], "join", "argument")?;
         return Ok(args[0].clone());
@@ -138,12 +138,14 @@ fn join_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     }
     // Every input is a valid-UTF-8 &str and push adds only
     // separators, so into_string succeeds and reuses the PathBuf
-    // buffer as the result String (no second copy). The lossy arm
-    // is unreachable from &str inputs but preserves the previous
+    // buffer as a temporary String, which str_owned then copies
+    // into the exact-fit Rc<str> box (buffer + box = 2 allocations
+    // in total, with no PathBuf growth). The lossy arm is
+    // unreachable from &str inputs but preserves the previous
     // lossy behaviour for any non-UTF-8 OS string.
     match out.into_os_string().into_string() {
-        Ok(text) => Ok(Value::str(text)),
-        Err(os) => Ok(Value::str(os.to_string_lossy().into_owned())),
+        Ok(text) => Ok(Value::str_owned(text)),
+        Err(os) => Ok(Value::str_owned(os.to_string_lossy().into_owned())),
     }
 }
 
@@ -191,7 +193,7 @@ fn read_text_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let path = string_arg(&args[0], "read_text", "argument")?;
     let text = std::fs::read_to_string(path)
         .map_err(|e| io_error("cannot read", path, e))?;
-    Ok(Value::str(text))
+    Ok(Value::str_owned(text))
 }
 
 fn write_text_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
@@ -283,7 +285,7 @@ fn list_dir_impl(path: &str, func: &str) -> NativeResult {
         });
     }
     names.sort();
-    Ok(Value::list(names.into_iter().map(Value::str).collect()))
+    Ok(Value::list(names.into_iter().map(Value::str_owned).collect()))
 }
 
 fn list_dir_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
@@ -314,7 +316,7 @@ fn cwd_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     // Reuse the current_dir buffer as the result String; the
     // non-UTF-8 error (kind and message) is unchanged.
     match dir.into_os_string().into_string() {
-        Ok(text) => Ok(Value::str(text)),
+        Ok(text) => Ok(Value::str_owned(text)),
         Err(_) => Err(HostError::io("current directory is not valid UTF-8")),
     }
 }
@@ -563,7 +565,7 @@ fn file_display(file: &FileHandle) -> String {
 }
 
 fn file_path_prop(_ctx: &mut dyn HostContext, file: &FileHandle) -> NativeResult {
-    Ok(Value::str(file.inner.path.clone()))
+    Ok(Value::str(&file.inner.path))
 }
 
 fn file_read(_ctx: &mut dyn HostContext, file: &FileHandle, args: &[Value]) -> NativeResult {
@@ -583,7 +585,7 @@ fn file_read_text(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]
     let bytes = state.read_up_to(&file.inner.path, None)?;
     drop(state);
     let text = decode_utf8(&file.inner.path, bytes)?;
-    Ok(Value::str(text))
+    Ok(Value::str_owned(text))
 }
 
 fn file_read_bytes(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]) -> NativeResult {
@@ -598,7 +600,7 @@ fn file_read_line(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]
     let line = state.read_line_bytes(&file.inner.path)?;
     drop(state);
     match line {
-        Some(bytes) => Ok(Value::str(decode_utf8(&file.inner.path, bytes)?)),
+        Some(bytes) => Ok(Value::str_owned(decode_utf8(&file.inner.path, bytes)?)),
         None => Ok(Value::None),
     }
 }
@@ -657,7 +659,7 @@ fn lines_step(iter: &LinesIter) -> Result<Option<Value>, HostError> {
     let line = state.read_line_bytes(&iter.inner.path)?;
     drop(state);
     match line {
-        Some(bytes) => Ok(Some(Value::str(decode_utf8(&iter.inner.path, bytes)?))),
+        Some(bytes) => Ok(Some(Value::str_owned(decode_utf8(&iter.inner.path, bytes)?))),
         None => Ok(None),
     }
 }

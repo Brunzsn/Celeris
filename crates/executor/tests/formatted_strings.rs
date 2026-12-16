@@ -25,7 +25,7 @@ fn run_value(source: &str) -> Value {
 /// test, requiring that value to be a string.
 fn eval_str(source: &str) -> String {
     match run_value(source) {
-        Value::Str(s) => (*s).clone(),
+        Value::Str(s) => (*s).to_owned(),
         other => panic!("expected string from {source:?}, got {}", other.repr()),
     }
 }

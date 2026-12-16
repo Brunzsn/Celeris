@@ -5,9 +5,9 @@
 //! A static type(v) result used to allocate twice per call (the owned
 //! type_name String and the Rc<String> box wrapping it). With the
 //! interned static labels a warmed type(v) allocates nothing; a
-//! dynamic record/enum name allocates exactly the result (its String
-//! buffer plus the Rc<String> box = 2, same count as the former
-//! name.clone() plus Rc move, so no regression and no temporary).
+//! dynamic record/enum name allocates exactly the result (the single
+//! Rc<str> box from the borrowed name slice = 1, #91; formerly its
+//! String buffer plus the Rc<String> box = 2).
 //! This binary contains exactly one test, so no sibling test can
 //! allocate between the counter snapshots.
 
@@ -136,12 +136,12 @@ fn type_builtin_allocations_static_interned_dynamic_result_only() {
         black_box(value.type_name());
     }
 
-    // Sanity: the counter really counts -- a fresh Value::Str is a
-    // String buffer plus an Rc<String> box (2 allocations). The zero
-    // and exact deltas below are therefore not vacuous.
+    // Sanity: the counter really counts -- a fresh Value::Str is the
+    // single Rc<str> allocation (1 allocation, #91). The zero and
+    // exact deltas below are therefore not vacuous.
     reset();
     black_box(Value::str("probe"));
-    assert_eq!(allocations(), 2);
+    assert_eq!(allocations(), 1);
 
     // Borrowed type_name() itself allocates nothing, static or dynamic.
     reset();
@@ -153,7 +153,7 @@ fn type_builtin_allocations_static_interned_dynamic_result_only() {
     assert_eq!(allocations(), 0, "borrowed type_name allocated");
 
     // Warmed type() on every static-label variety: 0 allocations per
-    // call (the interned Rc<String> clone is a refcount bump). Before
+    // call (the interned Rc<str> clone is a refcount bump). Before
     // #89 this was 2 per call.
     reset();
     for _ in 0..1000 {
@@ -163,10 +163,11 @@ fn type_builtin_allocations_static_interned_dynamic_result_only() {
     }
     assert_eq!(allocations(), 0, "static type() allocated after warmup");
 
-    // type() on dynamic record/enum names: exactly the result's 2
-    // allocations per call (String buffer + Rc<String> box), with no
-    // temporary type-name String and no caching of unbounded names.
-    // 1000 iterations x 2 dynamic values x 2 allocations = 4000.
+    // type() on dynamic record/enum names: exactly the result's 1
+    // allocation per call (the single Rc<str> box from the borrowed
+    // name slice, #91), with no temporary type-name String and no
+    // caching of unbounded names.
+    // 1000 iterations x 2 dynamic values x 1 allocation = 2000.
     reset();
     for _ in 0..1000 {
         for (value, _) in &dynamic_values {
@@ -175,7 +176,7 @@ fn type_builtin_allocations_static_interned_dynamic_result_only() {
     }
     assert_eq!(
         allocations(),
-        4000,
-        "dynamic type() must allocate only the result (2 per call)"
+        2000,
+        "dynamic type() must allocate only the result (1 per call)"
     );
 }

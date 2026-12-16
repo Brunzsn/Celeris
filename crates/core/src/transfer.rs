@@ -805,7 +805,7 @@ impl<'a> Builder<'a> {
             Value::None => Ok(self.alloc(TransferNode::None)),
             Value::Bool(b) => Ok(self.alloc(TransferNode::Bool(*b))),
             Value::Number(n) => Ok(self.alloc(TransferNode::Number(*n))),
-            Value::Str(s) => Ok(self.alloc(TransferNode::Str((**s).clone()))),
+            Value::Str(s) => Ok(self.alloc(TransferNode::Str((**s).to_owned()))),
             Value::Bytes(data) => Ok(self.alloc(TransferNode::Bytes((**data).clone()))),
             Value::List(items) => {
                 let ptr = Rc::as_ptr(items) as usize;
@@ -1032,7 +1032,7 @@ impl<'a> Materializer<'a> {
                 let n = *n;
                 Ok(self.remember(id, Value::Number(n)))
             }
-            TransferNode::Str(s) => Ok(self.remember(id, Value::str(s.clone()))),
+            TransferNode::Str(s) => Ok(self.remember(id, Value::str(s))),
             TransferNode::Bytes(data) => Ok(self.remember(id, Value::bytes(data.clone()))),
             TransferNode::List(children) => {
                 let children: Vec<NodeId> = children.clone();

@@ -168,7 +168,7 @@ fn enum_shape_value() -> Value {
 
 fn core_value_benches(c: &mut Criterion) {
     let short = Value::str("hello world");
-    let long = Value::str("lorem ipsum dolor sit amet ".repeat(16));
+    let long = Value::str_owned("lorem ipsum dolor sit amet ".repeat(16));
     let bytes = Value::bytes((0u8..64).collect());
     let list = Value::list((0..16).map(Value::int).collect());
     let map = Value::map((0..16).map(|i| (Value::int(i), Value::int(i * 2))).collect()).unwrap();

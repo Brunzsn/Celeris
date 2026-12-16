@@ -355,7 +355,7 @@ fn to_bool_strict_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult
     args[0].as_bool().map(Value::Bool)
 }
 fn to_text_strict_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    args[0].as_string().map(Value::str)
+    args[0].as_string().map(Value::str_owned)
 }
 fn to_bytes_strict_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     args[0].as_bytes_vec().map(Value::bytes)

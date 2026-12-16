@@ -22,7 +22,7 @@ fn strs(v: &Value) -> Vec<String> {
         Value::List(items) => items
             .iter()
             .map(|x| match x {
-                Value::Str(s) => (**s).clone(),
+                Value::Str(s) => (**s).to_owned(),
                 other => panic!("expected string, got {}", other.repr()),
             })
             .collect(),
@@ -32,7 +32,7 @@ fn strs(v: &Value) -> Vec<String> {
 
 fn text(source: &str) -> String {
     match value(source) {
-        Value::Str(s) => (*s).clone(),
+        Value::Str(s) => (*s).to_owned(),
         other => panic!("expected string, got {}", other.repr()),
     }
 }

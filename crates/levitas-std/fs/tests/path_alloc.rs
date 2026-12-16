@@ -2,12 +2,14 @@
 //! binary so the counting global allocator below only measures this
 //! file's direct helper calls (module dispatch is #98, out of scope).
 //!
-//! Expected counts on the Rc<String> representation: a fresh result
-//! string is one String buffer plus one Rc box (2). The PathBuf buffer
-//! built by join is reused as that String via OsString::into_string,
-//! so join is still 2 (no extra String copy, no PathBuf growth).
+//! Expected counts on the Rc<str> representation (#91): a fresh
+//! result copied from a borrowed slice is the single Rc<str> box
+//! (1); a result built as an owned String (join) is its buffer plus
+//! the Rc<str> box copied from it (2). The PathBuf buffer built by
+//! join is reused as that String via OsString::into_string, so join
+//! is still 2 (no extra String copy, no PathBuf growth).
 //! Single-argument join and whole-path basename share the caller's
-//! Rc<String> by cloning the Value: 0. Empty results are Rc-only: 1.
+//! Rc<str> by cloning the Value: 0. Empty results are Rc-only: 1.
 //! Before this fix join allocated the PathBuf buffer grew by pushes,
 //! plus a lossy String copy and the Rc box (4+), and every helper
 //! built an intermediate owned String via to_string_lossy().into_owned().
@@ -97,7 +99,7 @@ fn assert_case(label: &str, func: NativeFn, args: &[Value], expected: &str, per_
     let mut ctx = MinimalCtx;
     let value = func(&mut ctx, args).expect(label);
     match &value {
-        Value::Str(text) => assert_eq!(text.as_str(), expected, "{label}: wrong result"),
+        Value::Str(text) => assert_eq!(&**text, expected, "{label}: wrong result"),
         other => panic!("{label}: expected string, got {}", other.type_name()),
     }
     drop(value);
@@ -161,17 +163,17 @@ fn path_helper_allocation_counts() {
         basename,
         &[Value::str("root/dir/file.txt")],
         "file.txt",
-        2,
+        1,
     );
     assert_case(
         "basename trailing slash (not whole)",
         basename,
         &[Value::str("plain/")],
         "plain",
-        2,
+        1,
     );
-    assert_case("basename parent", basename, &[Value::str("..")], "..", 2);
-    assert_case("basename curdir", basename, &[Value::str(".")], ".", 2);
+    assert_case("basename parent", basename, &[Value::str("..")], "..", 1);
+    assert_case("basename curdir", basename, &[Value::str(".")], ".", 1);
     assert_case("basename root (empty)", basename, &[Value::str("/")], "", 1);
 
     assert_case(
@@ -179,17 +181,17 @@ fn path_helper_allocation_counts() {
         dirname,
         &[Value::str("root/dir/file.txt")],
         "root/dir",
-        2,
+        1,
     );
     assert_case("dirname no dir (empty)", dirname, &[Value::str("plain")], "", 1);
-    assert_case("dirname root", dirname, &[Value::str("/")], "/", 2);
+    assert_case("dirname root", dirname, &[Value::str("/")], "/", 1);
 
     assert_case(
         "extension substring",
         extension,
         &[Value::str("root/dir/file.txt")],
         "txt",
-        2,
+        1,
     );
     assert_case("extension none (empty)", extension, &[Value::str("noext")], "", 1);
 }
