@@ -1310,6 +1310,16 @@ struct ChannelSlot {
     inner: Arc<ChannelInner>,
 }
 
+/// O(1) slot lookup by lock-order key, from the map precomputed
+/// once in register_wait_inner after the distinct slots are
+/// sorted into fixed lock order. Every endpoint's channel is
+/// guaranteed to have a slot in the map.
+fn slot_position(slot_index_by_key: &HashMap<usize, usize>, key: usize) -> usize {
+    *slot_index_by_key
+        .get(&key)
+        .expect("slot exists for endpoint channel")
+}
+
 fn drain_losing_snapshots(endpoints: &mut [Option<RawEndpoint>], effects: &mut Effects) {
     for endpoint in endpoints.iter_mut() {
         if let Some(RawEndpoint {
@@ -1394,22 +1404,22 @@ fn verdict(endpoint: &RawEndpoint, state: &ChannelState) -> Verdict {
 /// closed send completes the wait with its error. Caller holds every
 /// involved channel lock.
 fn insert_waiting(
-    slots: &[ChannelSlot],
+    slot_index_by_key: &HashMap<usize, usize>,
     guards: &mut [MutexGuard<'_, ChannelState>],
     options: &mut [Option<RawEndpoint>],
     effects: &mut Effects,
 ) -> WaitRegistration {
     let mut live_channels: Vec<Arc<ChannelInner>> = Vec::new();
+    // Distinct live channels by allocation identity, kept in
+    // first-encounter (endpoint) order without rescanning the vec.
+    let mut seen_live_channels: HashSet<usize> = HashSet::with_capacity(options.len());
     let mut any_live = false;
     let mut first_closed_send: Option<usize> = None;
     for (index, endpoint) in options.iter().enumerate() {
         let endpoint = endpoint.as_ref().expect("present");
         let key = endpoint.key;
         let verdict = {
-            let state = &*guards[slots
-                .iter()
-                .position(|slot| slot.key == key)
-                .expect("slot exists for endpoint channel")];
+            let state = &*guards[slot_position(slot_index_by_key, key)];
             verdict(endpoint, state)
         };
         match verdict {
@@ -1420,10 +1430,10 @@ fn insert_waiting(
             }
             _ => {
                 any_live = true;
-                if !live_channels
-                    .iter()
-                    .any(|c| Arc::ptr_eq(c, &endpoint.inner))
-                {
+                // Arc::as_ptr identity is the same allocation the
+                // endpoint key was taken from; HashSet::insert keeps
+                // the first-encounter order of live_channels.
+                if seen_live_channels.insert(Arc::as_ptr(&endpoint.inner) as usize) {
                     live_channels.push(endpoint.inner.clone());
                 }
             }
@@ -1444,10 +1454,7 @@ fn insert_waiting(
         match taken.kind {
             RawKind::Send(snapshot) => {
                 let is_closed = {
-                    let state = &*guards[slots
-                        .iter()
-                        .position(|slot| slot.key == key)
-                        .expect("slot exists for endpoint channel")];
+                    let state = &*guards[slot_position(slot_index_by_key, key)];
                     state.closed || state.swept
                 };
                 if is_closed {
@@ -1456,10 +1463,7 @@ fn insert_waiting(
                 } else {
                     defer_register_edges(effects, &snapshot);
                     atomic_inc(&inner.external_refs);
-                    let state = &mut *guards[slots
-                        .iter()
-                        .position(|slot| slot.key == key)
-                        .expect("slot exists for endpoint channel")];
+                    let state = &mut *guards[slot_position(slot_index_by_key, key)];
                     state.senders.push_back(SenderEntry {
                         token: token.clone(),
                         endpoint_index: index,
@@ -1469,10 +1473,7 @@ fn insert_waiting(
             }
             RawKind::Receive => {
                 atomic_inc(&inner.external_refs);
-                let state = &mut *guards[slots
-                    .iter()
-                    .position(|slot| slot.key == key)
-                    .expect("slot exists for endpoint channel")];
+                let state = &mut *guards[slot_position(slot_index_by_key, key)];
                 state.receivers.push_back(ReceiverEntry {
                     token: token.clone(),
                     endpoint_index: index,
@@ -1503,10 +1504,15 @@ fn register_wait_inner(
             raise_registration_claims(snapshot);
         }
     }
-    // Distinct channels in fixed (address) lock order.
-    let mut slots: Vec<ChannelSlot> = Vec::new();
+    // Distinct channels in fixed (address) lock order: dedupe by
+    // key membership (first encounter wins), then sort by key.
+    // The key -> slot index map is built ONCE here, after sorting,
+    // so every per-endpoint guard lookup in the phases below (and
+    // in insert_waiting) is O(1) instead of a linear slot scan.
+    let mut slots: Vec<ChannelSlot> = Vec::with_capacity(endpoints.len());
+    let mut seen_keys: HashSet<usize> = HashSet::with_capacity(endpoints.len());
     for endpoint in &endpoints {
-        if !slots.iter().any(|slot| slot.key == endpoint.key) {
+        if seen_keys.insert(endpoint.key) {
             slots.push(ChannelSlot {
                 key: endpoint.key,
                 inner: endpoint.inner.clone(),
@@ -1514,6 +1520,11 @@ fn register_wait_inner(
         }
     }
     slots.sort_by_key(|slot| slot.key);
+    let slot_index_by_key: HashMap<usize, usize> = slots
+        .iter()
+        .enumerate()
+        .map(|(index, slot)| (slot.key, index))
+        .collect();
     let mut options: Vec<Option<RawEndpoint>> = endpoints.into_iter().map(Some).collect();
 
     let (result, effects) = {
@@ -1531,10 +1542,7 @@ fn register_wait_inner(
         for (index, endpoint) in options.iter().enumerate() {
             let endpoint = endpoint.as_ref().expect("present");
             let key = endpoint.key;
-            let state = &mut *guards[slots
-                .iter()
-                .position(|slot| slot.key == key)
-                .expect("slot exists for endpoint channel")];
+            let state = &mut *guards[slot_position(&slot_index_by_key, key)];
             if verdict(endpoint, state) == Verdict::Committable {
                 winner = Some(index);
                 break;
@@ -1555,19 +1563,13 @@ fn register_wait_inner(
                         // in the meantime, fall back to registering
                         // this wait normally (phase 3) instead.
                         let receiver_token = {
-                            let state = &mut *guards[slots
-                                .iter()
-                                .position(|slot| slot.key == key)
-                                .expect("slot exists for endpoint channel")];
+                            let state = &mut *guards[slot_position(&slot_index_by_key, key)];
                             prune_stale_fronts(&inner, state, &mut effects);
                             state.receivers.front().map(|entry| entry.token.clone())
                         };
                         match receiver_token {
                             Some(token) if token.try_reserve() => {
-                                let state = &mut *guards[slots
-                                    .iter()
-                                    .position(|slot| slot.key == key)
-                                    .expect("slot exists for endpoint channel")];
+                                let state = &mut *guards[slot_position(&slot_index_by_key, key)];
                                 let deferred_mark = effects.deferred_edges.len();
                                 let receiver = state
                                     .receivers
@@ -1634,7 +1636,7 @@ fn register_wait_inner(
                                             kind: RawKind::Send(snapshot),
                                         });
                                         insert_waiting(
-                                            &slots,
+                                            &slot_index_by_key,
                                             &mut guards,
                                             &mut options,
                                             &mut effects,
@@ -1649,15 +1651,17 @@ fn register_wait_inner(
                                     capacity,
                                     kind: RawKind::Send(snapshot),
                                 });
-                                insert_waiting(&slots, &mut guards, &mut options, &mut effects)
+                                insert_waiting(
+                                    &slot_index_by_key,
+                                    &mut guards,
+                                    &mut options,
+                                    &mut effects,
+                                )
                             }
                         }
                     } else {
                         defer_register_edges(&mut effects, &snapshot);
-                        let state = &mut *guards[slots
-                            .iter()
-                            .position(|slot| slot.key == key)
-                            .expect("slot exists for endpoint channel")];
+                        let state = &mut *guards[slot_position(&slot_index_by_key, key)];
                         state.queue.push_back(snapshot);
                         pump_locked(&inner, capacity, state, &mut effects);
                         drain_losing_snapshots(&mut options, &mut effects);
@@ -1668,10 +1672,7 @@ fn register_wait_inner(
                 }
                 RawKind::Receive => {
                     let received: Option<TransferSnapshot> = {
-                        let state = &mut *guards[slots
-                            .iter()
-                            .position(|slot| slot.key == key)
-                            .expect("slot exists for endpoint channel")];
+                        let state = &mut *guards[slot_position(&slot_index_by_key, key)];
                         prune_stale_fronts(&inner, state, &mut effects);
                         // Never bypass a receiver ahead (pending or
                         // Reserved): fall back to registering behind it.
@@ -1738,10 +1739,7 @@ fn register_wait_inner(
                     match received {
                         Some(snapshot) => {
                             // The freed slot may now service other waiters.
-                            let state = &mut *guards[slots
-                                .iter()
-                                .position(|slot| slot.key == key)
-                                .expect("slot exists for endpoint channel")];
+                            let state = &mut *guards[slot_position(&slot_index_by_key, key)];
                             pump_locked(&inner, capacity, state, &mut effects);
                             drain_losing_snapshots(&mut options, &mut effects);
                             WaitRegistration::Completed(WaitOutcome::Received {
@@ -1756,7 +1754,12 @@ fn register_wait_inner(
                                 capacity,
                                 kind: RawKind::Receive,
                             });
-                            insert_waiting(&slots, &mut guards, &mut options, &mut effects)
+                            insert_waiting(
+                                &slot_index_by_key,
+                                &mut guards,
+                                &mut options,
+                                &mut effects,
+                            )
                         }
                     }
                 }
@@ -1767,10 +1770,7 @@ fn register_wait_inner(
             for (index, endpoint) in options.iter().enumerate() {
                 let endpoint = endpoint.as_ref().expect("present");
                 let key = endpoint.key;
-                let state = &mut *guards[slots
-                    .iter()
-                    .position(|slot| slot.key == key)
-                    .expect("slot exists for endpoint channel")];
+                let state = &mut *guards[slot_position(&slot_index_by_key, key)];
                 if verdict(endpoint, state) == Verdict::TerminalClosedEmpty {
                     terminal = Some(index);
                     break;
@@ -1782,7 +1782,7 @@ fn register_wait_inner(
                     endpoint_index: index,
                 })
             } else {
-                insert_waiting(&slots, &mut guards, &mut options, &mut effects)
+                insert_waiting(&slot_index_by_key, &mut guards, &mut options, &mut effects)
             }
         };
         for slot in &slots {
@@ -2791,5 +2791,99 @@ mod tests {
         }
         assert_eq!(target.internal_ref_count(), 0);
         assert_eq!(target.external_ref_count(), 2);
+    }
+
+    /// Multi-endpoint registration must scale near-linearly, not
+    /// quadratically, in the endpoint count E (#47): registration
+    /// used to rescan all E slots per endpoint (slot dedupe, the
+    /// phase-1/phase-2/winner guard lookups, and insert_waiting's
+    /// verdict/live-channel/registration passes), so per-endpoint
+    /// cost grew with E. Best-of-many timings (the minimum is robust
+    /// to scheduler pauses) for E and 4E must have comparable
+    /// per-endpoint cost: linear/log-linear registration (including
+    /// the E log E slot sort) predicts a ratio near 1, while
+    /// quadratic registration predicts ~4. Endpoint construction
+    /// and cancellation (also linear) are outside the timed window.
+    #[test]
+    fn multiwait_registration_scales_near_linearly_in_endpoints() {
+        use std::time::{Duration, Instant};
+
+        const SMALL: usize = 1024;
+        const LARGE: usize = 4096;
+        const WARMUP_REPS: usize = 2;
+        const REPS: usize = 15;
+
+        let channels: Vec<Arc<ChannelShared>> = (0..LARGE)
+            .map(|id| Arc::new(ChannelShared::new_with_capacity(1000 + id as u64, 1)))
+            .collect();
+
+        // Register an all-live multi-receive wait over the given
+        // channels (empty channels, no committable or terminal
+        // endpoint), timing only the registration, then cancel it.
+        let timed_register = |channels: &[Arc<ChannelShared>], reps: usize| -> Duration {
+            let mut best = Duration::MAX;
+            for _ in 0..reps {
+                let endpoints: Vec<WaitEndpoint> =
+                    channels.iter().map(WaitEndpoint::receive).collect();
+                let start = Instant::now();
+                let registration = register_wait(endpoints, false).expect("register wait");
+                let elapsed = start.elapsed();
+                let token = match registration {
+                    WaitRegistration::Waiting(token) => token,
+                    other => panic!("expected Waiting, got {other:?}"),
+                };
+                assert!(matches!(token.cancel(), UnregisterOutcome::Removed));
+                best = best.min(elapsed);
+            }
+            best
+        };
+
+        timed_register(&channels[..SMALL], WARMUP_REPS);
+        timed_register(&channels[..LARGE], WARMUP_REPS);
+        let small_best = timed_register(&channels[..SMALL], REPS);
+        let large_best = timed_register(&channels[..LARGE], REPS);
+        let small_per_endpoint = small_best / SMALL as u32;
+        let large_per_endpoint = large_best / LARGE as u32;
+        eprintln!(
+            "multiwait registration: E={SMALL} best={small_best:?} ({small_per_endpoint:?}/endpoint), E={LARGE} best={large_best:?} ({large_per_endpoint:?}/endpoint)"
+        );
+        assert!(
+            large_per_endpoint <= small_per_endpoint * 2,
+            "per-endpoint registration cost grew quadratically: E={SMALL} {small_per_endpoint:?}/endpoint vs E={LARGE} {large_per_endpoint:?}/endpoint"
+        );
+
+        // Registration at scale is also exact: every cancelled wait
+        // above left no waiter entries or external references behind
+        // on any channel...
+        for channel in &channels {
+            assert_eq!(channel.waiting_receiver_count(), 0);
+            assert_eq!(channel.external_ref_count(), 1);
+        }
+
+        // ...and the committable winner at the last endpoint reports
+        // its exact endpoint index and payload.
+        let last = LARGE - 1;
+        assert!(matches!(
+            channels[last].try_send(snap_int(47), false),
+            Ok(TrySend::Committed)
+        ));
+        let outcome = register_wait(channels.iter().map(WaitEndpoint::receive).collect(), false)
+            .expect("register wait")
+            .into_completed()
+            .expect("last endpoint committable");
+        match outcome {
+            WaitOutcome::Received {
+                endpoint_index,
+                snapshot,
+            } => {
+                assert_eq!(endpoint_index, last);
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(47)
+                );
+            }
+            other => panic!("expected Received from last endpoint, got {other:?}"),
+        }
+        assert_eq!(channels[last].external_ref_count(), 1);
     }
 }
