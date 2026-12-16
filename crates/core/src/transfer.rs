@@ -76,7 +76,7 @@ impl NodeId {
 /// allocation and the materializer memoizes by snapshot type node, so
 /// descriptor equality never merges declarations. An executor resolver
 /// may map a descriptor to a destination declaration identity instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RecordTypeKey {
     pub name: String,
     pub fields: Vec<String>,
@@ -92,8 +92,12 @@ impl RecordTypeKey {
 }
 
 /// Nominal descriptor of an enum declaration (SPEC 4.11); see
-/// RecordTypeKey for how declaration identity is preserved.
-#[derive(Debug, Clone)]
+/// RecordTypeKey for how declaration identity is preserved. Derived
+/// equality/hash are the canonical nominal-match rule: the type name
+/// plus the variant list in declaration order, each variant's name
+/// and its field-name list in declaration order (exactly the former
+/// `variants_match` scan: same length, pairwise name and fields).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnumTypeKey {
     pub name: String,
     pub variants: Vec<EnumVariantVal>,

@@ -66,7 +66,7 @@ pub struct ErrorVal {
 
 /// One declared variant of an enum type (name plus declared field names
 /// in declaration order; empty fields means a zero-field variant).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnumVariantVal {
     pub name: String,
     pub fields: Vec<String>,

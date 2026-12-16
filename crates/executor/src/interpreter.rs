@@ -1003,13 +1003,17 @@ impl Interpreter {
         snapshot: &TransferSnapshot,
     ) -> Result<ChannelTransferResolver, HostError> {
         use levitas_core::transfer::TransferNode;
+        // HashSet dedupe in O(1) per node; the Vec keeps
+        // first-encounter order, preserving initialization and
+        // first-error order of the former linear contains() scan.
+        let mut native_seen: HashSet<String> = HashSet::new();
         let mut native_names: Vec<String> = Vec::new();
         let mut identity_modules: HashMap<String, usize> = HashMap::new();
         let mut env_bound: HashMap<(usize, String, usize), Value> = HashMap::new();
         for node in snapshot.nodes() {
             match node {
                 TransferNode::NativeFunction(identity) => {
-                    if !native_names.contains(&identity.module) {
+                    if native_seen.insert(identity.module.clone()) {
                         native_names.push(identity.module.clone());
                     }
                 }
@@ -2911,8 +2915,8 @@ pub(crate) struct ChannelTransferResolver {
     /// received handle is identical to the destination's own binding.
     env_bound: HashMap<(usize, String, usize), Value>,
     native_exports: HashMap<String, HashMap<String, Value>>,
-    record_types: Vec<(RecordTypeKey, Rc<RecordTypeVal>)>,
-    enum_types: Vec<(EnumTypeKey, Rc<EnumTypeVal>)>,
+    record_types: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
+    enum_types: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
 }
 
 impl ChannelTransferResolver {
@@ -2922,8 +2926,8 @@ impl ChannelTransferResolver {
             identity_modules: HashMap::new(),
             env_bound: HashMap::new(),
             native_exports: HashMap::new(),
-            record_types: Vec::new(),
-            enum_types: Vec::new(),
+            record_types: HashMap::new(),
+            enum_types: HashMap::new(),
         }
     }
 }
@@ -2932,25 +2936,18 @@ impl TransferResolver for ChannelTransferResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
         Ok(self
             .record_types
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, t)| t.clone())
+            .get(key)
+            .cloned()
             .unwrap_or_else(|| key.to_type()))
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
+        // EnumTypeKey equality is the canonical nominal match
+        // (name + variant names and field-name lists, in order).
         Ok(self
             .enum_types
-            .iter()
-            .find(|(k, _)| {
-                k.name == key.name
-                    && k.variants.len() == key.variants.len()
-                    && k.variants
-                        .iter()
-                        .zip(key.variants.iter())
-                        .all(|(a, b)| a.name == b.name && a.fields == b.fields)
-            })
-            .map(|(_, t)| t.clone())
+            .get(key)
+            .cloned()
             .unwrap_or_else(|| key.to_type()))
     }
 
