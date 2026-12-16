@@ -4,6 +4,7 @@ use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::fmt;
+use std::ops::Index;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,11 +13,90 @@ use std::sync::Arc;
 /// uninitialized-capture markers (reading them raises the uninitialized-local
 /// error). `proto_id` indexes the owning interpreter's immutable proto table;
 /// the defining-interpreter identity enforces host-boundary ownership.
+/// Inline capture storage for a VM function value (#99).
+///
+/// Zero captures are Empty and a single capture is One, so creating
+/// a capture-free or one-capture closure allocates only the
+/// Rc<VmFunctionVal> box itself -- no captures slice allocation.
+/// Two or more captures use Many (one Rc<[Option<Value>]> box).
+/// Cloning is allocation-free in every variant: Empty is trivial,
+/// One clones the single Option<Value> handle (refcount bump or
+/// scalar copy, never a heap allocation), Many bumps the Rc.
+///
+/// Slice-like access preserves the former Rc<[Option<Value>]> read
+/// semantics exactly: get/iter/len/is_empty delegate to the slot
+/// slice (One is a one-element slice, Empty an empty slice), and
+/// Index panics out of range exactly like slice indexing. Note
+/// is_empty is slot-count based: One(None) (an uninitialized
+/// one-capture closure) has len 1 and is not empty, matching a
+/// one-element slice holding None.
+#[derive(Debug, Clone)]
+pub enum Captures {
+    Empty,
+    One(Option<Value>),
+    Many(Rc<[Option<Value>]>),
+}
+
+impl Captures {
+    pub fn as_slice(&self) -> &[Option<Value>] {
+        match self {
+            Captures::Empty => &[],
+            Captures::One(slot) => std::slice::from_ref(slot),
+            Captures::Many(slots) => slots,
+        }
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Option<Value>> {
+        self.as_slice().get(index)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Option<Value>> {
+        self.as_slice().iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl Default for Captures {
+    fn default() -> Self {
+        Captures::Empty
+    }
+}
+
+impl From<Vec<Option<Value>>> for Captures {
+    fn from(mut captures: Vec<Option<Value>>) -> Self {
+        match captures.len() {
+            0 => Captures::Empty,
+            1 => Captures::One(std::mem::take(&mut captures[0])),
+            _ => Captures::Many(Rc::from(captures)),
+        }
+    }
+}
+
+impl Index<usize> for Captures {
+    type Output = Option<Value>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.as_slice()[index]
+    }
+}
 #[derive(Debug, Clone)]
 pub struct VmFunctionVal {
-    pub name: Option<String>,
+    /// Function name shared with the defining proto (Rc<str> interned
+    /// once per proto at compile time): cloning a closure bumps this
+    /// refcount instead of allocating a fresh String per closure
+    /// (#99). Transfer snapshots still carry plain String copies.
+    pub name: Option<Rc<str>>,
     pub proto_id: usize,
-    pub captures: Rc<[Option<Value>]>,
+    /// Capture slots in proto capture-source order (plus any
+    /// host-compat appends), inline for zero/one captures (#99).
+    pub captures: Captures,
     pub module_id: usize,
     /// Stable identity of the defining module environment (for example
     /// its canonical path or `repl:root`). Transfer snapshots carry it
@@ -24,7 +104,10 @@ pub struct VmFunctionVal {
     /// the destination's copy of the same module without a per-spawn
     /// interpreter-id alias registry (SPEC 10.7 module environment
     /// transfer / symbolic import rebinding).
-    pub module_identity: Option<String>,
+    /// Shared with the defining ModuleEnv (Rc<str> interned once per
+    /// module environment): cloning a closure bumps this refcount
+    /// instead of allocating a fresh String per closure (#99).
+    pub module_identity: Option<Rc<str>>,
     pub interpreter_id: u64,
 }
 
@@ -2350,7 +2433,7 @@ mod tests {
         let vm_function = Value::VmFunction(Rc::new(VmFunctionVal {
             name: None,
             proto_id: 0,
-            captures: Rc::from(vec![]),
+            captures: Captures::Empty,
             module_id: 0,
             module_identity: None,
             interpreter_id: 0,
@@ -3096,9 +3179,9 @@ mod tests {
         // Functions by allocation identity, even with identical contents.
         let vm_function = || {
             Value::VmFunction(Rc::new(VmFunctionVal {
-                name: Some("f".to_string()),
+                name: Some(Rc::from("f")),
                 proto_id: 0,
-                captures: Rc::from(vec![]),
+                captures: Captures::Empty,
                 module_id: 0,
                 module_identity: None,
                 interpreter_id: 0,
