@@ -13,6 +13,7 @@ use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 fn call1_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     ctx.call(&args[0], &[args[1].clone()])
@@ -731,6 +732,173 @@ out = await main()
 "#,
     );
     assert_eq!(v, "[\"returned\", [\"main-body\", \"slow-ran\"]]");
+}
+
+#[test]
+fn many_unawaited_children_under_one_owner_complete_38() {
+    // Issue #38 repro pattern, scaled in debug: thousands of
+    // unawaited trivial children under one owner, then a yield.
+    // The pre-fix owner bookkeeping rescanned the children list on
+    // every attach/completion/observe, so this took ~n^2 time
+    // (30k children took 61.8s in release). The bound below is a
+    // generous regression guard only (same style as the other
+    // scaling tests in this repo); the deterministic assertions are
+    // the completion count and the sum of every child index, which
+    // together prove every child ran exactly once, plus bounded
+    // live-task bookkeeping afterwards.
+    for n in [2000usize, 8000] {
+        // Fresh interpreter per size: re-running the same imports in
+        // one REPL session would rebind `spawn`/`yield_now`.
+        let mut interp = repl_interp();
+        let src = r#"
+from std.task import spawn, yield_now
+log = []
+async function quick(i) { log.append(i); return i }
+async function main() {
+    for i in range(__N__) { spawn(quick(i)) }
+    await yield_now()
+    return "done"
+}
+outcome = await main()
+total = 0
+for x in log { total += x }
+[outcome, log.length(), total]
+"#
+        .replace("__N__", &n.to_string());
+        let started = Instant::now();
+        let v = eval_repr(&mut interp, &src);
+        let elapsed = started.elapsed();
+        let expected_sum = n * (n - 1) / 2;
+        assert_eq!(v, format!("[\"done\", {}, {}]", n, expected_sum));
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "unawaited children must complete in linear time, n={n} took {elapsed:?}"
+        );
+        // Completed child runtimes are not retained by the owner:
+        // dropped temporaries are evicted, so the registry stays
+        // bounded instead of holding n completed entries.
+        let live = interp.live_task_count();
+        assert!(live < 10, "completed children must be pruned/evicted, n={n} live={live}");
+    }
+}
+
+#[test]
+fn unobserved_error_chosen_by_attachment_not_completion_order_38() {
+    // Both error children complete while the owner body is still
+    // suspended (on the gate), the second-attached one first. When
+    // the body then finishes, scope close must report the error of
+    // the first-attached child, not the first to complete (#38
+    // indexed selection preserves attachment order).
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn, yield_now
+log = []
+async function slow_fail() {
+    await yield_now()
+    await yield_now()
+    log.append("slow-ran")
+    throw "first-attached"
+}
+async function fast_fail() { log.append("fast-ran"); throw "second-attached" }
+async function gate() {
+    await yield_now()
+    await yield_now()
+    await yield_now()
+    return 1
+}
+async function main() {
+    spawn(slow_fail())
+    spawn(fast_fail())
+    await gate()
+    log.append("main-body-done")
+    return "main-value"
+}
+outcome = ""
+try { await main() } catch e { outcome = e.kind + ":" + e.message }
+[outcome, log]
+"#,
+    );
+    assert_eq!(
+        v,
+        "[\"user:first-attached\", [\"fast-ran\", \"slow-ran\", \"main-body-done\"]]"
+    );
+}
+
+#[test]
+fn observing_completed_child_error_clears_scope_obligation_38() {
+    // The error child completes (unobserved) while the owner is
+    // suspended; the owner's later await delivers and observes it,
+    // releasing the completed entry, so scope close then passes.
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn, yield_now
+async function fail() { throw "seen-error" }
+async function main() {
+    t = fail()
+    spawn(t)
+    await yield_now()
+    await yield_now()
+    caught = ""
+    try { await t } catch e { caught = e.message }
+    return caught
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "\"seen-error\"");
+}
+
+#[test]
+fn cancelling_owner_with_many_children_cancels_them_all_38() {
+    // Cancellation traversal over one owner's many live children:
+    // every started child observes the cancellation at its yield
+    // point, and the owner completes cancelled. Exercises the
+    // indexed incomplete-children collection on the cancel path
+    // (#38) at scale.
+    let mut interp = repl_interp();
+    let started = Instant::now();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn, yield_now, cancel
+from std.cell import cell
+holder = cell(none)
+started = []
+cancelled = []
+async function child(i) {
+    started.append(i)
+    try { await yield_now(); await yield_now() } catch e { cancelled.append(i); return -1 }
+    return i
+}
+async function owner() {
+    for i in range(2000) { spawn(child(i)) }
+    await yield_now()
+    await yield_now()
+    return "owner-done"
+}
+async function canceller() {
+    await yield_now()
+    await yield_now()
+    cancel(holder.get())
+}
+h = owner()
+holder.set(h)
+spawn(canceller())
+outcome = ""
+try { await h } catch e { outcome = e.kind + "|" + e.message }
+[outcome, started.length(), cancelled.length()]
+"#,
+    );
+    assert_eq!(v, "[\"cancelled|task cancelled\", 2000, 2000]");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "cancelling many children must stay linear, took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
