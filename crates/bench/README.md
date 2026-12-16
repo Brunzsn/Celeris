@@ -37,7 +37,11 @@ Suite layout:
 - `allocations`: counting-allocator report over direct core operations and
   deterministic language scripts (allocations, bytes, reallocations,
   deallocations per iteration), written to `target/criterion/allocations.md`
-  and `allocations.json` (or `$CRITERION_HOME`). Async/channel suspension
+  and `allocations.json` (or `$CRITERION_HOME`). The same global allocator
+  tracks live bytes, adding two per-region columns: `peak_bytes` (high-water
+  mark of live bytes above the measurement baseline) and `retained_bytes`
+  (net live-byte change across the measured region — nonzero signals
+  state/leak retained past the measured work). Async/channel suspension
   scripts whose exact allocation counts vary with cycle-collector traversal
   order are timing-only in `language` and excluded here.
 

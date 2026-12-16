@@ -61,11 +61,15 @@ def load_allocations(root: Path) -> dict[str, dict]:
         if not isinstance(name, str):
             continue
         try:
+            peak = row.get("peak_bytes")
+            retained = row.get("retained_bytes")
             out[name] = {
                 "allocations": int(row["allocations"]),
                 "bytes": int(row["bytes"]),
                 "reallocations": int(row["reallocations"]),
                 "deallocations": int(row["deallocations"]),
+                "peak_bytes": int(peak) if peak is not None else None,
+                "retained_bytes": int(retained) if retained is not None else None,
             }
         except (KeyError, TypeError, ValueError):
             continue
@@ -159,14 +163,18 @@ def allocation_section(
         lines.append("")
     else:
         lines.append(
-            "| Benchmark | Input allocs | Output allocs | Δ allocs | Input bytes | Output bytes | Δ bytes |"
+            "| Benchmark | Input allocs | Output allocs | Δ allocs | Input bytes | Output bytes | Δ bytes | Input peak | Output peak | Δ peak | Input retained | Output retained |"
         )
-        lines.append("|---|---:|---:|---:|---:|---:|---:|")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for bench_id, base, head in changed:
             base_allocs = base["allocations"] if base else None
             head_allocs = head["allocations"] if head else None
             base_bytes = base["bytes"] if base else None
             head_bytes = head["bytes"] if head else None
+            base_peak = base.get("peak_bytes") if base else None
+            head_peak = head.get("peak_bytes") if head else None
+            base_retained = base.get("retained_bytes") if base else None
+            head_retained = head.get("retained_bytes") if head else None
             delta_allocs = (
                 head_allocs - base_allocs
                 if base_allocs is not None and head_allocs is not None
@@ -177,10 +185,18 @@ def allocation_section(
                 if base_bytes is not None and head_bytes is not None
                 else None
             )
+            delta_peak = (
+                head_peak - base_peak
+                if base_peak is not None and head_peak is not None
+                else None
+            )
             lines.append(
                 f"| `{bench_id}` | {fmt_count(base_allocs)} | {fmt_count(head_allocs)} | "
                 f"{fmt_count_delta(delta_allocs)} | {fmt_count(base_bytes)} | "
-                f"{fmt_count(head_bytes)} | {fmt_count_delta(delta_bytes)} |"
+                f"{fmt_count(head_bytes)} | {fmt_count_delta(delta_bytes)} | "
+                f"{fmt_count(base_peak)} | {fmt_count(head_peak)} | "
+                f"{fmt_count_delta(delta_peak)} | {fmt_count(base_retained)} | "
+                f"{fmt_count(head_retained)} |"
             )
         lines.append("")
 
@@ -194,13 +210,16 @@ def allocation_section(
         lines.append("<details>")
         lines.append("<summary>Largest allocation consumers</summary>")
         lines.append("")
-        lines.append("| Benchmark | Allocations | Bytes | Reallocations | Deallocations |")
-        lines.append("|---|---:|---:|---:|---:|")
+        lines.append(
+            "| Benchmark | Allocations | Bytes | Reallocations | Deallocations | Peak live | Retained |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|")
         for bench_id, row in top:
             lines.append(
                 f"| `{bench_id}` | {fmt_count(row['allocations'])} | "
                 f"{fmt_count(row['bytes'])} | {fmt_count(row['reallocations'])} | "
-                f"{fmt_count(row['deallocations'])} |"
+                f"{fmt_count(row['deallocations'])} | {fmt_count(row.get('peak_bytes'))} | "
+                f"{fmt_count(row.get('retained_bytes'))} |"
             )
         lines.append("")
         lines.append("</details>")
@@ -213,14 +232,17 @@ def single_allocation_section(allocations: dict[str, dict]) -> list[str]:
         return []
     lines: list[str] = ["## Allocations", ""]
     lines.append(
-        f"- {len(allocations)} benchmarks tracked (per iteration, counting allocator)"
+        f"- {len(allocations)} benchmarks tracked (per iteration, counting allocator; "
+        f"peak live/retained bytes per measured region)"
     )
     lines.append("")
     lines.append("<details>")
     lines.append(f"<summary>All allocation counts ({len(allocations)})</summary>")
     lines.append("")
-    lines.append("| Benchmark | Allocations | Bytes | Reallocations | Deallocations |")
-    lines.append("|---|---:|---:|---:|---:|")
+    lines.append(
+        "| Benchmark | Allocations | Bytes | Reallocations | Deallocations | Peak live | Retained |"
+    )
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
     ordered = sorted(
         allocations.items(),
         key=lambda item: (-item[1]["bytes"], -item[1]["allocations"], item[0]),
@@ -229,7 +251,8 @@ def single_allocation_section(allocations: dict[str, dict]) -> list[str]:
         lines.append(
             f"| `{bench_id}` | {fmt_count(row['allocations'])} | "
             f"{fmt_count(row['bytes'])} | {fmt_count(row['reallocations'])} | "
-            f"{fmt_count(row['deallocations'])} |"
+            f"{fmt_count(row['deallocations'])} | {fmt_count(row.get('peak_bytes'))} | "
+            f"{fmt_count(row.get('retained_bytes'))} |"
         )
     lines.append("")
     lines.append("</details>")

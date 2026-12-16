@@ -1,8 +1,9 @@
-use std::alloc::System;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
 use std::fs;
 use std::hint::black_box;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use levitas_bench::{parse_program, quiet_interpreter, script_cases};
 use levitas_core::ops::{apply_binary, index_slice};
@@ -10,10 +11,98 @@ use levitas_core::value::map_insert;
 use levitas_core::{TransferSnapshot, Value};
 use levitas_stdlib::{call_builtin, call_method_on_value, parse_json, stringify_json};
 use levitas_syntax::ast::BinaryOp;
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats, StatsAlloc};
+use stats_alloc::{Region, Stats, StatsAlloc};
+
+/// Counting allocator extended with a live-bytes high-water mark.
+///
+/// StatsAlloc reports cumulative allocation totals; this wrapper also tracks
+/// the net live bytes at every point so each measured region can report its
+/// peak live footprint and the bytes retained at the end (a leak signal).
+struct PeakAlloc {
+    stats: StatsAlloc<System>,
+    live: AtomicIsize,
+    peak: AtomicUsize,
+}
+
+impl PeakAlloc {
+    const fn new() -> Self {
+        Self {
+            stats: StatsAlloc::system(),
+            live: AtomicIsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
+    fn record_live_delta(&self, delta: isize) {
+        let live = self.live.fetch_add(delta, Ordering::SeqCst) + delta;
+        if delta > 0 {
+            let live = live.max(0) as usize;
+            let mut peak = self.peak.load(Ordering::SeqCst);
+            while live > peak {
+                match self.peak.compare_exchange_weak(
+                    peak,
+                    live,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => peak = current,
+                }
+            }
+        }
+    }
+
+    fn begin_region(&self) -> isize {
+        let live = self.live.load(Ordering::SeqCst);
+        self.peak.store(live.max(0) as usize, Ordering::SeqCst);
+        live
+    }
+
+    fn end_region(&self, start_live: isize) -> MemoryShape {
+        let end_live = self.live.load(Ordering::SeqCst);
+        let peak_live = self.peak.load(Ordering::SeqCst) as isize;
+        MemoryShape {
+            peak_bytes: (peak_live - start_live).max(0) as u64,
+            retained_bytes: (end_live - start_live) as i64,
+        }
+    }
+}
+
+// SAFETY: every method delegates to the inner StatsAlloc<System> with the
+// same layout/pointer arguments and only updates atomic counters alongside.
+unsafe impl GlobalAlloc for PeakAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { self.stats.alloc(layout) };
+        if !ptr.is_null() {
+            self.record_live_delta(layout.size() as isize);
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { self.stats.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            self.record_live_delta(layout.size() as isize);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { self.stats.dealloc(ptr, layout) };
+        self.record_live_delta(-(layout.size() as isize));
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_ptr = unsafe { self.stats.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() {
+            self.record_live_delta(new_size as isize - layout.size() as isize);
+        }
+        new_ptr
+    }
+}
 
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static GLOBAL: PeakAlloc = PeakAlloc::new();
 
 struct Row {
     benchmark: String,
@@ -21,6 +110,15 @@ struct Row {
     bytes: u64,
     reallocations: u64,
     deallocations: u64,
+    /// High-water mark of live bytes above the region baseline (whole region).
+    peak_bytes: u64,
+    /// Net live-byte change across the region (whole region; negative = freed).
+    retained_bytes: i64,
+}
+
+struct MemoryShape {
+    peak_bytes: u64,
+    retained_bytes: i64,
 }
 
 fn report_dir() -> PathBuf {
@@ -37,7 +135,13 @@ fn report_dir() -> PathBuf {
         .join("criterion")
 }
 
-fn push_report(rows: &mut Vec<Row>, name: &str, iterations: u64, stats: Stats) {
+fn push_report(
+    rows: &mut Vec<Row>,
+    name: &str,
+    iterations: u64,
+    stats: Stats,
+    shape: MemoryShape,
+) {
     let denom = iterations.max(1);
     rows.push(Row {
         benchmark: name.to_string(),
@@ -45,6 +149,8 @@ fn push_report(rows: &mut Vec<Row>, name: &str, iterations: u64, stats: Stats) {
         bytes: stats.bytes_allocated as u64 / denom,
         reallocations: stats.reallocations as u64 / denom,
         deallocations: stats.deallocations as u64 / denom,
+        peak_bytes: shape.peak_bytes,
+        retained_bytes: shape.retained_bytes,
     });
 }
 
@@ -55,12 +161,14 @@ where
     for _ in 0..3 {
         op();
     }
-    let region = Region::new(GLOBAL);
+    let start_live = GLOBAL.begin_region();
+    let region = Region::new(&GLOBAL.stats);
     for _ in 0..iterations {
         op();
     }
     let stats = region.change();
-    push_report(rows, name, iterations, stats);
+    let shape = GLOBAL.end_region(start_live);
+    push_report(rows, name, iterations, stats, shape);
 }
 
 fn script_allocations(rows: &mut Vec<Row>) {
@@ -77,15 +185,17 @@ fn script_allocations(rows: &mut Vec<Row>) {
         let mut interpreters: Vec<_> = (0..iterations)
             .map(|_| quiet_interpreter(case.root))
             .collect();
-        let region = Region::new(GLOBAL);
+        let start_live = GLOBAL.begin_region();
+        let region = Region::new(&GLOBAL.stats);
         for interp in interpreters.iter_mut() {
             interp
                 .run_parsed_source(&stmts, case.name)
                 .expect("allocation benchmark script must run");
         }
         let stats = region.change();
+        let shape = GLOBAL.end_region(start_live);
         drop(interpreters);
-        push_report(rows, &name, iterations, stats);
+        push_report(rows, &name, iterations, stats, shape);
     }
 }
 
@@ -204,13 +314,21 @@ fn core_allocations(rows: &mut Vec<Row>) {
 
 fn write_reports(rows: &[Row]) {
     let mut markdown = String::new();
-    markdown.push_str("| benchmark | allocations | bytes | reallocations | deallocations |\n");
-    markdown.push_str("| --- | ---: | ---: | ---: | ---: |\n");
+    markdown.push_str(
+        "| benchmark | allocations | bytes | reallocations | deallocations | peak live | retained |\n",
+    );
+    markdown.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for row in rows {
         writeln!(
             markdown,
-            "| `{}` | {} | {} | {} | {} |",
-            row.benchmark, row.allocations, row.bytes, row.reallocations, row.deallocations
+            "| `{}` | {} | {} | {} | {} | {} | {} |",
+            row.benchmark,
+            row.allocations,
+            row.bytes,
+            row.reallocations,
+            row.deallocations,
+            row.peak_bytes,
+            row.retained_bytes
         )
         .expect("format allocation row");
     }
@@ -220,8 +338,14 @@ fn write_reports(rows: &[Row]) {
         let comma = if index + 1 < rows.len() { "," } else { "" };
         writeln!(
             json,
-            "  {{\"benchmark\": \"{}\", \"allocations\": {}, \"bytes\": {}, \"reallocations\": {}, \"deallocations\": {}}}{comma}",
-            row.benchmark, row.allocations, row.bytes, row.reallocations, row.deallocations
+            "  {{\"benchmark\": \"{}\", \"allocations\": {}, \"bytes\": {}, \"reallocations\": {}, \"deallocations\": {}, \"peak_bytes\": {}, \"retained_bytes\": {}}}{comma}",
+            row.benchmark,
+            row.allocations,
+            row.bytes,
+            row.reallocations,
+            row.deallocations,
+            row.peak_bytes,
+            row.retained_bytes
         )
         .expect("format allocation json");
     }
@@ -233,7 +357,9 @@ fn write_reports(rows: &[Row]) {
     fs::write(directory.join("allocations.json"), &json).expect("write allocations.json");
 
     println!();
-    println!("Allocation report (per iteration, counting allocator)");
+    println!(
+        "Allocation report (counts per iteration, peak live/retained bytes per measured region, counting allocator)"
+    );
     println!();
     print!("{markdown}");
 }
