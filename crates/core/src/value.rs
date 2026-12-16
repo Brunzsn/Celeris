@@ -2,6 +2,7 @@ use crate::channel::ChannelInner;
 use crate::host::{HostError, HostValue, NativeFnVal};
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -50,12 +51,12 @@ fn first_positions(names: &[String]) -> HashMap<String, usize> {
 
 /// A record declaration: nominal identity is this allocation (Rc identity),
 /// not the name, so two declarations with the same name/fields differ.
-/// Descriptors are immutable after construction (no producer mutates them),
+/// Storage is private and descriptors are immutable after construction,
 /// so the field-name index built by new stays in sync with fields (#48).
 #[derive(Debug, Clone)]
 pub struct RecordTypeVal {
-    pub name: String,
-    pub fields: Vec<String>,
+    name: String,
+    fields: Vec<String>,
     field_positions: HashMap<String, usize>,
 }
 
@@ -63,6 +64,14 @@ impl RecordTypeVal {
     pub fn new(name: impl Into<String>, fields: Vec<String>) -> Self {
         let field_positions = first_positions(&fields);
         Self { name: name.into(), fields, field_positions }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn fields(&self) -> &[String] {
+        &self.fields
     }
 
     /// Declaration-order index of name, if declared.
@@ -92,10 +101,11 @@ pub struct ErrorVal {
 /// One declared variant of an enum type (name plus declared field names
 /// in declaration order; empty fields means a zero-field variant).
 /// Immutable after construction; new builds the field-name index (#48).
+/// Storage is private so the index cannot desync (#48 review).
 #[derive(Debug, Clone)]
 pub struct EnumVariantVal {
-    pub name: String,
-    pub fields: Vec<String>,
+    name: String,
+    fields: Vec<String>,
     field_positions: HashMap<String, usize>,
 }
 
@@ -105,9 +115,35 @@ impl EnumVariantVal {
         Self { name: name.into(), fields, field_positions }
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn fields(&self) -> &[String] {
+        &self.fields
+    }
+
     /// Declaration-order index of name, if this variant declares it.
     pub fn field_position(&self, name: &str) -> Option<usize> {
         self.field_positions.get(name).copied()
+    }
+}
+
+// Equality/hash cover name and declared fields only: the index is a
+// derived function of fields, and EnumTypeKey hashing (#62) must not
+// depend on map iteration or rebuild history.
+impl PartialEq for EnumVariantVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.fields == other.fields
+    }
+}
+
+impl Eq for EnumVariantVal {}
+
+impl Hash for EnumVariantVal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.fields.hash(state);
     }
 }
 
@@ -116,8 +152,8 @@ impl EnumVariantVal {
 /// variants (Rc::ptr_eq, spec section 4.11).
 #[derive(Debug, Clone)]
 pub struct EnumTypeVal {
-    pub name: String,
-    pub variants: Vec<EnumVariantVal>,
+    name: String,
+    variants: Vec<EnumVariantVal>,
     variant_positions: HashMap<String, usize>,
 }
 
@@ -128,6 +164,14 @@ impl EnumTypeVal {
             variant_positions.entry(variant.name.clone()).or_insert(index);
         }
         Self { name: name.into(), variants, variant_positions }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn variants(&self) -> &[EnumVariantVal] {
+        &self.variants
     }
 
     pub fn variant(&self, name: &str) -> Option<&EnumVariantVal> {
@@ -144,29 +188,64 @@ impl EnumTypeVal {
 
 /// An enum value: its declaration, variant name, and field values in
 /// declaration order. Immutable pure data (spec section 4.11).
+/// Storage is private; new records whether the stored field names
+/// exactly equal the declared variant's field-name sequence, which is
+/// what makes the declared-index fast path in field_value exact
+/// (#48 review).
 #[derive(Debug, Clone)]
 pub struct EnumVal {
-    pub enum_type: Rc<EnumTypeVal>,
-    pub variant: String,
-    pub fields: Vec<(String, Value)>,
+    enum_type: Rc<EnumTypeVal>,
+    variant: String,
+    fields: Vec<(String, Value)>,
+    stored_in_declared_order: bool,
 }
 
 impl EnumVal {
+    pub fn new(
+        enum_type: Rc<EnumTypeVal>,
+        variant: impl Into<String>,
+        fields: Vec<(String, Value)>,
+    ) -> Self {
+        let variant = variant.into();
+        let stored_in_declared_order = match enum_type.variant(&variant) {
+            Some(declared) => {
+                declared.fields().len() == fields.len()
+                    && declared
+                        .fields()
+                        .iter()
+                        .zip(fields.iter())
+                        .all(|(name, (stored, _))| name == stored)
+            }
+            None => false,
+        };
+        Self { enum_type, variant, fields, stored_in_declared_order }
+    }
+
+    pub fn enum_type(&self) -> &Rc<EnumTypeVal> {
+        &self.enum_type
+    }
+
+    pub fn variant(&self) -> &str {
+        &self.variant
+    }
+
+    pub fn fields(&self) -> &[(String, Value)] {
+        &self.fields
+    }
+
     pub fn field_value(&self, name: &str) -> Option<&Value> {
-        // Fast path (#48): every in-workspace construction stores fields
-        // in declaration order (VM construction enumerates declared
-        // slots; transfer materialization requires snapshot names to
-        // equal declared names; the nullary path stores none), so the
-        // declared index addresses the stored field directly. The
-        // stored-name check falls back to the former linear find for a
-        // host-constructed value whose stored order deviates.
-        if let Some(variant) = self.enum_type.variant(&self.variant) {
-            if let Some(position) = variant.field_position(name) {
-                if let Some((stored, value)) = self.fields.get(position) {
-                    if stored == name {
-                        return Some(value);
-                    }
-                }
+        // Well-formed values store names exactly in declared order
+        // (checked once at construction), so the earliest stored index
+        // of a name is its declared field position and the indexed
+        // return is exactly the former first-match scan. Deviating
+        // host values keep that scan, preserving old semantics for
+        // every constructible value (#48 review).
+        if self.stored_in_declared_order {
+            if let Some(variant) = self.enum_type.variant(&self.variant) {
+                return variant
+                    .field_position(name)
+                    .and_then(|position| self.fields.get(position))
+                    .map(|(_, value)| value);
             }
         }
         self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)
@@ -474,17 +553,36 @@ impl Value {
     }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     /// Checked map construction (SPEC 4.8/10.6): rejects keys that are or
-    /// contain NaN and folds duplicate equal keys (first position, last value).
+    /// contain NaN and folds duplicate equal keys (first position, last value;
+    /// the first key object is retained, exactly as `map_insert` leaves it).
     /// The only public map constructor; never panics.
+    ///
+    /// Small inputs, and inputs with any non-indexable key (see
+    /// `value_equality_hash`: host values, duplicate-key inner maps, ...),
+    /// use the original linear fold (`map_checked_linear`). Large
+    /// all-indexable inputs use one temporary hash index
+    /// (`map_fold_indexed`), which makes construction expected-linear
+    /// instead of the former O(N^2) scan-per-insert while producing
+    /// byte-identical pair lists.
     pub fn map(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
-        let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
-        for (key, value) in pairs {
-            if contains_nan(&key) {
+        if pairs.len() <= MAP_CONSTRUCTION_LINEAR_THRESHOLD {
+            return map_checked_linear(pairs);
+        }
+        // NaN validation first, in input order: the first bad key wins,
+        // with the same kind and message as the linear fold. (This is the
+        // only error construction can return and it carries no position,
+        // so validating up front cannot change the observable error.)
+        // The indexed fold is only entered for NaN-free keys; the linear
+        // fallback re-checks standalone.
+        for (key, _) in &pairs {
+            if contains_nan(key) {
                 return Err(HostError::value(NAN_MAP_KEY_MESSAGE));
             }
-            map_insert(&mut built, key, value);
         }
-        Ok(Value::Map(Rc::new(built)))
+        match map_fold_indexed(pairs) {
+            Ok(built) => Ok(Value::Map(Rc::new(built))),
+            Err(pairs) => map_checked_linear(pairs),
+        }
     }
 
     pub fn type_name(&self) -> String {
@@ -504,8 +602,8 @@ impl Value {
             Value::Module(_) => "module".to_string(),
             Value::Error(_) => "error".to_string(),
             Value::EnumType(_) | Value::RecordType(_) => "type".to_string(),
-            Value::EnumValue(v) => v.enum_type.name.clone(),
-            Value::Record(rec) => rec.typ.name.clone(),
+            Value::EnumValue(v) => v.enum_type().name().to_string(),
+            Value::Record(rec) => rec.typ.name().to_string(),
         }
     }
 
@@ -629,12 +727,12 @@ fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Res
         match task {
             ReprTask::Text(text) => out.write_str(text)?,
             ReprTask::Enum(ev) => {
-                if ev.fields.is_empty() {
-                    write!(out, "{}.{}", ev.enum_type.name, ev.variant)?;
+                if ev.fields().is_empty() {
+                    write!(out, "{}.{}", ev.enum_type().name(), ev.variant())?;
                 } else {
-                    write!(out, "{}.{} {{ ", ev.enum_type.name, ev.variant)?;
+                    write!(out, "{}.{} {{ ", ev.enum_type().name(), ev.variant())?;
                     work.push(ReprTask::Text(" }"));
-                    for (i, (name, v)) in ev.fields.iter().enumerate().rev() {
+                    for (i, (name, v)) in ev.fields().iter().enumerate().rev() {
                         work.push(ReprTask::Value(v));
                         work.push(ReprTask::Text(": "));
                         work.push(ReprTask::Text(name));
@@ -672,18 +770,18 @@ fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Res
                 Value::EnumValue(v) => work.push(ReprTask::Enum(v)),
                 Value::Record(rec) => {
                     if rec.fields.is_empty() {
-                        write!(out, "{} {{}}", rec.typ.name)?;
+                        write!(out, "{} {{}}", rec.typ.name())?;
                     } else {
-                        write!(out, "{} {{ ", rec.typ.name)?;
+                        write!(out, "{} {{ ", rec.typ.name())?;
                         work.push(ReprTask::Text(" }"));
                         // Declaration order over the zip of declared field
                         // names with stored values, as the former join did:
                         // zipped length is the shorter of the two.
-                        let zipped = rec.typ.fields.len().min(rec.fields.len());
+                        let zipped = rec.typ.fields().len().min(rec.fields.len());
                         for i in (0..zipped).rev() {
                             work.push(ReprTask::Value(&rec.fields[i]));
                             work.push(ReprTask::Text(": "));
-                            work.push(ReprTask::Text(&rec.typ.fields[i]));
+                            work.push(ReprTask::Text(&rec.typ.fields()[i]));
                             if i > 0 {
                                 work.push(ReprTask::Text(", "));
                             }
@@ -762,6 +860,12 @@ pub fn bytes_repr(data: &[u8]) -> String {
 /// sides and sorting an index. Larger maps use `maps_equal_indexed`
 /// (falling back to the same linear scan when a key is not indexable).
 const MAP_EQ_LINEAR_THRESHOLD: usize = 16;
+
+/// Like `MAP_EQ_LINEAR_THRESHOLD`, but for construction: `Value::map`
+/// keeps the original linear checked fold at or below this many pairs
+/// (cheaper than building a temporary hash index for tiny maps) and
+/// uses the indexed fold above it when every key is indexable.
+const MAP_CONSTRUCTION_LINEAR_THRESHOLD: usize = 16;
 
 fn eq_hash_add(seed: &mut u64, word: u64) {
     // boost::hash_combine-style mixing of one word into the seed.
@@ -1008,10 +1112,10 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
         }
         Value::EnumValue(enum_value) => {
             let mut seed = TAG_ENUM_VALUE;
-            eq_hash_add(&mut seed, Rc::as_ptr(&enum_value.enum_type) as usize as u64);
-            eq_hash_add(&mut seed, eq_hash_bytes(enum_value.variant.as_bytes()));
-            eq_hash_add(&mut seed, enum_value.fields.len() as u64);
-            for (name, field) in enum_value.fields.iter() {
+            eq_hash_add(&mut seed, Rc::as_ptr(enum_value.enum_type()) as usize as u64);
+            eq_hash_add(&mut seed, eq_hash_bytes(enum_value.variant().as_bytes()));
+            eq_hash_add(&mut seed, enum_value.fields().len() as u64);
+            for (name, field) in enum_value.fields().iter() {
                 eq_hash_add(&mut seed, eq_hash_bytes(name.as_bytes()));
                 eq_hash_add(&mut seed, value_equality_hash(field)?);
             }
@@ -1134,10 +1238,10 @@ impl PartialEq for Value {
                     && a.fields.iter().zip(b.fields.iter()).all(|(x, y)| x == y)
             }
             (Value::EnumValue(a), Value::EnumValue(b)) => {
-                Rc::ptr_eq(&a.enum_type, &b.enum_type)
-                    && a.variant == b.variant
-                    && a.fields.len() == b.fields.len()
-                    && a.fields.iter().zip(b.fields.iter()).all(|((an, av), (bn, bv))| an == bn && av == bv)
+                Rc::ptr_eq(a.enum_type(), b.enum_type())
+                    && a.variant() == b.variant()
+                    && a.fields().len() == b.fields().len()
+                    && a.fields().iter().zip(b.fields().iter()).all(|((an, av), (bn, bv))| an == bn && av == bv)
             }
             (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
@@ -1173,7 +1277,7 @@ pub fn contains_nan(value: &Value) -> bool {
             }
             Value::EnumValue(ev) => {
                 if !seen.insert(Rc::as_ptr(ev) as usize) { return false; }
-                ev.fields.iter().any(|(_, f)| scan(f, seen))
+                ev.fields().iter().any(|(_, f)| scan(f, seen))
             }
             Value::Record(rec) => {
                 if !seen.insert(Rc::as_ptr(rec) as usize) { return false; }
@@ -1213,6 +1317,94 @@ pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
     } else {
         pairs.push((key, value));
     }
+}
+
+/// The original checked construction fold (#66 reference semantics):
+/// per pair, deep-NaN-check the key, then `map_insert`. Small maps and
+/// every fallback in `Value::map` run exactly this, so their behaviour
+/// — error kind/message and first-bad-key order, duplicate folding,
+/// key retention, ordering — is unchanged by construction.
+fn map_checked_linear(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
+    let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        if contains_nan(&key) {
+            return Err(HostError::value(NAN_MAP_KEY_MESSAGE));
+        }
+        map_insert(&mut built, key, value);
+    }
+    Ok(Value::Map(Rc::new(built)))
+}
+
+/// Indexed construction fold (#66) for large, NaN-free inputs (the
+/// caller, `Value::map`, performs the NaN check in input order first).
+/// Returns `Err` with the input pairs untouched when any key is not
+/// indexable per `value_equality_hash` — host values (descriptor
+/// equality / shared-resource identity cannot be hashed provably),
+/// maps with duplicate keys (their equality is asymmetric, so no
+/// order-insensitive hash is consistent), and anything containing
+/// those parts — so the caller falls back to `map_checked_linear`.
+///
+/// When it returns `Ok`, the built pairs are exactly the linear fold's:
+/// - equal keys hash alike (`value_equality_hash` contract, in either
+///   equality direction — numeric 1 / 1.0 included via the canonical
+///   numeric hash), so every true match sits in the new key's bucket;
+/// - candidates for a hash are its built indices in insertion order
+///   (first index inline, later colliding indices in a side list) and
+///   are scanned with the same `existing_key == new_key` test and
+///   first-match rule as `map_position`/`map_insert` (hash collisions
+///   are skipped by the real `==`, never trusted);
+/// - a match replaces only the value: the first key object stays in
+///   place (observable for e.g. an `Int(1)` key later duplicated by
+///   `Float(1.0)`), and a non-match appends, preserving
+///   first-occurrence order.
+fn map_fold_indexed(pairs: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>, Vec<(Value, Value)>> {
+    let mut hashes: Vec<u64> = Vec::with_capacity(pairs.len());
+    for (key, _) in &pairs {
+        match value_equality_hash(key) {
+            Some(hash) => hashes.push(hash),
+            None => return Err(pairs),
+        }
+    }
+    let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
+    // Temporary index: first built index per key hash inline, with a
+    // collision side-list only for hashes shared by distinct keys
+    // (equal keys share a hash but fold onto the first index, so the
+    // side list stays empty in the overwhelmingly common case).
+    // Scanning [first, ...collisions] visits candidates in built
+    // (insertion) order, matching map_position's first-match rule.
+    let mut first_index: HashMap<u64, usize> = HashMap::with_capacity(pairs.len());
+    let mut collision_index: HashMap<u64, Vec<usize>> = HashMap::new();
+    for ((key, value), hash) in pairs.into_iter().zip(hashes) {
+        let mut matched: Option<usize> = None;
+        if let Some(&first) = first_index.get(&hash) {
+            if built[first].0 == key {
+                matched = Some(first);
+            } else if let Some(candidates) = collision_index.get(&hash) {
+                for &pos in candidates {
+                    if built[pos].0 == key {
+                        matched = Some(pos);
+                        break;
+                    }
+                }
+            }
+        }
+        match matched {
+            Some(pos) => built[pos].1 = value,
+            None => {
+                let pos = built.len();
+                match first_index.entry(hash) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(pos);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        collision_index.entry(hash).or_default().push(pos);
+                    }
+                }
+                built.push((key, value));
+            }
+        }
+    }
+    Ok(built)
 }
 #[cfg(test)]
 mod tests {
@@ -1363,6 +1555,253 @@ mod tests {
     }
 
     #[test]
+    fn map_construction_large_indexed_fold_matches_linear_semantics() {
+        // More than MAP_CONSTRUCTION_LINEAR_THRESHOLD pairs, with
+        // duplicates spanning numeric subtypes and composite keys:
+        // the indexed fold must match map_insert exactly (first key
+        // object retained, last value wins, first-occurrence order).
+        let first_list = Value::list(vec![Value::int(1)]);
+        let mut pairs: Vec<(Value, Value)> = vec![
+            (Value::int(1), Value::str("a")),
+            (Value::str("x"), Value::int(10)),
+            (Value::float(1.0), Value::str("b")),
+            (first_list.clone(), Value::str("l1")),
+            (Value::str("y"), Value::int(20)),
+            (Value::list(vec![Value::float(1.0)]), Value::str("l2")),
+        ];
+        for i in 0..24 {
+            pairs.push((Value::str(format!("pad{i}")), Value::int(i)));
+        }
+        let indexed = map_fold_indexed(pairs.clone()).expect("all keys indexable above threshold");
+        let m = Value::map(pairs).expect("valid map");
+        assert_eq!(m.map_pairs().expect("map"), &indexed);
+        let built = m.map_pairs().expect("map");
+        assert_eq!(built.len(), 28);
+        // First numeric key object retained as Int(1), value from the
+        // later Float(1.0) duplicate.
+        assert!(
+            matches!(&built[0].0, Value::Number(Number::Int(1))),
+            "first key object retained, got {:?}",
+            built[0].0
+        );
+        assert_eq!(built[0].1, Value::str("b"));
+        assert_eq!(built[1].0, Value::str("x"));
+        // First list key object retained (same Rc allocation), even
+        // though the duplicate arrived as [1.0].
+        assert!(
+            matches!(&built[2].0, Value::List(rc) if matches!(&first_list, Value::List(first_rc) if Rc::ptr_eq(rc, first_rc))),
+            "first list key object retained"
+        );
+        assert_eq!(built[2].1, Value::str("l2"));
+        assert_eq!(built[3].0, Value::str("y"));
+        assert_eq!(built[4].0, Value::str("pad0"));
+        assert_eq!(built[27].0, Value::str("pad23"));
+        assert_eq!(built[27].1, Value::int(23));
+
+        // Reversed numeric order retains the Float variant instead.
+        let mut rev: Vec<(Value, Value)> = vec![(Value::float(2.0), Value::str("first"))];
+        rev.push((Value::int(2), Value::str("second")));
+        for i in 0..24 {
+            rev.push((Value::str(format!("pad{i}")), Value::int(i)));
+        }
+        let m2 = Value::map(rev).expect("valid map");
+        let built2 = m2.map_pairs().expect("map");
+        assert!(matches!(&built2[0].0, Value::Number(Number::Float(f)) if *f == 2.0));
+        assert_eq!(built2[0].1, Value::str("second"));
+        assert_eq!(built2.len(), 25);
+
+        // The exact-integer near miss (9007199254740993 vs the float
+        // 9007199254740992.0) stays distinct at scale.
+        let mut big_pairs: Vec<(Value, Value)> = (0..20)
+            .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+            .collect();
+        big_pairs.push((Value::int(9007199254740993), Value::str("a")));
+        big_pairs.push((Value::float(9007199254740992.0), Value::str("b")));
+        let m3 = Value::map(big_pairs).expect("valid map");
+        let built3 = m3.map_pairs().expect("map");
+        assert_eq!(built3.len(), 22);
+        assert_eq!(map_get(built3, &Value::int(9007199254740993)), Some(&Value::str("a")));
+        assert_eq!(map_get(built3, &Value::float(9007199254740992.0)), Some(&Value::str("b")));
+    }
+
+    #[test]
+    fn map_construction_large_nan_keys_rejected() {
+        let pads = |n: i64| {
+            (0..n)
+                .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+                .collect::<Vec<(Value, Value)>>()
+        };
+        // Every bad key sits above the linear threshold, so the
+        // indexed path's up-front NaN validation is what runs.
+        for bad in [
+            nan(),
+            Value::list(vec![Value::int(1), nan()]),
+            Value::list(vec![Value::list(vec![nan()])]),
+            raw_map(vec![(Value::str("a"), nan())]),
+            raw_map(vec![(nan(), Value::int(1))]),
+            Value::list(vec![raw_map(vec![(Value::str("a"), Value::list(vec![nan()]))])]),
+        ] {
+            let mut pairs = pads(20);
+            pairs.push((bad, Value::int(1)));
+            let e = Value::map(pairs).unwrap_err();
+            assert_eq!(e.kind(), "value");
+            assert_eq!(e.message(), NAN_MAP_KEY_MESSAGE);
+        }
+        // A valid duplicate before the bad key changes nothing.
+        let mut pairs = pads(20);
+        pairs.insert(0, (Value::str("pad0"), Value::int(999)));
+        pairs.push((nan(), Value::int(1)));
+        let e = Value::map(pairs).unwrap_err();
+        assert_eq!(e.kind(), "value");
+        assert_eq!(e.message(), NAN_MAP_KEY_MESSAGE);
+
+        // NaN as a value (not a key) is fine at scale.
+        let mut pairs = pads(20);
+        pairs.push((Value::str("k"), nan()));
+        let m = Value::map(pairs).expect("NaN as a value is fine");
+        assert_eq!(m.map_pairs().expect("map").len(), 21);
+
+        // A cell holding NaN is a safe opaque key at scale, folds by
+        // identity, and a distinct cell holding NaN is a distinct key.
+        let nan_cell = Value::cell(nan());
+        let mut pairs = pads(20);
+        pairs.push((nan_cell.clone(), Value::str("a")));
+        pairs.push((nan_cell.clone(), Value::str("b")));
+        pairs.push((Value::cell(nan()), Value::str("c")));
+        let m = Value::map(pairs).expect("cell keys are opaque");
+        let built = m.map_pairs().expect("map");
+        assert_eq!(built.len(), 22);
+        assert_eq!(map_get(built, &nan_cell), Some(&Value::str("b")));
+    }
+
+    #[test]
+    fn map_construction_large_nonindexable_keys_fall_back_to_linear() {
+        use crate::host::HostType;
+
+        struct EqBox {
+            v: i64,
+        }
+        fn eq_box_eq(a: &EqBox, b: &EqBox) -> bool {
+            a.v == b.v
+        }
+        fn eq_box_hash(b: &EqBox) -> u64 {
+            b.v as u64
+        }
+        let descriptor = HostType::<EqBox>::new("eqbox")
+            .value_equality(eq_box_eq, eq_box_hash)
+            .build()
+            .expect("eqbox descriptor");
+        let a_host = descriptor.wrap(EqBox { v: 3 }).expect("wrap a");
+        let b_host = descriptor.wrap(EqBox { v: 3 }).expect("wrap b");
+        let c_host = descriptor.wrap(EqBox { v: 4 }).expect("wrap c");
+
+        let mut pairs: Vec<(Value, Value)> = (0..20)
+            .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+            .collect();
+        pairs.push((a_host.clone(), Value::str("x")));
+        pairs.push((b_host.clone(), Value::str("y")));
+        pairs.push((c_host.clone(), Value::str("z")));
+        // Deterministic fallback trigger: host keys never index, so
+        // Value::map runs the original linear fold over the untouched
+        // input (descriptor equality still folds a_host/b_host).
+        assert!(matches!(map_fold_indexed(pairs.clone()), Err(_)));
+        let m = Value::map(pairs).expect("host keys via linear fold");
+        let built = m.map_pairs().expect("map");
+        assert_eq!(built.len(), 22);
+        assert_eq!(map_get(built, &a_host), Some(&Value::str("y")));
+        assert_eq!(map_get(built, &b_host), Some(&Value::str("y")));
+        assert_eq!(map_get(built, &c_host), Some(&Value::str("z")));
+        assert!(matches!(&built[20].0, Value::Host(rc) if matches!(&a_host, Value::Host(a_rc) if Rc::ptr_eq(rc, a_rc))));
+
+        // Duplicate-key inner maps: raw equality is asymmetric
+        // (dup_a == wide_b but wide_b != dup_a, first-match semantics),
+        // their hash is None, and the linear fallback must preserve
+        // the direction-sensitive fold in both orders.
+        let dup_a = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::int(1), Value::str("a")),
+        ]);
+        let wide_b = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::int(2), Value::str("b")),
+        ]);
+        assert_eq!(dup_a, wide_b);
+        assert_ne!(wide_b, dup_a);
+        assert_eq!(value_equality_hash(&dup_a), None);
+        let build = |first: Value, second: Value| {
+            let mut pairs: Vec<(Value, Value)> = (0..20)
+                .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+                .collect();
+            pairs.push((first, Value::int(1)));
+            pairs.push((second, Value::int(2)));
+            pairs
+        };
+        assert!(matches!(map_fold_indexed(build(dup_a.clone(), wide_b.clone())), Err(_)));
+        let m = Value::map(build(dup_a.clone(), wide_b.clone())).expect("valid map");
+        assert_eq!(m.map_pairs().expect("map").len(), 21);
+        assert_eq!(m.map_pairs().expect("map")[20].1, Value::int(2));
+        let m = Value::map(build(wide_b, dup_a)).expect("valid map");
+        assert_eq!(m.map_pairs().expect("map").len(), 22);
+        assert_eq!(m.map_pairs().expect("map")[20].1, Value::int(1));
+        assert_eq!(m.map_pairs().expect("map")[21].1, Value::int(2));
+    }
+
+    #[test]
+    fn map_construction_scaling_is_not_quadratic() {
+        use std::time::{Duration, Instant};
+        const SMALL: usize = 512;
+        const LARGE: usize = 4096;
+        let build_pairs = |n: usize| {
+            (0..n)
+                .map(|i| (Value::str(format!("key{i}")), Value::int(i as i64)))
+                .collect::<Vec<(Value, Value)>>()
+        };
+        // Structural checks at scale, and deterministic evidence that
+        // the indexed fold (not the fallback) handles distinct
+        // string keys: map_fold_indexed consumes the same pairs
+        // Value::map would and returns the identical built list.
+        let large_pairs = build_pairs(LARGE);
+        let indexed = map_fold_indexed(large_pairs.clone()).expect("distinct string keys are indexable");
+        assert_eq!(indexed.len(), LARGE);
+        let m = Value::map(large_pairs.clone()).expect("build large map");
+        assert_eq!(m.map_pairs().expect("map"), &indexed);
+        assert_eq!(indexed.first().expect("first").0, Value::str("key0"));
+        assert_eq!(indexed.last().expect("last").0, Value::str(format!("key{}", LARGE - 1)));
+        assert_eq!(indexed.last().expect("last").1, Value::int((LARGE - 1) as i64));
+
+        let best = |template: &Vec<(Value, Value)>, reps: usize| {
+            let mut best = Duration::MAX;
+            for _ in 0..reps {
+                let pairs = template.clone();
+                let started = Instant::now();
+                let built = Value::map(pairs).expect("build map");
+                let elapsed = started.elapsed();
+                assert_eq!(built.map_pairs().expect("map").len(), template.len());
+                best = best.min(elapsed);
+            }
+            best
+        };
+        let small_template = build_pairs(SMALL);
+        let _ = best(&small_template, 3);
+        let _ = best(&large_pairs, 3);
+        let small_best = best(&small_template, 21);
+        let large_best = best(&large_pairs, 21);
+        let small_per_entry = small_best / SMALL as u32;
+        let large_per_entry = large_best / LARGE as u32;
+        eprintln!(
+            "map construction: N={SMALL} best={small_best:?} ({small_per_entry:?}/entry), N={LARGE} best={large_best:?} ({large_per_entry:?}/entry)"
+        );
+        assert!(
+            large_per_entry <= small_per_entry * 4,
+            "per-entry map construction cost grew superlinearly: N={SMALL} {small_per_entry:?}/entry vs N={LARGE} {large_per_entry:?}/entry (expected ~linear)"
+        );
+        assert!(
+            large_best < Duration::from_secs(2),
+            "large map construction must stay fast, took {large_best:?}"
+        );
+    }
+
+    #[test]
     fn validate_map_key_error_message_and_line() {
         let err = validate_map_key(&Value::list(vec![nan()]), 7).unwrap_err();
         assert_eq!(err.msg, "cannot use NaN as a map key");
@@ -1484,14 +1923,14 @@ mod tests {
     }
 
     fn enum_value(name: &str, variant: &str, fields: Vec<(&str, Value)>) -> Value {
-        Value::EnumValue(Rc::new(EnumVal {
-            enum_type: Rc::new(EnumTypeVal::new(
+        Value::EnumValue(Rc::new(EnumVal::new(
+            Rc::new(EnumTypeVal::new(
                 name,
                 vec![EnumVariantVal::new(variant, fields.iter().map(|(n, _)| n.to_string()).collect())],
             )),
-            variant: variant.to_string(),
-            fields: fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
-        }))
+            variant,
+            fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+        )))
     }
 
     #[test]
@@ -1532,26 +1971,39 @@ mod tests {
         // the by-name find.
         let fields: Vec<String> = (0..64).map(|i| format!("f{i}")).collect();
         let enum_type = Rc::new(EnumTypeVal::new("W", vec![EnumVariantVal::new("V", fields.clone())]));
-        let ev = EnumVal {
-            enum_type: enum_type.clone(),
-            variant: "V".to_string(),
-            fields: fields.iter().enumerate().map(|(i, name)| (name.clone(), Value::int(i as i64))).collect(),
-        };
+        let ev = EnumVal::new(enum_type.clone(), "V", fields.iter().enumerate().map(|(i, name)| (name.clone(), Value::int(i as i64))).collect());
         for (index, name) in fields.iter().enumerate() {
             assert_eq!(ev.field_value(name), Some(&Value::int(index as i64)));
         }
         assert_eq!(ev.field_value("nope"), None);
-        let reversed = EnumVal {
-            enum_type: enum_type.clone(),
-            variant: "V".to_string(),
-            fields: ev.fields.iter().rev().cloned().collect(),
-        };
+        let reversed = EnumVal::new(enum_type.clone(), "V", ev.fields().iter().rev().cloned().collect());
         assert_eq!(reversed.field_value("f0"), Some(&Value::int(0)));
         assert_eq!(reversed.field_value("f63"), Some(&Value::int(63)));
         assert_eq!(reversed.field_value("nope"), None);
-        let undeclared = EnumVal { enum_type, variant: "Nope".to_string(), fields: ev.fields.clone() };
+        let undeclared = EnumVal::new(enum_type, "Nope", ev.fields().to_vec());
         assert_eq!(undeclared.field_value("f1"), Some(&Value::int(1)));
-    }
+        // F1 regression (#48 review): deviating duplicate stored names
+        // keep exact first-match semantics; the declared index alone
+        // would pick the second b.
+        let ab_type = Rc::new(EnumTypeVal::new("AB", vec![EnumVariantVal::new("V", vec!["a".to_string(), "b".to_string()])]));
+        let dup_stored = EnumVal::new(ab_type.clone(), "V", vec![("b".to_string(), Value::int(3)), ("b".to_string(), Value::int(4))]);
+        assert_eq!(dup_stored.field_value("b"), Some(&Value::int(3)));
+        assert_eq!(dup_stored.field_value("a"), None);
+        // Shorter and longer stored lists, and an undeclared stored name.
+        let short = EnumVal::new(ab_type.clone(), "V", vec![("a".to_string(), Value::int(1))]);
+        assert_eq!(short.field_value("a"), Some(&Value::int(1)));
+        assert_eq!(short.field_value("b"), None);
+        let long = EnumVal::new(ab_type.clone(), "V", vec![("a".to_string(), Value::int(1)), ("b".to_string(), Value::int(2)), ("z".to_string(), Value::int(9))]);
+        assert_eq!(long.field_value("b"), Some(&Value::int(2)));
+        assert_eq!(long.field_value("z"), Some(&Value::int(9)));
+        let undeclared_name = EnumVal::new(ab_type, "V", vec![("a".to_string(), Value::int(1)), ("z".to_string(), Value::int(9))]);
+        assert_eq!(undeclared_name.field_value("z"), Some(&Value::int(9)));
+        assert_eq!(undeclared_name.field_value("b"), None);
+        // Degenerate declared duplicates: stored sequence equals the
+        // declared sequence, so the indexed path returns the first.
+        let dup_decl_type = Rc::new(EnumTypeVal::new("DD", vec![EnumVariantVal::new("V", vec!["x".to_string(), "x".to_string()])]));
+        let dup_decl = EnumVal::new(dup_decl_type, "V", vec![("x".to_string(), Value::int(1)), ("x".to_string(), Value::int(2))]);
+        assert_eq!(dup_decl.field_value("x"), Some(&Value::int(1)));    }
     struct CountingWriter {
         bytes: usize,
         calls: usize,
@@ -1978,11 +2430,7 @@ mod tests {
         // Enums: same enum-type allocation, variant, and named fields.
         let shape_typ = Rc::new(EnumTypeVal::new("Shape", vec![EnumVariantVal::new("Rect", vec!["w".to_string(), "h".to_string()])]));
         let enum_val = |typ: &Rc<EnumTypeVal>, variant: &str, w: Value, h: Value| {
-            Value::EnumValue(Rc::new(EnumVal {
-                enum_type: typ.clone(),
-                variant: variant.to_string(),
-                fields: vec![("w".to_string(), w), ("h".to_string(), h)],
-            }))
+            Value::EnumValue(Rc::new(EnumVal::new(typ.clone(), variant, vec![("w".to_string(), w), ("h".to_string(), h)])))
         };
         let e1 = enum_val(&shape_typ, "Rect", Value::int(1), Value::float(2.0));
         let e2 = enum_val(&shape_typ, "Rect", Value::float(1.0), Value::int(2));

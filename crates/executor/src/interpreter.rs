@@ -399,10 +399,12 @@ pub struct Interpreter {
     // cost O(1) root pops instead of rescanning the shared graph.
     deep_registration_nodes_visited: u64,
     // Per-owner incomplete-child key sets (#51 F1): owner -> keys
-    // whose ChildEntry is still incomplete. Maintained at attach,
-    // completion, mark-observed, and bookkeeping pruning so the
-    // nursery evictable check is an O(1) lookup, never a scan of
-    // the owner children list (which grows with retained children).
+    // whose owned-child entry is still incomplete. Maintained at
+    // attach, completion, mark-observed, and bookkeeping pruning
+    // (#38: pruning removes dropped incomplete keys from the set
+    // instead of rebuilding it by rescanning) so the nursery
+    // evictable check is an O(1) lookup, never a scan of the owner
+    // children list (which grows with retained children).
     incomplete_owned_children: HashMap<usize, HashSet<usize>>,
     nursery_evictable_evaluations: u64,
     nursery_evictable_owner_steps: u64,
@@ -1003,13 +1005,17 @@ impl Interpreter {
         snapshot: &TransferSnapshot,
     ) -> Result<ChannelTransferResolver, HostError> {
         use levitas_core::transfer::TransferNode;
+        // HashSet dedupe in O(1) per node; the Vec keeps
+        // first-encounter order, preserving initialization and
+        // first-error order of the former linear contains() scan.
+        let mut native_seen: HashSet<String> = HashSet::new();
         let mut native_names: Vec<String> = Vec::new();
         let mut identity_modules: HashMap<String, usize> = HashMap::new();
         let mut env_bound: HashMap<(usize, String, usize), Value> = HashMap::new();
         for node in snapshot.nodes() {
             match node {
                 TransferNode::NativeFunction(identity) => {
-                    if !native_names.contains(&identity.module) {
+                    if native_seen.insert(identity.module.clone()) {
                         native_names.push(identity.module.clone());
                     }
                 }
@@ -1261,7 +1267,7 @@ impl Interpreter {
                 }
                 Value::EnumValue(ev) => {
                     if seen.insert(Rc::as_ptr(ev) as usize) {
-                        stack.extend(ev.fields.iter().map(|(_, v)| v.clone()));
+                        stack.extend(ev.fields().iter().map(|(_, v)| v.clone()));
                     }
                 }
                 Value::VmFunction(func) => {
@@ -1407,26 +1413,31 @@ impl Interpreter {
         let tasks_keys: HashSet<usize> = self.tasks.keys().copied().collect();
         for (key, runtime) in self.tasks.iter() {
             if let Ok(mut t) = runtime.try_borrow_mut() {
-                t.children.retain(|c| {
-                    c.unobserved_error.is_some()
-                        || (tasks_keys.contains(&c.key)
-                            && !(c.completed && c.unobserved_error.is_none()))
-                });
+                // Indexed prune (#38): walks only the owner's present
+                // entries (incomplete children plus retained
+                // unobserved errors — successful/cancelled entries
+                // were released at completion), drops stale ones in
+                // O(1) each, and reports dropped incomplete keys.
+                // This runs only at full sweeps, whose collector
+                // traversal is already O(registered nodes + edges)
+                // and which #51 spaces geometrically, so visiting
+                // present bookkeeping here adds no asymptotic work
+                // beyond the sweep itself.
+                let dropped_incomplete = t.children.prune_bookkeeping(&tasks_keys);
                 t.waiters.retain_alive(&tasks_keys);
-                // Rebuild this owner incomplete-child set from the
-                // retained entries (#51 F1). This prune already
-                // scans every children list, so the rebuild adds no
-                // asymptotic work; nursery checks stay O(1).
-                let incomplete: HashSet<usize> = t
-                    .children
-                    .iter()
-                    .filter(|c| !c.completed)
-                    .map(|c| c.key)
-                    .collect();
-                if incomplete.is_empty() {
-                    self.incomplete_owned_children.remove(key);
-                } else {
-                    self.incomplete_owned_children.insert(*key, incomplete);
+                // Keep this owner's incomplete-child set (#51 F1) in
+                // step incrementally: kept incomplete entries are
+                // already in the set (maintained at attach /
+                // completion / mark-observed), so only dropped
+                // incomplete keys leave it — no rebuild rescan and
+                // no fresh HashSet allocation per owner per sweep.
+                if let Some(set) = self.incomplete_owned_children.get_mut(key) {
+                    for dropped in &dropped_incomplete {
+                        set.remove(dropped);
+                    }
+                    if set.is_empty() {
+                        self.incomplete_owned_children.remove(key);
+                    }
                 }
             }
         }
@@ -2911,8 +2922,8 @@ pub(crate) struct ChannelTransferResolver {
     /// received handle is identical to the destination's own binding.
     env_bound: HashMap<(usize, String, usize), Value>,
     native_exports: HashMap<String, HashMap<String, Value>>,
-    record_types: Vec<(RecordTypeKey, Rc<RecordTypeVal>)>,
-    enum_types: Vec<(EnumTypeKey, Rc<EnumTypeVal>)>,
+    record_types: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
+    enum_types: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
 }
 
 impl ChannelTransferResolver {
@@ -2922,8 +2933,8 @@ impl ChannelTransferResolver {
             identity_modules: HashMap::new(),
             env_bound: HashMap::new(),
             native_exports: HashMap::new(),
-            record_types: Vec::new(),
-            enum_types: Vec::new(),
+            record_types: HashMap::new(),
+            enum_types: HashMap::new(),
         }
     }
 }
@@ -2932,25 +2943,18 @@ impl TransferResolver for ChannelTransferResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
         Ok(self
             .record_types
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, t)| t.clone())
+            .get(key)
+            .cloned()
             .unwrap_or_else(|| key.to_type()))
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
+        // EnumTypeKey equality is the canonical nominal match
+        // (name + variant names and field-name lists, in order).
         Ok(self
             .enum_types
-            .iter()
-            .find(|(k, _)| {
-                k.name == key.name
-                    && k.variants.len() == key.variants.len()
-                    && k.variants
-                        .iter()
-                        .zip(key.variants.iter())
-                        .all(|(a, b)| a.name == b.name && a.fields == b.fields)
-            })
-            .map(|(_, t)| t.clone())
+            .get(key)
+            .cloned()
             .unwrap_or_else(|| key.to_type()))
     }
 
@@ -3144,7 +3148,7 @@ impl CycleNode {
                 for field in rec.fields.iter() { f(field); }
             }
             CycleNode::Enum(ev) => {
-                for (_, field) in ev.fields.iter() { f(field); }
+                for (_, field) in ev.fields().iter() { f(field); }
             }
             CycleNode::VmFunction(func) => {
                 for value in func.captures.iter().flatten() { f(value); }
@@ -3211,11 +3215,7 @@ impl CycleNode {
                 f(p.target);
             }
             t.waiters.for_each(f);
-            for child in &t.children {
-                if !child.completed {
-                    f(child.key);
-                }
-            }
+            t.children.for_each_incomplete(f);
         }
     }
 }
@@ -3341,20 +3341,16 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
         },
         Value::Record(rec) => match rec.typ.field_position(name) {
             Some(pos) => Ok(rec.fields[pos].clone()),
-            None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name, name))),
+            None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))),
         },
         Value::Error(payload) if name == "message" => Ok(Value::str(payload.message.clone())),
         Value::Error(payload) if name == "kind" => Ok(Value::str(payload.kind.clone())),
         Value::EnumType(decl) => match decl.variant(name) {
-            Some(v) if v.fields.is_empty() => Ok(Value::EnumValue(Rc::new(EnumVal {
-                enum_type: decl.clone(),
-                variant: name.to_string(),
-                fields: Vec::new(),
-            }))),
-            Some(_) => Err(err_kind(line, "type", format!("variant {}.{} has fields; construct it with {}.{} {{ ... }}", decl.name, name, decl.name, name))),
-            None => Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, name))),
+            Some(v) if v.fields().is_empty() => Ok(Value::EnumValue(Rc::new(EnumVal::new(decl.clone(), name, Vec::new())))),
+            Some(_) => Err(err_kind(line, "type", format!("variant {}.{} has fields; construct it with {}.{} {{ ... }}", decl.name(), name, decl.name(), name))),
+            None => Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), name))),
         },
-        Value::EnumValue(ev) => Err(enum_cannot_access(name, &ev.enum_type.name, line)),
+        Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
         other => Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
     }
 }
@@ -3435,9 +3431,9 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
                 let pos = map_position(pairs, &key).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
                 Ok(&mut pairs[pos].1)
             }
-            Value::EnumValue(ev) => Err(enum_cannot_access(name, &ev.enum_type.name, line)),
+            Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
             Value::Record(_) => {
-                let typ_name = match &*cur { Value::Record(rec) => rec.typ.name.clone(), _ => unreachable!() };
+                let typ_name = match &*cur { Value::Record(rec) => rec.typ.name().to_string(), _ => unreachable!() };
                 let pos = match cur.record_field_position(name) {
                     Some(pos) => pos,
                     None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
@@ -3485,9 +3481,9 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
                 map_insert(pairs, Value::str(name.clone()), value);
                 Ok(())
             }
-            Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type.name))),
+            Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type().name()))),
             Value::Record(_) => {
-                let typ_name = match &*parent { Value::Record(rec) => rec.typ.name.clone(), _ => unreachable!() };
+                let typ_name = match &*parent { Value::Record(rec) => rec.typ.name().to_string(), _ => unreachable!() };
                 let pos = match parent.record_field_position(name) {
                     Some(pos) => pos,
                     None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
@@ -4332,6 +4328,31 @@ mod tests {
         assert_error("m = {1: 2}\nm.get(float(\"NaN\"))", "cannot use NaN as a map key");
         assert_error("m = {1: 2}\nm.set(float(\"NaN\"), 3)", "cannot use NaN as a map key");
     }
+    #[test]
+    fn map_literal_large_construction_folds_and_preserves_order() {
+        // OP_MAKE_MAP over a generated literal above the construction
+        // threshold: the numeric duplicate (1, then 1.0) folds to one
+        // entry at the first position with the last value, order is
+        // first-occurrence, and lookups stay exact.
+        let mut src = String::from("m = {1: \"a\"");
+        for i in 0..512 {
+            src.push_str(&format!(", \"k{i}\": {i}"));
+        }
+        src.push_str(", 1.0: \"b\"}\nks = m.keys()\n[length(m), m[1.0], m[\"k511\"], ks[0], ks[1], ks[512]]");
+        assert_eq!(eval_repr(&src), "[513, \"b\", 511, 1, \"k0\", \"k511\"]");
+        // A NaN key above the threshold is still rejected through
+        // the VM map-literal path.
+        let mut src = String::from("m = {");
+        for i in 0..20 {
+            if i > 0 {
+                src.push_str(", ");
+            }
+            src.push_str(&format!("\"k{i}\": {i}"));
+        }
+        src.push_str(", float(\"NaN\"): 1}");
+        assert_error(&src, "cannot use NaN as a map key");
+    }
+
     #[test]
     fn checked_exact_arithmetic() {
         assert_int("9223372036854775807 - 1", 9223372036854775806);

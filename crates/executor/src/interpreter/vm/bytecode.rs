@@ -636,8 +636,11 @@ impl SharedConstant {
             Value::Bytes(b) => SharedConstant::Bytes((**b).clone()),
             Value::BuiltinRef(s) => SharedConstant::BuiltinRef(s),
             Value::Builtin(s) => SharedConstant::Builtin(s.clone()),
-            Value::RecordType(t) => SharedConstant::RecordType { name: t.name.clone(), fields: t.fields.clone() },
-            Value::EnumType(t) => SharedConstant::EnumType { name: t.name.clone(), variants: t.variants.clone() },
+            Value::RecordType(t) => SharedConstant::RecordType { name: t.name().to_string(), fields: t.fields().to_vec() },
+            Value::EnumType(t) => SharedConstant::EnumType {
+                name: t.name().to_string(),
+                variants: t.variants().iter().map(|v| EnumVariantVal::new(v.name(), v.fields().to_vec())).collect(),
+            },
             _ => SharedConstant::None,
         }
     }
@@ -654,7 +657,10 @@ impl SharedConstant {
                 Value::RecordType(Rc::new(RecordTypeVal::new(name.clone(), fields.clone())))
             }
             SharedConstant::EnumType { name, variants } => {
-                Value::EnumType(Rc::new(EnumTypeVal::new(name.clone(), variants.clone())))
+                Value::EnumType(Rc::new(EnumTypeVal::new(
+                    name.clone(),
+                    variants.iter().map(|v| EnumVariantVal::new(v.name(), v.fields().to_vec())).collect(),
+                )))
             }
         }
     }

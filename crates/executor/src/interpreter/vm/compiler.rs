@@ -3212,9 +3212,9 @@ fn encode_const_key(value: &Value, top: bool) -> ConstKey {
             rec.fields.iter().map(|v| encode_const_key(v, false)).collect(),
         ),
         Value::EnumValue(ev) => ConstKey::EnumValue(
-            Rc::as_ptr(&ev.enum_type) as usize,
-            Rc::from(ev.variant.as_str()),
-            ev.fields
+            Rc::as_ptr(ev.enum_type()) as usize,
+            Rc::from(ev.variant()),
+            ev.fields()
                 .iter()
                 .map(|(n, v)| (Rc::from(n.as_str()), encode_const_key(v, false)))
                 .collect(),

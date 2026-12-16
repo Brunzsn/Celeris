@@ -76,7 +76,7 @@ impl NodeId {
 /// allocation and the materializer memoizes by snapshot type node, so
 /// descriptor equality never merges declarations. An executor resolver
 /// may map a descriptor to a destination declaration identity instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RecordTypeKey {
     pub name: String,
     pub fields: Vec<String>,
@@ -84,7 +84,7 @@ pub struct RecordTypeKey {
 
 impl RecordTypeKey {
     pub fn from_type(typ: &RecordTypeVal) -> Self {
-        RecordTypeKey { name: typ.name.clone(), fields: typ.fields.clone() }
+        RecordTypeKey { name: typ.name().to_string(), fields: typ.fields().to_vec() }
     }
     pub fn to_type(&self) -> Rc<RecordTypeVal> {
         Rc::new(RecordTypeVal::new(self.name.clone(), self.fields.clone()))
@@ -92,8 +92,12 @@ impl RecordTypeKey {
 }
 
 /// Nominal descriptor of an enum declaration (SPEC 4.11); see
-/// RecordTypeKey for how declaration identity is preserved.
-#[derive(Debug, Clone)]
+/// RecordTypeKey for how declaration identity is preserved. Derived
+/// equality/hash are the canonical nominal-match rule: the type name
+/// plus the variant list in declaration order, each variant's name
+/// and its field-name list in declaration order (exactly the former
+/// `variants_match` scan: same length, pairwise name and fields).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnumTypeKey {
     pub name: String,
     pub variants: Vec<EnumVariantVal>,
@@ -101,10 +105,16 @@ pub struct EnumTypeKey {
 
 impl EnumTypeKey {
     pub fn from_type(typ: &EnumTypeVal) -> Self {
-        EnumTypeKey { name: typ.name.clone(), variants: typ.variants.clone() }
+        EnumTypeKey {
+            name: typ.name().to_string(),
+            variants: typ.variants().iter().map(|v| EnumVariantVal::new(v.name(), v.fields().to_vec())).collect(),
+        }
     }
     pub fn to_type(&self) -> Rc<EnumTypeVal> {
-        Rc::new(EnumTypeVal::new(self.name.clone(), self.variants.clone()))
+        Rc::new(EnumTypeVal::new(
+            self.name.clone(),
+            self.variants.iter().map(|v| EnumVariantVal::new(v.name(), v.fields().to_vec())).collect(),
+        ))
     }
 }
 
@@ -844,14 +854,14 @@ impl<'a> Builder<'a> {
                 if let Some(id) = self.enums.get(&ptr) {
                     return Ok(*id);
                 }
-                let typ_id = self.enum_type_node(&ev.enum_type)?;
-                let id = self.alloc(TransferNode::Enum { typ: typ_id, variant: ev.variant.clone(), fields: Vec::new() });
+                let typ_id = self.enum_type_node(ev.enum_type())?;
+                let id = self.alloc(TransferNode::Enum { typ: typ_id, variant: ev.variant().to_string(), fields: Vec::new() });
                 self.enums.insert(ptr, id);
-                let mut fields = Vec::with_capacity(ev.fields.len());
-                for (name, field) in &ev.fields {
+                let mut fields = Vec::with_capacity(ev.fields().len());
+                for (name, field) in ev.fields() {
                     fields.push((name.clone(), self.build(field)?));
                 }
-                self.replace(id, TransferNode::Enum { typ: typ_id, variant: ev.variant.clone(), fields });
+                self.replace(id, TransferNode::Enum { typ: typ_id, variant: ev.variant().to_string(), fields });
                 Ok(id)
             }
             Value::EnumType(typ) => self.enum_type_node(typ),
@@ -1044,12 +1054,12 @@ impl<'a> Materializer<'a> {
                 let typ_id = *typ;
                 let field_ids: Vec<NodeId> = fields.clone();
                 let rec_type = self.record_type(typ_id)?;
-                if rec_type.fields.len() != field_ids.len() {
+                if rec_type.fields().len() != field_ids.len() {
                     return Err(HostError::value(format!(
                         "transfer snapshot record '{}' has {} fields but the resolved record type declares {}",
-                        rec_type.name,
+                        rec_type.name(),
                         field_ids.len(),
-                        rec_type.fields.len()
+                        rec_type.fields().len()
                     )));
                 }
                 let mut field_values = Vec::with_capacity(field_ids.len());
@@ -1066,26 +1076,22 @@ impl<'a> Materializer<'a> {
                 let declared = enum_type.variant(&variant).ok_or_else(|| {
                     HostError::value(format!(
                         "transfer snapshot enum '{}' variant '{}' is not declared by the resolved enum type",
-                        enum_type.name, variant
+                        enum_type.name(), variant
                     ))
                 })?;
-                let declared_names: Vec<String> = declared.fields.clone();
+                let declared_names: Vec<String> = declared.fields().to_vec();
                 let snapshot_names: Vec<String> = field_specs.iter().map(|(name, _)| name.clone()).collect();
                 if declared_names != snapshot_names {
                     return Err(HostError::value(format!(
                         "transfer snapshot enum '{}.{}' fields do not match the resolved enum type declaration",
-                        enum_type.name, variant
+                        enum_type.name(), variant
                     )));
                 }
                 let mut field_values = Vec::with_capacity(field_specs.len());
                 for (name, field_id) in field_specs {
                     field_values.push((name, self.materialize_node(field_id)?));
                 }
-                Ok(self.remember(id, Value::EnumValue(Rc::new(EnumVal {
-                    enum_type,
-                    variant,
-                    fields: field_values,
-                }))))
+                Ok(self.remember(id, Value::EnumValue(Rc::new(EnumVal::new(enum_type, variant, field_values)))))
             }
             TransferNode::RecordType(_) => {
                 let typ = self.record_type(id)?;

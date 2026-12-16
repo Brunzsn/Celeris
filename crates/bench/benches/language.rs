@@ -163,11 +163,7 @@ fn enum_shape_value() -> Value {
         EnumVariantVal::new("Circle", vec!["radius".to_string()]),
         EnumVariantVal::new("Empty", vec![]),
     ]));
-    Value::EnumValue(Rc::new(EnumVal {
-        enum_type,
-        variant: "Circle".to_string(),
-        fields: vec![("radius".to_string(), Value::int(2))],
-    }))
+    Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Circle", vec![("radius".to_string(), Value::int(2))])))
 }
 
 fn core_value_benches(c: &mut Criterion) {

@@ -38,11 +38,11 @@ fn record_value(fields: Vec<Value>) -> Value {
 }
 
 fn enum_value(field: Value) -> Value {
-    Value::EnumValue(Rc::new(EnumVal {
-        enum_type: Rc::new(EnumTypeVal::new("Wrap", vec![EnumVariantVal::new("One", vec!["v".to_string()])])),
-        variant: "One".to_string(),
-        fields: vec![("v".to_string(), field)],
-    }))
+    Value::EnumValue(Rc::new(EnumVal::new(
+        Rc::new(EnumTypeVal::new("Wrap", vec![EnumVariantVal::new("One", vec!["v".to_string()])])),
+        "One",
+        vec![("v".to_string(), field)],
+    )))
 }
 
 fn closure_value(capture: Value) -> Value {

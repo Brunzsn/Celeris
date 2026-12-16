@@ -15,7 +15,7 @@ use levitas_core::error::RuntimeError;
 use levitas_core::channel::{WaitOutcome, WaitToken};
 use levitas_core::host::{BoxedHostOp, HostWaker, NativeFnVal};
 use levitas_core::value::{ChannelShared, EnumTypeVal, RecordTypeVal, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 
@@ -136,7 +136,7 @@ impl ConstructIndexCache {
             }
         }
         let index = Rc::new(RecordConstructIndex {
-            slots_by_field: construct_field_slots(&typ.fields),
+            slots_by_field: construct_field_slots(typ.fields()),
         });
         self.records.insert(key, (Rc::downgrade(typ), index.clone()));
         index
@@ -150,10 +150,10 @@ impl ConstructIndexCache {
             }
         }
         let mut variant_by_name: HashMap<String, usize> = HashMap::new();
-        let mut slots_by_variant_field = Vec::with_capacity(decl.variants.len());
-        for (variant, vdecl) in decl.variants.iter().enumerate() {
-            variant_by_name.entry(vdecl.name.clone()).or_insert(variant);
-            slots_by_variant_field.push(construct_field_slots(&vdecl.fields));
+        let mut slots_by_variant_field = Vec::with_capacity(decl.variants().len());
+        for (variant, vdecl) in decl.variants().iter().enumerate() {
+            variant_by_name.entry(vdecl.name().to_string()).or_insert(variant);
+            slots_by_variant_field.push(construct_field_slots(vdecl.fields()));
         }
         let index = Rc::new(EnumConstructIndex {
             variant_by_name,
@@ -389,14 +389,231 @@ pub(crate) fn channel_task_waker(queue: &Arc<ChannelWakeQueue>, key: usize) -> s
     std::task::Waker::from(Arc::new(ChannelTaskWake { queue: queue.clone(), key }))
 }
 
-/// One owned-child record in an owner's attachment order (SPEC 6.7
-/// structured scope closing): live children stay listed until they
-/// complete; `unobserved_error` retains only the kind/message/line
-/// needed to fail the owner at scope close.
-pub(crate) struct ChildEntry {
-    pub key: usize,
-    pub completed: bool,
-    pub unobserved_error: Option<RuntimeError>,
+/// Indexed owned-children bookkeeping for one owner (issue #38,
+/// SPEC 6.7 structured scope closing): the owner's children in
+/// attachment order, with O(1) attach / complete / observe / remove
+/// by child key instead of rescanning or shifting a Vec per child.
+///
+/// Attachment order is the linked-list order (head = first attached).
+/// A hash index from child key to its link makes duplicate-attach
+/// suppression, completion updates, and observation O(1); unlinking
+/// preserves the order of every survivor. Successful or cancelled
+/// children are removed at completion; a non-cancellation error
+/// child stays as a completed entry retaining only the standalone
+/// kind/message/line `RuntimeError` until the owner's own await
+/// observes it or the owner's scope closes — exactly the former
+/// Vec semantics. `unobserved_errors` indexes those retained
+/// errors by their per-owner attachment sequence number, so the
+/// first unobserved error in attachment order (scope-close
+/// selection) is found without scanning the live children, and
+/// `incomplete_count` answers "any live children?" in O(1) for
+/// scope closing instead of re-collecting the live list on every
+/// child completion. Iterating the present entries (cancellation
+/// traversal, collector key edges, teardown) visits each present
+/// child once.
+pub(crate) struct OwnedChildren {
+    links: HashMap<usize, ChildLink>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    incomplete_count: usize,
+    unobserved_errors: BTreeMap<u64, usize>,
+    next_seq: u64,
+}
+
+struct ChildLink {
+    prev: Option<usize>,
+    next: Option<usize>,
+    seq: u64,
+    completed: bool,
+    unobserved_error: Option<RuntimeError>,
+}
+
+impl OwnedChildren {
+    pub(crate) fn new() -> Self {
+        Self {
+            links: HashMap::new(),
+            head: None,
+            tail: None,
+            incomplete_count: 0,
+            unobserved_errors: BTreeMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    /// Number of present entries (incomplete children plus retained
+    /// completed unobserved-error children). Used by the bookkeeping
+    /// boundedness unit tests.
+    #[allow(dead_code)]
+    pub(crate) fn present_count(&self) -> usize {
+        self.links.len()
+    }
+
+    pub(crate) fn contains(&self, key: usize) -> bool {
+        self.links.contains_key(&key)
+    }
+
+    pub(crate) fn has_incomplete(&self) -> bool {
+        self.incomplete_count > 0
+    }
+
+    /// Attach `key` at the tail in attachment order; returns false
+    /// without changing anything when `key` is already present
+    /// (duplicate-attach suppression).
+    pub(crate) fn attach(&mut self, key: usize) -> bool {
+        if self.contains(key) {
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let prev = self.tail;
+        self.links.insert(key, ChildLink { prev, next: None, seq, completed: false, unobserved_error: None });
+        match prev {
+            Some(p) => {
+                if let Some(link) = self.links.get_mut(&p) {
+                    link.next = Some(key);
+                }
+            }
+            None => self.head = Some(key),
+        }
+        self.tail = Some(key);
+        self.incomplete_count += 1;
+        true
+    }
+
+    /// Unlink and drop the entry for `key` if present, keeping the
+    /// attachment order of the survivors and both indexes in step.
+    fn remove_entry(&mut self, key: usize) -> Option<ChildLink> {
+        let link = self.links.remove(&key)?;
+        if !link.completed {
+            self.incomplete_count -= 1;
+        }
+        if link.unobserved_error.is_some() {
+            self.unobserved_errors.remove(&link.seq);
+        }
+        match link.prev {
+            Some(p) => {
+                if let Some(prev) = self.links.get_mut(&p) {
+                    prev.next = link.next;
+                }
+            }
+            None => self.head = link.next,
+        }
+        match link.next {
+            Some(n) => {
+                if let Some(next) = self.links.get_mut(&n) {
+                    next.prev = link.prev;
+                }
+            }
+            None => self.tail = link.prev,
+        }
+        Some(link)
+    }
+
+    /// Record `key`'s completion in the owner's bookkeeping:
+    /// `Some(error)` retains the entry as a completed unobserved
+    /// error (indexed by attachment sequence); `None` (success or
+    /// cancellation) releases the entry now. Returns false when the
+    /// owner has no entry for `key` (already pruned).
+    pub(crate) fn complete_child(&mut self, key: usize, unobserved_error: Option<RuntimeError>) -> bool {
+        match unobserved_error {
+            Some(err) => {
+                let Some(link) = self.links.get_mut(&key) else { return false };
+                if !link.completed {
+                    link.completed = true;
+                    self.incomplete_count -= 1;
+                }
+                link.unobserved_error = Some(err);
+                let seq = link.seq;
+                self.unobserved_errors.insert(seq, key);
+                true
+            }
+            None => self.remove_entry(key).is_some(),
+        }
+    }
+
+    /// Mark `key`'s error observed for this owner: clears the
+    /// unobserved error (and its index entry) and, when the entry
+    /// is already completed, releases it. An incomplete entry stays
+    /// (it carries no error). Returns true when a completed entry
+    /// was removed.
+    pub(crate) fn mark_observed(&mut self, key: usize) -> bool {
+        let Some(link) = self.links.get_mut(&key) else { return false };
+        if link.unobserved_error.take().is_some() {
+            self.unobserved_errors.remove(&link.seq);
+        }
+        if link.completed {
+            self.remove_entry(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The earliest unobserved child error in attachment order, if
+    /// any — the scope-close selection (SPEC 6.7). Pure lookup on
+    /// the sequence index; never rescans live children.
+    pub(crate) fn first_unobserved_error(&self) -> Option<RuntimeError> {
+        let (_, key) = self.unobserved_errors.iter().next()?;
+        self.links.get(key).and_then(|link| link.unobserved_error.clone())
+    }
+
+    /// Every incomplete child key in attachment order.
+    pub(crate) fn incomplete_keys(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.incomplete_count);
+        self.for_each_incomplete(&mut |key| out.push(key));
+        out
+    }
+
+    pub(crate) fn for_each_incomplete(&self, f: &mut dyn FnMut(usize)) {
+        let mut cur = self.head;
+        while let Some(key) = cur {
+            let link = self.links.get(&key);
+            cur = link.and_then(|link| link.next);
+            if let Some(link) = link {
+                if !link.completed {
+                    f(key);
+                }
+            }
+        }
+    }
+
+    /// Bookkeeping prune at a full sweep (SPEC 6.7): drop entries
+    /// whose child is gone with no unobserved error, and completed
+    /// entries with no unobserved error; retain incomplete entries
+    /// for registered children and every unobserved-error entry
+    /// (the standalone error outlives an evicted child runtime).
+    /// Returns the dropped incomplete keys so the caller can keep
+    /// the per-owner incomplete-child set (#51) in step without
+    /// rebuilding it by rescanning.
+    pub(crate) fn prune_bookkeeping(&mut self, live: &HashSet<usize>) -> Vec<usize> {
+        let mut dropped: Vec<usize> = Vec::new();
+        let mut dropped_incomplete: Vec<usize> = Vec::new();
+        let mut cur = self.head;
+        while let Some(key) = cur {
+            let Some(link) = self.links.get(&key) else { break };
+            cur = link.next;
+            let keep = link.unobserved_error.is_some()
+                || (live.contains(&key) && !(link.completed && link.unobserved_error.is_none()));
+            if !keep {
+                dropped.push(key);
+                if !link.completed {
+                    dropped_incomplete.push(key);
+                }
+            }
+        }
+        for key in dropped {
+            self.remove_entry(key);
+        }
+        dropped_incomplete
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.links.clear();
+        self.head = None;
+        self.tail = None;
+        self.incomplete_count = 0;
+        self.unobserved_errors.clear();
+    }
 }
 
 /// A task suspended at `await`: where the result lands on resumption.
@@ -588,7 +805,7 @@ pub(crate) struct TaskRuntime {
     pub kind: TaskKind,
     pub frames: Vec<Frame>,
     pub owner: Option<usize>,
-    pub children: Vec<ChildEntry>,
+    pub children: OwnedChildren,
     pub waiters: TaskWaiters,
     pub outcome: Option<Result<Value, RuntimeError>>,
     pub pending_await: Option<PendingAwait>,
@@ -807,5 +1024,116 @@ mod tests {
         assert_eq!(ordered(&waiters), Vec::<usize>::new());
         assert!(waiters.register(7));
         assert_eq!(waiters.into_ordered_vec(), vec![7]);
+    }
+
+    fn err38(msg: &str) -> RuntimeError {
+        RuntimeError::with_kind(0, "user", msg)
+    }
+
+    #[test]
+    fn owned_children_order_and_first_unobserved_error_38() {
+        // #38: attachment order (not completion order) selects the
+        // first unobserved error at scope close; duplicate attach is
+        // suppressed; observing a completed error releases its entry
+        // and advances the selection to the next attached error.
+        let mut children = OwnedChildren::new();
+        assert!(children.attach(10));
+        assert!(children.attach(20));
+        assert!(children.attach(30));
+        assert!(children.attach(40));
+        assert!(!children.attach(20));
+        assert!(!children.attach(10));
+        assert!(children.contains(30));
+        assert!(!children.contains(99));
+        assert_eq!(children.incomplete_keys(), vec![10, 20, 30, 40]);
+        assert!(children.has_incomplete());
+        // 30 completes with an error before 20 does, but 20 was
+        // attached first, so 20's error must win once both landed.
+        assert!(children.complete_child(30, Some(err38("third"))));
+        assert_eq!(children.first_unobserved_error().expect("error").msg, "third");
+        assert!(children.complete_child(20, Some(err38("second"))));
+        assert_eq!(children.first_unobserved_error().expect("error").msg, "second");
+        // Success releases the entry immediately (bounded bookkeeping).
+        assert!(children.complete_child(10, None));
+        assert!(!children.contains(10));
+        assert_eq!(children.present_count(), 3);
+        assert_eq!(children.incomplete_keys(), vec![40]);
+        // Observing the completed winner removes it and exposes the
+        // next attached unobserved error.
+        assert!(children.mark_observed(20));
+        assert!(!children.contains(20));
+        assert_eq!(children.first_unobserved_error().expect("error").msg, "third");
+        // Observing an incomplete entry is a no-op for the entry.
+        assert!(!children.mark_observed(40));
+        assert_eq!(children.incomplete_keys(), vec![40]);
+        assert!(children.mark_observed(30));
+        assert!(children.first_unobserved_error().is_none());
+        // Missing keys are no-ops everywhere.
+        assert!(!children.complete_child(99, Some(err38("ghost"))));
+        assert!(!children.complete_child(99, None));
+        assert!(!children.mark_observed(99));
+        assert!(children.complete_child(40, None));
+        assert_eq!(children.present_count(), 0);
+        assert!(!children.has_incomplete());
+        // Clear (owner completion / eviction) drops everything, then
+        // fresh attaches start clean.
+        assert!(children.attach(1));
+        assert!(children.complete_child(1, Some(err38("x"))));
+        children.clear();
+        assert_eq!(children.present_count(), 0);
+        assert!(children.first_unobserved_error().is_none());
+        assert!(children.attach(2));
+        assert_eq!(children.incomplete_keys(), vec![2]);
+    }
+
+    #[test]
+    fn owned_children_many_reverse_completion_and_prune_38() {
+        // #38 scaling, structural (no wall-clock assertion): 8000
+        // attaches take the hash-index path, out-of-order (reverse)
+        // completions unlink in O(1) each, and the present-entry
+        // count stays exactly the not-yet-completed children —
+        // successful entries never accumulate.
+        const N: usize = 8000;
+        let mut children = OwnedChildren::new();
+        for key in 0..N {
+            assert!(children.attach(key));
+        }
+        assert!(!children.attach(0));
+        assert_eq!(children.present_count(), N);
+        let mut retained_errors = 0usize;
+        for key in (0..N).rev() {
+            if key % 1000 == 0 {
+                assert!(children.complete_child(key, Some(err38("boom"))));
+                retained_errors += 1;
+            } else {
+                assert!(children.complete_child(key, None));
+            }
+            // Present = incomplete keys below `key` plus retained
+            // errors among the completed keys at or above `key`.
+            assert_eq!(children.present_count(), key + retained_errors);
+        }
+        // Retained entries are exactly the error children, and the
+        // first-attached error wins despite reverse completion.
+        assert_eq!(children.present_count(), 8);
+        assert!(!children.has_incomplete());
+        assert_eq!(children.first_unobserved_error().expect("error").msg, "boom");
+        // Prune at a full sweep: retained errors survive even with
+        // no live child runtime; everything else present drops.
+        let live: HashSet<usize> = HashSet::new();
+        let dropped_incomplete = children.prune_bookkeeping(&live);
+        assert_eq!(dropped_incomplete, Vec::<usize>::new());
+        assert_eq!(children.present_count(), 8);
+        // Fresh incomplete entries for evicted children are dropped
+        // and reported so the #51 incomplete set can follow.
+        let mut children2 = OwnedChildren::new();
+        assert!(children2.attach(5));
+        assert!(children2.attach(6));
+        assert!(children2.attach(7));
+        assert!(children2.complete_child(6, Some(err38("kept"))));
+        let live2: HashSet<usize> = [7].into_iter().collect();
+        let dropped2 = children2.prune_bookkeeping(&live2);
+        assert_eq!(dropped2, vec![5]);
+        assert_eq!(children2.incomplete_keys(), vec![7]);
+        assert_eq!(children2.first_unobserved_error().expect("error").msg, "kept");
     }
 }

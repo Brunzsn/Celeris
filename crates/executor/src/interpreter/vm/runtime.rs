@@ -3,7 +3,7 @@
 
 use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
-use super::{channel_task_waker, ChannelWait, ChildEntry, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
+use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, OwnedChildren, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
 use super::super::{
     call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
@@ -877,7 +877,7 @@ impl Interpreter {
             kind,
             frames: Vec::new(),
             owner: None,
-            children: Vec::new(),
+            children: OwnedChildren::new(),
             waiters: TaskWaiters::new(),
             outcome: None,
             pending_await: None,
@@ -1211,11 +1211,13 @@ impl Interpreter {
                 if t.body_outcome.is_some()
                     && t.close_started
                     && !t.shielded
-                    && t.children.iter().any(|c| !c.completed)
+                    && t.children.has_incomplete()
                 {
                     t.cancelled_during_close = true;
                 }
-                let child_keys: Vec<usize> = t.children.iter().filter(|c| !c.completed).map(|c| c.key).collect();
+                // Inherent traversal work: every live child is about
+                // to be visited by this cancel walk.
+                let child_keys: Vec<usize> = t.children.incomplete_keys();
                 let shielded = t.shielded;
                 let external_signal = t.external.as_ref().map(|e| e.signal.clone());
                 (child_keys, unstarted, shielded, external_signal)
@@ -1296,17 +1298,19 @@ impl Interpreter {
             }
         }
         // Maintain the per-owner incomplete-child set (#51 F1) in
-        // step with the ChildEntry push below; the nursery
-        // evictable check consults it instead of scanning o.children.
+        // step with the owned-children attach below; the nursery
+        // evictable check consults it instead of scanning the
+        // owner's children. The indexed attach itself suppresses
+        // a duplicate entry for an already-present child in O(1)
+        // (#38; the `t.owner.is_some()` guard above already refuses
+        // re-attaching an owned target to any owner).
         self.incomplete_owned_children
             .entry(owner_key)
             .or_default()
             .insert(target_key);
         let owner = self.vm_task_runtime(owner_key);
         let mut o = owner.borrow_mut();
-        if !o.children.iter().any(|c| c.key == target_key) {
-            o.children.push(ChildEntry { key: target_key, completed: false, unobserved_error: None });
-        }
+        o.children.attach(target_key);
     }
 
     /// Mark an owned child's error observed for its owner (SPEC 6.7):
@@ -1317,21 +1321,18 @@ impl Interpreter {
     /// A non-owner waiter has no entry here, so its await never clears
     /// the owner's obligation.
     fn vm_mark_observed(&mut self, owner_key: usize, target_key: usize) {
-        let mut removed_completed = false;
-        if let Some(runtime) = self.tasks.get(&owner_key) {
-            let mut o = runtime.borrow_mut();
-            if let Some(pos) = o.children.iter().position(|c| c.key == target_key) {
-                o.children[pos].unobserved_error = None;
-                if o.children[pos].completed {
-                    o.children.remove(pos);
-                    removed_completed = true;
-                }
-            }
-            // Prune bookkeeping for completed, observed children: the
-            // child runtime keeps its cached outcome for reachable
-            // handles, but the owner no longer needs the entry.
-            o.children.retain(|c| !(c.completed && c.unobserved_error.is_none()));
-        }
+        // Indexed observe (#38): clearing the error and releasing a
+        // completed entry is O(1). No whole-list retain is needed:
+        // completed entries are only ever created with an error
+        // attached (vm_complete_task) and are released here when
+        // observed, while successful/cancelled completions were
+        // released at completion, so a completed entry with no
+        // unobserved error never persists. The full-sweep prune
+        // (prune_task_bookkeeping) remains the defensive guard.
+        let removed_completed = match self.tasks.get(&owner_key) {
+            Some(runtime) => runtime.borrow_mut().children.mark_observed(target_key),
+            None => false,
+        };
         if removed_completed {
             // Keep the per-owner incomplete-child set (#51 F1) in step
             // with the entry removal above (completed entries were
@@ -1380,7 +1381,7 @@ impl Interpreter {
             (t.owner, std::mem::take(&mut t.waiters), frames, pending_host_op)
         };
         // This task no longer tracks any children as an owner (#51 F1):
-        // its ChildEntry list was cleared above.
+        // its owned-children bookkeeping was cleared above.
         self.incomplete_owned_children.remove(&key);
         for frame in frames {
             self.vm_recycle_frame(frame);
@@ -1403,21 +1404,20 @@ impl Interpreter {
             }
             if let Some(runtime) = self.tasks.get(&owner_key).cloned() {
                 let mut o = runtime.borrow_mut();
-                if let Some(pos) = o.children.iter().position(|c| c.key == key) {
-                    // The owner tracks only live children plus
-                    // unobserved non-cancellation errors (SPEC 6.7):
-                    // a successful or cancelled child is released now,
-                    // while a non-cancellation error is retained (in
-                    // attachment order) until the owner's own await
-                    // observes it or the owner's scope closes.
-                    match &outcome {
-                        Err(err) if err.kind != "cancelled" => {
-                            o.children[pos].completed = true;
-                            o.children[pos].unobserved_error = Some(err.clone());
-                        }
-                        _ => {
-                            o.children.remove(pos);
-                        }
+                // Indexed completion (#38): O(1) by child key, no
+                // position scan or Vec removal shift. The owner
+                // tracks only live children plus unobserved
+                // non-cancellation errors (SPEC 6.7): a successful
+                // or cancelled child is released now, while a
+                // non-cancellation error is retained (in attachment
+                // order) until the owner's own await observes it
+                // or the owner's scope closes.
+                match &outcome {
+                    Err(err) if err.kind != "cancelled" => {
+                        o.children.complete_child(key, Some(err.clone()));
+                    }
+                    _ => {
+                        o.children.complete_child(key, None);
                     }
                 }
             }
@@ -1470,7 +1470,15 @@ impl Interpreter {
     ///   fail the owner (their bookkeeping was released at completion).
     fn vm_progress_close(&mut self, key: usize) {
         // Snapshot the closing state, and record that closing has begun.
-        let (body, live, frozen) = {
+        // This runs on every child completion, so it must not scan or
+        // collect the children list (#38): "any live children?" is
+        // the maintained incomplete count, and the live-key list is
+        // collected only on the teardown path below, the one place
+        // that needs to visit every live child. No task runs between
+        // this snapshot and that collection (only the close_final
+        // freeze write), so the deferred list is the same list the
+        // former upfront snapshot produced.
+        let (body, has_live, frozen, cancelled_during_close) = {
             let runtime = match self.tasks.get(&key) {
                 Some(r) => r.clone(),
                 None => return,
@@ -1481,28 +1489,28 @@ impl Interpreter {
             }
             let Some(body) = t.body_outcome.clone() else { return };
             t.close_started = true;
-            let live: Vec<usize> = t.children.iter().filter(|c| !c.completed).map(|c| c.key).collect();
+            let has_live = t.children.has_incomplete();
             let frozen = t.close_final.clone();
-            (body, live, frozen)
+            let cancelled_during_close = t.cancelled_during_close;
+            (body, has_live, frozen, cancelled_during_close)
         };
         // Decide the frozen teardown outcome on first entry to a
         // teardown path; an already-frozen outcome always stands.
+        // The first unobserved error is the indexed attachment-order
+        // selection (#38), consulted only where it can decide the
+        // outcome (a normally-completing body that was not cancelled
+        // during close); a body error or a during-close cancellation
+        // freezes its own error regardless, as before.
         let final_err: Option<RuntimeError> = match frozen {
             Some(err) => Some(err),
             None => {
-                let unobserved = {
-                    let runtime = self.vm_task_runtime(key);
-                    let t = runtime.borrow();
-                    t.children.iter().find_map(|c| c.unobserved_error.clone())
-                };
-                let cancelled_during_close = {
-                    let runtime = self.vm_task_runtime(key);
-                    runtime.borrow().cancelled_during_close
-                };
                 let decided = match &body {
                     Err(err) => Some(err.clone()),
                     Ok(_) if cancelled_during_close => Some(Self::vm_cancelled_error(0)),
-                    Ok(_) => unobserved,
+                    Ok(_) => {
+                        let runtime = self.vm_task_runtime(key);
+                        runtime.borrow().children.first_unobserved_error()
+                    }
                 };
                 if let Some(err) = &decided {
                     let runtime = self.vm_task_runtime(key);
@@ -1520,6 +1528,12 @@ impl Interpreter {
         if let Some(err) = final_err {
             // Teardown: cancel every live child and its descendants
             // (idempotent), then wait for all of them to finish.
+            // Collecting the live list is this path's inherent work:
+            // each listed child is visited by the cancel walk.
+            let live = {
+                let runtime = self.vm_task_runtime(key);
+                runtime.borrow().children.incomplete_keys()
+            };
             for child in &live {
                 self.vm_cancel_task_tree(*child);
             }
@@ -1530,7 +1544,7 @@ impl Interpreter {
                 let t = runtime.borrow();
                 (
                     matches!(t.state, TaskState::Completed),
-                    t.children.iter().any(|c| !c.completed),
+                    t.children.has_incomplete(),
                 )
             };
             if completed || still_live {
@@ -1540,7 +1554,7 @@ impl Interpreter {
             return;
         }
         // Normal waiting: live children keep the scope open.
-        if !live.is_empty() {
+        if has_live {
             return;
         }
         match body {
@@ -3373,12 +3387,12 @@ impl Interpreter {
                         // linear scan of the variants per construction.
                         let index = self.construct_index_cache.enum_index(&decl);
                         if index.variant_index(&variant).is_none() {
-                            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant)));
+                            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), variant)));
                         }
                         self.reg_set(fi, c, Value::Bool(true));
                     }
                     Value::RecordType(rt) => {
-                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
+                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name())));
                     }
                     other => {
                         let head_value = match &other {
@@ -3395,13 +3409,13 @@ impl Interpreter {
                                 self.reg_set(fi, c, Value::Bool(false));
                             }
                             Value::EnumType(decl) => {
-                                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                                let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
                                 return Err(err_kind(
                                     line,
                                     "type",
                                     format!(
                                         "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                                        decl.name, decl.name, first
+                                        decl.name(), decl.name(), first
                                     ),
                                 ));
                             }
@@ -3421,13 +3435,13 @@ impl Interpreter {
                 match head {
                     Value::RecordType(_) => {}
                     Value::EnumType(decl) => {
-                        let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                        let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
                         return Err(err_kind(
                             line,
                             "type",
                             format!(
                                 "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                                decl.name, decl.name, first
+                                decl.name(), decl.name(), first
                             ),
                         ));
                     }
@@ -3459,7 +3473,7 @@ impl Interpreter {
                         return Err(err_kind(
                             line,
                             "type",
-                            format!("enum {} has no variant '{}'", decl.name, check.variant),
+                            format!("enum {} has no variant '{}'", decl.name(), check.variant),
                         ));
                     };
                     for fname in &check.fields {
@@ -3467,7 +3481,7 @@ impl Interpreter {
                             return Err(err_kind(
                                 line,
                                 "type",
-                                format!("variant {}.{} has no field '{}'", decl.name, check.variant, fname),
+                                format!("variant {}.{} has no field '{}'", decl.name(), check.variant, fname),
                             ));
                         }
                     }
@@ -4468,7 +4482,7 @@ impl Interpreter {
                 let Value::EnumType(decl) = head else {
                     return Err(err_kind(line, "type", "internal error: unresolved enum head"));
                 };
-                if !Rc::ptr_eq(&ev.enum_type, &decl) || ev.variant != *variant {
+                if !Rc::ptr_eq(ev.enum_type(), &decl) || ev.variant() != *variant {
                     return Ok(false);
                 }
                 let mut collected = Vec::new();
@@ -4512,7 +4526,7 @@ impl Interpreter {
                 match prefix {
                     Value::EnumType(decl) => self.vm_construct_enum_meta(&decl, last, fi, &meta.fields, line),
                     Value::RecordType(rt) => {
-                        Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)))
+                        Err(err_kind(line, "type", format!("record type {} has no variants", rt.name())))
                     }
                     other => {
                         let head_value = match &other {
@@ -4543,13 +4557,13 @@ impl Interpreter {
     ) -> IResult<Value> {
         match head_value {
             Value::EnumType(decl) => {
-                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
                 Err(err_kind(
                     line,
                     "type",
                     format!(
                         "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                        decl.name, decl.name, first
+                        decl.name(), decl.name(), first
                     ),
                 ))
             }
@@ -4575,11 +4589,11 @@ impl Interpreter {
         // duplicate (against already-filled slots) before unknown for
         // each name, then missing in declaration order.
         let index = self.construct_index_cache.record_index(&record_type);
-        let mut slot_regs: Vec<Option<u16>> = vec![None; record_type.fields.len()];
+        let mut slot_regs: Vec<Option<u16>> = vec![None; record_type.fields().len()];
         for (name, reg) in fields {
             match index.declared_slots(name) {
                 Some(declared) if declared.iter().any(|&slot| slot_regs[slot].is_some()) => {
-                    return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", name, record_type.name)));
+                    return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", name, record_type.name())));
                 }
                 Some(declared) => {
                     for &slot in declared {
@@ -4587,16 +4601,16 @@ impl Interpreter {
                     }
                 }
                 None => {
-                    return Err(err_kind(line, "key", format!("record {} has no field '{}'", record_type.name, name)));
+                    return Err(err_kind(line, "key", format!("record {} has no field '{}'", record_type.name(), name)));
                 }
             }
         }
-        for (slot, declared) in record_type.fields.iter().enumerate() {
+        for (slot, declared) in record_type.fields().iter().enumerate() {
             if slot_regs[slot].is_none() {
-                return Err(err_kind(line, "value", format!("missing field '{}' for record {}", declared, record_type.name)));
+                return Err(err_kind(line, "value", format!("missing field '{}' for record {}", declared, record_type.name())));
             }
         }
-        let mut values: Vec<Value> = Vec::with_capacity(record_type.fields.len());
+        let mut values: Vec<Value> = Vec::with_capacity(record_type.fields().len());
         for slot_reg in slot_regs {
             let reg = slot_reg.expect("validated");
             values.push(self.vm_frames[fi].registers[reg as usize].clone().unwrap_or(Value::None));
@@ -4619,17 +4633,17 @@ impl Interpreter {
         // then missing in declaration order.
         let index = self.construct_index_cache.enum_index(decl);
         let Some(variant_idx) = index.variant_index(variant_name) else {
-            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant_name)));
+            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), variant_name)));
         };
-        let vdecl = &decl.variants[variant_idx];
-        let mut slot_regs: Vec<Option<u16>> = vec![None; vdecl.fields.len()];
+        let vdecl = &decl.variants()[variant_idx];
+        let mut slot_regs: Vec<Option<u16>> = vec![None; vdecl.fields().len()];
         for (name, reg) in fields {
             match index.declared_slots(variant_idx, name) {
                 Some(declared) if declared.iter().any(|&slot| slot_regs[slot].is_some()) => {
                     return Err(err_kind(
                         line,
                         "value",
-                        format!("duplicate field '{}' in variant {}.{}", name, decl.name, variant_name),
+                        format!("duplicate field '{}' in variant {}.{}", name, decl.name(), variant_name),
                     ));
                 }
                 Some(declared) => {
@@ -4641,31 +4655,27 @@ impl Interpreter {
                     return Err(err_kind(
                         line,
                         "type",
-                        format!("variant {}.{} has no field '{}'", decl.name, variant_name, name),
+                        format!("variant {}.{} has no field '{}'", decl.name(), variant_name, name),
                     ));
                 }
             }
         }
-        for (slot, f) in vdecl.fields.iter().enumerate() {
+        for (slot, f) in vdecl.fields().iter().enumerate() {
             if slot_regs[slot].is_none() {
                 return Err(err_kind(
                     line,
                     "value",
-                    format!("missing field '{}' for variant {}.{}", f, decl.name, variant_name),
+                    format!("missing field '{}' for variant {}.{}", f, decl.name(), variant_name),
                 ));
             }
         }
-        let mut ordered: Vec<(String, Value)> = Vec::with_capacity(vdecl.fields.len());
-        for (slot, f) in vdecl.fields.iter().enumerate() {
+        let mut ordered: Vec<(String, Value)> = Vec::with_capacity(vdecl.fields().len());
+        for (slot, f) in vdecl.fields().iter().enumerate() {
             let reg = slot_regs[slot].expect("missing checked");
             let value = self.vm_frames[fi].registers[reg as usize].clone().unwrap_or(Value::None);
             ordered.push((f.clone(), value));
         }
-        Ok(Value::EnumValue(Rc::new(EnumVal {
-            enum_type: decl.clone(),
-            variant: variant_name.to_string(),
-            fields: ordered,
-        })))
+        Ok(Value::EnumValue(Rc::new(EnumVal::new(decl.clone(), variant_name, ordered))))
     }
 
     fn vm_method_call(
