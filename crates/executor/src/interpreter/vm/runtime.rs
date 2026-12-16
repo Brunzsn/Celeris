@@ -1535,6 +1535,11 @@ impl Interpreter {
         let mut delivery_error: Option<RuntimeError> = None;
         let mut adopt_result: Option<SliceResult> = None;
         if let Some(p) = &pending {
+            // A cross-isolate cancellation request may have arrived after
+            // the scheduler's loop-top application; apply it before
+            // deciding whether this await resumption is a cancellation
+            // point (SPEC 6.7).
+            self.apply_external_cancel();
             let target_shielded = self
                 .tasks
                 .get(&p.target)
@@ -1688,6 +1693,7 @@ impl Interpreter {
             return SliceResult::Failed(err_kind(0, "task", "internal error: host-operation task resumed without a pending operation"));
         };
         let line = pending.line;
+        self.apply_external_cancel();
         if self.vm_task_unmasked_pending(key) {
             pending.op.cancel();
             self.vm_unregister_host_waker(&pending.waker);
@@ -1725,6 +1731,7 @@ impl Interpreter {
             HostOpStart::Native { line, .. } => *line,
             HostOpStart::HostMethod { line, .. } => *line,
         };
+        self.apply_external_cancel();
         if self.vm_task_unmasked_pending(key) {
             return SliceResult::Failed(Self::vm_cancelled_error(line));
         }
@@ -1752,6 +1759,7 @@ impl Interpreter {
             }
             Ok(AsyncNativeStart::Ready(Err(e))) => SliceResult::Failed(host_err(line, &e)),
             Ok(AsyncNativeStart::Pending(op)) => {
+                self.apply_external_cancel();
                 if self.vm_task_unmasked_pending(key) {
                     let mut op = op;
                     op.cancel();
@@ -1819,6 +1827,7 @@ impl Interpreter {
             return SliceResult::Failed(err_kind(0, "task", "task cannot await itself"));
         }
         self.vm_ensure_task(target);
+        self.apply_external_cancel();
         let outcome = self.vm_task_runtime(target_key).borrow().outcome.clone();
         if let Some(outcome) = outcome {
             self.vm_mark_observed(key, target_key);
@@ -2089,6 +2098,7 @@ impl Interpreter {
             return Err(err_kind(line, "task", "task cannot await itself"));
         }
         self.vm_ensure_task(target);
+        self.apply_external_cancel();
         enum Screen {
             Completed(Result<Value, RuntimeError>),
             YieldDirect,
@@ -2167,6 +2177,7 @@ impl Interpreter {
     /// snapshot (every send, even within one isolate); then the
     /// atomic registration commits, closes, or suspends FIFO.
     fn vm_execute_channel_send(&mut self, key: usize, channel: &Arc<ChannelShared>, value: Value, line: usize) -> ChannelStart {
+        self.apply_external_cancel();
         if self.vm_task_unmasked_pending(key) {
             return ChannelStart::Immediate(Err(Self::vm_cancelled_error(line)));
         }
@@ -2180,6 +2191,7 @@ impl Interpreter {
         for target in snapshot.channel_handles() {
             self.channel_graph().register(&target);
         }
+        self.apply_external_cancel();
         let cancelled = self.vm_task_unmasked_pending(key);
         match channel.try_send(snapshot, cancelled) {
             Ok(TrySend::Committed) => ChannelStart::Immediate(Ok(Value::None)),
@@ -2203,10 +2215,10 @@ impl Interpreter {
     /// a different snapshot falls back to materializing the popped
     /// one, front-requeueing it on failure.
     fn vm_execute_channel_receive(&mut self, key: usize, channel: &Arc<ChannelShared>, line: usize) -> ChannelStart {
+        self.apply_external_cancel();
         if self.vm_task_unmasked_pending(key) {
             return ChannelStart::Immediate(Err(Self::vm_cancelled_error(line)));
         }
-        let cancelled = self.vm_task_unmasked_pending(key);
         let mut peek_materialized: Option<(u64, Value)> = None;
         if let Some(peeked) = channel.peek_receive_snapshot() {
             match self.vm_materialize_snapshot_value(&peeked, line) {
@@ -2214,6 +2226,8 @@ impl Interpreter {
                 Err(e) => return ChannelStart::Immediate(Err(e)),
             }
         }
+        self.apply_external_cancel();
+        let cancelled = self.vm_task_unmasked_pending(key);
         match channel.try_receive(cancelled) {
             Ok(TryReceive::Received(snapshot)) => {
                 if let Some((_peek_id, value)) = peek_materialized.filter(|(id, _)| *id == snapshot.id()) {
@@ -2325,6 +2339,7 @@ impl Interpreter {
         let Value::Task(_) = task else {
             return Err(HostError::type_error(format!("std.task.spawn() argument must be a task, got {}", task.type_name())));
         };
+        self.apply_external_cancel();
         let key = self.vm_ensure_task(task);
         let state = self.vm_task_runtime(key).borrow().state;
         match state {

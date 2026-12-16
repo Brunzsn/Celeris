@@ -284,6 +284,46 @@ impl IsolateSpawner for CountingSpawner {
     }
 }
 
+struct GateState {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+static SPAWN_GATE: Mutex<Option<Arc<GateState>>> = Mutex::new(None);
+
+fn gate_release_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    if let Some(gate) = SPAWN_GATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let mut open = gate.open.lock().unwrap_or_else(|e| e.into_inner());
+        *open = true;
+        gate.cv.notify_all();
+    }
+    Ok(Value::None)
+}
+
+fn gate_module() -> NativeModule {
+    NativeModule::new("myapp.gate").function("release", Arity::exact(0), gate_release_fn)
+}
+
+struct GatedSpawner {
+    gate: Arc<GateState>,
+}
+impl IsolateSpawner for GatedSpawner {
+    fn spawn_isolate_thread(
+        &self,
+        job: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<levitas_executor::IsolateJoinHandle, HostError> {
+        let gate = self.gate.clone();
+        DedicatedThreadIsolateSpawner::new().spawn_isolate_thread(Box::new(move || {
+            let mut open = gate.open.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = gate.cv.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(open);
+            job();
+        }))
+    }
+}
+
 // ---- harness ------------------------------------------------------------------
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -584,6 +624,43 @@ await main()
 /// the parent converts it to its one external reference, and the
 /// channel stays operable after the child is gone.
 #[test]
+fn spawn_snapshot_channel_protected_from_parent_sweep_until_child_adopts() {
+    let _serial = serial_lock();
+    let gate = Arc::new(GateState { open: Mutex::new(false), cv: Condvar::new() });
+    *SPAWN_GATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+    let mut interp = repl_interp();
+    interp.register_native_module(gate_module()).expect("gate module");
+    interp.set_isolate_spawner(Some(Arc::new(GatedSpawner { gate })));
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.channel import channel
+from std.task import yield_now
+from myapp.gate import release
+async function worker(ch) {
+    await ch.send(42)
+    return "ok"
+}
+async function main() {
+    tmp = channel(1)
+    t = spawn(worker, tmp)
+    tmp = none
+    for i in range(15) { x = channel(0) }
+    await yield_now()
+    release()
+    out = []
+    try { out.append(await t) } catch e { out.append([e.kind, e.message]) }
+    return out
+}
+await main()
+"#,
+    );
+    *SPAWN_GATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    assert_eq!(v, r#"["ok"]"#);
+}
+
+#[test]
 fn child_created_channel_survives_result_handoff() {
     let _serial = serial_lock();
     clear_created_channels();
@@ -852,6 +929,85 @@ await main()
     let _ = parsed;
     assert!(v.starts_with("[[[\"cancelled\", \"task cancelled\"]], "), "got {}", v);
     assert!(v.ends_with(", true]"), "child counter must be stable after join: {}", v);
+}
+
+#[test]
+fn external_cancel_applies_at_await_before_starting_target() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    // The child is mid-slice (blocked in a sync native call) when the
+    // parent requests cancellation. After the native call returns, the
+    // child reaches an await in the same slice; the already-requested
+    // external cancellation must be applied there and raise before
+    // inner() is started (SPEC 6.7 cancellation point).
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.task import cancel
+from myapp.iso import make_shared_counter
+async function inner(log) { log.inc(); return 1 }
+async function child(stage, gate, log) {
+    stage.inc()
+    gate.wait_until(1)
+    t = inner(log)
+    try { await t } catch e { return [e.kind, e.message] }
+    return "not-cancelled"
+}
+async function main() {
+    stage = make_shared_counter(0)
+    gate = make_shared_counter(0)
+    log = make_shared_counter(0)
+    t = spawn(child, stage, gate, log)
+    stage.wait_until(1)
+    cancel(t)
+    gate.set(1)
+    out = []
+    try { out.append(await t) } catch e { out.append([e.kind, e.message]) }
+    return [out, log.get()]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[[\"cancelled\", \"task cancelled\"]], 0]");
+}
+
+#[test]
+fn external_cancel_applies_at_channel_send_before_commit() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from std.task import cancel
+from std.channel import channel
+from myapp.iso import make_shared_counter
+async function child(stage, gate, ch) {
+    stage.inc()
+    gate.wait_until(1)
+    t = ch.send(7)
+    try { await t } catch e { return [e.kind, e.message] }
+    return "sent"
+}
+async function main() {
+    stage = make_shared_counter(0)
+    gate = make_shared_counter(0)
+    ch = channel(1)
+    t = spawn(child, stage, gate, ch)
+    stage.wait_until(1)
+    cancel(t)
+    gate.set(1)
+    out = []
+    try { out.append(await t) } catch e { out.append([e.kind, e.message]) }
+    ch.close()
+    pair = await ch.receive()
+    return [out, pair]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[[\"cancelled\", \"task cancelled\"]], [false, none]]");
 }
 
 #[test]

@@ -56,6 +56,7 @@ use levitas_core::transfer::{
     TransferSnapshot, VmFunctionIdentity,
 };
 use levitas_core::value::{Value, VmFunctionVal};
+use levitas_core::{register_snapshot_internal_edges, release_snapshot_internal_edges};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -112,6 +113,18 @@ pub struct PreparedModuleTransfer {
     /// destination resolver binds these through the copied
     /// environment, preserving handle identity.
     env_bound: HashSet<(usize, String, usize)>,
+    /// True once `register_channel_edges` has added this snapshot's
+    /// channel handles as internal edges in the shared channel graph
+    /// for an isolate spawn handoff. Drop releases any still-registered
+    /// edges exactly once; successful materialization releases them
+    /// after the destination has adopt-charged its external wrappers.
+    channel_edges_registered: bool,
+}
+
+impl Drop for PreparedModuleTransfer {
+    fn drop(&mut self) {
+        self.release_channel_edges();
+    }
 }
 
 /// The destination-side result of a materialized transfer.
@@ -218,12 +231,34 @@ impl PreparedModuleTransfer {
         &self.snapshot
     }
 
+    /// Register this snapshot's channel handles as internal strong
+    /// edges in the shared channel graph before an isolate-spawn handoff
+    /// (SPEC 10.7). A channel handle stored in a transfer snapshot is an
+    /// internal edge while the snapshot is in flight to the destination;
+    /// without this, a parent-isolate graph sweep could close a channel
+    /// the child has not yet adopted. Drop releases any edges still
+    /// registered, so spawner failure, materialization error, or panic
+    /// before adoption cannot strand zero-external-reference channels.
+    pub(crate) fn register_channel_edges(&mut self) {
+        if !self.channel_edges_registered {
+            register_snapshot_internal_edges(&self.snapshot);
+            self.channel_edges_registered = true;
+        }
+    }
+
+    fn release_channel_edges(&mut self) {
+        if self.channel_edges_registered {
+            self.channel_edges_registered = false;
+            release_snapshot_internal_edges(&self.snapshot);
+        }
+    }
+
     /// Materialize into `dest`. `dest` must share the source compiled
     /// program (see `Interpreter::share_compiled_program_from`) and
     /// have the same native module descriptors registered (the child
     /// factory/configuration responsibility). On error `dest` may hold
     /// partially allocated environments and must be discarded.
-    pub fn materialize_into(self, dest: &mut Interpreter) -> Result<MaterializedModuleTransfer, HostError> {
+    pub fn materialize_into(mut self, dest: &mut Interpreter) -> Result<MaterializedModuleTransfer, HostError> {
         let has_vm_function = self
             .snapshot
             .nodes()
@@ -365,10 +400,12 @@ impl PreparedModuleTransfer {
         let callable = values[self.callable_root].clone();
         let args: Vec<Value> = self.arg_roots.iter().map(|r| values[*r].clone()).collect();
         // Destination adoption (SPEC 10.7): materialized channel
-        // wrappers were never charged by a producer (no internal
-        // edges were registered for this snapshot), so the charged
+        // wrappers were never charged by a producer, so the charged
         // deep path charges each new wrapper one external reference
         // in the destination isolate, released when it dies there.
+        // If this transfer was handed across a spawn thread, its
+        // snapshot's internal channel edges are released after the
+        // external charges land (and by Drop on any error path).
         for entry in &self.modules {
             for root in entry.global_roots.iter().flatten() {
                 dest.adopt_values_deep(&values[*root]);
@@ -381,6 +418,7 @@ impl PreparedModuleTransfer {
         for arg in &args {
             dest.adopt_values_deep(arg);
         }
+        self.release_channel_edges();
 
         Ok(MaterializedModuleTransfer {
             callable,
@@ -800,6 +838,7 @@ impl Interpreter {
             native_modules: natives.into_iter().collect(),
             proto_count: self.vm_protos.len(),
             env_bound,
+            channel_edges_registered: false,
         })
     }
 

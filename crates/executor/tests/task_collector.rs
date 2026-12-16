@@ -169,6 +169,24 @@ c = none
 }
 
 #[test]
+fn unstarted_scope_invoke_args_cell_cycle_is_reclaimed() {
+    let _guard = serial_lock();
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from std.cell import cell
+from std.task import scope
+c = cell(none)
+t = scope(type, c)
+c.set(t)
+t = none
+c = none
+"#);
+    assert_eq!(interp.collect_scoped_cycles(), 2, "cell + unstarted scope task cycle");
+    assert_eq!(interp.live_cell_count(), 0);
+    assert_eq!(interp.live_task_count(), 0);
+}
+
+#[test]
 fn suspended_cycle_is_never_collected_then_reclaimed() {
     let _guard = serial_lock();
     DROPS.store(0, Ordering::SeqCst);

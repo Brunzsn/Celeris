@@ -659,7 +659,17 @@ impl Interpreter {
     /// failure (non-transferable value, host transfer error, spawner
     /// rejection/thread failure) no isolate and no task handle exist.
     pub(crate) fn engine_isolate_spawn(&mut self, callable: &Value, args: &[Value]) -> NativeResult {
-        let prepared = self.prepare_module_transfer(callable, args)?;
+        let mut prepared = self.prepare_module_transfer(callable, args)?;
+        // Protect channels inside the spawn transfer snapshot as
+        // internal graph edges while the snapshot is in flight to the
+        // child thread (SPEC 10.7); Drop releases them on spawner
+        // failure or materialization error, and successful destination
+        // adoption releases them after charging external references.
+        prepared.register_channel_edges();
+        // Apply any pending cross-isolate cancellation before reading
+        // the owner's pending/shielded state, so a child spawned by an
+        // already-cancelled owner inherits it at attachment.
+        self.apply_external_cancel();
         let shared_program: Vec<SharedProto> =
             self.vm_protos.iter().map(|p| p.to_shared()).collect();
         let config = self.build_child_config();

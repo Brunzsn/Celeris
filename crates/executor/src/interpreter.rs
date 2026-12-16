@@ -2576,6 +2576,16 @@ impl CycleNode {
                 if let vm::TaskKind::VmFrame(frame) = &t.kind {
                     for_each_frame_child(frame, f);
                 }
+                // Unstarted std.task.scope/shield tasks hold their
+                // callable and arguments in TaskKind::Invoke; traverse
+                // them as value edges so cycles through these handles
+                // are reclaimable (SPEC 6.7/10.7 collector).
+                if let vm::TaskKind::Invoke { callable, args } = &t.kind {
+                    f(callable);
+                    for arg in args {
+                        f(arg);
+                    }
+                }
                 if let vm::TaskKind::ChannelSend { value, .. } = &t.kind {
                     f(value);
                 }
