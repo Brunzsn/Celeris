@@ -103,13 +103,12 @@ impl EnumVal {
 
     /// Display/repr form: Name.Variant for a zero-field variant, else
     /// Name.Variant { field: repr, ... } in declaration order.
+    /// Written through write_enum_repr: one sink, no per-field Strings.
     pub fn render(&self) -> String {
-        if self.fields.is_empty() {
-            format!("{}.{}", self.enum_type.name, self.variant)
-        } else {
-            let parts: Vec<String> = self.fields.iter().map(|(n, v)| format!("{}: {}", n, v.repr())).collect();
-            format!("{}.{} {{ {} }}", self.enum_type.name, self.variant, parts.join(", "))
-        }
+        let mut out = String::new();
+        // Writing to a String is infallible.
+        let _ = write_enum_repr(self, &mut out);
+        out
     }
 }
 
@@ -495,35 +494,13 @@ impl Value {
     }
 
     /// Nested (repr) rendering used inside containers and by the REPL: strings are quoted.
+    /// Single pass through write_repr into one String: each output byte is
+    /// written exactly once, however deeply the value is nested.
     pub fn repr(&self) -> String {
-        match self {
-            Value::Str(s) => format!("{:?}", &**s),
-            Value::Bytes(data) => bytes_repr(data),
-            Value::List(items) => {
-                let parts: Vec<String> = items.iter().map(|v| v.repr()).collect();
-                format!("[{}]", parts.join(", "))
-            }
-            Value::Map(pairs) => {
-                let parts: Vec<String> = pairs.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
-                format!("{{{}}}", parts.join(", "))
-            }
-            Value::EnumValue(v) => v.render(),
-            Value::Record(rec) => {
-                if rec.fields.is_empty() {
-                    format!("{} {{}}", rec.typ.name)
-                } else {
-                    let parts: Vec<String> = rec.typ.fields.iter().zip(rec.fields.iter()).map(|(name, v)| format!("{}: {}", name, v.repr())).collect();
-                    format!("{} {{ {} }}", rec.typ.name, parts.join(", "))
-                }
-            }
-            Value::Error(payload) => format!("error({:?}, {:?})", payload.kind, payload.message),
-            // Cells are atomic: never descend into the interior (SPEC 4.7/10.5).
-            Value::Cell(_) => "<cell>".to_string(),
-            // Tasks/channels are atomic: never descend into state/queues (SPEC 4.7).
-            Value::Task(_) => "<task>".to_string(),
-            Value::Channel(_) => "<channel>".to_string(),
-            other => format!("{}", other),
-        }
+        let mut out = String::new();
+        // Writing to a String is infallible.
+        let _ = write_repr(self, &mut out);
+        out
     }
 }
 
@@ -534,8 +511,8 @@ impl fmt::Display for Value {
             Value::Bool(b) => write!(f, "{}", b),
             Value::Number(n) => write!(f, "{}", format_number(*n)),
             Value::Str(s) => write!(f, "{}", s),
-            Value::Bytes(data) => write!(f, "{}", bytes_repr(data)),
-            Value::List(_) | Value::Map(_) | Value::Record(_) => write!(f, "{}", self.repr()),
+            Value::Bytes(data) => write_bytes_repr(data, f),
+            Value::List(_) | Value::Map(_) | Value::Record(_) => write_repr(self, f),
             Value::RecordType(typ) => write!(f, "<record {}>", typ.name),
             Value::VmFunction(func) => match &func.name {
                 Some(name) => write!(f, "<fn {}>", name),
@@ -546,7 +523,7 @@ impl fmt::Display for Value {
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
             Value::BuiltinRef(name) => write!(f, "<builtin {}>", name),
             Value::EnumType(d) => write!(f, "<enum {}>", d.name),
-            Value::EnumValue(v) => write!(f, "{}", v.render()),
+            Value::EnumValue(v) => write_enum_repr(v, f),
             Value::Module(m) => write!(f, "<module {}>", m.display),
             Value::Cell(_) => write!(f, "<cell>"),
             Value::Task(_) => write!(f, "<task>"),
@@ -556,22 +533,156 @@ impl fmt::Display for Value {
     }
 }
 
+/// One unit of pending repr output on the explicit worklist used by
+/// `write_repr`/`write_enum_repr`: a value (or enum) still to expand,
+/// or literal text (a separator, bracket, or field name) to emit in
+/// member order. Keeping pending work on the heap means the call
+/// stack does not grow with nesting depth.
+enum ReprTask<'a> {
+    Value(&'a Value),
+    Enum(&'a EnumVal),
+    Text(&'a str),
+}
+
+/// Drive a repr worklist into a sink, emitting each output byte
+/// exactly once and never materializing a child String. Containers
+/// write their opening punctuation (and any field-name prefix)
+/// immediately, then push their remaining members, separators, and
+/// closing punctuation in reverse so the stack pops them in output
+/// order. A sink error (for example a capped sink that stops early)
+/// aborts the walk through the `?` propagation below, abandoning the
+/// unemitted worklist.
+fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Result {
+    let mut work: Vec<ReprTask<'_>> = vec![first];
+    while let Some(task) = work.pop() {
+        match task {
+            ReprTask::Text(text) => out.write_str(text)?,
+            ReprTask::Enum(ev) => {
+                if ev.fields.is_empty() {
+                    write!(out, "{}.{}", ev.enum_type.name, ev.variant)?;
+                } else {
+                    write!(out, "{}.{} {{ ", ev.enum_type.name, ev.variant)?;
+                    work.push(ReprTask::Text(" }"));
+                    for (i, (name, v)) in ev.fields.iter().enumerate().rev() {
+                        work.push(ReprTask::Value(v));
+                        work.push(ReprTask::Text(": "));
+                        work.push(ReprTask::Text(name));
+                        if i > 0 {
+                            work.push(ReprTask::Text(", "));
+                        }
+                    }
+                }
+            }
+            ReprTask::Value(value) => match value {
+                Value::Str(s) => write!(out, "{:?}", &**s)?,
+                Value::Bytes(data) => write_bytes_repr(data, out)?,
+                Value::List(items) => {
+                    out.write_str("[")?;
+                    work.push(ReprTask::Text("]"));
+                    for (i, item) in items.iter().enumerate().rev() {
+                        work.push(ReprTask::Value(item));
+                        if i > 0 {
+                            work.push(ReprTask::Text(", "));
+                        }
+                    }
+                }
+                Value::Map(pairs) => {
+                    out.write_str("{")?;
+                    work.push(ReprTask::Text("}"));
+                    for (i, (k, v)) in pairs.iter().enumerate().rev() {
+                        work.push(ReprTask::Value(v));
+                        work.push(ReprTask::Text(": "));
+                        work.push(ReprTask::Value(k));
+                        if i > 0 {
+                            work.push(ReprTask::Text(", "));
+                        }
+                    }
+                }
+                Value::EnumValue(v) => work.push(ReprTask::Enum(v)),
+                Value::Record(rec) => {
+                    if rec.fields.is_empty() {
+                        write!(out, "{} {{}}", rec.typ.name)?;
+                    } else {
+                        write!(out, "{} {{ ", rec.typ.name)?;
+                        work.push(ReprTask::Text(" }"));
+                        // Declaration order over the zip of declared field
+                        // names with stored values, as the former join did:
+                        // zipped length is the shorter of the two.
+                        let zipped = rec.typ.fields.len().min(rec.fields.len());
+                        for i in (0..zipped).rev() {
+                            work.push(ReprTask::Value(&rec.fields[i]));
+                            work.push(ReprTask::Text(": "));
+                            work.push(ReprTask::Text(&rec.typ.fields[i]));
+                            if i > 0 {
+                                work.push(ReprTask::Text(", "));
+                            }
+                        }
+                    }
+                }
+                Value::Error(payload) => write!(out, "error({:?}, {:?})", payload.kind, payload.message)?,
+                // Cells are atomic: never descend into the interior (SPEC 4.7/10.5).
+                Value::Cell(_) => out.write_str("<cell>")?,
+                // Tasks/channels are atomic: never descend into state/queues (SPEC 4.7).
+                Value::Task(_) => out.write_str("<task>")?,
+                Value::Channel(_) => out.write_str("<channel>")?,
+                other => write!(out, "{}", other)?,
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Write the nested (repr) form of a value directly into a sink
+/// (#64): leaf values are formatted in place and containers expand
+/// onto an explicit worklist feeding the same sink, so no per-level
+/// child Strings are built or joined, total work is linear in the
+/// output size, and the call stack does not grow with nesting depth
+/// (dropping a deeply nested `Value` itself remains recursive in the
+/// value representation, unchanged by this rendering). Output is
+/// byte-for-byte the former `Value::repr`: strings quoted and
+/// escaped exactly as `{:?}`, separators ", " / ": ", record and
+/// enum fields in declaration order, error payloads as
+/// `error(kind, message)` with `{:?}` quoting, and cells, tasks, and
+/// channels atomic (never descended into, SPEC 4.7/10.5). Leaf values
+/// without a container form render through `Display`, exactly as the
+/// former catch-all arm (`other => format!("{}", other)`) did.
+pub fn write_repr<W: fmt::Write>(value: &Value, out: &mut W) -> fmt::Result {
+    write_repr_tasks(ReprTask::Value(value), out)
+}
+
+/// Write an enum value's display/repr form directly into a sink (see
+/// `write_repr`): `Name.Variant` for a zero-field variant, else
+/// `Name.Variant { field: repr, ... }` in declaration order, with no
+/// per-field intermediate Strings. Byte-for-byte `EnumVal::render`.
+pub fn write_enum_repr<W: fmt::Write>(value: &EnumVal, out: &mut W) -> fmt::Result {
+    write_repr_tasks(ReprTask::Enum(value), out)
+}
+
+/// Write bytes display/repr text (SPEC 4.7) directly into a sink:
+/// `b"..."` with `\n`/`\r`/`\t`/`\\`/`\"` escapes, printable ASCII
+/// (0x20..=0x7E) verbatim, everything else as `\xNN` (lowercase hex).
+/// Byte-for-byte `bytes_repr`.
+pub fn write_bytes_repr<W: fmt::Write>(data: &[u8], out: &mut W) -> fmt::Result {
+    out.write_str("b\"")?;
+    for &b in data {
+        match b {
+            b'\n' => out.write_str("\\n")?,
+            b'\r' => out.write_str("\\r")?,
+            b'\t' => out.write_str("\\t")?,
+            92 => out.write_str("\\\\")?,
+            b'"' => out.write_str("\\\"")?,
+            0x20..=0x7E => write!(out, "{}", b as char)?,
+            _ => write!(out, "\\x{:02x}", b)?,
+        }
+    }
+    out.write_str("\"")
+}
+
 /// Bytes display/repr text (SPEC 4.7): both forms are identical.
 pub fn bytes_repr(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len() + 3);
-    out.push_str("b\"");
-    for &b in data {
-        match b {
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            92 => out.push_str("\\\\"),
-            b'"' => out.push_str("\\\""),
-            0x20..=0x7E => out.push(b as char),
-            _ => out.push_str(&format!("\\x{:02x}", b)),
-        }
-    }
-    out.push('"');
+    // Writing to a String is infallible.
+    let _ = write_bytes_repr(data, &mut out);
     out
 }
 
@@ -932,5 +1043,280 @@ mod tests {
         } else {
             panic!("expected channel");
         }
+    }
+
+    fn record_value(name: &str, field_names: &[&str], values: Vec<Value>) -> Value {
+        Value::Record(Rc::new(RecordVal {
+            typ: Rc::new(RecordTypeVal {
+                name: name.to_string(),
+                fields: field_names.iter().map(|f| f.to_string()).collect(),
+            }),
+            fields: values,
+        }))
+    }
+
+    fn enum_value(name: &str, variant: &str, fields: Vec<(&str, Value)>) -> Value {
+        Value::EnumValue(Rc::new(EnumVal {
+            enum_type: Rc::new(EnumTypeVal {
+                name: name.to_string(),
+                variants: vec![EnumVariantVal {
+                    name: variant.to_string(),
+                    fields: fields.iter().map(|(n, _)| n.to_string()).collect(),
+                }],
+            }),
+            variant: variant.to_string(),
+            fields: fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+        }))
+    }
+
+    struct CountingWriter {
+        bytes: usize,
+        calls: usize,
+    }
+
+    impl fmt::Write for CountingWriter {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.calls += 1;
+            self.bytes += s.len();
+            Ok(())
+        }
+    }
+
+    struct CappedWriter {
+        out: String,
+        chars: usize,
+        limit: usize,
+    }
+
+    impl fmt::Write for CappedWriter {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for ch in s.chars() {
+                if self.chars >= self.limit {
+                    return Err(fmt::Error);
+                }
+                self.out.push(ch);
+                self.chars += 1;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn repr_and_display_byte_for_byte_containers_and_leaves() {
+        // Leaves: repr and Display agree except strings and errors,
+        // whose nested (quoted) and top-level (raw) forms differ.
+        assert_eq!(Value::None.repr(), "none");
+        assert_eq!(format!("{}", Value::None), "none");
+        assert_eq!(Value::Bool(true).repr(), "true");
+        assert_eq!(Value::int(-3).repr(), "-3");
+        assert_eq!(Value::float(1.5).repr(), "1.5");
+        assert_eq!(Value::Builtin("print".to_string()).repr(), "<builtin print>");
+        assert_eq!(format!("{}", Value::BuiltinRef("print")), "<builtin print>");
+        let record_type = Value::RecordType(Rc::new(RecordTypeVal {
+            name: "Point".to_string(),
+            fields: vec!["x".to_string()],
+        }));
+        assert_eq!(record_type.repr(), "<record Point>");
+        assert_eq!(format!("{}", record_type), "<record Point>");
+        let enum_type = Value::EnumType(Rc::new(EnumTypeVal {
+            name: "Shape".to_string(),
+            variants: vec![],
+        }));
+        assert_eq!(format!("{}", enum_type), "<enum Shape>");
+        let module = Value::Module(Rc::new(ModuleVal {
+            id: 0,
+            display: "foo".to_string(),
+            identity: "foo".to_string(),
+            interpreter_id: 0,
+        }));
+        assert_eq!(module.repr(), "<module foo>");
+
+        // Strings: Display is raw; repr (and any nested rendering) is
+        // the {:?}-quoted, escaped form.
+        let text = "a\"b\\c\nd\te\u{1}€";
+        let string = Value::str(text);
+        assert_eq!(format!("{}", string), text);
+        assert_eq!(string.repr(), "\"a\\\"b\\\\c\\nd\\te\\u{1}€\"");
+        assert_eq!(
+            Value::list(vec![string.clone()]).repr(),
+            "[\"a\\\"b\\\\c\\nd\\te\\u{1}€\"]"
+        );
+        assert_eq!(format!("{}", Value::list(vec![string])), "[\"a\\\"b\\\\c\\nd\\te\\u{1}€\"]");
+
+        // Empty containers.
+        assert_eq!(Value::list(vec![]).repr(), "[]");
+        assert_eq!(raw_map(vec![]).repr(), "{}");
+        assert_eq!(record_value("Empty", &[], vec![]).repr(), "Empty {}");
+        assert_eq!(enum_value("Shape", "None", vec![]).repr(), "Shape.None");
+        assert_eq!(format!("{}", enum_value("Shape", "None", vec![])), "Shape.None");
+
+        // Lists and maps: ", " between members, ": " in pairs, members
+        // (map keys included) rendered in repr form, in stored order.
+        let list = Value::list(vec![
+            Value::int(1),
+            Value::str("x"),
+            Value::list(vec![Value::Bool(true), Value::None]),
+            Value::cell(Value::int(9)),
+        ]);
+        assert_eq!(list.repr(), "[1, \"x\", [true, none], <cell>]");
+        assert_eq!(format!("{}", list), "[1, \"x\", [true, none], <cell>]");
+        let map = Value::map(vec![
+            (Value::int(1), Value::str("b")),
+            (Value::str("k"), Value::list(vec![Value::int(2)])),
+            (Value::task(4), Value::channel(5)),
+        ])
+        .expect("valid map");
+        assert_eq!(map.repr(), "{1: \"b\", \"k\": [2], <task>: <channel>}");
+        assert_eq!(format!("{}", map), "{1: \"b\", \"k\": [2], <task>: <channel>}");
+
+        // Records and enums: declaration field order, never sorted.
+        let record = record_value("Point", &["y", "x"], vec![Value::int(2), Value::int(1)]);
+        assert_eq!(record.repr(), "Point { y: 2, x: 1 }");
+        assert_eq!(format!("{}", record), "Point { y: 2, x: 1 }");
+        // Zip semantics pinned: the shorter of declared names and stored
+        // values bounds the rendered fields.
+        assert_eq!(record_value("R", &["a", "b", "c"], vec![Value::int(1)]).repr(), "R { a: 1 }");
+        assert_eq!(
+            record_value("R", &["a"], vec![Value::int(1), Value::int(2)]).repr(),
+            "R { a: 1 }"
+        );
+        let enum_val = enum_value(
+            "Shape",
+            "Rect",
+            vec![("h", Value::int(3)), ("w", Value::str("wide"))],
+        );
+        assert_eq!(enum_val.repr(), "Shape.Rect { h: 3, w: \"wide\" }");
+        assert_eq!(format!("{}", enum_val), "Shape.Rect { h: 3, w: \"wide\" }");
+        if let Value::EnumValue(ev) = &enum_val {
+            assert_eq!(ev.render(), "Shape.Rect { h: 3, w: \"wide\" }");
+        }
+        let nested = Value::list(vec![enum_val, record_value("P", &["p"], vec![Value::task(1)])]);
+        assert_eq!(nested.repr(), "[Shape.Rect { h: 3, w: \"wide\" }, P { p: <task> }]");
+        assert_eq!(format!("{}", nested), "[Shape.Rect { h: 3, w: \"wide\" }, P { p: <task> }]");
+
+        // Errors: repr quotes kind and message with {:?}; Display is
+        // the raw message. Nested errors use the repr form.
+        let error = Value::error("va\"l", "mes\nsage");
+        assert_eq!(error.repr(), "error(\"va\\\"l\", \"mes\\nsage\")");
+        assert_eq!(format!("{}", error), "mes\nsage");
+        assert_eq!(
+            Value::list(vec![error]).repr(),
+            "[error(\"va\\\"l\", \"mes\\nsage\")]"
+        );
+
+        // Atomic cells/tasks/channels stay opaque in every container.
+        let opaque = record_value(
+            "Box",
+            &["cell", "task", "channel"],
+            vec![Value::cell(Value::int(1)), Value::task(2), Value::channel(3)],
+        );
+        assert_eq!(opaque.repr(), "Box { cell: <cell>, task: <task>, channel: <channel> }");
+        assert_eq!(format!("{}", opaque), "Box { cell: <cell>, task: <task>, channel: <channel> }");
+    }
+
+    #[test]
+    fn bytes_repr_and_display_escape_exactly() {
+        assert_eq!(bytes_repr(&[]), "b\"\"");
+        assert_eq!(bytes_repr(b"hi ~"), "b\"hi ~\"");
+        assert_eq!(bytes_repr(&[b'\n', b'\r', b'\t', 92, b'"']), "b\"\\n\\r\\t\\\\\\\"\"");
+        assert_eq!(
+            bytes_repr(&[0x00, 0x1f, 0x7f, 0x80, 0xff, 0x0b]),
+            "b\"\\x00\\x1f\\x7f\\x80\\xff\\x0b\""
+        );
+        // Every byte: 5 two-char escapes, the other 93 printable bytes
+        // verbatim, and the remaining 158 bytes as four-char \xNN
+        // (lowercase hex).
+        let all: Vec<u8> = (0u8..=255).collect();
+        let text = bytes_repr(&all);
+        assert_eq!(text.len(), 3 + 5 * 2 + 93 + 158 * 4);
+        assert!(text.starts_with("b\"\\x00\\x01"));
+        assert!(text.ends_with("\\xfe\\xff\""));
+        // Value repr and Display are the identical bytes text, nested too.
+        let value = Value::bytes(vec![0x00, b'a', b'\n']);
+        assert_eq!(value.repr(), "b\"\\x00a\\n\"");
+        assert_eq!(format!("{}", value), "b\"\\x00a\\n\"");
+        assert_eq!(Value::list(vec![value]).repr(), "[b\"\\x00a\\n\"]");
+        let mut sink = String::new();
+        write_bytes_repr(&[0x00, b'a'], &mut sink).unwrap();
+        assert_eq!(sink, "b\"\\x00a\"");
+    }
+
+    #[test]
+    fn deep_mixed_containers_repr_exact() {
+        const DEPTH: usize = 600;
+        let mut v = Value::int(7);
+        let mut expected = "7".to_string();
+        for i in 0..DEPTH {
+            match i % 4 {
+                0 => {
+                    v = Value::list(vec![v]);
+                    expected = format!("[{}]", expected);
+                }
+                1 => {
+                    v = raw_map(vec![(Value::str("k"), v)]);
+                    expected = format!("{{\"k\": {}}}", expected);
+                }
+                2 => {
+                    v = record_value("R", &["f"], vec![v]);
+                    expected = format!("R {{ f: {} }}", expected);
+                }
+                _ => {
+                    v = enum_value("E", "V", vec![("f", v)]);
+                    expected = format!("E.V {{ f: {} }}", expected);
+                }
+            }
+        }
+        assert_eq!(v.repr(), expected);
+        assert_eq!(format!("{}", v), expected);
+    }
+
+    #[test]
+    fn deep_unary_nesting_repr_is_linear_exact_and_streaming() {
+        use std::time::{Duration, Instant};
+        const DEPTH: usize = 100_000;
+        // The writer itself uses a heap worklist, so this thread's large
+        // stack only serves the pre-existing recursive drop of the deeply
+        // nested Value at the end of the closure (unchanged by #64).
+        let elapsed = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut v = Value::int(1);
+                for _ in 0..DEPTH {
+                    v = Value::list(vec![v]);
+                }
+                let expected = format!("{}1{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+                let started = Instant::now();
+                let out = v.repr();
+                let elapsed = started.elapsed();
+                assert_eq!(out, expected);
+                assert_eq!(format!("{}", v), expected);
+                // Deterministic linear-work evidence: a counting sink
+                // receives each output byte exactly once, in O(DEPTH)
+                // write calls, however deep the nesting.
+                let mut counting = CountingWriter { bytes: 0, calls: 0 };
+                write_repr(&v, &mut counting).unwrap();
+                assert_eq!(counting.bytes, expected.len());
+                assert!(
+                    counting.calls <= 4 * DEPTH + 16,
+                    "sink calls must be linear in depth, got {} for depth {DEPTH}",
+                    counting.calls
+                );
+                // Streaming: a capped sink aborts the walk after its
+                // limit instead of receiving a fully materialized repr.
+                let mut capped = CappedWriter { out: String::new(), chars: 0, limit: 41 };
+                assert!(write_repr(&v, &mut capped).is_err());
+                assert_eq!(capped.out, "[".repeat(41));
+                elapsed
+            })
+            .expect("spawn deep-nesting thread")
+            .join()
+            .expect("deep-nesting thread panicked");
+        // The former per-level String/join rendering copied O(DEPTH^2)
+        // bytes (depth 16,000 alone took ~0.1s in debug); the single
+        // sink pass is milliseconds at this depth.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "unary depth {DEPTH} repr must stay linear, took {elapsed:?}"
+        );
     }
 }
