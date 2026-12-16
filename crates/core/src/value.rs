@@ -89,7 +89,7 @@ pub struct RecordVal {
 
 // The number model lives with the syntax layer's literal representation and is
 // re-exported here for the runtime value model.
-pub use levitas_syntax::number::{float_to_i64, format_number, numbers_cmp, numbers_eq, Number};
+pub use levitas_syntax::number::{float_to_i64, format_number, numbers_cmp, numbers_eq, write_number, Number};
 
 /// Immutable first-class error payload: a stable kind category plus a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -678,7 +678,7 @@ impl fmt::Display for Value {
         match self {
             Value::None => write!(f, "none"),
             Value::Bool(b) => write!(f, "{}", b),
-            Value::Number(n) => write!(f, "{}", format_number(*n)),
+            Value::Number(n) => write_number(f, *n),
             Value::Str(s) => write!(f, "{}", s),
             Value::Bytes(data) => write_bytes_repr(data, f),
             Value::List(_) | Value::Map(_) | Value::Record(_) => write_repr(self, f),
@@ -705,12 +705,66 @@ impl fmt::Display for Value {
 /// One unit of pending repr output on the explicit worklist used by
 /// `write_repr`/`write_enum_repr`: a value (or enum) still to expand,
 /// or literal text (a separator, bracket, or field name) to emit in
-/// member order. Keeping pending work on the heap means the call
+/// member order. Pending work sits on an explicit worklist (inline,
+/// spilling to the heap when deep; see `ReprWorklist`), so the call
 /// stack does not grow with nesting depth.
+#[derive(Clone, Copy)]
 enum ReprTask<'a> {
     Value(&'a Value),
     Enum(&'a EnumVal),
     Text(&'a str),
+}
+
+/// Bounded inline stack for repr worklists (#90): shallow containers
+/// (the overwhelmingly common case) render with no heap allocation at
+/// all, so `string(container)`/f-string container interpolations cost
+/// only their output buffer. Once more than the inline capacity of
+/// tasks is pending, the inline segment spills into a heap Vec and the
+/// stack continues there, preserving the exact LIFO task order and the
+/// unbounded depth of the former heap-only worklist.
+const REPR_INLINE_CAPACITY: usize = 16;
+
+struct ReprWorklist<'a> {
+    inline: [Option<ReprTask<'a>>; REPR_INLINE_CAPACITY],
+    inline_len: usize,
+    heap: Vec<ReprTask<'a>>,
+}
+
+impl<'a> ReprWorklist<'a> {
+    fn new(first: ReprTask<'a>) -> Self {
+        let mut inline = [None; REPR_INLINE_CAPACITY];
+        inline[0] = Some(first);
+        ReprWorklist { inline, inline_len: 1, heap: Vec::new() }
+    }
+
+    fn push(&mut self, task: ReprTask<'a>) {
+        if !self.heap.is_empty() {
+            self.heap.push(task);
+        } else if self.inline_len < REPR_INLINE_CAPACITY {
+            self.inline[self.inline_len] = Some(task);
+            self.inline_len += 1;
+        } else {
+            // Spill: the whole inline segment becomes the bottom of the
+            // heap segment; later pushes/pops operate on the heap while
+            // it is non-empty, which is exactly the former stack order.
+            for slot in self.inline[..self.inline_len].iter_mut() {
+                self.heap.push(slot.take().expect("inline slot below len"));
+            }
+            self.inline_len = 0;
+            self.heap.push(task);
+        }
+    }
+
+    fn pop(&mut self) -> Option<ReprTask<'a>> {
+        if let Some(task) = self.heap.pop() {
+            Some(task)
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            self.inline[self.inline_len].take()
+        } else {
+            None
+        }
+    }
 }
 
 /// Drive a repr worklist into a sink, emitting each output byte
@@ -722,7 +776,7 @@ enum ReprTask<'a> {
 /// aborts the walk through the `?` propagation below, abandoning the
 /// unemitted worklist.
 fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Result {
-    let mut work: Vec<ReprTask<'_>> = vec![first];
+    let mut work = ReprWorklist::new(first);
     while let Some(task) = work.pop() {
         match task {
             ReprTask::Text(text) => out.write_str(text)?,
@@ -1481,6 +1535,55 @@ mod tests {
         assert_eq!(format_number(Number::Float(f64::INFINITY)), "inf");
         assert_eq!(format_number(Number::Float(f64::NEG_INFINITY)), "-inf");
         assert_eq!(format_number(Number::Float(f64::NAN)), "NaN");
+    }
+
+    #[test]
+    fn number_writers_match_format_number_byte_for_byte() {
+        // #90 equivalence corpus: every entry pins the exact bytes the
+        // former format_number body produced (Rust Display spellings:
+        // integral floats carry no trailing .0, large/small magnitudes
+        // are full decimal digits, never exponent form), and asserts the
+        // direct writers -- Number Display, Value Display, and
+        // write_number into an existing String -- produce the identical
+        // bytes with no intermediate String.
+        let cases: [(Number, &str); 22] = [
+            (Number::Int(i64::MAX), "9223372036854775807"),
+            (Number::Int(i64::MIN), "-9223372036854775808"),
+            (Number::Int(0), "0"),
+            (Number::Int(-1), "-1"),
+            (Number::Int(1), "1"),
+            (Number::Int(1234567), "1234567"),
+            (Number::Float(0.0), "0"),
+            (Number::Float(-0.0), "0"),
+            (Number::Float(1.0), "1"),
+            (Number::Float(2.0), "2"),
+            (Number::Float(-3.0), "-3"),
+            (Number::Float(1.5), "1.5"),
+            (Number::Float(-1.5), "-1.5"),
+            (Number::Float(0.1), "0.1"),
+            (Number::Float(1e-6), "0.000001"),
+            (Number::Float(1e-7), "0.0000001"),
+            (Number::Float(1e20), "100000000000000000000"),
+            (Number::Float(-1e20), "-100000000000000000000"),
+            (Number::Float(1234567.0), "1234567"),
+            (Number::Float(f64::INFINITY), "inf"),
+            (Number::Float(f64::NEG_INFINITY), "-inf"),
+            (Number::Float(f64::NAN), "NaN"),
+        ];
+        for (n, expected) in cases {
+            assert_eq!(format_number(n), expected, "format_number({n:?})");
+            assert_eq!(n.to_string(), expected, "Display for Number ({n:?})");
+            assert_eq!(format!("{}", n), expected, "format! Number ({n:?})");
+            assert_eq!(
+                Value::Number(n).to_string(),
+                expected,
+                "Display for Value::Number ({n:?})"
+            );
+            let mut direct = String::from("x=");
+            write_number(&mut direct, n).unwrap();
+            direct.push(';');
+            assert_eq!(direct, format!("x={expected};"), "write_number ({n:?})");
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@ use levitas_core::ops::{arity, compare_values, expect_number, to_byte, to_i64};
 use levitas_core::value::{Number, Value};
 use levitas_core::host::{ProcessStdio, ScriptStdio};
 use std::cmp::Ordering;
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -85,8 +86,21 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
 pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_args: &[String], stdio: &mut dyn ScriptStdio) -> IResult<Value> {
     match name {
         "print" => {
-            let parts: Vec<String> = args.iter().map(|a| format!("{}", a)).collect();
-            let mut text = parts.join(" ");
+            // One output buffer, each argument written through Display
+            // directly into it (#90): no per-argument temporary Strings
+            // and no join buffer. The single write+flush below (and its
+            // error mapping) is exactly the former behaviour, as are the
+            // single-space separators and trailing newline. The capacity
+            // is only an estimate; it never affects the bytes written.
+            let capacity = args
+                .iter()
+                .fold(1usize, |acc, a| acc.saturating_add(display_capacity_estimate(a)))
+                .saturating_add(args.len().saturating_sub(1));
+            let mut text = String::with_capacity(capacity);
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 { text.push(' '); }
+                let _ = write!(&mut text, "{}", a);
+            }
             text.push('\n');
             stdio.write(&text).map_err(|e| err_kind(line, "io", format!("print() failed: {}", e)))?;
             stdio.flush().map_err(|e| err_kind(line, "io", format!("print() failed: {}", e)))?;
@@ -104,7 +118,24 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             Ok(Value::int(n as i64))
         }
         "type" => { arity("type()", args, &[1], line)?; Ok(Value::str(args[0].type_name())) }
-        "string" => { arity("string()", args, &[1], line)?; Ok(Value::str(format!("{}", args[0]))) }
+        "string" => {
+            arity("string()", args, &[1], line)?;
+            // A string argument's Display form is its raw content, so the
+            // clone below is the identity result with no allocation at
+            // all (#90). Every other kind builds exactly one String by
+            // writing Display straight into it -- numbers never pass
+            // through a format_number temporary, and containers reuse the
+            // single-pass repr writer (#64) into this same buffer. The
+            // Rc<String> box inside Value::str is the only other
+            // allocation; the capacity estimate only avoids growth.
+            if matches!(args[0], Value::Str(_)) {
+                Ok(args[0].clone())
+            } else {
+                let mut out = String::with_capacity(display_capacity_estimate(&args[0]));
+                let _ = write!(&mut out, "{}", args[0]);
+                Ok(Value::str(out))
+            }
+        }
         "bytes" => {
             arity("bytes()", args, &[1], line)?;
             match &args[0] {
@@ -164,7 +195,10 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
         "input" => {
             arity("input()", args, &[0, 1], line)?;
             if let Some(prompt) = args.first() {
-                let text = format!("{}", prompt);
+                // One buffer written through Display directly (#90), then
+                // the same single write+flush as before (no newline added).
+                let mut text = String::with_capacity(display_capacity_estimate(prompt));
+                let _ = write!(&mut text, "{}", prompt);
                 stdio.write(&text).map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
                 stdio.flush().map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
             }
@@ -182,6 +216,71 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             std::process::exit(code);
         }
         _ => Err(err_kind(line, "value", format!("unknown builtin '{}'", name))),
+    }
+}
+
+/// Capacity estimate for one `Display` rendering of `value`, used only to
+/// pre-size the single output buffers in `string()`/`print()`/`input()` (#90). It
+/// never affects output bytes: under-estimates (for example very long
+/// float spellings or escape-heavy nested strings) simply grow the buffer
+/// amortized. Container estimates walk the value once counting lengths;
+/// they deliberately do not render anything (in particular they never call
+/// `Host` display, which could allocate).
+fn display_capacity_estimate(value: &Value) -> usize {
+    display_capacity_estimate_at(value, 0)
+}
+
+fn display_capacity_estimate_at(value: &Value, depth: usize) -> usize {
+    // Beyond a modest nesting depth the estimate stops descending and
+    // returns a flat allowance: the repr writer itself is iterative, so
+    // estimating must not become the one recursive walk on pathological
+    // values. Under-estimating here only means amortized buffer growth.
+    if depth >= 64 { return 32; }
+    match value {
+        Value::None => 4,
+        Value::Bool(b) => if *b { 4 } else { 5 },
+        Value::Number(Number::Int(_)) => 20,
+        Value::Number(Number::Float(_)) => 32,
+        Value::Str(s) => s.len(),
+        Value::Bytes(data) => data.len().saturating_mul(4).saturating_add(3),
+        Value::List(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(display_capacity_estimate_at(item, depth + 1)).saturating_add(2)
+        }),
+        Value::Map(pairs) => pairs.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(display_capacity_estimate_at(k, depth + 1))
+                .saturating_add(display_capacity_estimate_at(v, depth + 1))
+                .saturating_add(4)
+        }),
+        Value::Record(rec) => {
+            let zipped = rec.typ.fields().len().min(rec.fields.len());
+            (0..zipped).fold(rec.typ.name().len().saturating_add(5), |acc, i| {
+                acc.saturating_add(rec.typ.fields()[i].len())
+                    .saturating_add(display_capacity_estimate_at(&rec.fields[i], depth + 1))
+                    .saturating_add(4)
+            })
+        }
+        Value::EnumValue(v) => v.fields().iter().fold(
+            v.enum_type().name().len().saturating_add(v.variant().len()).saturating_add(5),
+            |acc, (name, field)| {
+                acc.saturating_add(name.len())
+                    .saturating_add(display_capacity_estimate_at(field, depth + 1))
+                    .saturating_add(4)
+            },
+        ),
+        Value::RecordType(typ) => typ.name().len().saturating_add(10),
+        Value::EnumType(typ) => typ.name().len().saturating_add(8),
+        Value::VmFunction(func) => match &func.name {
+            Some(name) => name.len().saturating_add(6),
+            None => 11,
+        },
+        Value::NativeFunction(_) | Value::Host(_) => 32,
+        Value::Builtin(name) => name.len().saturating_add(12),
+        Value::BuiltinRef(name) => name.len().saturating_add(12),
+        Value::Module(m) => m.display.len().saturating_add(10),
+        Value::Error(payload) => payload.message.len(),
+        Value::Cell(_) => 6,
+        Value::Task(_) => 6,
+        Value::Channel(_) => 9,
     }
 }
 
@@ -228,9 +327,33 @@ fn to_float(value: &Value, line: usize) -> IResult<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use levitas_core::host::ScriptStdio;
+    use levitas_core::value::{EnumTypeVal, EnumVal, EnumVariantVal, RecordTypeVal, RecordVal};
+    use std::rc::Rc;
 
     fn task() -> Value { Value::task(1) }
     fn channel() -> Value { Value::channel(1) }
+
+    struct CapturingStdio {
+        writes: Vec<String>,
+        flushes: usize,
+        fail_write: bool,
+    }
+
+    impl ScriptStdio for CapturingStdio {
+        fn read_line(&mut self, _buf: &mut String) -> Result<usize, std::io::Error> { Ok(0) }
+        fn write(&mut self, text: &str) -> Result<(), std::io::Error> {
+            if self.fail_write {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom"));
+            }
+            self.writes.push(text.to_string());
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), std::io::Error> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
 
     #[test]
     fn task_and_channel_builtins() {
@@ -258,6 +381,92 @@ mod tests {
         assert_eq!(e.msg, "cannot compare number and task");
         let e = call_builtin("max", &[Value::int(1), channel()], 1, &[]).unwrap_err();
         assert_eq!(e.msg, "cannot compare channel and number");
+    }
+
+    #[test]
+    fn string_builtin_all_kinds_exact() {
+        let s = |v: &Value| call_builtin("string", &[v.clone()], 1, &[]).unwrap();
+        // Strings: raw content identity (no quoting); the result shares
+        // the very same Rc<String> allocation (#90 shortcut).
+        let shared = Value::str("h\u{e9}llo");
+        let result = s(&shared);
+        assert_eq!(result, Value::str("h\u{e9}llo"));
+        match (&result, &shared) {
+            (Value::Str(a), Value::Str(b)) => assert!(Rc::ptr_eq(a, b)),
+            _ => panic!("string(str) must return the str value"),
+        }
+        assert_eq!(s(&Value::str("")), Value::str(""));
+        assert_eq!(s(&Value::str("a\"b")), Value::str("a\"b"));
+        // Numbers: the direct writer's bytes (no trailing .0, -0.0 -> 0,
+        // full decimal digits at large/small magnitudes, Rust inf/NaN).
+        assert_eq!(s(&Value::int(1234567)), Value::str("1234567"));
+        assert_eq!(s(&Value::int(i64::MAX)), Value::str("9223372036854775807"));
+        assert_eq!(s(&Value::int(i64::MIN)), Value::str("-9223372036854775808"));
+        assert_eq!(s(&Value::float(1.0)), Value::str("1"));
+        assert_eq!(s(&Value::float(-0.0)), Value::str("0"));
+        assert_eq!(s(&Value::float(0.1)), Value::str("0.1"));
+        assert_eq!(s(&Value::float(1e20)), Value::str("100000000000000000000"));
+        assert_eq!(s(&Value::float(1e-7)), Value::str("0.0000001"));
+        assert_eq!(s(&Value::float(f64::INFINITY)), Value::str("inf"));
+        assert_eq!(s(&Value::float(f64::NEG_INFINITY)), Value::str("-inf"));
+        assert_eq!(s(&Value::float(f64::NAN)), Value::str("NaN"));
+        // Bool/none/bytes Display forms.
+        assert_eq!(s(&Value::Bool(true)), Value::str("true"));
+        assert_eq!(s(&Value::Bool(false)), Value::str("false"));
+        assert_eq!(s(&Value::None), Value::str("none"));
+        assert_eq!(s(&Value::bytes(b"ab".to_vec())), Value::str("b\"ab\""));
+        // Containers: string() uses Display, which for list/map/record
+        // is the single-pass repr form (strings inside are quoted).
+        let list = Value::list(vec![Value::int(1), Value::str("a"), Value::None, Value::Bool(true), Value::float(1.5)]);
+        assert_eq!(s(&list), Value::str("[1, \"a\", none, true, 1.5]"));
+        let map = Value::map(vec![(Value::str("k"), Value::list(vec![Value::int(1), Value::int(2)]))]).unwrap();
+        assert_eq!(s(&map), Value::str("{\"k\": [1, 2]}"));
+        let record = Value::Record(Rc::new(RecordVal {
+            typ: Rc::new(RecordTypeVal::new("Point", vec!["x".to_string(), "y".to_string()])),
+            fields: vec![Value::int(1), Value::int(2)],
+        }));
+        assert_eq!(s(&record), Value::str("Point { x: 1, y: 2 }"));
+        let enum_type = Rc::new(EnumTypeVal::new("Expr", vec![EnumVariantVal::new("Num", vec!["value".to_string()]), EnumVariantVal::new("Unit", vec![])]));
+        let enum_with_fields = Value::EnumValue(Rc::new(EnumVal::new(enum_type.clone(), "Num", vec![("value".to_string(), Value::int(5))])));
+        assert_eq!(s(&enum_with_fields), Value::str("Expr.Num { value: 5 }"));
+        let enum_unit = Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Unit", vec![])));
+        assert_eq!(s(&enum_unit), Value::str("Expr.Unit"));
+    }
+
+    #[test]
+    fn print_writes_one_exact_line_and_flushes_once() {
+        let mut stdio = CapturingStdio { writes: Vec::new(), flushes: 0, fail_write: false };
+        let args = [
+            Value::int(1),
+            Value::str("a"),
+            Value::Bool(true),
+            Value::float(1.0),
+            Value::list(vec![Value::int(1), Value::int(2)]),
+        ];
+        let result = call_builtin_with_stdio("print", &args, 7, &[], &mut stdio).unwrap();
+        assert_eq!(result, Value::None);
+        assert_eq!(stdio.writes, vec!["1 a true 1 [1, 2]\n".to_string()]);
+        assert_eq!(stdio.flushes, 1);
+        // Zero arguments: exactly the newline, still one write + flush.
+        let result = call_builtin_with_stdio("print", &[], 7, &[], &mut stdio).unwrap();
+        assert_eq!(result, Value::None);
+        assert_eq!(stdio.writes, vec!["1 a true 1 [1, 2]\n".to_string(), "\n".to_string()]);
+        assert_eq!(stdio.flushes, 2);
+        // A failing write keeps the former io error mapping and never
+        // reaches the flush.
+        stdio.fail_write = true;
+        let e = call_builtin_with_stdio("print", &[Value::int(1)], 7, &[], &mut stdio).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("io", "print() failed: boom"));
+        assert_eq!(stdio.flushes, 2);
+    }
+
+    #[test]
+    fn input_prompt_writes_exact_display_once() {
+        let mut stdio = CapturingStdio { writes: Vec::new(), flushes: 0, fail_write: false };
+        let result = call_builtin_with_stdio("input", &[Value::list(vec![Value::int(1), Value::str("a")])], 3, &[], &mut stdio).unwrap();
+        assert_eq!(result, Value::str(""));
+        assert_eq!(stdio.writes, vec!["[1, \"a\"]".to_string()]);
+        assert_eq!(stdio.flushes, 1);
     }
 }
 
