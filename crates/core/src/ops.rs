@@ -10,21 +10,49 @@ pub fn arity(what: &str, args: &[Value], allowed: &[usize], line: usize) -> IRes
     Err(err_kind(line, "arity", format!("{} expects {} argument(s), got {}", what, expected, args.len())))
 }
 
-/// Python-style slicing for lists and strings: [start:stop:step], all parts optional.
-pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, step: Option<&Value>, line: usize) -> IResult<Value> {
-    let step: i64 = match step { Some(v) => to_i64(v, line, "slice step")?, None => 1 };
-    if step == 0 { return Err(err_kind(line, "value", "slice step cannot be zero")); }
+/// Byte offset of the char_pos-th Unicode scalar in s. CharIndices walks
+/// scalars from the start tracking byte offsets (the same byte-offset
+/// logic OP_ITER_NEXT uses with get(byte_idx..) to iterate a string) and
+/// allocates nothing. Returns None when char_pos is past the end
+/// (char_pos == scalar count yields Some(s.len())).
+fn str_byte_offset(s: &str, char_pos: usize) -> Option<usize> {
+    match s.char_indices().nth(char_pos) {
+        Some((byte_idx, _)) => Some(byte_idx),
+        None if char_pos == s.chars().count() => Some(s.len()),
+        None => None,
+    }
+}
 
-    // Collect the elements (or characters) to be sliced.
-    enum Elems<'a> { List(&'a Vec<Value>), Chars(Vec<char>), Bytes(&'a Vec<u8>) }
-    let elems = match base {
-        Value::List(items) => Elems::List(items),
-        Value::Str(s) => Elems::Chars(s.chars().collect()),
-        Value::Bytes(data) => Elems::Bytes(data),
-        other => return Err(err_kind(line, "type", format!("cannot slice {} (type {})", other.repr(), other.type_name()))),
-    };
-    let len = match &elems { Elems::List(items) => items.len(), Elems::Chars(chars) => chars.len(), Elems::Bytes(data) => data.len() } as i64;
+fn str_char_at(s: &str, char_pos: usize) -> Option<char> {
+    let byte_idx = str_byte_offset(s, char_pos)?;
+    s.get(byte_idx..)?.chars().next()
+}
 
+/// Start byte of the scalar ending at a char boundary end (end > 0):
+/// scan back over its UTF-8 continuation bytes to the leading byte.
+fn prev_char_start(s: &str, end: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut start = end - 1;
+    while bytes[start] & 0b1100_0000 == 0b1000_0000 {
+        start -= 1;
+    }
+    start
+}
+
+/// The scalar back positions from the end of s (0 is the last scalar),
+/// walking byte offsets backwards. Returns None when back is past the start.
+fn str_char_from_end(s: &str, back: usize) -> Option<char> {
+    let mut end = s.len();
+    for _ in 0..=back {
+        if end == 0 { return None; }
+        end = prev_char_start(s, end);
+    }
+    s.get(end..)?.chars().next()
+}
+
+/// Slice bound resolution shared by strings, lists and bytes: negative
+/// bounds count from the end, then clamp exactly as before.
+fn slice_bounds(len: i64, start: Option<&Value>, stop: Option<&Value>, step: i64, line: usize) -> IResult<(i64, i64)> {
     let bound = |value: Option<&Value>, default: i64, line: usize| -> IResult<i64> {
         match value {
             None => Ok(default),
@@ -34,8 +62,8 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
             }
         }
     };
-    let (lo, hi) = if step > 0 {
-        (bound(start, 0, line)?.clamp(0, len), bound(stop, len, line)?.clamp(0, len))
+    if step > 0 {
+        Ok((bound(start, 0, line)?.clamp(0, len), bound(stop, len, line)?.clamp(0, len)))
     } else {
         // Negative step walks backwards; an omitted stop means "before index 0" (-1).
         let lo = bound(start, len - 1, line)?.clamp(-1, len - 1);
@@ -43,16 +71,105 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
             None => -1,
             Some(_) => bound(stop, 0, line)?.clamp(-1, len - 1),
         };
-        (lo, hi)
-    };
+        Ok((lo, hi))
+    }
+}
 
-    let pick = |i: usize, elems: &Elems| -> Value {
-        match elems {
-            Elems::List(items) => items[i].clone(),
-            Elems::Chars(chars) => Value::str(chars[i].to_string()),
-            Elems::Bytes(data) => Value::int(i64::from(data[i])),
+/// String slicing without collecting every char first (#45): ASCII strings
+/// slice by byte (bytes and scalars coincide); other strings walk scalar
+/// byte offsets forwards (step > 0) or backwards (step < 0), allocating
+/// only the output string. Bounds, clamping and errors match lists/bytes.
+fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, line: usize) -> IResult<Value> {
+    let ascii = s.is_ascii();
+    let len: i64 = if ascii { s.len() as i64 } else { s.chars().count() as i64 };
+    let (lo, hi) = slice_bounds(len, start, stop, step, line)?;
+    if (step > 0 && lo >= hi) || (step < 0 && lo <= hi) {
+        return Ok(Value::str(""));
+    }
+    if ascii {
+        let bytes = s.as_bytes();
+        if step == 1 {
+            let out = s.get(lo as usize..hi as usize).expect("validated ASCII slice bounds");
+            return Ok(Value::str(out.to_owned()));
         }
+        let mut out = String::new();
+        let mut i = lo;
+        loop {
+            let cont = if step > 0 { i < hi } else { i > hi };
+            if !cont { break; }
+            out.push(bytes[i as usize] as char);
+            match i.checked_add(step) { Some(next) => i = next, None => break }
+        }
+        return Ok(Value::str(out));
+    }
+    if step == 1 {
+        let byte_lo = str_byte_offset(s, lo as usize).expect("validated slice bounds");
+        let byte_hi = str_byte_offset(s, hi as usize).expect("validated slice bounds");
+        let out = s.get(byte_lo..byte_hi).expect("validated char boundaries");
+        return Ok(Value::str(out.to_owned()));
+    }
+    if step > 0 {
+        let mut out = String::new();
+        let mut byte_idx = str_byte_offset(s, lo as usize).expect("validated slice bounds");
+        let mut i = lo;
+        loop {
+            if i >= hi { break; }
+            let ch = s.get(byte_idx..).and_then(|rest| rest.chars().next()).expect("validated slice bounds");
+            out.push(ch);
+            byte_idx += ch.len_utf8();
+            let next = match i.checked_add(step) { Some(next) => next, None => break };
+            i = next;
+            if i < hi {
+                // next < hi <= len here, so step - 1 fits inside the scalar range.
+                for _ in 0..(step - 1) as usize {
+                    let skipped = s.get(byte_idx..).and_then(|rest| rest.chars().next()).expect("validated slice bounds");
+                    byte_idx += skipped.len_utf8();
+                }
+            }
+        }
+        return Ok(Value::str(out));
+    }
+    // step < 0: walk backwards by byte offset (end is the exclusive end of scalar i).
+    let mut out = String::new();
+    let mut end = str_byte_offset(s, (lo + 1) as usize).expect("validated slice bounds");
+    let mut i = lo;
+    loop {
+        if i <= hi { break; }
+        let start = prev_char_start(s, end);
+        let ch = s.get(start..end).expect("validated char boundaries").chars().next().expect("validated slice bounds");
+        out.push(ch);
+        let next = match i.checked_add(step) { Some(next) => next, None => break };
+        if next <= hi { break; }
+        // next > hi >= -1 and i is clamped in range, so this cannot overflow.
+        let stepped = i - next;
+        i = next;
+        end = start;
+        for _ in 0..(stepped - 1) as usize {
+            end = prev_char_start(s, end);
+        }
+    }
+    Ok(Value::str(out))
+}
+
+/// Python-style slicing for lists and strings: [start:stop:step], all parts optional.
+pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, step: Option<&Value>, line: usize) -> IResult<Value> {
+    let step: i64 = match step { Some(v) => to_i64(v, line, "slice step")?, None => 1 };
+    if step == 0 { return Err(err_kind(line, "value", "slice step cannot be zero")); }
+
+    if let Value::Str(s) = base {
+        return slice_str(s, start, stop, step, line);
+    }
+
+    // Collect the elements to be sliced (strings are handled above).
+    enum Elems<'a> { List(&'a Vec<Value>), Bytes(&'a Vec<u8>) }
+    let elems = match base {
+        Value::List(items) => Elems::List(items),
+        Value::Bytes(data) => Elems::Bytes(data),
+        other => return Err(err_kind(line, "type", format!("cannot slice {} (type {})", other.repr(), other.type_name()))),
     };
+    let len = match &elems { Elems::List(items) => items.len(), Elems::Bytes(data) => data.len() } as i64;
+    let (lo, hi) = slice_bounds(len, start, stop, step, line)?;
+
     if let Elems::Bytes(data) = &elems {
         let mut out: Vec<u8> = Vec::new();
         if step > 0 {
@@ -76,27 +193,15 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
         }
         return Ok(Value::bytes(out));
     }
-    if matches!(base, Value::List(_)) {
-        let mut out = Vec::new();
-        let mut i = lo;
-        loop {
-            let cont = if step > 0 { i < hi } else { i > hi };
-            if !cont { break; }
-            out.push(pick(i as usize, &elems));
-            match i.checked_add(step) { Some(next) => i = next, None => break }
-        }
-        Ok(Value::list(out))
-    } else {
-        let mut out = String::new();
-        let mut i = lo;
-        loop {
-            let cont = if step > 0 { i < hi } else { i > hi };
-            if !cont { break; }
-            if let Elems::Chars(chars) = &elems { out.push(chars[i as usize]); }
-            match i.checked_add(step) { Some(next) => i = next, None => break }
-        }
-        Ok(Value::str(out))
+    let mut out = Vec::new();
+    let mut i = lo;
+    loop {
+        let cont = if step > 0 { i < hi } else { i > hi };
+        if !cont { break; }
+        if let Elems::List(items) = &elems { out.push(items[i as usize].clone()); }
+        match i.checked_add(step) { Some(next) => i = next, None => break }
     }
+    Ok(Value::list(out))
 }
 
 pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
@@ -106,9 +211,39 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             Ok(items[pos].clone())
         }
         Value::Str(s) => {
-            let chars: Vec<char> = s.chars().collect();
-            let pos = resolve_index(key, chars.len(), line)?;
-            Ok(Value::str(chars[pos].to_string()))
+            let i = to_i64(key, line, "index")?;
+            if i >= 0 {
+                // ASCII fast path: when the byte at i and every byte before
+                // it are ASCII, byte and scalar indices coincide up to i, so
+                // that byte is the scalar at i even if the rest of the
+                // string is non-ASCII. Any non-ASCII byte at or before i
+                // falls through to the scalar walk below, so strings like
+                // "éa"[2] (byte 2 is ASCII but scalar 2 does not exist)
+                // still report the scalar length.
+                if i < s.len() as i64 {
+                    let want = i as usize;
+                    let bytes = s.as_bytes();
+                    if bytes[want].is_ascii() && bytes[..want].is_ascii() {
+                        return Ok(Value::str((bytes[want] as char).to_string()));
+                    }
+                }
+                if let Ok(pos) = usize::try_from(i) {
+                    if let Some(ch) = str_char_at(s, pos) {
+                        return Ok(Value::str(ch.to_string()));
+                    }
+                }
+            } else if let Some(back) = i.checked_neg().and_then(|n| n.checked_sub(1)) {
+                if let Ok(back) = usize::try_from(back) {
+                    if let Some(ch) = str_char_from_end(s, back) {
+                        return Ok(Value::str(ch.to_string()));
+                    }
+                }
+            }
+            // Out of bounds: only now is the scalar length needed, for the
+            // exact resolve_index message. Counting scalars allocates
+            // nothing; no Vec<char> is built for any string index.
+            let pos = resolve_index(key, s.chars().count(), line)?;
+            Ok(Value::str(str_char_at(s, pos).expect("resolve_index validated the position").to_string()))
         }
         Value::Bytes(data) => {
             let pos = resolve_index(key, data.len(), line)?;
@@ -372,6 +507,17 @@ mod tests {
         (e.kind, e.msg)
     }
 
+    fn str_index(s: &str, i: i64) -> Value {
+        index_value(&Value::str(s), &Value::int(i), 1).expect("string index")
+    }
+
+    fn str_slice(s: &str, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Value {
+        let start = start.map(Value::int);
+        let stop = stop.map(Value::int);
+        let step = step.map(Value::int);
+        index_slice(&Value::str(s), start.as_ref(), stop.as_ref(), step.as_ref(), 1).expect("string slice")
+    }
+
     #[test]
     fn task_and_channel_operation_errors() {
         let t = Value::task(1);
@@ -402,5 +548,97 @@ mod tests {
         assert_eq!(err(apply_binary(BinaryOp::In, &t, &Value::str("x"), 1)), ("type".into(), "left side of 'in' for a string must be a string, got task".into()));
         assert_eq!(err(apply_binary(BinaryOp::In, &ch, &Value::bytes(vec![1]), 1)), ("type".into(), "left side of 'in' for bytes must be a byte integer or bytes, got channel".into()));
     }
-}
 
+    #[test]
+    fn string_indexing_uses_unicode_scalars() {
+        let s = "aé€\u{1f600}b";
+        assert_eq!(str_index(s, 0), Value::str("a"));
+        assert_eq!(str_index(s, 1), Value::str("é"));
+        assert_eq!(str_index(s, 2), Value::str("€"));
+        assert_eq!(str_index(s, 3), Value::str("\u{1f600}"));
+        assert_eq!(str_index(s, 4), Value::str("b"));
+        assert_eq!(str_index(s, -1), Value::str("b"));
+        assert_eq!(str_index(s, -5), Value::str("a"));
+        // Scalar (not byte or grapheme) semantics: a combining mark is its own scalar.
+        let combining = "e\u{301}x";
+        assert_eq!(str_index(combining, 1), Value::str("\u{301}"));
+        assert_eq!(str_index(combining, -1), Value::str("x"));
+        // ASCII prefix fast path still applies inside a non-ASCII string.
+        assert_eq!(str_index("abcé", 2), Value::str("c"));
+        assert_eq!(str_index("éabcd", 3), Value::str("c"));
+        // Byte length is 3 here but scalar length is 2: index 2 must not read byte 2.
+        assert_eq!(err(index_value(&Value::str("éa"), &Value::int(2), 1)), ("index".into(), "index out of bounds: 2 (length 2)".into()));
+        assert_eq!(err(index_value(&Value::str(s), &Value::int(5), 1)), ("index".into(), "index out of bounds: 5 (length 5)".into()));
+        assert_eq!(err(index_value(&Value::str(s), &Value::int(-6), 1)), ("index".into(), "index out of bounds: -6 (length 5)".into()));
+        assert_eq!(err(index_value(&Value::str(""), &Value::int(0), 1)), ("index".into(), "index out of bounds: 0 (length 0)".into()));
+        assert_eq!(err(index_value(&Value::str("ab"), &Value::int(i64::MIN), 1)), ("index".into(), format!("index out of bounds: {} (length 2)", i64::MIN)));
+        assert_eq!(err(index_value(&Value::str("ab"), &Value::float(1.5), 1)), ("value".into(), "index must be an integer".into()));
+        assert_eq!(err(index_value(&Value::str("ab"), &Value::str("x"), 1)), ("type".into(), "index must be a number, got string".into()));
+    }
+
+    #[test]
+    fn string_slicing_uses_unicode_scalars() {
+        let s = "aé€\u{1f600}b";
+        assert_eq!(str_slice(s, Some(1), Some(4), None), Value::str("é€\u{1f600}"));
+        assert_eq!(str_slice(s, None, Some(2), None), Value::str("aé"));
+        assert_eq!(str_slice(s, Some(2), None, None), Value::str("€\u{1f600}b"));
+        assert_eq!(str_slice(s, Some(-2), None, None), Value::str("\u{1f600}b"));
+        assert_eq!(str_slice(s, None, Some(-1), None), Value::str("aé€\u{1f600}"));
+        assert_eq!(str_slice(s, None, None, Some(2)), Value::str("a€b"));
+        assert_eq!(str_slice(s, Some(1), Some(5), Some(2)), Value::str("é\u{1f600}"));
+        assert_eq!(str_slice(s, None, None, Some(i64::MAX)), Value::str("a"));
+        assert_eq!(str_slice(s, None, None, Some(-1)), Value::str("b\u{1f600}€éa"));
+        assert_eq!(str_slice(s, Some(4), Some(0), Some(-1)), Value::str("b\u{1f600}€é"));
+        assert_eq!(str_slice(s, Some(-2), None, Some(-1)), Value::str("\u{1f600}€éa"));
+        assert_eq!(str_slice(s, Some(10), Some(20), None), Value::str(""));
+        assert_eq!(str_slice(s, Some(-100), Some(100), None), Value::str(s));
+        assert_eq!(str_slice(s, Some(3), Some(3), None), Value::str(""));
+        // ASCII fast path, clamping, empty and huge steps keep prior semantics.
+        assert_eq!(str_slice("abcdef", Some(4), Some(1), Some(-1)), Value::str("edc"));
+        assert_eq!(str_slice("abcdef", None, None, Some(-1)), Value::str("fedcba"));
+        assert_eq!(str_slice("abcdef", Some(100), None, Some(-1)), Value::str("fedcba"));
+        assert_eq!(str_slice("abcdef", Some(-100), None, Some(-1)), Value::str(""));
+        assert_eq!(str_slice("abcdef", None, Some(100), Some(-1)), Value::str(""));
+        assert_eq!(str_slice("", None, None, Some(-1)), Value::str(""));
+        assert_eq!(str_slice("", Some(5), Some(9), None), Value::str(""));
+        assert_eq!(str_slice("abc", None, None, Some(i64::MAX)), Value::str("a"));
+        assert_eq!(str_slice("abc", None, None, Some(i64::MIN)), Value::str("c"));
+        assert_eq!(str_slice(s, None, None, Some(i64::MIN)), Value::str("b"));
+        // A combining scalar stays separate in slices too (no grapheme merging).
+        assert_eq!(str_slice("e\u{301}x", Some(0), Some(2), None), Value::str("e\u{301}"));
+        assert_eq!(str_slice("e\u{301}x", None, None, Some(-1)), Value::str("x\u{301}e"));
+        // Errors (kind + exact message) are unchanged.
+        assert_eq!(err(index_slice(&Value::str("abc"), None, None, Some(&Value::int(0)), 1)), ("value".into(), "slice step cannot be zero".into()));
+        assert_eq!(err(index_slice(&Value::str(""), None, None, Some(&Value::int(0)), 1)), ("value".into(), "slice step cannot be zero".into()));
+        assert_eq!(err(index_slice(&Value::str("abc"), None, None, Some(&Value::float(1.5)), 1)), ("value".into(), "slice step must be an integer".into()));
+        assert_eq!(err(index_slice(&Value::str("abc"), None, None, Some(&Value::str("x")), 1)), ("type".into(), "slice step must be a number, got string".into()));
+        assert_eq!(err(index_slice(&Value::str("abc"), Some(&Value::str("a")), None, None, 1)), ("type".into(), "slice index must be a number, got string".into()));
+        assert_eq!(err(index_slice(&Value::str("abc"), Some(&Value::float(1.5)), None, None, 1)), ("value".into(), "slice index must be an integer".into()));
+        // List and bytes slicing/indexing are unchanged.
+        let list = Value::list(vec![Value::int(1), Value::int(2), Value::int(3)]);
+        assert_eq!(index_slice(&list, None, None, Some(&Value::int(-1)), 1).unwrap(), Value::list(vec![Value::int(3), Value::int(2), Value::int(1)]));
+        assert_eq!(index_value(&list, &Value::int(-1), 1).unwrap(), Value::int(3));
+        let bytes = Value::bytes(vec![1, 2, 3]);
+        assert_eq!(index_slice(&bytes, Some(&Value::int(1)), None, None, 1).unwrap(), Value::bytes(vec![2, 3]));
+        assert_eq!(index_value(&bytes, &Value::int(0), 1).unwrap(), Value::int(1));
+    }
+
+    #[test]
+    fn string_index_loop_over_ascii_and_utf8_at_scale() {
+        // The #45 loop shape: index every position once. This drives the
+        // allocation-free paths (no per-operation Vec<char> build) on both
+        // ASCII and multi-byte scalars and checks every scalar/position,
+        // including negative positions counted back from the end.
+        let ascii = Value::str("abcd".repeat(1024));
+        let ascii_pat = ['a', 'b', 'c', 'd'];
+        for i in 0..4096i64 {
+            assert_eq!(index_value(&ascii, &Value::int(i), 1).unwrap(), Value::str(ascii_pat[(i as usize) % 4].to_string()));
+        }
+        let utf8 = Value::str("aé€\u{1f600}".repeat(512));
+        let utf8_pat = ['a', 'é', '€', '\u{1f600}'];
+        for i in 0..2048i64 {
+            assert_eq!(index_value(&utf8, &Value::int(i), 1).unwrap(), Value::str(utf8_pat[(i as usize) % 4].to_string()));
+            assert_eq!(index_value(&utf8, &Value::int(-i - 1), 1).unwrap(), Value::str(utf8_pat[(2047 - i as usize) % 4].to_string()));
+        }
+    }
+}
