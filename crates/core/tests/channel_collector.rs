@@ -365,3 +365,53 @@ fn graph_marks_through_waiting_sender_nested_handles() {
     assert_eq!(report.waiting_senders_dropped, 0, "sender already cancelled");
     assert!(a.is_swept() && b.is_swept());
 }
+
+/// SPEC 10.7: a registered candidate whose internal edge comes
+/// from outside the candidate set (here an unregistered channel
+/// queued snapshot referencing it twice, one distinct edge) is
+/// refused by the guarded sweep until that outside edge is
+/// released; the duplicate handle in the snapshot counts once.
+#[test]
+fn graph_sweep_refuses_candidate_with_edge_from_outside_candidate_set() {
+    let graph = ChannelGraph::new();
+    let registered = chan(4001, 1);
+    let outside = chan(4002, 1);
+    graph.register(&registered);
+    // The outside (unregistered) channel queues a snapshot holding
+    // the registered channel twice: one distinct internal edge.
+    let held = Value::list(vec![chan_value(&registered), chan_value(&registered)]);
+    outside
+        .try_send(snap(&held), false)
+        .expect("outside queues registered");
+    assert_eq!(
+        registered.internal_ref_count(),
+        1,
+        "distinct snapshot edge counted once"
+    );
+    assert!(registered.release_external_ref().reached_zero);
+    drop(held);
+
+    let refused = graph.sweep_unreachable();
+    assert_eq!(
+        refused.channels_swept, 0,
+        "outside edge must refuse the candidate"
+    );
+    assert!(!registered.is_swept());
+    assert_eq!(registered.internal_ref_count(), 1);
+    assert_eq!(graph.registered_count(), 1);
+
+    // Releasing the outside edge (unconditional clear of the
+    // unregistered holder) unblocks the guarded graph sweep.
+    let cleared = outside.sweep();
+    assert_eq!(cleared.buffered_dropped, 1);
+    assert_eq!(
+        cleared.internal_edges_released, 1,
+        "duplicate handle released once"
+    );
+    assert_eq!(registered.internal_ref_count(), 0);
+
+    let report = graph.sweep_unreachable();
+    assert_eq!(report.channels_swept, 1);
+    assert!(registered.is_swept());
+    assert_eq!(graph.registered_count(), 0);
+}

@@ -633,6 +633,22 @@ impl TransferSnapshot {
         self.channel_handles().into_iter()
     }
 
+    /// Borrowed form of `channel_handles`: references to the same
+    /// deduplicated strong handles, in first-encountered arena order,
+    /// without cloning any `Arc`. Crate-internal collector paths
+    /// (marking and sweep edge counting) enumerate distinct edges
+    /// through this so duplicate (snapshot, target) incidences cost
+    /// no atomic strong-count churn for discarded clones.
+    pub(crate) fn channel_handle_refs(&self) -> impl Iterator<Item = &Arc<ChannelShared>> + '_ {
+        self.channel_node_ids.iter().filter_map(|node_id| {
+            if let TransferNode::Channel(shared) = &self.nodes[node_id.0] {
+                Some(shared)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Whether this snapshot holds a strong reference to `shared`
     /// (O(1) membership in the build-time handle index).
     pub fn contains_channel(&self, shared: &Arc<ChannelShared>) -> bool {
