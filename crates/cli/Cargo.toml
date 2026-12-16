@@ -13,6 +13,7 @@ levitas-core.workspace = true
 levitas-diagnostics.workspace = true
 levitas-executor.workspace = true
 levitas-lint.workspace = true
+levitas-syntax.workspace = true
 levitas-fmt.workspace = true
 levitas-test.workspace = true
 levitas-repl.workspace = true
