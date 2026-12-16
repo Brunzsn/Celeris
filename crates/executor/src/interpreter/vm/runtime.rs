@@ -15,7 +15,7 @@ use levitas_core::host::{AsyncNativeStart, HostError, HostOpContext, HostWaker, 
 use levitas_core::channel::{ChannelOpError, TryReceive, TrySend, UnregisterOutcome, WaitOutcome, WaitToken, SEND_ON_CLOSED_CHANNEL_MESSAGE};
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::value::{
-    validate_map_key, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
+    validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
 use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
@@ -36,11 +36,14 @@ enum Step {
 /// Stack-first capture collection for OP_MAKE_CLOSURE (#99).
 ///
 /// Capture sources are evaluated in proto order into a fixed stack
-/// array (no heap allocation); finishing converts the slice with
-/// Rc::from(&slice), which allocates exactly one Rc<[Option<Value>]>
-/// box and copies the handles -- so a closure with up to 8 captures
-/// costs one captures allocation instead of the old temporary Vec
-/// buffer plus Rc copy (two allocations). Both core crates forbid
+/// array (no heap allocation). Finishing is inline-aware (#99):
+/// zero captures become Captures::Empty and one capture becomes
+/// Captures::One (moved out of the stack slot with mem::take, no
+/// Value clone), so those closures allocate no captures box at
+/// all. Two to eight captures convert with Rc::from(&slice), which
+/// allocates exactly one Rc<[Option<Value>]> box and copies the
+/// handles -- one captures allocation instead of the old temporary
+/// Vec buffer plus Rc copy (two allocations). Both core crates forbid
 /// unsafe_code, so Rc::new_uninit_slice slot writes (which need
 /// unsafe pointer writes, and would leak already-written slots on a
 /// panic mid-fill) are not available; the stack array needs no
@@ -95,17 +98,18 @@ impl CaptureCollector {
         }
     }
 
-    fn into_rc(self, empty: &Rc<[Option<Value>]>) -> Rc<[Option<Value>]> {
-        match self.large {
-            // Spilled Vecs hold at least 9 entries, never empty.
-            Some(captures) => Rc::from(captures),
-            None => {
-                if self.len == 0 {
-                    empty.clone()
-                } else {
-                    Rc::from(&self.small[..self.len])
-                }
-            }
+    fn into_captures(mut self) -> Captures {
+        match self.large.take() {
+            // Spilled Vecs hold at least 9 entries, never empty;
+            // Many keeps the former Vec -> Rc::from conversion.
+            Some(captures) => Captures::Many(Rc::from(captures)),
+            None => match self.len {
+                0 => Captures::Empty,
+                // mem::take moves the single slot out (no Value
+                // clone); the emptied stack slot drops as None.
+                1 => Captures::One(std::mem::take(&mut self.small[0])),
+                _ => Captures::Many(Rc::from(&self.small[..self.len])),
+            },
         }
     }
 }
@@ -453,7 +457,7 @@ impl Interpreter {
         reg_size: usize,
         bound_len: usize,
         try_count: usize,
-        captures: Rc<[Option<Value>]>,
+        captures: Captures,
         return_reg: Option<u16>,
         call_line: usize,
         external: bool,
@@ -3191,11 +3195,12 @@ impl Interpreter {
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing child proto"))?
                     .clone();
                 // Capture sources evaluate in proto order into the
-                // stack-first collector (#99): up to 8 captures cost
-                // no temporary Vec allocation -- finishing allocates
-                // the single Rc<[Option<Value>]> captures box. The
-                // slot values (including None uninitialized markers)
-                // and their order are exactly as before.
+                // stack-first collector (#99): 0 captures finish as
+                // Captures::Empty and 1 as Captures::One (no captures
+                // allocation at all); 2..=8 finish as one Rc captures
+                // box built from the stack array with no temporary
+                // Vec. The slot values (including None uninitialized
+                // markers) and their order are exactly as before.
                 let mut captures = CaptureCollector::with_capacity_hint(child.capture_sources.len());
                 for source in &child.capture_sources {
                     match source {
@@ -3235,7 +3240,7 @@ impl Interpreter {
                 // bumps, no allocation): ModuleEnv.identity is interned
                 // per module and Proto.name once per proto (#99).
                 let module_identity = self.modules.get(module_id).map(|env| env.identity.clone());
-                let captures = captures.into_rc(&self.empty_captures);
+                let captures = captures.into_captures();
                 let func = VmFunctionVal {
                     name: child.name.clone(),
                     proto_id: child_id,
@@ -5256,7 +5261,7 @@ mod tests {
             ip: 0,
             last_ip: 0,
             registers,
-            captures: Rc::from(Vec::<Option<Value>>::new()),
+            captures: Captures::Empty,
             bound_params,
             try_states,
             caught_error: None,
@@ -5371,7 +5376,7 @@ mod tests {
         frame.registers[0] = Some(Value::Bool(true));
         frame.bound_params[0] = true;
         frame.caught_error = Some(Value::Bool(true));
-        frame.captures = Rc::from(vec![Some(Value::Bool(true))]);
+        frame.captures = Captures::One(Some(Value::Bool(true)));
         interp.vm_recycle_frame(frame);
 
         let pooled = interp.vm_frame_pool.last().expect("frame pooled");

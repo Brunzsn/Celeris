@@ -389,7 +389,7 @@ mod tests {
     fn type_builtin_every_variant_exact_strings() {
         use levitas_core::host::{Arity, HostContext, HostType, NativeFnVal, NativeResult};
         use levitas_core::value::{
-            EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, RecordTypeVal, RecordVal,
+            Captures, EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, RecordTypeVal, RecordVal,
             VmFunctionVal,
         };
         use std::rc::Rc;
@@ -416,7 +416,7 @@ mod tests {
                 Value::VmFunction(Rc::new(VmFunctionVal {
                     name: None,
                     proto_id: 0,
-                    captures: Rc::from(vec![]),
+                    captures: Captures::Empty,
                     module_id: 0,
                     module_identity: None,
                     interpreter_id: 0,

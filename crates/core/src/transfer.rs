@@ -39,7 +39,7 @@
 use crate::host::{HostDescriptor, HostError, HostValue, NativeFn, NativeFnVal, SharedHostHandle, TransferPolicy};
 use crate::value::{
     CellVal, ChannelShared, EnumTypeVal, EnumVal, EnumVariantVal, Number, RecordTypeVal,
-    RecordVal, Value, VmFunctionVal,
+    RecordVal, Value, Captures, VmFunctionVal,
 };
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
@@ -380,7 +380,7 @@ pub trait TransferResolver {
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
             name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
             proto_id: identity.proto_id,
-            captures: Rc::from(captures),
+            captures: Captures::from(captures),
             module_id: identity.module_id,
             module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: identity.source_interpreter_id,

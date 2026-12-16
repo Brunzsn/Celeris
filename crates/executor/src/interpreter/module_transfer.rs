@@ -55,7 +55,7 @@ use levitas_core::transfer::{
     DefaultTransferResolver, NativeFunctionIdentity, TransferNode, TransferResolver,
     TransferSnapshot, VmFunctionIdentity,
 };
-use levitas_core::value::{Value, VmFunctionVal};
+use levitas_core::value::{Captures, Value, VmFunctionVal};
 use levitas_core::{register_snapshot_internal_edges, release_snapshot_internal_edges};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -473,7 +473,7 @@ impl TransferResolver for DestResolver<'_> {
         let value = Value::VmFunction(Rc::new(VmFunctionVal {
             name: Some(Rc::from(name.as_str())),
             proto_id: identity.proto_id,
-            captures: Rc::from(Vec::<Option<Value>>::new()),
+            captures: Captures::Empty,
             module_id: dest_module,
             module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: self.dest_interpreter_id,
@@ -493,7 +493,7 @@ impl TransferResolver for DestResolver<'_> {
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
             name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
             proto_id: identity.proto_id,
-            captures: Rc::from(captures),
+            captures: Captures::from(captures),
             module_id: dest_module,
             module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: self.dest_interpreter_id,

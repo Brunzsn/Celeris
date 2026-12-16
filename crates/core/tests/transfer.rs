@@ -4,7 +4,7 @@
 
 use levitas_core::value::{
     map_get, CellVal, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, Number,
-    RecordTypeVal, RecordVal, VmFunctionVal, NAN_MAP_KEY_MESSAGE,
+    RecordTypeVal, RecordVal, Captures, VmFunctionVal, NAN_MAP_KEY_MESSAGE,
 };
 use levitas_core::{
     register_snapshot_internal_edges, release_snapshot_internal_edges, Arity,
@@ -51,7 +51,7 @@ fn vm_function(
     Value::VmFunction(Rc::new(VmFunctionVal {
         name: name.map(Rc::from),
         proto_id,
-        captures: Rc::from(captures),
+        captures: Captures::from(captures),
         module_id,
         module_identity: None,
         interpreter_id,

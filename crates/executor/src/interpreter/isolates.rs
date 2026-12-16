@@ -26,7 +26,7 @@ use levitas_core::transfer::{
     DefaultTransferResolver, EnumTypeKey, HostTransferSnapshot, NativeFunctionIdentity, RecordTypeKey,
     TransferNode, TransferResolver, TransferSnapshot, VmFunctionIdentity,
 };
-use levitas_core::value::{EnumTypeVal, RecordTypeVal, Value, VmFunctionVal};
+use levitas_core::value::{Captures, EnumTypeVal, RecordTypeVal, Value, VmFunctionVal};
 use levitas_core::{
     materialize_snapshot_internal_edges, register_snapshot_internal_edges,
     release_snapshot_internal_edges, ChannelGraph,
@@ -982,7 +982,7 @@ impl TransferResolver for ReturnResolver {
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
             name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
             proto_id: identity.proto_id,
-            captures: Rc::from(captures),
+            captures: Captures::from(captures),
             module_id,
             module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: self.dest_interpreter_id,

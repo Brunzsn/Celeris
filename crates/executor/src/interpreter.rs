@@ -6,7 +6,7 @@ use levitas_core::host::{
     validate_exports, Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
     NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use levitas_core::value::{map_get_str, map_insert, map_insert_str, map_position, map_position_str, validate_map_key, write_repr, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
+use levitas_core::value::{map_get_str, map_insert, map_insert_str, map_position, map_position_str, validate_map_key, write_repr, Captures, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
 use levitas_core::transfer::{EnumTypeKey, NativeFunctionIdentity, RecordTypeKey, TransferResolver, TransferSnapshot, VmFunctionIdentity};
 use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
@@ -464,10 +464,10 @@ pub struct Interpreter {
     /// (#43); built once per type allocation and keyed by that allocation
     /// (weakly, so no type is kept alive by the cache).
     construct_index_cache: vm::ConstructIndexCache,
-    /// Shared empty captures slice reused by frames and capture-free
-    /// closures so frame recycling/closure creation does not allocate a
-    /// fresh empty `Rc` every time.
-    empty_captures: Rc<[Option<Value>]>,
+    /// Shared empty captures (always the Empty variant) reused as the
+    /// reset value for recycled frames and capture-free frames/
+    /// closures, so recycling never allocates a captures box (#99).
+    empty_captures: Captures,
     /// Cached immutable program snapshot shared read-only by every
     /// child isolate spawned from this program (SPEC 10.7). Rebuilt
     /// only when the compiled program table grows; child isolates
@@ -599,7 +599,7 @@ impl Interpreter {
             channel_wakes: OnceLock::new(),
             vm_protos: Vec::new(),
             construct_index_cache: vm::ConstructIndexCache::new(),
-            empty_captures: Rc::from(Vec::<Option<Value>>::new()),
+            empty_captures: Captures::Empty,
             shared_program_cache: None,
             vm_frames: Vec::new(),
             vm_frame_pool: Vec::new(),
@@ -3057,7 +3057,7 @@ impl TransferResolver for ChannelTransferResolver {
         Ok(Value::VmFunction(Rc::new(VmFunctionVal {
             name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
             proto_id: identity.proto_id,
-            captures: Rc::from(captures),
+            captures: Captures::from(captures),
             module_id,
             module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
             interpreter_id: self.dest_interpreter_id,

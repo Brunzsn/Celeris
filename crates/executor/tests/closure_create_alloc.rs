@@ -8,18 +8,24 @@
 //! identical and the difference is exactly 1,000 iterations of
 //! per-iteration allocations (minus the no-closure control delta).
 //!
-//! Design counts per closure creation (OP_MAKE_CLOSURE):
+//! Design counts per closure creation (OP_MAKE_CLOSURE), with
+//! inline Captures storage on VmFunctionVal (#99):
 //! - capture-free: 1 allocation, the Rc<VmFunctionVal> box only
-//!   (captures reuse the shared empty slice; module identity and
-//!   proto name are Rc<str> refcount bumps, no String allocation).
-//! - 1..=8 captures (including named functions): 2 allocations, the
-//!   Rc<[Option<Value>]> captures box built in one allocation from a
-//!   stack array (no temporary Vec buffer) plus the function box.
-//!   Both crates forbid unsafe_code, so the one-allocation
-//!   Rc::new_uninit_slice route (which needs unsafe slot writes) is
-//!   unavailable; the stack-array route needs no unsafe.
+//!   (Captures::Empty; module identity and proto name are Rc<str>
+//!   refcount bumps, no String allocation).
+//! - exactly 1 capture (including named functions): 1 allocation,
+//!   the box only (Captures::One inline; no captures allocation).
+//! - 2..=8 captures: 2 allocations, the Rc<[Option<Value>]> Many
+//!   box built in one allocation from a stack array (no temporary
+//!   Vec buffer) plus the function box. Both crates forbid
+//!   unsafe_code, so the one-allocation Rc::new_uninit_slice route
+//!   (which needs unsafe slot writes) is unavailable for the Many
+//!   slice; the stack-array route needs no unsafe.
 //! - more than 8 captures: 3 allocations, the documented spill
 //!   fallback (pre-sized Vec buffer + Rc copy + function box).
+//! Frame captures hold the same Captures enum, so calling a
+//! one-capture closure clones One (a handle clone, no allocation)
+//! instead of materialising an Rc slice per call.
 //!
 //! Before this fix a one-capture closure cost ~4 allocations per
 //! creation (capture Vec, Rc copy, module_identity String, function
@@ -28,7 +34,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use levitas_core::Value;
+use levitas_core::{Captures, Value, VmFunctionVal};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
@@ -132,6 +138,7 @@ const NAMED_ONE_CAPTURE: &str = "function run() {\n  k = 5\n  s = 0\n  for i in 
 
 #[test]
 fn closure_creation_allocations_and_capture_semantics() {
+    println!("size_of VmFunctionVal={} Captures={} Value={} Option<Value>={}", std::mem::size_of::<VmFunctionVal>(), std::mem::size_of::<Captures>(), std::mem::size_of::<Value>(), std::mem::size_of::<Option<Value>>());
     // ---- capture semantics (counting off) ----
     // Snapshot isolation: mutating the source local after creation does
     // not change the captured value.
@@ -162,12 +169,12 @@ fn closure_creation_allocations_and_capture_semantics() {
 
     // Capture-free: only the Rc<VmFunctionVal> box per closure.
     assert_eq!(per_1000_delta("capture_free", CAPTURE_FREE, control_delta), 1000, "capture-free closure must allocate only the function box");
-    // One capture: captures Rc slice (1) + function box (1).
-    assert_eq!(per_1000_delta("one_capture", ONE_CAPTURE, control_delta), 2000, "one-capture closure must allocate captures slice + function box only");
-    // Three captures: same two allocations (stack array, one Rc box).
+    // One capture: inline Captures::One, so only the function box.
+    assert_eq!(per_1000_delta("one_capture", ONE_CAPTURE, control_delta), 1000, "one-capture closure must allocate only the function box (inline Captures::One)");
+    // Three captures: Many Rc slice (1) + function box (1).
     assert_eq!(per_1000_delta("multi_capture", MULTI_CAPTURE, control_delta), 2000, "multi-capture closure (<=8) must allocate captures slice + function box only");
     // Named one-capture: name/module identity are Rc bumps (0 allocs).
-    assert_eq!(per_1000_delta("named_one_capture", NAMED_ONE_CAPTURE, control_delta), 2000, "named one-capture closure must not allocate name/identity Strings");
+    assert_eq!(per_1000_delta("named_one_capture", NAMED_ONE_CAPTURE, control_delta), 1000, "named one-capture closure must allocate only the function box (inline One, Rc-bump name/identity)");
     // Nine captures: documented spill fallback (Vec + Rc copy + box).
     assert_eq!(per_1000_delta("nine_captures", NINE_CAPTURES, control_delta), 3000, "nine-capture closure must use the Vec-spill fallback (3 allocations)");
 }
