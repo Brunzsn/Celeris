@@ -364,6 +364,97 @@ await main()
         r#"[[99, 99, true, false, 10], [false, true], [101, 900, false], ["42"], [true, [true, "x"]], [1, 2, true, "Point"]]"#
     );
 }
+#[test]
+fn channel_transfer_many_record_and_enum_types_rebind_to_destination() {
+    // Structural scaling (issue #62): 128 distinct record types and
+    // 128 distinct enum types (256 total) cross a channel message in
+    // one transfer. Record/enum equality is allocation identity
+    // (Rc::ptr_eq on the type), so whole-list equality against
+    // freshly constructed destination values proves every received
+    // type rebound to the destination allocation through the
+    // hash-keyed registry. No timing assertion (flaky); at this size
+    // the former quadratic registry build and per-node linear
+    // resolver scans would each perform 256*256 comparisons.
+    let mut interp = interp();
+    let mut decls = String::new();
+    let mut values = String::new();
+    for i in 0..128 {
+        decls.push_str(&format!("record R{i} {{ x, y }}\n"));
+        decls.push_str(&format!("enum E{i} {{ A, B {{ x }} }}\n"));
+        if i > 0 {
+            values.push_str(", ");
+        }
+        values.push_str(&format!("R{i} {{ x: {i}, y: {i} }}"));
+        values.push_str(", ");
+        if i % 2 == 0 {
+            values.push_str(&format!("E{i}.A"));
+        } else {
+            values.push_str(&format!("E{i}.B {{ x: {i} }}"));
+        }
+    }
+    let src = format!(
+        "from std.channel import channel\nfrom std.task import spawn\n{decls}function make_all() {{ return [{values}] }}\nasync function main() {{\n    ch = channel(1)\n    s = ch.send(make_all())\n    spawn(s)\n    pair = await ch.receive()\n    got = pair[1]\n    exp = make_all()\n    return [got == exp, got[0].x, got[2].x]\n}}\nawait main()\n"
+    );
+    let v = eval_repr(&mut interp, &src);
+    assert_eq!(v, "[true, 0, 1]");
+}
+#[test]
+fn channel_transfer_duplicate_alias_and_enum_name_edges() {
+    // Duplicate alias: PointAlias holds the same record type value as
+    // Point, so both received type values are the one destination
+    // allocation (RecordType equality is Rc identity). Same
+    // variants, different enum names: E1 and E2 stay distinct types
+    // even with equal variant names and field values.
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.task import spawn
+record Point { x, y }
+PointAlias = Point
+enum E1 { A, B { x } }
+enum E2 { A, B { x } }
+async function main() {
+    ch = channel(1)
+    payload = [Point, PointAlias, Point { x: 1, y: 2 }, E1.B { x: 1 }, E2.B { x: 1 }]
+    s = ch.send(payload)
+    spawn(s)
+    pair = await ch.receive()
+    got = pair[1]
+    exp = [Point, PointAlias, Point { x: 1, y: 2 }, E1.B { x: 1 }, E2.B { x: 1 }]
+    return [got == exp, got[0] == got[1], got[3] == got[4]]
+}
+await main()
+"##,
+    );
+    assert_eq!(v, "[true, true, false]");
+}
+#[test]
+fn channel_transfer_enum_same_name_different_variants_stay_distinct() {
+    // Modules c and d each declare a distinct enum named Kind with
+    // different variants. Received values must rebind by the full
+    // canonical key (name + variants/fields), not by name alone.
+    let project = TempProject::new("channel-enum-same-name");
+    project.write(
+        "c.lv",
+        "enum Kind { A }\nfunction make() { return Kind.A }\n",
+    );
+    project.write(
+        "d.lv",
+        "enum Kind { A, B }\nfunction make() { return Kind.B }\n",
+    );
+    project.write(
+        "main.lv",
+        "import c\nimport d\nfrom std.channel import channel\nfrom std.task import spawn\nasync function main() {\n    ch = channel(1)\n    s = ch.send([c.make(), d.make()])\n    spawn(s)\n    pair = await ch.receive()\n    got = pair[1]\n    return [got == [c.Kind.A, d.Kind.B], got[0] == d.Kind.A]\n}\nresult = await main()\n",
+    );
+    let mut interp = interp();
+    interp
+        .run_entry_file(&project.entry())
+        .expect("entry should run");
+    let result = interp.get_global("result").expect("result global");
+    assert_eq!(result.repr(), "[true, false]");
+}
 
 #[test]
 fn transfer_rejections_are_atomic_task_errors() {

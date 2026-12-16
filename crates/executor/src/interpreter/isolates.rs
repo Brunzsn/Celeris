@@ -26,12 +26,12 @@ use levitas_core::transfer::{
     DefaultTransferResolver, EnumTypeKey, HostTransferSnapshot, NativeFunctionIdentity, RecordTypeKey,
     TransferNode, TransferResolver, TransferSnapshot, VmFunctionIdentity,
 };
-use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value, VmFunctionVal};
+use levitas_core::value::{EnumTypeVal, RecordTypeVal, Value, VmFunctionVal};
 use levitas_core::{
     materialize_snapshot_internal_edges, register_snapshot_internal_edges,
     release_snapshot_internal_edges, ChannelGraph,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -536,23 +536,27 @@ impl Interpreter {
     /// identity (records/enums compare by allocation identity).
     pub(crate) fn parent_type_registry(
         &self,
-    ) -> (Vec<(RecordTypeKey, Rc<RecordTypeVal>)>, Vec<(EnumTypeKey, Rc<EnumTypeVal>)>) {
-        let mut records: Vec<(RecordTypeKey, Rc<RecordTypeVal>)> = Vec::new();
-        let mut enums: Vec<(EnumTypeKey, Rc<EnumTypeVal>)> = Vec::new();
-        let visit = |value: &Value, records: &mut Vec<(RecordTypeKey, Rc<RecordTypeVal>)>, enums: &mut Vec<(EnumTypeKey, Rc<EnumTypeVal>)>| {
+    ) -> (HashMap<RecordTypeKey, Rc<RecordTypeVal>>, HashMap<EnumTypeKey, Rc<EnumTypeVal>>) {
+        // Hash-indexed by the canonical nominal keys (RecordTypeKey
+        // equality; EnumTypeKey name + variants/fields equality).
+        // entry().or_insert keeps the FIRST destination type
+        // encountered in the traversal below for a duplicate key,
+        // exactly the allocation the former linear scan found first,
+        // so duplicate aliases from several modules still dedupe to
+        // one destination type identity.
+        let mut records: HashMap<RecordTypeKey, Rc<RecordTypeVal>> = HashMap::new();
+        let mut enums: HashMap<EnumTypeKey, Rc<EnumTypeVal>> = HashMap::new();
+        let visit = |value: &Value, records: &mut HashMap<RecordTypeKey, Rc<RecordTypeVal>>, enums: &mut HashMap<EnumTypeKey, Rc<EnumTypeVal>>| {
             match value {
                 Value::RecordType(t) => {
-                    let key = RecordTypeKey::from_type(t);
-                    if !records.iter().any(|(k, _)| *k == key) {
-                        records.push((key, t.clone()));
-                    }
+                    records
+                        .entry(RecordTypeKey::from_type(t))
+                        .or_insert_with(|| t.clone());
                 }
                 Value::EnumType(t) => {
-                    let key = EnumTypeKey::from_type(t);
-                    let exists = enums.iter().any(|(k, _)| k.name == key.name && variants_match(&k.variants, &key.variants));
-                    if !exists {
-                        enums.push((key, t.clone()));
-                    }
+                    enums
+                        .entry(EnumTypeKey::from_type(t))
+                        .or_insert_with(|| t.clone());
                 }
                 _ => {}
             }
@@ -578,12 +582,16 @@ impl Interpreter {
     ) -> Result<Value, HostError> {
         // Freshly initialize (once) in this isolate each native module
         // the result references, then rebind by module/export identity.
+        // The HashSet dedupes in O(1) per node; the Vec keeps
+        // first-encounter order, preserving the initialization and
+        // first-error order of the former linear contains() scan.
+        let mut native_seen: HashSet<String> = HashSet::new();
         let mut native_names: Vec<String> = Vec::new();
         let mut env_bound: HashMap<(usize, String, usize), Value> = HashMap::new();
         for node in snapshot.nodes() {
             match node {
                 TransferNode::NativeFunction(identity) => {
-                    if !native_names.contains(&identity.module) {
+                    if native_seen.insert(identity.module.clone()) {
                         native_names.push(identity.module.clone());
                     }
                 }
@@ -903,11 +911,6 @@ fn validate_spawn_host_restores(snapshot: &TransferSnapshot) -> Result<(), HostE
     Ok(())
 }
 
-fn variants_match(a: &[EnumVariantVal], b: &[EnumVariantVal]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(x, y)| x.name == y.name && x.fields == y.fields)
-}
-
 /// Parent-side resolver for values returned from a child isolate:
 /// user functions rebind to the parent's source module ids, native
 /// functions to the parent's freshly initialized exports.
@@ -921,26 +924,26 @@ struct ReturnResolver {
     /// parent's own binding.
     env_bound: HashMap<(usize, String, usize), Value>,
     native_exports: HashMap<String, HashMap<String, Value>>,
-    record_types: Vec<(RecordTypeKey, Rc<RecordTypeVal>)>,
-    enum_types: Vec<(EnumTypeKey, Rc<EnumTypeVal>)>,
+    record_types: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
+    enum_types: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
 }
 
 impl TransferResolver for ReturnResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
         Ok(self
             .record_types
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, t)| t.clone())
+            .get(key)
+            .cloned()
             .unwrap_or_else(|| key.to_type()))
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
+        // EnumTypeKey equality is the canonical nominal match
+        // (name + variant names and field-name lists, in order).
         Ok(self
             .enum_types
-            .iter()
-            .find(|(k, _)| k.name == key.name && variants_match(&k.variants, &key.variants))
-            .map(|(_, t)| t.clone())
+            .get(key)
+            .cloned()
             .unwrap_or_else(|| key.to_type()))
     }
 

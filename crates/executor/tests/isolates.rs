@@ -1387,6 +1387,112 @@ await main()
     assert_eq!(v, "[true, true]");
 }
 #[test]
+fn returned_many_record_and_enum_types_rebind_to_parent_identities() {
+    let _serial = serial_lock();
+    // Structural scaling (issue #62): 128 distinct record types and
+    // 128 distinct enum types (256 total) cross the isolate boundary
+    // in one result. Record/enum equality is allocation identity
+    // (Rc::ptr_eq on the type), so whole-list equality against
+    // parent-constructed values proves every type rebound to its
+    // parent allocation through the hash-keyed registry. No timing
+    // assertion (flaky); at this size the former quadratic registry
+    // build and per-node linear resolver scans would each perform
+    // 256*256 key/variant comparisons.
+    let mut interp = repl_interp();
+    let mut decls = String::new();
+    let mut values = String::new();
+    for i in 0..128 {
+        decls.push_str(&format!("record R{i} {{ x, y }}\n"));
+        decls.push_str(&format!("enum E{i} {{ A, B {{ x }} }}\n"));
+        if i > 0 {
+            values.push_str(", ");
+        }
+        values.push_str(&format!("R{i} {{ x: {i}, y: {i} }}"));
+        values.push_str(", ");
+        if i % 2 == 0 {
+            values.push_str(&format!("E{i}.A"));
+        } else {
+            values.push_str(&format!("E{i}.B {{ x: {i} }}"));
+        }
+    }
+    let src = format!(
+        "from std.isolate import spawn\n{decls}function make_all() {{ return [{values}] }}\nasync function main() {{\n    got = await spawn(make_all)\n    exp = make_all()\n    return [got == exp, got[0].x, got[2].x]\n}}\nawait main()\n"
+    );
+    let v = eval_repr(&mut interp, &src);
+    assert_eq!(v, "[true, 0, 1]");
+}
+#[test]
+fn returned_enum_same_variants_different_names_stay_distinct() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+enum E1 { A, B { x } }
+enum E2 { A, B { x } }
+function make1() { return E1.B { x: 1 } }
+function make2() { return E2.B { x: 1 } }
+async function main() {
+    r1 = await spawn(make1)
+    r2 = await spawn(make2)
+    return [r1 == E1.B { x: 1 }, r2 == E2.B { x: 1 }, r1 == r2]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, true, false]");
+}
+#[test]
+fn returned_enum_same_name_different_variants_stay_distinct() {
+    let _serial = serial_lock();
+    let (_project, interp) = run_project(
+        "enum-same-name",
+        &[
+            ("c.lv", "enum Kind { A }\nfunction make() { return Kind.A }\n"),
+            (
+                "d.lv",
+                "enum Kind { A, B }\nfunction make() { return Kind.B }\n",
+            ),
+            (
+                "main.lv",
+                "import c\nimport d\nfrom std.isolate import spawn\nasync function main() {\n    rc = await spawn(c.make)\n    rd = await spawn(d.make)\n    return [rc == c.Kind.A, rd == d.Kind.B, rc == d.Kind.A]\n}\nresult = await main()\n",
+            ),
+        ],
+    );
+    let result = interp.get_global("result").expect("result global");
+    assert_eq!(result.repr(), "[true, true, false]");
+}
+#[test]
+fn duplicate_record_declarations_dedupe_to_first_destination_identity() {
+    let _serial = serial_lock();
+    // Modules a and b each declare a distinct record Point { x, y }
+    // allocation with the same nominal key; a also binds the alias
+    // PointAlias to its Point. Registry traversal encounters a's
+    // declaration first (module load order), so values from BOTH
+    // modules must rebind to a's allocation: equality is Rc identity,
+    // and a keep-last hash insertion would fail the from_b check.
+    let (_project, interp) = run_project(
+        "duplicate-point",
+        &[
+            (
+                "a.lv",
+                "record Point { x, y }\nPointAlias = Point\nfunction make() { return Point { x: 1, y: 2 } }\n",
+            ),
+            (
+                "b.lv",
+                "record Point { x, y }\nfunction make() { return Point { x: 1, y: 2 } }\n",
+            ),
+            (
+                "main.lv",
+                "import a\nimport b\nfrom std.isolate import spawn\nasync function main() {\n    from_a = await spawn(a.make)\n    from_b = await spawn(b.make)\n    direct = a.Point { x: 1, y: 2 }\n    return [from_a == direct, from_b == direct, from_a == from_b]\n}\nresult = await main()\n",
+            ),
+        ],
+    );
+    let result = interp.get_global("result").expect("result global");
+    assert_eq!(result.repr(), "[true, true, true]");
+}
+#[test]
 fn cancel_child_awaiting_gated_nested_isolate_no_lost_wake() {
     let _serial = serial_lock();
     let mut interp = repl_interp();
