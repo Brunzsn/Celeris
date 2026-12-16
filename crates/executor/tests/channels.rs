@@ -912,6 +912,38 @@ fn waiting_on_empty_open_channel_deadlocks_without_spinning() {
 }
 
 #[test]
+fn many_distinct_local_channel_waits_deadlock() {
+    // Structural scaling guard (#59): W tasks suspended on W distinct
+    // purely-local channels. The blocked-wait check dedupes channels
+    // by allocation pointer in a hash map, so reaching the deadlock
+    // outcome is linear in W; a missed external holder would hang
+    // instead of reporting the ordinary deadlock.
+    let mut interp = interp();
+    let stmts = parse(
+        r##"
+from std.channel import channel
+from std.task import spawn
+async function recv(c) { return await c.receive() }
+tasks = []
+i = 0
+while i < 512 {
+    c = channel()
+    t = recv(c)
+    spawn(t)
+    tasks.append(t)
+    i = i + 1
+}
+await tasks[0]
+"##,
+    );
+    let err: RuntimeError = interp
+        .run_repl(&stmts)
+        .expect_err("script should fail");
+    assert_eq!(err.kind, "task");
+    assert_eq!(err.msg, "deadlock: no ready tasks");
+}
+
+#[test]
 fn cross_isolate_channel_send_receive_close_cancel_and_functions() {
     let mut interp = interp();
     let v = eval_repr(

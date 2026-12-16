@@ -1121,26 +1121,33 @@ impl Interpreter {
     /// the ordinary deadlock outcome instead of hanging.
     fn vm_has_pending_channel_waits(&self) -> bool {
         use std::collections::HashMap as StdHashMap;
-        let mut waiters_per_channel: StdHashMap<usize, u64> = StdHashMap::new();
-        let mut channels: Vec<Arc<ChannelShared>> = Vec::new();
+        use std::collections::hash_map::Entry;
+        // Distinct channels keyed by allocation pointer: one hash
+        // insert per waiting task instead of a linear scan of a
+        // deduped Vec, so the check stays linear in the number of
+        // waiting tasks however many distinct channels they wait on.
+        let mut waits: StdHashMap<usize, (Arc<ChannelShared>, u64)> = StdHashMap::new();
         for runtime in self.tasks.values() {
             let Ok(t) = runtime.try_borrow() else { continue };
             if let Some(wait) = &t.channel_wait {
                 let key = Arc::as_ptr(&wait.channel) as usize;
-                *waiters_per_channel.entry(key).or_insert(0) += 1;
-                if !channels.iter().any(|c| Arc::ptr_eq(c, &wait.channel)) {
-                    channels.push(wait.channel.clone());
+                match waits.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert((wait.channel.clone(), 1));
+                    }
+                    Entry::Occupied(mut entry) => {
+                        entry.get_mut().1 += 1;
+                    }
                 }
             }
         }
-        for channel in channels {
-            let key = Arc::as_ptr(&channel) as usize;
+        for (key, (channel, waiters)) in waits {
             let tracked_wrappers = self
                 .live_channels
                 .get(&key)
                 .map(|tracked| tracked.wrappers.len() as u64)
                 .unwrap_or(0);
-            let local_accounted = tracked_wrappers + waiters_per_channel.get(&key).copied().unwrap_or(0);
+            let local_accounted = tracked_wrappers + waiters;
             if channel.external_ref_count() > local_accounted {
                 return true;
             }
