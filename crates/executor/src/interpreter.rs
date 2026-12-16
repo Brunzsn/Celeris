@@ -7820,4 +7820,123 @@ try { getlist().append(x=mark(1)) } catch e { r = e.message }
         }
         assert_eq!(short(&deep), format!("{}...", "[".repeat(40)));
     }
+
+    // #105: results of the shared `range()` template cache must
+    // be indistinguishable from fresh lists under every script
+    // mutation path (global place, function-local fast path,
+    // nested places, sort, `copy()`). The sibling result and a
+    // later `range()` for the same spec are asserted unchanged
+    // in every case.
+    #[test]
+    fn range_template_results_independent_under_script_mutation() {
+        // append / push / extend / insert (global place path).
+        assert_eq!(
+            eval_repr("xs = range(5)\nys = range(5)\nxs.append(9)\n[xs, ys]"),
+            "[[0, 1, 2, 3, 4, 9], [0, 1, 2, 3, 4]]"
+        );
+        assert_eq!(
+            eval_repr("xs = range(5)\nys = range(5)\nxs.push(9)\nxs.extend([10])\nxs.insert(0, -1)\n[xs, ys]"),
+            "[[-1, 0, 1, 2, 3, 4, 9, 10], [0, 1, 2, 3, 4]]"
+        );
+        // Index assignment and compound index assignment
+        // (`set_final` after a COW descend).
+        assert_eq!(
+            eval_repr("xs = range(5)\nys = range(5)\nxs[0] = 99\n[xs, ys]"),
+            "[[99, 1, 2, 3, 4], [0, 1, 2, 3, 4]]"
+        );
+        assert_eq!(
+            eval_repr("xs = range(5)\nys = range(5)\nxs[1] += 10\n[xs, ys]"),
+            "[[0, 11, 2, 3, 4], [0, 1, 2, 3, 4]]"
+        );
+        // pop / remove / clear.
+        assert_eq!(
+            eval_repr("xs = range(5)\nys = range(5)\np = xs.pop()\n[p, xs, ys]"),
+            "[4, [0, 1, 2, 3], [0, 1, 2, 3, 4]]"
+        );
+        assert_eq!(
+            eval_repr("xs = range(5)\nys = range(5)\nxs.remove(1)\n[xs, ys]"),
+            "[[0, 2, 3, 4], [0, 1, 2, 3, 4]]"
+        );
+        assert_eq!(
+            eval_repr("xs = range(5)\nys = range(5)\nxs.clear()\n[xs, ys]"),
+            "[[], [0, 1, 2, 3, 4]]"
+        );
+        // sort through the Place path replaces the sorted
+        // variable's value; the sibling keeps the original
+        // (descending) order, with and without a key function.
+        assert_eq!(
+            eval_repr("xs = range(5, 0, -1)\nys = range(5, 0, -1)\nxs.sort()\n[xs, ys]"),
+            "[[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]]"
+        );
+        assert_eq!(
+            eval_repr("xs = range(5)\nys = range(5)\nxs.sort((x) => 0 - x)\n[xs, ys]"),
+            "[[4, 3, 2, 1, 0], [0, 1, 2, 3, 4]]"
+        );
+        // Sorting a temporary range result discards the sorted
+        // copy (existing value-receiver semantics) and leaves
+        // every other result untouched.
+        assert_eq!(
+            eval_repr("xs = range(5, 0, -1)\nrange(5, 0, -1).sort()\nxs"),
+            "[5, 4, 3, 2, 1]"
+        );
+        // Nested places: mutating the nested range result
+        // COW-clones it; a fresh `range(3)` is unaffected.
+        assert_eq!(
+            eval_repr("outer = [range(3)]\nouter[0].append(9)\n[outer, range(3)]"),
+            "[[[0, 1, 2, 9]], [0, 1, 2]]"
+        );
+        assert_eq!(
+            eval_repr("outer = [range(3)]\nouter[0][1] = 99\n[outer, range(3)]"),
+            "[[[0, 99, 2]], [0, 1, 2]]"
+        );
+        // `copy()` shares the `Rc`; mutating the copy leaves
+        // the original and the template untouched.
+        assert_eq!(
+            eval_repr("xs = range(4)\nys = xs.copy()\nys.append(9)\n[xs, ys, range(4)]"),
+            "[[0, 1, 2, 3], [0, 1, 2, 3, 9], [0, 1, 2, 3]]"
+        );
+        // Function locals take the VM local fast path for
+        // mutating methods and the local place-assignment path.
+        assert_eq!(
+            eval_repr("function make() { xs = range(5); xs.append(9); xs[0] = 99; return xs }\n[make(), range(5)]"),
+            "[[99, 1, 2, 3, 4, 9], [0, 1, 2, 3, 4]]"
+        );
+        // A closure producing its own range result per call:
+        // both calls mutate their own result only.
+        assert_eq!(
+            eval_repr("function make() { ys = range(3); ys.append(9); return ys }\n[make(), make(), range(3)]"),
+            "[[0, 1, 2, 9], [0, 1, 2, 9], [0, 1, 2]]"
+        );
+        // Mutating a captured binding stays rejected, so a
+        // template result captured by a closure cannot be
+        // mutated through the capture at all.
+        assert_error(
+            "function outer() { xs = range(3); function inner() { xs.append(9) }; inner() }\nouter()",
+            "cannot mutate captured binding 'xs' (captured by value; use a cell)"
+        );
+        // Empty template: appending to one empty result leaves
+        // every other empty shape empty.
+        assert_eq!(
+            eval_repr("xs = range(0)\nys = range(5, 5)\nxs.append(1)\n[xs, ys]"),
+            "[[1], []]"
+        );
+        // Type, equality and repr are exactly as for a fresh
+        // list literal.
+        assert_eq!(eval_repr("type(range(3))"), "\"list\"");
+        assert_eq!(eval_repr("range(3) == [0, 1, 2]"), "true");
+        assert_eq!(eval_repr("range(0) == []"), "true");
+        assert_eq!(eval_repr("range(3)"), "[0, 1, 2]");
+        // Iterating a range result snapshots its `Rc` handle
+        // (`OP_FOR_PREPARE`): appending to the variable during
+        // iteration COW-clones, so the snapshot still yields
+        // exactly the original three elements.
+        assert_eq!(
+            eval_repr("r = range(3)\ns = 0\nfor x in r { r.append(9); s += x }\n[s, r, range(3)]"),
+            "[3, [0, 1, 2, 9, 9, 9], [0, 1, 2]]"
+        );
+        // The counted `for i in range(...)` fast path is
+        // untouched and still never materializes a list.
+        assert_eq!(eval_repr("s = 0\nfor i in range(5) { s += i }\ns"), "10");
+        assert_eq!(eval_repr("s = 0\nfor i in range(5, 0, -1) { s += i }\ns"), "15");
+    }
 }
