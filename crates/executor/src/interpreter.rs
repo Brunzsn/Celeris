@@ -1317,7 +1317,7 @@ impl Interpreter {
                         || (tasks_keys.contains(&c.key)
                             && !(c.completed && c.unobserved_error.is_none()))
                 });
-                t.waiters.retain(|w| tasks_keys.contains(w));
+                t.waiters.retain_alive(&tasks_keys);
                 // Rebuild this owner incomplete-child set from the
                 // retained entries (#51 F1). This prune already
                 // scans every children list, so the rebuild adds no
@@ -1394,11 +1394,20 @@ impl Interpreter {
         if matches!(t.state, vm::TaskState::Running) {
             return false;
         }
-        for waiter in &t.waiters {
-            self.nursery_evictable_owner_steps += 1;
-            if self.tasks.contains_key(waiter) {
-                return false;
+        let mut steps = 0;
+        let mut live_waiter = false;
+        t.waiters.any(&mut |waiter| {
+            steps += 1;
+            if self.tasks.contains_key(&waiter) {
+                live_waiter = true;
+                true
+            } else {
+                false
             }
+        });
+        self.nursery_evictable_owner_steps += steps;
+        if live_waiter {
+            return false;
         }
         if matches!(t.state, vm::TaskState::Completed) {
             return true;
@@ -3092,9 +3101,7 @@ impl CycleNode {
             if let Some(p) = &t.pending_await {
                 f(p.target);
             }
-            for waiter in &t.waiters {
-                f(*waiter);
-            }
+            t.waiters.for_each(f);
             for child in &t.children {
                 if !child.completed {
                     f(child.key);

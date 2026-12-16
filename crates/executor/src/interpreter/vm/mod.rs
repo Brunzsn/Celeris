@@ -446,6 +446,133 @@ pub(crate) struct ModuleInitProgress {
     pub result: Value,
 }
 
+/// Ordered waiter set for one task (issue #53): the keys of tasks
+/// suspended at `await` on this target, in registration order.
+/// Membership is a hash lookup, registration appends at the tail,
+/// and removal unlinks in O(1) without disturbing the remaining
+/// order, so registering, cancelling, or completing W waiters is
+/// linear overall instead of rescanning a `Vec` per operation. A
+/// doubly-linked list keyed by task key provides both the set and
+/// the FIFO wake order.
+#[derive(Debug, Default)]
+pub(crate) struct TaskWaiters {
+    links: HashMap<usize, WaiterLink>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WaiterLink {
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+impl TaskWaiters {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register `key` at the tail; returns false without changing
+    /// anything when `key` is already waiting (duplicate suppression).
+    pub(crate) fn register(&mut self, key: usize) -> bool {
+        if self.links.contains_key(&key) {
+            return false;
+        }
+        let prev = self.tail;
+        self.links.insert(key, WaiterLink { prev, next: None });
+        match prev {
+            Some(p) => {
+                if let Some(link) = self.links.get_mut(&p) {
+                    link.next = Some(key);
+                }
+            }
+            None => self.head = Some(key),
+        }
+        self.tail = Some(key);
+        true
+    }
+
+    /// Unlink `key` if present (cancellation / eviction), preserving
+    /// the registration order of every remaining waiter.
+    pub(crate) fn remove(&mut self, key: usize) -> bool {
+        let Some(link) = self.links.remove(&key) else {
+            return false;
+        };
+        match link.prev {
+            Some(p) => {
+                if let Some(prev) = self.links.get_mut(&p) {
+                    prev.next = link.next;
+                }
+            }
+            None => self.head = link.next,
+        }
+        match link.next {
+            Some(n) => {
+                if let Some(next) = self.links.get_mut(&n) {
+                    next.prev = link.prev;
+                }
+            }
+            None => self.tail = link.prev,
+        }
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.links.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    /// Drop every waiter not in `live` (bookkeeping prune after task
+    /// eviction), preserving the survivor order.
+    pub(crate) fn retain_alive(&mut self, live: &HashSet<usize>) {
+        let mut dead = Vec::new();
+        let mut cur = self.head;
+        while let Some(key) = cur {
+            cur = self.links.get(&key).and_then(|link| link.next);
+            if !live.contains(&key) {
+                dead.push(key);
+            }
+        }
+        for key in dead {
+            self.remove(key);
+        }
+    }
+
+    pub(crate) fn for_each(&self, f: &mut dyn FnMut(usize)) {
+        let mut cur = self.head;
+        while let Some(key) = cur {
+            f(key);
+            cur = self.links.get(&key).and_then(|link| link.next);
+        }
+    }
+
+    /// Whether any waiter satisfies `pred`, examined in
+    /// registration order; stops at the first match (the nursery
+    /// evictable check relies on this early exit for its O(1) cost).
+    pub(crate) fn any(&self, pred: &mut dyn FnMut(usize) -> bool) -> bool {
+        let mut cur = self.head;
+        while let Some(key) = cur {
+            if pred(key) {
+                return true;
+            }
+            cur = self.links.get(&key).and_then(|link| link.next);
+        }
+        false
+    }
+
+    /// Every waiter key in registration (wake) order.
+    pub(crate) fn into_ordered_vec(self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.links.len());
+        let mut cur = self.head;
+        while let Some(key) = cur {
+            cur = self.links.get(&key).and_then(|link| link.next);
+            out.push(key);
+        }
+        out
+    }
+}
+
 /// Scheduler-owned state for one task handle (SPEC 6.7). Frames are the
 /// suspended segment while the task is not running; outcomes are cached
 /// here so every alias of the handle observes the same one-shot result.
@@ -458,7 +585,7 @@ pub(crate) struct TaskRuntime {
     pub frames: Vec<Frame>,
     pub owner: Option<usize>,
     pub children: Vec<ChildEntry>,
-    pub waiters: Vec<usize>,
+    pub waiters: TaskWaiters,
     pub outcome: Option<Result<Value, RuntimeError>>,
     pub pending_await: Option<PendingAwait>,
     /// Suspended std.channel operation (SPEC 10.7): present while the
@@ -609,5 +736,84 @@ mod tests {
         let _ = cache.record_index(&gone);
         drop(gone);
         assert!(cache.records[&gone_key].0.upgrade().is_none());
+    }
+
+    #[test]
+    fn task_waiters_duplicate_remove_and_reregister_order_53() {
+        // #53: duplicate registration is suppressed, cancellation
+        // unlinks without disturbing the remaining registration
+        // (wake) order, and re-registering a removed key appends it
+        // at the tail rather than reviving its old position.
+        fn ordered(waiters: &TaskWaiters) -> Vec<usize> {
+            let mut out = Vec::new();
+            waiters.for_each(&mut |key| out.push(key));
+            out
+        }
+        let mut waiters = TaskWaiters::new();
+        assert!(waiters.register(10));
+        assert!(waiters.register(20));
+        assert!(waiters.register(30));
+        assert!(!waiters.register(20));
+        assert!(!waiters.register(10));
+        assert_eq!(ordered(&waiters), vec![10, 20, 30]);
+        // Early-exit search examines in order and stops at the match.
+        let mut examined = 0;
+        assert!(waiters.any(&mut |key| {
+            examined += 1;
+            key == 20
+        }));
+        assert_eq!(examined, 2);
+        assert!(!waiters.any(&mut |key| {
+            examined += 1;
+            key == 99
+        }));
+        assert_eq!(examined, 5);
+        // Middle unlink (the cancellation path), then tail re-append.
+        assert!(waiters.remove(20));
+        assert!(!waiters.remove(20));
+        assert_eq!(ordered(&waiters), vec![10, 30]);
+        assert!(waiters.register(20));
+        assert_eq!(ordered(&waiters), vec![10, 30, 20]);
+        // Head, tail, and single-element unlinks.
+        assert!(waiters.remove(10));
+        assert_eq!(ordered(&waiters), vec![30, 20]);
+        assert!(waiters.remove(20));
+        assert_eq!(ordered(&waiters), vec![30]);
+        assert!(waiters.remove(30));
+        assert_eq!(ordered(&waiters), Vec::<usize>::new());
+        assert!(!waiters.remove(30));
+        assert!(waiters.register(30));
+        assert_eq!(waiters.into_ordered_vec(), vec![30]);
+    }
+
+    #[test]
+    fn task_waiters_many_registrations_retain_alive_and_clear_53() {
+        // #53 scaling, structural (no wall-clock assertion): 5000
+        // registrations on one target each take the hash-membership
+        // path and append at the tail, and the completion drain
+        // replays exactly that order. The previous Vec::contains
+        // guard rescanned the whole list per registration.
+        const W: usize = 5000;
+        fn ordered(waiters: &TaskWaiters) -> Vec<usize> {
+            let mut out = Vec::new();
+            waiters.for_each(&mut |key| out.push(key));
+            out
+        }
+        let mut waiters = TaskWaiters::new();
+        for key in 0..W {
+            assert!(waiters.register(key));
+        }
+        assert!(!waiters.register(0));
+        assert!(!waiters.register(W - 1));
+        assert_eq!(ordered(&waiters), (0..W).collect::<Vec<_>>());
+        // Prune path: only live keys survive, in order.
+        let live: HashSet<usize> = (0..W).filter(|key| key % 2 == 0).collect();
+        waiters.retain_alive(&live);
+        assert_eq!(ordered(&waiters), (0..W).filter(|key| key % 2 == 0).collect::<Vec<_>>());
+        // Clear path (runtime eviction), then registration restarts.
+        waiters.clear();
+        assert_eq!(ordered(&waiters), Vec::<usize>::new());
+        assert!(waiters.register(7));
+        assert_eq!(waiters.into_ordered_vec(), vec![7]);
     }
 }
