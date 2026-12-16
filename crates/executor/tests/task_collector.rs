@@ -568,7 +568,7 @@ fn unobserved_child_error_survives_child_eviction() {
     // forces scoped sweeps that evict the completed child runtime
     // (proven by bag[0] == 1: the child's cell cycle was collected)
     // before the owner closes; the owner must still fail with the
-    // child's error, recorded as plain strings in its ChildEntry.
+    // child's error, recorded as plain strings in its owned-child entry.
     let v = run_value(&mut interp, r#"
 from std.task import spawn, yield_now
 from std.cell import cell

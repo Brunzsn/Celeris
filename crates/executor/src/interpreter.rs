@@ -399,10 +399,12 @@ pub struct Interpreter {
     // cost O(1) root pops instead of rescanning the shared graph.
     deep_registration_nodes_visited: u64,
     // Per-owner incomplete-child key sets (#51 F1): owner -> keys
-    // whose ChildEntry is still incomplete. Maintained at attach,
-    // completion, mark-observed, and bookkeeping pruning so the
-    // nursery evictable check is an O(1) lookup, never a scan of
-    // the owner children list (which grows with retained children).
+    // whose owned-child entry is still incomplete. Maintained at
+    // attach, completion, mark-observed, and bookkeeping pruning
+    // (#38: pruning removes dropped incomplete keys from the set
+    // instead of rebuilding it by rescanning) so the nursery
+    // evictable check is an O(1) lookup, never a scan of the owner
+    // children list (which grows with retained children).
     incomplete_owned_children: HashMap<usize, HashSet<usize>>,
     nursery_evictable_evaluations: u64,
     nursery_evictable_owner_steps: u64,
@@ -1407,26 +1409,31 @@ impl Interpreter {
         let tasks_keys: HashSet<usize> = self.tasks.keys().copied().collect();
         for (key, runtime) in self.tasks.iter() {
             if let Ok(mut t) = runtime.try_borrow_mut() {
-                t.children.retain(|c| {
-                    c.unobserved_error.is_some()
-                        || (tasks_keys.contains(&c.key)
-                            && !(c.completed && c.unobserved_error.is_none()))
-                });
+                // Indexed prune (#38): walks only the owner's present
+                // entries (incomplete children plus retained
+                // unobserved errors — successful/cancelled entries
+                // were released at completion), drops stale ones in
+                // O(1) each, and reports dropped incomplete keys.
+                // This runs only at full sweeps, whose collector
+                // traversal is already O(registered nodes + edges)
+                // and which #51 spaces geometrically, so visiting
+                // present bookkeeping here adds no asymptotic work
+                // beyond the sweep itself.
+                let dropped_incomplete = t.children.prune_bookkeeping(&tasks_keys);
                 t.waiters.retain_alive(&tasks_keys);
-                // Rebuild this owner incomplete-child set from the
-                // retained entries (#51 F1). This prune already
-                // scans every children list, so the rebuild adds no
-                // asymptotic work; nursery checks stay O(1).
-                let incomplete: HashSet<usize> = t
-                    .children
-                    .iter()
-                    .filter(|c| !c.completed)
-                    .map(|c| c.key)
-                    .collect();
-                if incomplete.is_empty() {
-                    self.incomplete_owned_children.remove(key);
-                } else {
-                    self.incomplete_owned_children.insert(*key, incomplete);
+                // Keep this owner's incomplete-child set (#51 F1) in
+                // step incrementally: kept incomplete entries are
+                // already in the set (maintained at attach /
+                // completion / mark-observed), so only dropped
+                // incomplete keys leave it — no rebuild rescan and
+                // no fresh HashSet allocation per owner per sweep.
+                if let Some(set) = self.incomplete_owned_children.get_mut(key) {
+                    for dropped in &dropped_incomplete {
+                        set.remove(dropped);
+                    }
+                    if set.is_empty() {
+                        self.incomplete_owned_children.remove(key);
+                    }
                 }
             }
         }
@@ -3211,11 +3218,7 @@ impl CycleNode {
                 f(p.target);
             }
             t.waiters.for_each(f);
-            for child in &t.children {
-                if !child.completed {
-                    f(child.key);
-                }
-            }
+            t.children.for_each_incomplete(f);
         }
     }
 }
