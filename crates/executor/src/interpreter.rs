@@ -324,6 +324,24 @@ pub struct Interpreter {
     channels_ever_existed: bool,
     channel_creation_epoch_seen: u64,
     channel_creations_since_sweep: usize,
+    // Generational nursery (#51): handles created since the last
+    // FULL sweep. Nursery sweeps seed discovery only from these
+    // handles, so retained handles appended to a list cost O(young)
+    // per sweep instead of O(live heap) every 16 creations. Empty
+    // (never allocated beyond the sets) for handle-free scripts.
+    nursery_cells: HashSet<usize>,
+    nursery_tasks: HashSet<usize>,
+    nursery_channels: HashSet<(usize, usize)>,
+    creations_since_full_sweep: usize,
+    next_full_sweep_threshold: usize,
+    // Nodes proven live by a recent sweep. Nursery discovery stops
+    // at these (conservative old-generation boundary): edges out of
+    // them count as external references, never as garbage. Cleared
+    // and rebuilt by every full sweep; a stale entry (address
+    // reuse) can only delay collection to the next full sweep.
+    promoted_nodes: HashSet<usize>,
+    nursery_sweep_count: u64,
+    collector_nodes_visited: u64,
     // The thread-safe channel graph this isolate registers its
     // channels in and sweeps at safepoints. One graph should be
     // shared by every isolate of a program (see `set_channel_graph`);
@@ -452,6 +470,14 @@ impl Interpreter {
             channels_ever_existed: false,
             channel_creation_epoch_seen: 0,
             channel_creations_since_sweep: 0,
+            nursery_cells: HashSet::new(),
+            nursery_tasks: HashSet::new(),
+            nursery_channels: HashSet::new(),
+            creations_since_full_sweep: 0,
+            next_full_sweep_threshold: 16,
+            promoted_nodes: HashSet::new(),
+            nursery_sweep_count: 0,
+            collector_nodes_visited: 0,
             channel_graph: OnceLock::new(),
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
@@ -589,6 +615,8 @@ impl Interpreter {
             self.live_cells.insert(ptr, Rc::downgrade(cell));
             self.cells_ever_existed = true;
             self.cell_creations_since_sweep += 1;
+            self.creations_since_full_sweep += 1;
+            self.nursery_cells.insert(ptr);
         }
     }
 
@@ -707,6 +735,8 @@ impl Interpreter {
         tracked.wrappers.insert(wrap_key, Rc::downgrade(rc));
         self.channels_ever_existed = true;
         self.channel_creations_since_sweep += 1;
+        self.creations_since_full_sweep += 1;
+        self.nursery_channels.insert((shared_key, wrap_key));
         if charge {
             shared.add_external_ref();
         }
@@ -741,6 +771,43 @@ impl Interpreter {
             }
             if tracked.wrappers.is_empty() {
                 empty_keys.push(*key);
+            }
+        }
+        for key in empty_keys {
+            self.live_channels.remove(&key);
+        }
+        let mut any_zero = false;
+        for shared in dead_shared {
+            if shared.release_external_ref().reached_zero {
+                any_zero = true;
+            }
+        }
+        any_zero
+    }
+
+    /// Nursery variant of the plain-death channel prune (#51): only
+    /// wrappers created since the last full sweep are inspected, so
+    /// retained channels cost O(young), not O(live channels), per
+    /// sweep. Older wrappers that die plainly are released by the
+    /// next full sweep (or an explicit collection), exactly once.
+    fn prune_dead_young_channel_wrappers(&mut self) -> bool {
+        if self.nursery_channels.is_empty() {
+            return false;
+        }
+        let young = std::mem::take(&mut self.nursery_channels);
+        let mut dead_shared: Vec<Arc<ChannelShared>> = Vec::new();
+        let mut empty_keys: Vec<usize> = Vec::new();
+        for (shared_key, wrap_key) in young {
+            let Some(tracked) = self.live_channels.get_mut(&shared_key) else { continue };
+            let alive = matches!(tracked.wrappers.get(&wrap_key), Some(w) if w.upgrade().is_some());
+            if alive {
+                continue;
+            }
+            if tracked.wrappers.remove(&wrap_key).is_some() {
+                dead_shared.push(tracked.shared.clone());
+            }
+            if tracked.wrappers.is_empty() {
+                empty_keys.push(shared_key);
             }
         }
         for key in empty_keys {
@@ -1129,6 +1196,22 @@ impl Interpreter {
         self.cell_sweep_count
     }
 
+    /// How many nursery (young-generation) sweeps have run (#51).
+    /// Nursery sweeps only seed discovery from handles created
+    /// since the last full sweep; full sweeps are counted by
+    /// cell_sweep_count / scoped_sweep_count.
+    pub fn nursery_sweep_count(&self) -> u64 {
+        self.nursery_sweep_count
+    }
+
+    /// Deterministic total of graph nodes ever inserted into the
+    /// scoped collector's working map, across nursery and full
+    /// sweeps (#51 scaling diagnostic; the old every-16-creations
+    /// full sweep made this quadratic for retained handles).
+    pub fn scoped_collector_nodes_visited(&self) -> u64 {
+        self.collector_nodes_visited
+    }
+
     /// Number of tasks whose runtime is still registered. Completed
     /// tasks whose handle is no longer referenced by any value (the
     /// registry runtime's own handle is the only remaining strong
@@ -1191,6 +1274,10 @@ impl Interpreter {
     /// has been evicted: the entry carries the plain kind/message
     /// RuntimeError, so the owner still fails with the earliest such
     /// error at scope close when no child handle remains anywhere.
+    /// Runs only at full sweeps (#51): nursery sweeps never evict a
+    /// task with a registered incomplete owner or waiter, and any
+    /// stale key entries left by nursery evictions are removed
+    /// here at the next (geometrically spaced) full sweep.
     fn prune_task_bookkeeping(&mut self, _evicted: &[usize]) {
         let tasks_keys: HashSet<usize> = self.tasks.keys().copied().collect();
         for runtime in self.tasks.values() {
@@ -1214,8 +1301,58 @@ impl Interpreter {
     }
 
     /// Alias naming the unified scoped sweep counter (cells + tasks).
+    /// Counts full sweeps only; nursery sweeps are counted
+    /// separately by nursery_sweep_count (#51).
     pub fn scoped_sweep_count(&self) -> u64 {
         self.cell_sweep_count
+    }
+
+    /// Reset the full-sweep pacer after a full sweep (#51): the next
+    /// full sweep is due after at least as many new creations as
+    /// there are registered handles (minimum 16), so full-heap work
+    /// is geometrically spaced and amortizes to O(1) per creation.
+    /// Nursery membership resets here; discovery in the next nursery
+    /// sweeps starts from handles created after this point.
+    fn finish_full_sweep_pacing(&mut self) {
+        self.creations_since_full_sweep = 0;
+        let registered = self
+            .live_cells
+            .len()
+            .saturating_add(self.tasks.len())
+            .saturating_add(self.live_channels.len());
+        self.next_full_sweep_threshold = registered.max(16);
+        self.nursery_cells.clear();
+        self.nursery_tasks.clear();
+        self.nursery_channels.clear();
+    }
+
+    /// Whether a garbage task found by a nursery sweep may be
+    /// evicted without stranding a key-edge dependent the nursery
+    /// did not discover (#51): not current/queued/running, no
+    /// registered waiter still awaits it, and its registered owner
+    /// (if any) no longer tracks it as an incomplete child (a
+    /// completed entry keeps only its standalone error value, which
+    /// the owner retains independently of this runtime).
+    fn nursery_task_evictable(&self, key: usize, runtime: &Rc<RefCell<vm::TaskRuntime>>) -> bool {
+        if self.current_task == Some(key) || self.queued_tasks.contains(&key) {
+            return false;
+        }
+        let Ok(t) = runtime.try_borrow() else { return false };
+        if matches!(t.state, vm::TaskState::Running) {
+            return false;
+        }
+        if t.waiters.iter().any(|w| self.tasks.contains_key(w)) {
+            return false;
+        }
+        if let Some(owner) = t.owner {
+            if let Some(owner_runtime) = self.tasks.get(&owner) {
+                let Ok(o) = owner_runtime.try_borrow() else { return false };
+                if o.children.iter().any(|c| c.key == key && !c.completed) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1223,10 +1360,21 @@ impl Interpreter {
         if self.cell_creations_since_sweep < 16 && self.task_creations_since_sweep < 16 && self.channel_creations_since_sweep < 16 {
             return;
         }
-        if self.live_cells.is_empty() && !self.has_user_tasks() && self.live_channels.is_empty() {
-            return;
+        // Two-tier pacing (#51): small heaps keep the exact legacy
+        // full-sweep timing (a full sweep costs O(registered), a
+        // bounded constant there). Large heaps run nursery sweeps
+        // seeded only from handles created since the last full
+        // sweep, with full sweeps geometrically respaced by
+        // finish_full_sweep_pacing, so retained handles appended
+        // to a list no longer cost a full-heap sweep every 16
+        // creations. Forced collection always runs the full sweep.
+        let registered = self.live_cells.len() + self.tasks.len() + self.live_channels.len();
+        if registered <= 128 || self.creations_since_full_sweep >= self.next_full_sweep_threshold {
+            self.collect_scoped_cycles();
+        } else {
+            let (cells, tasks) = self.collect_scoped_cycles_inner_impl(false);
+            let _ = (cells, tasks);
         }
-        self.collect_scoped_cycles();
     }
 
     /// Collection safepoint (SPEC 10.7): statement boundaries (the VM's
@@ -1253,14 +1401,14 @@ impl Interpreter {
     /// how many unreachable shared handles (cells + tasks) were
     /// reclaimed. Kept under its historical name; the sweep is unified.
     pub fn collect_cell_cycles(&mut self) -> usize {
-        self.collect_scoped_cycles_inner().0
+        self.collect_scoped_cycles_inner_impl(true).0
     }
 
     /// Unified scoped sweep: returns cells + user tasks reclaimed.
     /// Internal root/wrapper tasks are evicted silently and never
     /// counted, so historical cell-only counts are preserved.
     pub fn collect_scoped_cycles(&mut self) -> usize {
-        let (cells, tasks) = self.collect_scoped_cycles_inner();
+        let (cells, tasks) = self.collect_scoped_cycles_inner_impl(true);
         cells + tasks
     }
 
@@ -1276,6 +1424,18 @@ impl Interpreter {
     /// demand via this method. Sweeps never run when no cell/task
     /// exists, so shared-handle-free scripts pay zero collector cost
     /// (no sweep, no registry work, no GC headers on ordinary values).
+    ///
+    /// Pacing (#51): this method always runs the full sweep below.
+    /// Automatic safepoints run full sweeps for small heaps and, for
+    /// large heaps, nursery sweeps seeded only from handles created
+    /// since the last full sweep (stopping at previously-live
+    /// promoted nodes), with full sweeps geometrically respaced.
+    /// Nursery sweeps are conservative: holders outside the
+    /// discovered graph count as external references, and garbage
+    /// tasks with a registered incomplete owner or waiter act as
+    /// liveness barriers, so a nursery sweep can only delay a
+    /// collection the next full sweep completes - never drop a
+    /// reachable node.
     ///
     /// Algorithm (trial deletion over a temporary external-count map,
     /// no GC headers on ordinary values): discover every node
@@ -1307,56 +1467,117 @@ impl Interpreter {
     /// external zero runs the guarded channel-graph sweep, so
     /// local cycles keep their channels alive until swept and
     /// cross-isolate channel cycles cascade from there.
-    fn collect_scoped_cycles_inner(&mut self) -> (usize, usize) {
+    fn collect_scoped_cycles_inner_impl(&mut self, full: bool) -> (usize, usize) {
         self.cell_creations_since_sweep = 0;
         self.task_creations_since_sweep = 0;
         self.channel_creations_since_sweep = 0;
         // Plainly-dead channel wrappers exit here (SPEC 10.7): their
         // counted external references are released exactly once;
-        // a channel reaching zero is graph-swept below/after.
-        let mut channel_zero = self.prune_dead_channel_wrappers();
-        if self.live_cells.is_empty() && self.tasks.is_empty() {
-            if channel_zero {
-                self.graph_handle().sweep_unreachable();
+        // a channel reaching zero is graph-swept below/after. Nursery
+        // sweeps (#51) inspect only wrappers created since the last
+        // full sweep; the full prune remains at full sweeps.
+        let nursery_had_channels = !full && !self.nursery_channels.is_empty();
+        let mut channel_zero = if full {
+            self.prune_dead_channel_wrappers()
+        } else {
+            self.prune_dead_young_channel_wrappers()
+        };
+        if full {
+            if self.live_cells.is_empty() && self.tasks.is_empty() {
+                if channel_zero {
+                    self.graph_handle().sweep_unreachable();
+                }
+                self.promoted_nodes.clear();
+                self.finish_full_sweep_pacing();
+                return (0, 0);
             }
-            return (0, 0);
-        }
-        self.live_cells.retain(|_, weak| weak.upgrade().is_some());
-        if self.live_cells.is_empty() && !self.has_user_tasks() {
-            // Only internal root/wrapper tasks remain: evict completed
-            // ones silently without counting a sweep (zero-cost gate).
-            self.prune_unreferenced_completed_tasks();
-            if channel_zero {
-                self.graph_handle().sweep_unreachable();
+            self.live_cells.retain(|_, weak| weak.upgrade().is_some());
+            if self.live_cells.is_empty() && !self.has_user_tasks() {
+                // Only internal root/wrapper tasks remain: evict completed
+                // ones silently without counting a sweep (zero-cost gate).
+                self.prune_unreferenced_completed_tasks();
+                if channel_zero {
+                    self.graph_handle().sweep_unreachable();
+                }
+                self.promoted_nodes.clear();
+                self.finish_full_sweep_pacing();
+                return (0, 0);
             }
-            return (0, 0);
+            self.cell_sweep_count += 1;
+        } else {
+            // Nursery sweep (#51): nothing to discover when no handle
+            // was created since the last full sweep. Channel-only
+            // nursery work was already pruned above.
+            if self.nursery_cells.is_empty() && self.nursery_tasks.is_empty() && !nursery_had_channels {
+                if channel_zero {
+                    self.graph_handle().sweep_unreachable();
+                }
+                return (0, 0);
+            }
+            self.nursery_sweep_count += 1;
         }
-        self.cell_sweep_count += 1;
         let mut forced: HashSet<usize> = HashSet::new();
-        for (key, runtime) in &self.tasks {
-            if matches!(runtime.try_borrow().map(|t| t.state), Ok(vm::TaskState::Running)) {
-                forced.insert(*key);
+        if full {
+            for (key, runtime) in &self.tasks {
+                if matches!(runtime.try_borrow().map(|t| t.state), Ok(vm::TaskState::Running)) {
+                    forced.insert(*key);
+                }
+            }
+            forced.extend(self.ready_queue.iter().copied());
+            if let Some(current) = self.current_task {
+                forced.insert(current);
             }
         }
-        forced.extend(self.ready_queue.iter().copied());
-        if let Some(current) = self.current_task {
-            forced.insert(current);
-        }
+        // Nursery sweeps check current/queued/running per discovered
+        // node instead of scanning every task for running ones (#51).
         let mut nodes: HashMap<usize, CycleNode> = HashMap::new();
         let mut work: Vec<usize> = Vec::new();
         {
-            let mut seeds: Vec<(usize, CycleNode)> = self.live_cells.iter()
-                .filter_map(|(ptr, weak)| weak.upgrade().map(|cell| (*ptr, CycleNode::Cell(cell))))
-                .collect();
-            for (key, runtime) in &self.tasks {
-                if let Ok(t) = runtime.try_borrow() {
-                    if let Value::Task(rc) = &t.handle {
-                        seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
+            let mut seeds: Vec<(usize, CycleNode)> = Vec::new();
+            if full {
+                seeds = self.live_cells.iter()
+                    .filter_map(|(ptr, weak)| weak.upgrade().map(|cell| (*ptr, CycleNode::Cell(cell))))
+                    .collect();
+                for (key, runtime) in &self.tasks {
+                    if let Ok(t) = runtime.try_borrow() {
+                        if let Value::Task(rc) = &t.handle {
+                            seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
+                        }
+                    }
+                }
+            } else {
+                // Nursery seeds (#51): only handles created since the
+                // last full sweep. Membership is consumed here, so
+                // surviving young handles promote out of the nursery;
+                // plainly-dead young cells leave the registry now.
+                let young_cells = std::mem::take(&mut self.nursery_cells);
+                let mut dead_young: Vec<usize> = Vec::new();
+                for ptr in &young_cells {
+                    match self.live_cells.get(ptr) {
+                        Some(weak) => match weak.upgrade() {
+                            Some(cell) => seeds.push((*ptr, CycleNode::Cell(cell))),
+                            None => dead_young.push(*ptr),
+                        },
+                        None => {}
+                    }
+                }
+                for ptr in dead_young {
+                    self.live_cells.remove(&ptr);
+                }
+                let young_tasks = std::mem::take(&mut self.nursery_tasks);
+                for key in &young_tasks {
+                    if let Some(runtime) = self.tasks.get(key) {
+                        if let Ok(t) = runtime.try_borrow() {
+                            if let Value::Task(rc) = &t.handle {
+                                seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
+                            }
+                        }
                     }
                 }
             }
             for (ptr, node) in seeds {
                 if nodes.insert(ptr, node).is_none() {
+                    self.collector_nodes_visited += 1;
                     work.push(ptr);
                 }
             }
@@ -1376,13 +1597,23 @@ impl Interpreter {
             };
             for child in children {
                 let child_ptr = child.ptr();
-                if !nodes.contains_key(&child_ptr) {
+                // Nursery boundary (#51): promoted (previously live)
+                // nodes are not expanded. Holders outside the
+                // discovered graph still count in strong counts, so
+                // stopping here is conservative: it can only delay
+                // collection of a cycle through a promoted node to
+                // the next full sweep, never drop a reachable node.
+                if !nodes.contains_key(&child_ptr) && (full || !self.promoted_nodes.contains(&child_ptr)) {
                     nodes.insert(child_ptr, child);
+                    self.collector_nodes_visited += 1;
                     work.push(child_ptr);
                 }
             }
             for key in child_keys {
                 if nodes.contains_key(&key) {
+                    continue;
+                }
+                if !full && self.promoted_nodes.contains(&key) {
                     continue;
                 }
                 if let Some(runtime) = self.tasks.get(&key).cloned() {
@@ -1395,6 +1626,7 @@ impl Interpreter {
                     };
                     if let Some(handle) = handle {
                         nodes.insert(key, CycleNode::Task { handle, runtime });
+                        self.collector_nodes_visited += 1;
                         work.push(key);
                     }
                 }
@@ -1418,7 +1650,15 @@ impl Interpreter {
         for (ptr, node) in &nodes {
             let internal = incoming.get(ptr).copied().unwrap_or(0);
             let external = node.strong_count().saturating_sub(internal + 1);
-            if external > 0 || forced.contains(ptr) {
+            let forced_live = if full {
+                forced.contains(ptr)
+            } else {
+                self.current_task == Some(*ptr)
+                    || self.queued_tasks.contains(ptr)
+                    || matches!(node, CycleNode::Task { runtime, .. }
+                        if matches!(runtime.try_borrow().map(|t| t.state), Ok(vm::TaskState::Running)))
+            };
+            if external > 0 || forced_live {
                 live.insert(*ptr);
             }
         }
@@ -1447,6 +1687,54 @@ impl Interpreter {
                 }
             }
         }
+        // Nursery barrier (#51): a garbage task that is not safely
+        // evictable (a registered owner still tracks it as an
+        // incomplete child, or a registered waiter still awaits it)
+        // may be reachable through key edges from roots this nursery
+        // sweep did not discover. Treat such tasks as live roots
+        // and propagate liveness through them, so their reachable
+        // cells are never cleared out from under a suspended frame.
+        // Evictable garbage tasks keep the trial-deletion verdict.
+        let mut nursery_evictable: HashSet<usize> = HashSet::new();
+        if !full {
+            let mut barrier: Vec<usize> = Vec::new();
+            for (ptr, node) in &nodes {
+                if live.contains(ptr) {
+                    continue;
+                }
+                if let CycleNode::Task { runtime, .. } = node {
+                    if self.nursery_task_evictable(*ptr, runtime) {
+                        nursery_evictable.insert(*ptr);
+                    } else {
+                        barrier.push(*ptr);
+                    }
+                }
+            }
+            while let Some(ptr) = barrier.pop() {
+                let child_ptrs: Vec<usize> = {
+                    let Some(node) = nodes.get(&ptr) else { continue };
+                    let mut found = Vec::new();
+                    node.for_each_child(&mut |value| {
+                        if let Some(child_ptr) = CycleNode::ptr_of(value) {
+                            if nodes.contains_key(&child_ptr) {
+                                found.push(child_ptr);
+                            }
+                        }
+                    });
+                    node.for_each_task_child_key(&mut |key| {
+                        if nodes.contains_key(&key) {
+                            found.push(key);
+                        }
+                    });
+                    found
+                };
+                for child_ptr in child_ptrs {
+                    if live.insert(child_ptr) {
+                        barrier.push(child_ptr);
+                    }
+                }
+            }
+        }
         // Channel leaves in garbage (SPEC 10.7 hook): tally every
         // wrapper occurrence reachable from garbage nodes BEFORE
         // clearing anything (strong counts still include the garbage
@@ -1465,6 +1753,17 @@ impl Interpreter {
         for (ptr, node) in &nodes {
             if live.contains(ptr) {
                 continue;
+            }
+            // Nursery tally (#51): only holders this sweep actually
+            // clears (cells, plus evictable tasks) may release a
+            // channel wrapper; a retained task still holding the
+            // wrapper keeps its strong count above the release bar.
+            if !full {
+                if let CycleNode::Task { .. } = node {
+                    if !nursery_evictable.contains(ptr) {
+                        continue;
+                    }
+                }
             }
             self.on_scoped_channel_leaf_swept(node, &mut |wrap_key, shared, wrapper| {
                 let entry = channel_tally.entry(wrap_key).or_insert_with(|| ChannelLeafTally {
@@ -1496,6 +1795,9 @@ impl Interpreter {
                     cells_reclaimed += 1;
                 }
                 CycleNode::Task { runtime, .. } => {
+                    if !full && !nursery_evictable.contains(ptr) {
+                        continue;
+                    }
                     let internal = runtime.try_borrow().map(|t| t.internal).unwrap_or(false);
                     clear_task_runtime(runtime, &self.host_async_driver);
                     evicted_tasks.push(*ptr);
@@ -1506,7 +1808,27 @@ impl Interpreter {
                 _ => {}
             }
         }
-        self.live_cells.retain(|ptr, _| nodes.contains_key(ptr) && live.contains(ptr));
+        if full {
+            self.live_cells.retain(|ptr, _| nodes.contains_key(ptr) && live.contains(ptr));
+        } else {
+            // Nursery post-processing (#51): touch only discovered
+            // garbage (registry entries for cleared cells, runtimes
+            // for evicted tasks); never scan the full registries.
+            // Stale owner/waiter key entries for evicted tasks are
+            // removed by prune_task_bookkeeping at the next full
+            // sweep; lookups already tolerate missing runtimes.
+            for (ptr, node) in &nodes {
+                if !live.contains(ptr) {
+                    if matches!(node, CycleNode::Cell(_)) {
+                        self.live_cells.remove(ptr);
+                        self.promoted_nodes.remove(ptr);
+                    }
+                }
+            }
+            for key in &evicted_tasks {
+                self.tasks.remove(key);
+            }
+        }
         for (ptr, node) in &nodes {
             if live.contains(ptr) {
                 if let CycleNode::Cell(cell) = node {
@@ -1517,8 +1839,20 @@ impl Interpreter {
                 }
             }
         }
-        self.tasks.retain(|key, _| live.contains(key));
-        self.prune_task_bookkeeping(&evicted_tasks);
+        if full {
+            self.tasks.retain(|key, _| live.contains(key));
+            self.prune_task_bookkeeping(&evicted_tasks);
+            self.promoted_nodes.clear();
+        }
+        // Promotion (#51): every node proven live by this sweep is
+        // an old-generation boundary for later nursery sweeps.
+        // Full sweeps rebuilt the set above; a reused address can
+        // only delay collection to the next full sweep.
+        for ptr in &live {
+            if nodes.contains_key(ptr) {
+                self.promoted_nodes.insert(*ptr);
+            }
+        }
         // Release each dead wrapper's one counted external reference
         // (untracking it) and graph-sweep any channel that reached
         // zero, cascading through channel-only cycles (SPEC 10.7).
@@ -1529,6 +1863,9 @@ impl Interpreter {
         }
         if channel_zero {
             self.graph_handle().sweep_unreachable();
+        }
+        if full {
+            self.finish_full_sweep_pacing();
         }
         (cells_reclaimed, tasks_reclaimed)
     }
@@ -5312,6 +5649,60 @@ p
 "#, "<builtin print>");
     }
 
+
+    #[test]
+    fn retained_cells_scaling_is_linear_in_collector_work() {
+        let mut interp = Interpreter::new();
+        interp.register_bundled_modules().expect("bundled modules");
+        let src = "from std.cell import cell\ncells = []\nfor i in range(4000) { cells.append(cell(i)) }\ns = 0\nfor c in cells { s += c.get() }\ns";
+        let tokens = lexer::lex(src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        let value = interp.run_repl(&stmts).expect("run").expect("trailing value");
+        assert_eq!(value, Value::int(7_998_000));
+        assert_eq!(interp.live_cell_count(), 4000, "every retained cell stays reachable");
+        // Deterministic scaling evidence (#51): full sweeps are
+        // geometrically spaced (dozens, not 4000/16=250), nursery
+        // sweeps carry the frequent trigger, and total discovered
+        // graph nodes stay linear in N (the old full sweep every
+        // 16 creations visited ~N^2/32 nodes).
+        assert!(interp.scoped_sweep_count() <= 20, "full sweeps: {}", interp.scoped_sweep_count());
+        assert!(interp.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
+        let visited = interp.scoped_collector_nodes_visited();
+        assert!(visited <= 8 * 4000, "nodes visited {visited} must stay linear for 4000 retained cells");
+    }
+
+    #[test]
+    fn nursery_sweep_reclaims_new_cycle_under_large_retained_heap() {
+        let mut interp = Interpreter::new();
+        interp.register_bundled_modules().expect("bundled modules");
+        let run = |interp: &mut Interpreter, src: &str| {
+            let tokens = lexer::lex(src).expect("lex");
+            let stmts = parser::parse(tokens).expect("parse");
+            interp.run_repl(&stmts).expect("run");
+        };
+        run(&mut interp, "from std.cell import cell\ncells = []\nfor i in range(300) { cells.append(cell(i)) }");
+        assert_eq!(interp.live_cell_count(), 300);
+        // A fresh self-cycle dropped under a large retained heap is
+        // young garbage: the next nursery sweep (triggered by the
+        // following 16 creations) must reclaim it, not wait for a
+        // full sweep, and must not touch the retained cells.
+        run(&mut interp, "g = cell(none)\ng.set(g)\ng = none\nfor i in range(16) { cells.append(cell(i)) }");
+        assert_eq!(interp.live_cell_count(), 316, "young cycle reclaimed, retained cells intact");
+    }
+
+    #[test]
+    fn handle_free_script_pays_no_collector_work() {
+        let mut interp = Interpreter::new();
+        interp.register_bundled_modules().expect("bundled modules");
+        let tokens = lexer::lex("xs = [1, 2, 3]\nxs.append(4)\nxs.length()").expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        let value = interp.run_repl(&stmts).expect("run").expect("trailing value");
+        assert_eq!(value, Value::int(4));
+        assert_eq!(interp.cell_sweep_count(), 0);
+        assert_eq!(interp.nursery_sweep_count(), 0);
+        assert_eq!(interp.scoped_collector_nodes_visited(), 0);
+        assert!(interp.nursery_cells.is_empty() && interp.nursery_tasks.is_empty() && interp.nursery_channels.is_empty());
+    }
 
     #[test]
     fn cell_free_deep_registration_is_gated_and_free() {

@@ -653,6 +653,26 @@ msg
 }
 
 #[test]
+fn retained_tasks_appended_to_list_do_not_resweep_full_heap() {
+    let mut interp = repl_interp();
+    let v = run_value(&mut interp, r#"
+async function work(x) { return x }
+tasks = []
+for i in range(1000) { tasks.append(work(i)) }
+length(tasks)
+"#);
+    assert_eq!(v, Value::int(1000));
+    assert_eq!(interp.live_task_count(), 1000, "every retained task stays registered");
+    // Deterministic #51 scaling bound: full sweeps are
+    // geometrically spaced and total discovered nodes stay
+    // linear in the retained count, not quadratic.
+    assert!(interp.scoped_sweep_count() <= 24, "full sweeps: {}", interp.scoped_sweep_count());
+    assert!(interp.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
+    let visited = interp.scoped_collector_nodes_visited();
+    assert!(visited <= 30_000, "nodes visited {visited} must stay linear for 1000 retained tasks");
+}
+
+#[test]
 fn no_shared_handles_pays_zero_collector_cost() {
     let mut interp = repl_interp();
     let v = run_value(&mut interp, "xs = [1, 2, 3]\nxs.append(4)\nxs.length()");

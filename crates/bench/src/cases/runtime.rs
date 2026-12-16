@@ -59,6 +59,7 @@ pub fn cases() -> Vec<ScriptCase> {
         // ---- std.cell ----------------------------------------------------
         script_case!("lang_cell", "create_get_set"),
         script_case!("lang_cell", "create_many"),
+        script_case!("lang_cell", "create_many_retained"),
         script_case!("lang_cell", "closure_state"),
         script_case!("lang_cell", "cycle_create_and_sweep"),
         script_case!("lang_cell", "copy_identity"),
@@ -92,6 +93,7 @@ pub fn cases() -> Vec<ScriptCase> {
         timing_only_script_case!("lang_async", "try_finally_await"),
         // ---- std.task -----------------------------------------------------
         timing_only_script_case!("lang_task", "spawn_await_many"),
+        timing_only_script_case!("lang_task", "create_many_retained"),
         script_case!("lang_task", "yield_now_loop"),
         timing_only_script_case!("lang_task", "scope_nested"),
         timing_only_script_case!("lang_task", "shield_masked_cancel"),
@@ -104,6 +106,7 @@ pub fn cases() -> Vec<ScriptCase> {
         timing_only_script_case!("lang_channel", "transfer_nested"),
         timing_only_script_case!("lang_channel", "close_drain"),
         timing_only_script_case!("lang_channel", "cycle_create_and_sweep"),
+        timing_only_script_case!("lang_channel", "create_many_retained"),
         // ---- std.isolate --------------------------------------------------
         script_case!("lang_isolate", "spawn_basic"),
         project_script_case!("lang_isolate", "spawn_module_function"),

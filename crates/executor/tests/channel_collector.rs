@@ -245,6 +245,31 @@ swept_count()
 }
 
 #[test]
+fn retained_channels_appended_to_list_do_not_resweep_full_heap() {
+    let _guard = serial_lock();
+    reset_created();
+    let mut interp = repl_interp();
+    let v = run_value(&mut interp, r#"
+from myapp.ccoll import make_channel
+chs = []
+for i in range(1000) { chs.append(make_channel()) }
+length(chs)
+"#);
+    assert_eq!(v, Value::int(1000));
+    assert_eq!(created_len(), 1000);
+    for index in [0usize, 500, 999] {
+        assert_eq!(created_at(index).external_ref_count(), 1, "retained channel {index} stays externally referenced");
+    }
+    assert_eq!(interp.live_channel_count(), 1000);
+    // Deterministic #51 scaling bound: nursery sweeps (young
+    // wrappers only) carry the frequent trigger; full sweeps stay
+    // geometrically spaced instead of scanning every retained
+    // channel's wrappers every 16 creations.
+    assert!(interp.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
+    assert!(interp.scoped_sweep_count() <= 24, "full sweeps: {}", interp.scoped_sweep_count());
+}
+
+#[test]
 fn plain_channel_drop_releases_without_any_cell() {
     let _guard = serial_lock();
     reset_created();

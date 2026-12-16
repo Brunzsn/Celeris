@@ -1,0 +1,9 @@
+from std.channel import channel
+function run() {
+  channels = []
+  for i in range(2000) {
+    channels.append(channel(1))
+  }
+  return length(channels)
+}
+run()
