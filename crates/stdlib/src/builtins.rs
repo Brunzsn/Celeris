@@ -139,14 +139,44 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
         }
         "enumerate" => {
             arity("enumerate()", args, &[1], line)?;
-            let items: Vec<Value> = match &args[0] {
-                Value::List(items) => (**items).clone(),
-                Value::Str(s) => s.chars().map(|c| Value::str(c.to_string())).collect(),
-                Value::Bytes(data) => data.iter().map(|b| Value::int(i64::from(*b))).collect(),
-                Value::Map(pairs) => pairs.iter().map(|(k, _)| k.clone()).collect(),
+            // Iterate the source directly into a pre-sized outer Vec: no
+            // intermediate items Vec and no clone of a list source. The
+            // per-pair lists (Vec buffer + Rc box) -- and, for strings,
+            // each one-char Value::str (String buffer + Rc box) -- are
+            // inherent to the returned representation.
+            let out: Vec<Value> = match &args[0] {
+                Value::List(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (i, v) in items.iter().enumerate() {
+                        out.push(Value::list(vec![Value::int(i as i64), v.clone()]));
+                    }
+                    out
+                }
+                Value::Str(s) => {
+                    let mut out = Vec::with_capacity(s.chars().count());
+                    for (i, (start, c)) in s.char_indices().enumerate() {
+                        let end = start + c.len_utf8();
+                        out.push(Value::list(vec![Value::int(i as i64), Value::str(&s[start..end])]));
+                    }
+                    out
+                }
+                Value::Bytes(data) => {
+                    let mut out = Vec::with_capacity(data.len());
+                    for (i, b) in data.iter().enumerate() {
+                        out.push(Value::list(vec![Value::int(i as i64), Value::int(i64::from(*b))]));
+                    }
+                    out
+                }
+                Value::Map(pairs) => {
+                    let mut out = Vec::with_capacity(pairs.len());
+                    for (i, (k, _)) in pairs.iter().enumerate() {
+                        out.push(Value::list(vec![Value::int(i as i64), k.clone()]));
+                    }
+                    out
+                }
                 other => return Err(err_kind(line, "type", format!("enumerate() expects a list, string, map or bytes, got {}", other.type_name()))),
             };
-            Ok(Value::list(items.into_iter().enumerate().map(|(i, v)| Value::list(vec![Value::int(i as i64), v])).collect()))
+            Ok(Value::list(out))
         }
         "range" => {
             let spec = range_spec(args, line)?;
