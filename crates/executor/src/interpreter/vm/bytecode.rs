@@ -585,7 +585,10 @@ pub struct Proto {
     pub methods: Vec<MethodMeta>,
     pub assigns: Vec<AssignMeta>,
     pub constructs: Vec<ConstructMeta>,
-    pub prepares: Vec<String>,
+    /// Prepared variant names interned at compile time (#100): each
+    /// execution clones the Rc (a refcount bump, no allocation) or
+    /// borrows the name, never a String clone.
+    pub prepares: Vec<Rc<str>>,
     pub slices: Vec<SliceMeta>,
     pub formats: Vec<FormatMeta>,
     pub attr_paths: Vec<AttrPathMeta>,
@@ -786,7 +789,7 @@ impl Proto {
             methods: self.methods.clone(),
             assigns: self.assigns.clone(),
             constructs: self.constructs.clone(),
-            prepares: self.prepares.clone(),
+            prepares: self.prepares.iter().map(|p| (**p).to_string()).collect(),
             slices: self.slices.clone(),
             formats: self.formats.clone(),
             attr_paths: self.attr_paths.clone(),
@@ -832,7 +835,7 @@ impl SharedProto {
             methods: self.methods,
             assigns: self.assigns,
             constructs: self.constructs,
-            prepares: self.prepares,
+            prepares: self.prepares.iter().map(|p| Rc::from(p.as_str())).collect(),
             slices: self.slices,
             formats: self.formats,
             attr_paths: self.attr_paths,

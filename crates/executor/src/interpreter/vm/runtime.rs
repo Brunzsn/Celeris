@@ -3551,6 +3551,8 @@ impl Interpreter {
             }
             OP_CONSTRUCT_PREPARE => {
                 let prefix = self.reg_get(fi, a)?;
+                // #100: prepares hold interned Rc<str> names, so this
+                // clone is a refcount bump — no String allocation.
                 let variant = proto.prepares[b as usize].clone();
                 match prefix {
                     Value::EnumType(decl) => {
@@ -4884,32 +4886,45 @@ impl Interpreter {
             return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), variant_name)));
         };
         let vdecl = &decl.variants()[variant_idx];
-        let mut slot_regs: Vec<Option<u16>> = vec![None; vdecl.fields().len()];
-        for (name, reg) in fields {
-            match index.declared_slots(variant_idx, name) {
-                Some(declared) if declared.iter().any(|&slot| slot_regs[slot].is_some()) => {
-                    return Err(err_kind(
-                        line,
-                        "value",
-                        format!("duplicate field '{}' in variant {}.{}", name, decl.name(), variant_name),
-                    ));
-                }
-                Some(declared) => {
-                    for &slot in declared {
-                        slot_regs[slot] = Some(*reg);
-                    }
-                }
-                None => {
-                    return Err(err_kind(
-                        line,
-                        "type",
-                        format!("variant {}.{} has no field '{}'", decl.name(), variant_name, name),
-                    ));
-                }
+        // #100: no slot_regs Vec and no (name, value) buffer on this
+        // path — the only allocations are the declaration-order
+        // values Vec and the Rc<EnumVal> box (2 total; 1 for a
+        // zero-field variant, whose empty Vec allocates nothing).
+        // Duplicate/missing checks re-scan the compile-time supplied
+        // list instead of tracking filled slots in a heap Vec: a
+        // supplied name is a duplicate when its declared slots
+        // intersect any earlier supplied entry's slots (exactly the
+        // former filled-slot union, multi-slot declared names
+        // included), and a declared slot is missing when no supplied
+        // entry fills it. Error precedence is unchanged.
+        let fills_slot = |name: &str, slot: usize| {
+            index
+                .declared_slots(variant_idx, name)
+                .is_some_and(|slots| slots.contains(&slot))
+        };
+        for (supplied_idx, (name, _reg)) in fields.iter().enumerate() {
+            let Some(slots) = index.declared_slots(variant_idx, name) else {
+                return Err(err_kind(
+                    line,
+                    "type",
+                    format!("variant {}.{} has no field '{}'", decl.name(), variant_name, name),
+                ));
+            };
+            let duplicate = fields[..supplied_idx].iter().any(|(prev_name, _)| {
+                index
+                    .declared_slots(variant_idx, prev_name)
+                    .is_some_and(|prev_slots| prev_slots.iter().any(|slot| slots.contains(slot)))
+            });
+            if duplicate {
+                return Err(err_kind(
+                    line,
+                    "value",
+                    format!("duplicate field '{}' in variant {}.{}", name, decl.name(), variant_name),
+                ));
             }
         }
         for (slot, f) in vdecl.fields().iter().enumerate() {
-            if slot_regs[slot].is_none() {
+            if !fields.iter().any(|(name, _)| fills_slot(name, slot)) {
                 return Err(err_kind(
                     line,
                     "value",
@@ -4917,13 +4932,17 @@ impl Interpreter {
                 ));
             }
         }
-        let mut ordered: Vec<(String, Value)> = Vec::with_capacity(vdecl.fields().len());
-        for (slot, f) in vdecl.fields().iter().enumerate() {
-            let reg = slot_regs[slot].expect("missing checked");
+        let mut values: Vec<Value> = Vec::with_capacity(vdecl.fields().len());
+        for slot in 0..vdecl.fields().len() {
+            let reg = fields
+                .iter()
+                .find(|(name, _)| fills_slot(name, slot))
+                .map(|(_, reg)| *reg)
+                .expect("missing checked");
             let value = self.vm_frames[fi].registers[reg as usize].clone().unwrap_or(Value::None);
-            ordered.push((f.clone(), value));
+            values.push(value);
         }
-        Ok(Value::EnumValue(Rc::new(EnumVal::new(decl.clone(), variant_name, ordered))))
+        Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl.clone(), variant_idx, values))))
     }
 
     fn vm_method_call(

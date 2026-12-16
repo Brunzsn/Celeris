@@ -266,6 +266,78 @@ fn distinct_declarations_with_equal_descriptors_stay_distinct() {
 }
 
 #[test]
+fn enum_declared_and_deviating_host_values_transfer_100() {
+    // #100: snapshot format is unchanged (variant name + (name, value)
+    // fields as Strings at the snapshot boundary). Declared-matching
+    // host values round-trip and materialize as Declared storage;
+    // deviating host values are rejected at materialize with the
+    // exact pre-#100 messages.
+    let et = enum_type("AB", vec![("V", vec!["a", "b"]), ("U", vec![])]);
+    let declared = enum_value(&et, "V", vec![("a", Value::int(1)), ("b", Value::int(2))]);
+    let nullary = enum_value(&et, "U", vec![]);
+    if let Value::EnumValue(ev) = &declared {
+        assert!(ev.is_declared());
+        assert_eq!(ev.variant_index(), Some(0));
+    } else { panic!("expected enum value"); }
+    let roots = vec![declared.clone(), nullary.clone(), Value::EnumType(et.clone())];
+    let dest = TransferSnapshot::from_roots(&roots)
+        .expect("snapshot")
+        .materialize_roots(&default_resolver())
+        .expect("materialize");
+    assert_eq!(dest[0].repr(), declared.repr());
+    assert_eq!(dest[1].repr(), nullary.repr());
+    if let (Value::EnumValue(denv), Value::EnumType(dtype)) = (&dest[0], &dest[2]) {
+        assert!(Rc::ptr_eq(denv.enum_type(), dtype));
+        assert!(denv.is_declared());
+        assert_eq!(denv.variant_index(), Some(0));
+        assert_eq!(denv.variant(), "V");
+        assert_eq!(denv.field_value("a"), Some(&Value::int(1)));
+        assert_eq!(denv.field_value("b"), Some(&Value::int(2)));
+        assert_eq!(denv.field_count(), 2);
+    } else { panic!("expected enum value + enum type"); }
+    if let Value::EnumValue(denv) = &dest[1] {
+        assert!(denv.is_declared());
+        assert_eq!(denv.variant_index(), Some(1));
+        assert_eq!(denv.field_count(), 0);
+    } else { panic!("expected nullary enum value"); }
+
+    // Deviating host values: out-of-order, duplicate stored names,
+    // and an undeclared variant all fail materialization exactly as
+    // before the storage change (snapshot builds, decode rejects).
+    let deviating: Vec<Value> = vec![
+        enum_value(&et, "V", vec![("b", Value::int(2)), ("a", Value::int(1))]),
+        enum_value(&et, "V", vec![("b", Value::int(3)), ("b", Value::int(4))]),
+        enum_value(&et, "V", vec![("a", Value::int(1))]),
+        enum_value(&et, "V", vec![("a", Value::int(1)), ("b", Value::int(2)), ("z", Value::int(9))]),
+    ];
+    for value in &deviating {
+        if let Value::EnumValue(ev) = value {
+            assert!(!ev.is_declared(), "deviating host value must stay Custom: {}", value.repr());
+        }
+        let snap = TransferSnapshot::from_value(value).expect("snapshot builds for deviating value");
+        let err = snap.materialize(&default_resolver()).expect_err("deviating enum must not materialize");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(
+            err.message(),
+            "transfer snapshot enum 'AB.V' fields do not match the resolved enum type declaration"
+        );
+    }
+    // The duplicate-stored-name value keeps first-match field access
+    // before transfer is even attempted (#48 F1, through #100 Custom).
+    if let Value::EnumValue(ev) = &deviating[1] {
+        assert_eq!(ev.field_value("b"), Some(&Value::int(3)));
+    }
+    let undeclared = enum_value(&et, "Nope", vec![]);
+    let snap = TransferSnapshot::from_value(&undeclared).expect("snapshot builds");
+    let err = snap.materialize(&default_resolver()).expect_err("undeclared variant must not materialize");
+    assert_eq!(err.kind(), "value");
+    assert_eq!(
+        err.message(),
+        "transfer snapshot enum 'AB' variant 'Nope' is not declared by the resolved enum type"
+    );
+}
+
+#[test]
 fn map_identity_keys_survive_transfer() {
     let point = record_type("Key", &["v"]);
     let key_rec = record_value(&point, vec![Value::int(4)]);

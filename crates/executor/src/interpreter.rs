@@ -1306,7 +1306,7 @@ impl Interpreter {
                 }
                 Value::EnumValue(ev) => {
                     if seen.insert(Rc::as_ptr(ev) as usize) {
-                        stack.extend(ev.fields().iter().map(|(_, v)| v.clone()));
+                        stack.extend(ev.iter_fields().map(|(_, v)| v.clone()));
                     }
                 }
                 Value::VmFunction(func) => {
@@ -3245,7 +3245,7 @@ impl CycleNode {
                 for field in rec.fields.iter() { f(field); }
             }
             CycleNode::Enum(ev) => {
-                for (_, field) in ev.fields().iter() { f(field); }
+                for (_, field) in ev.iter_fields() { f(field); }
             }
             CycleNode::VmFunction(func) => {
                 for value in func.captures.iter().flatten() { f(value); }
@@ -3442,8 +3442,12 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
         },
         Value::Error(payload) if name == "message" => Ok(Value::str(payload.message.clone())),
         Value::Error(payload) if name == "kind" => Ok(Value::str(payload.kind.clone())),
-        Value::EnumType(decl) => match decl.variant(name) {
-            Some(v) if v.fields().is_empty() => Ok(Value::EnumValue(Rc::new(EnumVal::new(decl.clone(), name, Vec::new())))),
+        Value::EnumType(decl) => match decl.variant_position(name) {
+            // #100: index-based storage — no variant name String is
+            // allocated for a nullary variant evaluation.
+            Some(variant_index) if decl.variants()[variant_index].fields().is_empty() => {
+                Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl.clone(), variant_index, Vec::new()))))
+            }
             Some(_) => Err(err_kind(line, "type", format!("variant {}.{} has fields; construct it with {}.{} {{ ... }}", decl.name(), name, decl.name(), name))),
             None => Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), name))),
         },

@@ -289,7 +289,7 @@ fn display_capacity_estimate_at(value: &Value, depth: usize) -> usize {
                     .saturating_add(4)
             })
         }
-        Value::EnumValue(v) => v.fields().iter().fold(
+        Value::EnumValue(v) => v.iter_fields().fold(
             v.enum_type().name().len().saturating_add(v.variant().len()).saturating_add(5),
             |acc, (name, field)| {
                 acc.saturating_add(name.len())
