@@ -20,7 +20,7 @@ use levitas_core::value::{
 use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -205,6 +205,43 @@ fn unset_reg_error(proto: &Proto, reg: u32, line: usize) -> RuntimeError {
         )
     } else {
         err_kind(line, "value", "internal error: unset VM register")
+    }
+}
+
+/// Parameter name -> index lookup for keyword binding at frame build.
+///
+/// Returns `None` (linear scan) when the worst-case scan work
+/// `params * keywords` is at most 64 comparisons -- the common
+/// zero/few-keyword case stays allocation-free. Above that, a
+/// first-wins `HashMap` built once per frame build makes each keyword
+/// lookup O(1), so binding is O(params + keywords) overall instead of
+/// O(params * keywords). First-wins installation (`or_insert`) preserves
+/// the old `position()` semantics if a parameter name were ever
+/// repeated. Building the map performs no evaluation and cannot fail,
+/// so building it before the keyword loop never changes which error
+/// is reported first.
+fn vm_kw_param_index<'a>(
+    params: &'a [ParamMeta],
+    keyword_count: usize,
+) -> Option<HashMap<&'a str, usize>> {
+    if keyword_count == 0 || params.len().saturating_mul(keyword_count) <= 64 {
+        return None;
+    }
+    let mut index = HashMap::with_capacity(params.len());
+    for (i, p) in params.iter().enumerate() {
+        index.entry(p.name.as_str()).or_insert(i);
+    }
+    Some(index)
+}
+
+fn vm_param_position(
+    params: &[ParamMeta],
+    index: Option<&HashMap<&str, usize>>,
+    keyword: &str,
+) -> Option<usize> {
+    match index {
+        Some(index) => index.get(keyword).copied(),
+        None => params.iter().position(|p| p.name == keyword),
     }
 }
 
@@ -524,8 +561,9 @@ impl Interpreter {
             frame.registers[pm.slot as usize] = Some(arg);
             frame.bound_params[i] = true;
         }
+        let param_index = vm_kw_param_index(&proto.params, args.keywords.len());
         for (keyword, value) in args.keywords {
-            let Some(idx) = proto.params.iter().position(|p| p.name == keyword) else {
+            let Some(idx) = vm_param_position(&proto.params, param_index.as_ref(), &keyword) else {
                 return Err(err_kind(
                     line,
                     "arity",
@@ -619,9 +657,10 @@ impl Interpreter {
             frame.registers[pm.slot as usize] = Some(arg);
             frame.bound_params[i] = true;
         }
+        let param_index = vm_kw_param_index(&proto.params, meta.keywords.len());
         for (pos, keyword) in &meta.keywords {
             let value = self.vm_arg_value(caller_fi, caller_proto, &meta.args[*pos as usize], line)?;
-            let Some(idx) = proto.params.iter().position(|p| p.name == *keyword) else {
+            let Some(idx) = vm_param_position(&proto.params, param_index.as_ref(), keyword) else {
                 return Err(err_kind(
                     line,
                     "arity",
@@ -3976,14 +4015,33 @@ impl Interpreter {
         kw_specs: &[(u16, String)],
         line: usize,
     ) -> IResult<EvaluatedArgs> {
-        let mut positional = Vec::new();
-        let mut keywords = Vec::new();
+        // Dense arg-position -> keyword-name table built once, so each
+        // argument resolves in O(1): O(args + keywords) overall instead
+        // of the previous per-argument linear scan O(args * keywords).
+        // First entry wins for a repeated position and out-of-range
+        // positions are ignored, matching the previous `find` exactly.
+        // The empty-keyword common case allocates no table. Evaluation
+        // still happens once per argument in source order.
+        let kw_at: Vec<Option<&str>> = if kw_specs.is_empty() {
+            Vec::new()
+        } else {
+            let mut table = vec![None; arg_sources.len()];
+            for (pos, name) in kw_specs {
+                if let Some(slot) = table.get_mut(*pos as usize) {
+                    if slot.is_none() {
+                        *slot = Some(name.as_str());
+                    }
+                }
+            }
+            table
+        };
+        let mut positional = Vec::with_capacity(arg_sources.len());
+        let mut keywords = Vec::with_capacity(kw_specs.len());
         for (i, arg) in arg_sources.iter().enumerate() {
             let value = self.vm_arg_value(fi, proto, arg, line)?;
-            if let Some((_, name)) = kw_specs.iter().find(|(pos, _)| *pos as usize == i) {
-                keywords.push((name.clone(), value));
-            } else {
-                positional.push(value);
+            match kw_at.get(i).copied().flatten() {
+                Some(name) => keywords.push((name.to_string(), value)),
+                None => positional.push(value),
             }
         }
         Ok(EvaluatedArgs { positional, keywords })

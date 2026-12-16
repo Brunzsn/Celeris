@@ -428,6 +428,37 @@ fn exports_are_a_frozen_snapshot() {
 }
 
 #[test]
+fn module_export_wide_keyword_binding() {
+    // #60: a module-export method call routes through vm_collect_args
+    // (position -> keyword-name) and vm_build_callee_frame
+    // (name -> parameter), the EvaluatedArgs-side cited sites. Wide
+    // reversed keywords in a loop must still bind exactly.
+    const N: usize = 200;
+    const ITERS: i64 = 40;
+    let params: Vec<String> = (0..N).map(|i| format!("p{i}")).collect();
+    let sum_expr = params.join("+");
+    let module = format!("function f({}) {{ return [p0, p{}, {}] }}\n", params.join(", "), N - 1, sum_expr);
+    let reversed: Vec<String> = (0..N).rev().map(|i| format!("p{i}={i}")).collect();
+    let main = format!(
+        "import a\ntotal = 0\ni = 0\nwhile i < {} {{ r = a.f({}) total = total + r[2] i = i + 1 }}\nresult = [r, total]\n",
+        ITERS,
+        reversed.join(", ")
+    );
+    let value = entry_result("wide-kwargs", &[("a.lv", &module), ("main.lv", &main)]);
+    let sum_n: i64 = (0..N as i64).sum();
+    assert_eq!(value.repr(), format!("[[0, {}, {}], {}]", N - 1, sum_n, sum_n * ITERS));
+
+    // Exact binding errors survive on this path too.
+    let bad_main = format!("import a\nresult = a.f({}, zz=1)\n", reversed.join(", "));
+    let (_p, err) = run_project_err("wide-kwargs-unknown", &[("a.lv", &module), ("main.lv", &bad_main)]);
+    assert!(err.contains("function 'f' got an unexpected keyword argument 'zz'"), "{err}");
+
+    let dup_main = format!("import a\nresult = a.f(999, {})\n", reversed.join(", "));
+    let (_p2, err2) = run_project_err("wide-kwargs-dup", &[("a.lv", &module), ("main.lv", &dup_main)]);
+    assert!(err2.contains("function 'f' got multiple values for argument 'p0'"), "{err2}");
+}
+
+#[test]
 fn imported_bindings_are_read_only_for_mutation_but_readable() {
     for (name, main, expected) in [
         ("imp-append", "from a import items\nitems.append(3)\n", "cannot mutate imported binding 'items' (read-only)"),
