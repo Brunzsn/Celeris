@@ -680,6 +680,13 @@ pub trait HostContext {
     fn write_stdout(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
     /// Flush the interpreter's configured standard output. Default: no-op.
     fn flush_stdout(&mut self) -> Result<(), HostError> { Ok(()) }
+    /// Write text to the interpreter's configured standard error
+    /// (SPEC 10.6 embedding standard I/O, 10.5 std.fs). The default
+    /// discards output so minimal HostContext implementations keep
+    /// working; the engine overrides this with the configured handles.
+    fn write_stderr(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+    /// Flush the interpreter's configured standard error. Default: no-op.
+    fn flush_stderr(&mut self) -> Result<(), HostError> { Ok(()) }
     /// Read one line (including any trailing newline) from the
     /// interpreter's configured standard input into 'buf', returning the
     /// number of bytes read (0 at EOF). Default: immediate EOF.
@@ -687,24 +694,39 @@ pub trait HostContext {
 }
 
 /// Configurable standard I/O for a script run (SPEC 10.6): the handles
-/// behind the 'print' and 'input' builtins and standard-library I/O.
-/// The CLI uses the process handles; embedders may supply in-memory
-/// buffers or callbacks instead.
+/// behind the 'print'/'input' builtins, 'std.fs.stderr', and other
+/// standard-library I/O. The CLI uses the process handles; embedders may
+/// supply in-memory buffers or callbacks instead. The stderr methods have
+/// defaults that write to the process standard error so existing custom
+/// implementations keep compiling without change.
 pub trait ScriptStdio {
     fn read_line(&mut self, buf: &mut String) -> Result<usize, std::io::Error>;
     fn write(&mut self, text: &str) -> Result<(), std::io::Error>;
     fn flush(&mut self) -> Result<(), std::io::Error>;
+    fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        std::io::stderr().write_all(text.as_bytes())
+    }
+    fn flush_stderr(&mut self) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        std::io::stderr().flush()
+    }
 }
 
-/// 'ScriptStdio' backed by the process stdin/stdout (the CLI default).
+/// 'ScriptStdio' backed by the process stdin/stdout/stderr (the CLI default).
 pub struct ProcessStdio {
     stdin: std::io::Stdin,
     stdout: std::io::Stdout,
+    stderr: std::io::Stderr,
 }
 
 impl ProcessStdio {
     pub fn new() -> Self {
-        ProcessStdio { stdin: std::io::stdin(), stdout: std::io::stdout() }
+        ProcessStdio {
+            stdin: std::io::stdin(),
+            stdout: std::io::stdout(),
+            stderr: std::io::stderr(),
+        }
     }
 }
 
@@ -724,19 +746,36 @@ impl ScriptStdio for ProcessStdio {
         use std::io::Write;
         self.stdout.flush()
     }
+    fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        self.stderr.write_all(text.as_bytes())
+    }
+    fn flush_stderr(&mut self) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        self.stderr.flush()
+    }
 }
 
 /// 'ScriptStdio' over caller-supplied reader/writer handles. The reader
 /// is buffered once for the lifetime of this object, so successive
-/// 'read_line' calls never lose buffered input.
+/// 'read_line' calls never lose buffered input. Standard error is
+/// optionally backed by a supplied writer, otherwise the process stderr
+/// is used.
 pub struct BoxedStdio {
     input: std::io::BufReader<Box<dyn std::io::Read>>,
     output: Box<dyn std::io::Write>,
+    error: Option<Box<dyn std::io::Write>>,
 }
 
 impl BoxedStdio {
     pub fn new(input: Box<dyn std::io::Read>, output: Box<dyn std::io::Write>) -> Self {
-        BoxedStdio { input: std::io::BufReader::new(input), output }
+        BoxedStdio { input: std::io::BufReader::new(input), output, error: None }
+    }
+
+    /// Supply the standard-error writer for this handle (SPEC 10.6).
+    pub fn with_error(mut self, error: Box<dyn std::io::Write>) -> Self {
+        self.error = Some(error);
+        self
     }
 
     /// 'ScriptStdio' over the process stdin/stdout.
@@ -757,6 +796,20 @@ impl ScriptStdio for BoxedStdio {
     fn flush(&mut self) -> Result<(), std::io::Error> {
         use std::io::Write;
         self.output.flush()
+    }
+    fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        match &mut self.error {
+            Some(error) => error.write_all(text.as_bytes()),
+            None => std::io::stderr().write_all(text.as_bytes()),
+        }
+    }
+    fn flush_stderr(&mut self) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        match &mut self.error {
+            Some(error) => error.flush(),
+            None => std::io::stderr().flush(),
+        }
     }
 }
 

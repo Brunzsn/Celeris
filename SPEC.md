@@ -3213,10 +3213,10 @@ This section specifies the Rust-backed standard library, native modules, host
 values, cells, the concurrency runtime and modules, and the embedding API. The
 0.1.0 reference interpreter implements the host-value, native-module, and
 embedding APIs (§§10.3, 10.4, 10.6), the bundled `std.cell`, `std.math`,
-`std.json`, `std.task`, `std.channel`, `std.isolate`, and `std.time` modules
-(§10.5), and the concurrency runtime including its async host-operation ABI
-(§10.7). `std.test` and the planned modules at the end of §10.5 are
-specified design not yet implemented (§14.4).
+`std.json`, `std.task`, `std.channel`, `std.isolate`, `std.time`, and
+`std.fs` modules (§10.5), and the concurrency runtime including its async
+host-operation ABI (§10.7). `std.test` and the remaining planned modules at
+the end of §10.5 are specified design not yet implemented (§14.4).
 
 ### 10.1 Principles
 
@@ -3480,6 +3480,67 @@ and cost nothing when unused.
   never loaded or paid for during normal script startup. Not yet implemented in
   0.1.0 (§14.4).
 
+**`std.fs`**
+
+Filesystem capability. Paths are strings interpreted with the platform's
+native path rules; relative paths resolve against the process working
+directory. All filesystem failures are catchable errors of kind `"io"`;
+argument validation uses kinds `"type"`, `"value"`, and `"arity"`. Host
+values created by this module use the local transfer policy: they are not
+transferable across isolates or channels (§10.6, §10.7).
+
+- **Path helpers:** `join(first, rest...) -> string` joins one or more path
+  components with native separators; `basename(path) -> string` returns the
+  final component (`""` for a root or empty path); `dirname(path) -> string`
+  returns the parent path (`""` for a bare filename); `extension(path) ->
+  string` returns the extension without the leading dot (`""` when absent).
+- **Whole-file text and binary operations:** `read_text(path) -> string`,
+  `write_text(path, text) -> none` (create/truncate),
+  `append_text(path, text) -> none` (create/append),
+  `read_bytes(path) -> bytes`, `write_bytes(path, data) -> none`, and
+  `append_bytes(path, data) -> none`. Text operations require valid UTF-8;
+  binary operations use `bytes` and never coerce strings. Argument types are
+  checked explicitly (for example writing text requires a string and writing
+  bytes requires `bytes`).
+- **Paths and directories:** `exists(path) -> bool`; `remove(path) -> none`
+  removes a file, symlink, or empty directory; `rename(from, to) -> none`;
+  `list_dir(path) -> list` (also exported as `read_dir`) returns the
+  directory entry names sorted lexicographically; `mkdir(path) -> none`
+  creates one directory and `mkdir_all(path) -> none` creates missing
+  parents; `cwd() -> string` returns the process current directory.
+- **Standard error:** `stderr(args...) -> none` formats its arguments like
+  `print` (Display form joined by spaces, trailing newline, flushed) and
+  writes them to the interpreter's standard error instead of standard output.
+  Console stdout/stdin remain the builtins `print` and `input`.
+- **File handles:** `open(path[, mode]) -> file` opens a local host value
+  with `type(f) == "host"`, identity equality, display `<file PATH>`, and
+  property `path`. The optional mode is `"r"` (default, read-only),
+  `"w"` (write-only, create/truncate), `"a"` (write-only, create/append),
+  `"r+"`, `"w+"`, or `"a+"` (read/write); any other mode is a
+  `"value"` error. Methods: `read([count]) -> bytes` reads at most
+  `count` bytes (all remaining bytes when omitted; `count` follows the
+  integer rule and must be non-negative); `read_text() -> string`;
+  `read_bytes() -> bytes`; `read_line() -> string | none` returns one line
+  without its `\n` or `\r\n` terminator, or `none` at EOF;
+  `write_text(text) -> none`; `write_bytes(data) -> none`;
+  `flush() -> none`; `lines()` and `chunks(size)` return streaming
+  iterators sharing the handle's current position; and `close() -> none`
+  is idempotent and releases the OS file. After `close()` every method or
+  property read through any alias raises a `"host"` error; reading a
+  write-only handle or writing a read-only handle raises an `"io"` error.
+  Text reads and `read_line()` reject invalid UTF-8 with `"io"`.
+- **Streaming reads:** `lines(path) -> host` and
+  `chunks(path, size) -> host` return iterator host values (§10.3) that own
+  their read file. `lines` yields each line as a string with the trailing
+  `\n` or `\r\n` removed (an empty file yields nothing; a final line
+  without a newline is yielded). `chunks` requires a positive integer
+  `size` under the integer rule and yields `bytes` chunks of at most
+  `size` bytes, with a shorter final chunk at EOF and no empty trailing
+  chunk. Both iterators expose `next()` and `close()`; exhaustion is
+  sticky, a read or UTF-8 failure raises `"io"` from the next step rather
+  than reporting done, and releasing the last handle (including leaving a
+  `for` loop, §6.1) closes the file deterministically.
+
 **`std.math`**
 
 Exact integer helpers and a few rounding functions that the core operators
@@ -3602,13 +3663,6 @@ independently (§10.6). All are bundled into the `lv` binary and lazily
 materialized on first import (§10.6); their exact exports are decided module
 by module in later passes and added here as normative sections.
 
-- `std.fs` — filesystem capability: path helpers (`join`, `basename`,
-  `dirname`, extension), text read/write/append in strings, binary
-  read/write in `bytes`, `exists`, `remove`, `rename`, directory listing,
-  file handles, `cwd()`, and streaming reads (line reads yielding strings,
-  chunk reads yielding `bytes`) as iterator host values (§10.3). Console
-  output/input stays in the builtins `print` and `input`; file streaming
-  belongs here.
 - `std.env` — environment variables only (for example `get(name[, default])`,
   `vars()`, optionally `set`).
 - `std.process` — running other programs as a separate, stronger capability:
@@ -3628,8 +3682,8 @@ by module in later passes and added here as normative sections.
   (environment, process spawning, filesystem, platform details) and defeats
   per-module capability scoping.
 - `std.io` — not a v1 module: console output/input is covered by `print` and
-  `input`, and files/streams by `std.fs` and the iterator protocol. stderr
-  output is the one open gap, to be placed when `std.fs` is designed.
+  `input`, files/streams by `std.fs` and the iterator protocol, and standard
+  error output by `std.fs.stderr`.
 - `std.collections` — dropped: no speculative container API before concrete
   needs or a `set` type exist.
 - `std.net` — not in v1; if added later it is its own capability module,
@@ -5238,13 +5292,13 @@ tasks, bounded channels with atomic multi-wait registration, isolates with
 transfer snapshots and reachable module-environment transfer, the channel-graph
 cycle collector, the async host-operation ABI, and `std.time.sleep`), and the
 bundled `std.cell`, `std.math`, `std.json`, `std.task`, `std.channel`,
-`std.isolate`, and `std.time` modules. Features listed under Under
+`std.isolate`, `std.time`, and `std.fs` modules. Features listed under Under
 consideration (§14.2) or as non-goals (§14.3) are not implementation gaps.
 
 The following gaps remain in 0.1.0; the specification is authoritative.
 
-- **Standard library:** `std.test` and the planned bundled modules (`std.fs`,
-  `std.env`, `std.process`, `std.random`, `std.regex`) are not yet
+- **Standard library:** `std.test` and the remaining planned bundled modules
+  (`std.env`, `std.process`, `std.random`, `std.regex`) are not yet
   implemented. (Specified in §10.5, §12.5.)
 - **Tooling:** the runner and REPL are complete. `lint` implements syntax,
   control-flow, and undefined-variable errors plus an initial style warning
@@ -5321,10 +5375,10 @@ contract:
   and feedback/specialization thresholds are internal format details; they may
   evolve as long as the locked design and guarantees of §13.4 hold.
 - **Remaining standard-library APIs:** exact exports and signatures of the
-  planned modules `std.fs`, `std.env`, `std.process`, `std.random`, and
+  planned modules `std.env`, `std.process`, `std.random`, and
   `std.regex`, and the remaining assertion helper set in `std.test` (§10.5).
-  `std.math`, `std.json`, `std.time`, and the concurrency module APIs
-  `std.task`, `std.channel`, and `std.isolate` (including their
+  `std.fs`, `std.math`, `std.json`, `std.time`, and the concurrency module
+  APIs `std.task`, `std.channel`, and `std.isolate` (including their
   settled functions/methods of §§6.7, 10.5, 10.7) are settled; exact Rust
   trait/type names for host async operations and isolate factory hooks remain
   implementation details of §10.6.

@@ -330,6 +330,23 @@ fn stdio_method_supplies_both_handles() {
     assert_eq!(out.text(), "zed\n");
 }
 
+#[test]
+fn error_output_captures_std_fs_stderr() {
+    let out = CaptureWriter::default();
+    let err = CaptureWriter::default();
+    let mut interp = Interpreter::builder()
+        .output(out.clone())
+        .error_output(err.clone())
+        .enable_bundled_module("std.fs")
+        .build()
+        .expect("build");
+    interp
+        .run_source("import std.fs\nprint(\"ok\")\nfs.stderr(\"bad\", 1)\n")
+        .expect("run");
+    assert_eq!(out.text(), "ok\n");
+    assert_eq!(err.text(), "bad 1\n");
+}
+
 // ---- bundled module selection ---------------------------------------------
 
 fn fake_bundled() -> (NativeModule, NativeModule) {

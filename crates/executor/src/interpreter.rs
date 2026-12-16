@@ -80,6 +80,18 @@ impl StdioHandle {
             StdioHandle::Local(stdio) => stdio.read_line(buf),
         }
     }
+    pub(crate) fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error> {
+        match self {
+            StdioHandle::Shared(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).write_stderr(text),
+            StdioHandle::Local(stdio) => stdio.write_stderr(text),
+        }
+    }
+    pub(crate) fn flush_stderr(&mut self) -> Result<(), std::io::Error> {
+        match self {
+            StdioHandle::Shared(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).flush_stderr(),
+            StdioHandle::Local(stdio) => stdio.flush_stderr(),
+        }
+    }
 }
 
 /// Run a builtin against whichever stdio kind this isolate holds.
@@ -1548,7 +1560,7 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Enable every bundled standard-library module (std.math, std.json, std.cell, std.task, std.isolate, std.time, std.channel)
+    /// Enable every bundled standard-library module (std.math, std.json, std.cell, std.task, std.isolate, std.time, std.channel, std.fs)
     /// by registering their descriptors (SPEC 10.5/10.6). The CLI enables
     /// all bundled modules this way; an embedder may instead register a
     /// subset via register_bundled_module. An interpreter created with
@@ -2278,6 +2290,12 @@ impl HostContext for EngineHostContext<'_> {
     }
     fn flush_stdout(&mut self) -> Result<(), HostError> {
         self.interp.stdio.flush().map_err(|e| HostError::io(e.to_string()))
+    }
+    fn write_stderr(&mut self, text: &str) -> Result<(), HostError> {
+        self.interp.stdio.write_stderr(text).map_err(|e| HostError::io(e.to_string()))
+    }
+    fn flush_stderr(&mut self) -> Result<(), HostError> {
+        self.interp.stdio.flush_stderr().map_err(|e| HostError::io(e.to_string()))
     }
     fn read_line(&mut self, buf: &mut String) -> Result<usize, HostError> {
         self.interp.stdio.read_line(buf).map_err(|e| HostError::io(e.to_string()))

@@ -244,6 +244,7 @@ pub struct InterpreterBuilder {
     project_root: Option<PathBuf>,
     input: Option<Box<dyn Read>>,
     output: Option<Box<dyn Write>>,
+    error_output: Option<Box<dyn Write>>,
     stdio: Option<Box<dyn ScriptStdio>>,
     thread_safe_stdio: Option<Box<dyn ScriptStdio + Send>>,
     host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
@@ -266,6 +267,7 @@ impl InterpreterBuilder {
             project_root: None,
             input: None,
             output: None,
+            error_output: None,
             stdio: None,
             thread_safe_stdio: None,
             host_async_driver: None,
@@ -359,6 +361,13 @@ impl InterpreterBuilder {
         self
     }
 
+    /// Provide the standard error handle used by 'std.fs.stderr'
+    /// (SPEC 10.6 standard I/O).
+    pub fn error_output(mut self, writer: impl Write + 'static) -> Self {
+        self.error_output = Some(Box::new(writer));
+        self
+    }
+
     /// Provide both standard handles at once (or a fully custom
     /// 'ScriptStdio'). Takes precedence over 'input'/'output'.
     pub fn stdio(mut self, stdio: Box<dyn ScriptStdio>) -> Self {
@@ -438,7 +447,7 @@ impl InterpreterBuilder {
         let stdio: Box<dyn ScriptStdio> = match self.stdio {
             Some(s) => s,
             None => {
-                if self.input.is_some() || self.output.is_some() {
+                if self.input.is_some() || self.output.is_some() || self.error_output.is_some() {
                     let input: Box<dyn Read> = match self.input {
                         Some(r) => r,
                         None => Box::new(std::io::stdin()),
@@ -447,7 +456,11 @@ impl InterpreterBuilder {
                         Some(w) => w,
                         None => Box::new(std::io::stdout()),
                     };
-                    Box::new(BoxedStdio::new(input, output))
+                    let mut boxed = BoxedStdio::new(input, output);
+                    if let Some(error) = self.error_output {
+                        boxed = boxed.with_error(error);
+                    }
+                    Box::new(boxed)
                 } else {
                     Box::new(ProcessStdio::new())
                 }
