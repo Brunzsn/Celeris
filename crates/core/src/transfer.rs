@@ -858,11 +858,14 @@ impl<'a> Builder<'a> {
                     return Ok(*id);
                 }
                 let typ_id = self.enum_type_node(ev.enum_type())?;
-                let id = self.alloc(TransferNode::Enum { typ: typ_id, variant: ev.variant().to_string(), fields: Vec::new() });
+                // Snapshot boundary (#100): names are materialized as
+                // Strings here (and only here) from the normalized
+                // iteration; the snapshot format is unchanged.
+                let id = self.alloc(TransferNode::Enum { typ: typ_id, variant: String::new(), fields: Vec::new() });
                 self.enums.insert(ptr, id);
-                let mut fields = Vec::with_capacity(ev.fields().len());
-                for (name, field) in ev.fields() {
-                    fields.push((name.clone(), self.build(field)?));
+                let mut fields = Vec::with_capacity(ev.field_count());
+                for (name, field) in ev.iter_fields() {
+                    fields.push((name.to_string(), self.build(field)?));
                 }
                 self.replace(id, TransferNode::Enum { typ: typ_id, variant: ev.variant().to_string(), fields });
                 Ok(id)

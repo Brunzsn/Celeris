@@ -458,7 +458,7 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         }
         OP_FOR_RANGE_NEXT => format!("{}, {}", reg(a), for_meta(proto, b)),
         OP_CONSTRUCT_PREPARE => {
-            let name = proto.prepares.get(b as usize).cloned().unwrap_or_default();
+            let name = proto.prepares.get(b as usize).map(|p| &**p).unwrap_or("");
             format!("{}, prepare#{b}({name:?}), flag={}", reg(a), reg(c))
         }
         OP_CONSTRUCT_CHECK => reg(a),

@@ -269,69 +269,190 @@ impl EnumTypeVal {
     }
 }
 
-/// An enum value: its declaration, variant name, and field values in
-/// declaration order. Immutable pure data (spec section 4.11).
-/// Storage is private; new records whether the stored field names
-/// exactly equal the declared variant's field-name sequence, which is
-/// what makes the declared-index fast path in field_value exact
-/// (#48 review).
+/// Storage for an enum value (#100): review issues #48/#100.
+///
+/// `Declared` is the well-formed representation: the variant is an
+/// index into the shared declaration and field values are stored in
+/// declaration order with no name Strings (the `RecordVal` shape).
+/// `Custom` preserves every deviating host-constructed sequence
+/// exactly as supplied (variant name plus (name, value) pairs,
+/// out-of-order, duplicated, short/long, or undeclared names), with
+/// the supplied names moved in — never cloned from the declaration.
+/// Equality, hashing, repr and transfer all operate on the normalized
+/// (variant name, (field name, value) sequence) view, so a Declared
+/// and a Custom value with identical normalized sequences compare
+/// and hash equal regardless of representation.
+///
+/// Descriptor choice (#100): EnumTypeVal/EnumVariantVal keep
+/// their String names (shared once per declaration; converting
+/// them to Rc<str> would churn the String-based transfer-key and
+/// bytecode shared-constant boundaries for no per-value gain, since
+/// values now store an index and never copy descriptor names).
+#[derive(Debug, Clone)]
+enum EnumStorage {
+    Declared { variant_index: usize, values: Vec<Value> },
+    Custom { variant: Rc<str>, fields: Vec<(String, Value)> },
+}
+
+/// An enum value: its declaration plus storage. Immutable pure data
+/// (spec section 4.11). Storage is private; `new` classifies the
+/// supplied sequence once at construction (declared-matching becomes
+/// `Declared`, anything else stays `Custom`), which is what makes
+/// the declared-index fast path in `field_value` exact (#48 review,
+/// premise of the #100 storage change).
 #[derive(Debug, Clone)]
 pub struct EnumVal {
     enum_type: Rc<EnumTypeVal>,
-    variant: String,
-    fields: Vec<(String, Value)>,
-    stored_in_declared_order: bool,
+    storage: EnumStorage,
 }
 
 impl EnumVal {
+    /// Host/API constructor (signature unchanged from before #100):
+    /// accepts any (variant, (name, value)...) sequence. A sequence
+    /// exactly matching the declared variant (first declaration of
+    /// that variant name, same length, same names in order) becomes
+    /// `Declared` and drops the supplied name Strings; any other
+    /// sequence is preserved verbatim as `Custom`.
     pub fn new(
         enum_type: Rc<EnumTypeVal>,
         variant: impl Into<String>,
         fields: Vec<(String, Value)>,
     ) -> Self {
         let variant = variant.into();
-        let stored_in_declared_order = match enum_type.variant(&variant) {
-            Some(declared) => {
-                declared.fields().len() == fields.len()
-                    && declared
-                        .fields()
-                        .iter()
-                        .zip(fields.iter())
-                        .all(|(name, (stored, _))| name == stored)
+        if let Some(variant_index) = enum_type.variant_position(&variant) {
+            let declared = &enum_type.variants()[variant_index];
+            if declared.fields().len() == fields.len()
+                && declared
+                    .fields()
+                    .iter()
+                    .zip(fields.iter())
+                    .all(|(name, (stored, _))| name == stored)
+            {
+                let values = fields.into_iter().map(|(_, value)| value).collect();
+                return Self { enum_type, storage: EnumStorage::Declared { variant_index, values } };
             }
-            None => false,
+        }
+        Self {
+            enum_type,
+            storage: EnumStorage::Custom { variant: Rc::from(variant.as_str()), fields },
+        }
+    }
+
+    /// Hot-path constructor for already-validated VM construction
+    /// (#100): takes the declaration-order values directly, stores no
+    /// name Strings, and allocates nothing beyond the caller's values
+    /// buffer. Precondition: `variant_index` names a declared variant
+    /// and `values` holds exactly its declared fields in order (the
+    /// VM and nullary paths guarantee both). A violating call falls
+    /// back to `Custom` built from the declared names (zipped, hence
+    /// truncated like the record repr) instead of panicking; that
+    /// fallback never runs on a validated path.
+    pub fn new_declared(enum_type: Rc<EnumTypeVal>, variant_index: usize, values: Vec<Value>) -> Self {
+        let declared_len = enum_type.variants().get(variant_index).map(|v| v.fields().len());
+        if declared_len == Some(values.len()) {
+            return Self { enum_type, storage: EnumStorage::Declared { variant_index, values } };
+        }
+        let (variant, fields) = match enum_type.variants().get(variant_index) {
+            Some(declared) => (
+                Rc::from(declared.name()),
+                declared.fields().iter().cloned().zip(values).collect(),
+            ),
+            None => (
+                Rc::from(""),
+                values.into_iter().map(|value| (String::new(), value)).collect(),
+            ),
         };
-        Self { enum_type, variant, fields, stored_in_declared_order }
+        Self { enum_type, storage: EnumStorage::Custom { variant, fields } }
     }
 
     pub fn enum_type(&self) -> &Rc<EnumTypeVal> {
         &self.enum_type
     }
 
+    /// Variant name: resolved through the shared declaration for
+    /// `Declared` values, the stored name for `Custom` values.
     pub fn variant(&self) -> &str {
-        &self.variant
+        match &self.storage {
+            EnumStorage::Declared { variant_index, .. } => self
+                .enum_type
+                .variants()
+                .get(*variant_index)
+                .map(|variant| variant.name())
+                .unwrap_or(""),
+            EnumStorage::Custom { variant, .. } => variant,
+        }
     }
 
-    pub fn fields(&self) -> &[(String, Value)] {
-        &self.fields
+    /// Declaration-order variant index for `Declared` values; None
+    /// for `Custom` values (whose variant is a stored name).
+    pub fn variant_index(&self) -> Option<usize> {
+        match &self.storage {
+            EnumStorage::Declared { variant_index, .. } => Some(*variant_index),
+            EnumStorage::Custom { .. } => None,
+        }
+    }
+
+    /// True for `Declared` storage (variant index + values in
+    /// declaration order); false for verbatim `Custom` sequences.
+    pub fn is_declared(&self) -> bool {
+        matches!(self.storage, EnumStorage::Declared { .. })
+    }
+
+    /// Number of fields in the normalized (name, value) sequence.
+    /// For `Declared` values this is the zipped length of declared
+    /// names and stored values (equal by construction invariant).
+    pub fn field_count(&self) -> usize {
+        match &self.storage {
+            EnumStorage::Declared { variant_index, values } => self
+                .enum_type
+                .variants()
+                .get(*variant_index)
+                .map_or(0, |declared| declared.fields().len().min(values.len())),
+            EnumStorage::Custom { fields, .. } => fields.len(),
+        }
+    }
+
+    /// Normalized field at `index`: declared name (for `Declared`)
+    /// or stored name (for `Custom`), paired with its value.
+    pub fn field_at(&self, index: usize) -> Option<(&str, &Value)> {
+        match &self.storage {
+            EnumStorage::Declared { variant_index, values } => {
+                let declared = self.enum_type.variants().get(*variant_index)?;
+                let name = declared.fields().get(index)?;
+                let value = values.get(index)?;
+                Some((name.as_str(), value))
+            }
+            EnumStorage::Custom { fields, .. } => {
+                fields.get(index).map(|(name, value)| (name.as_str(), value))
+            }
+        }
+    }
+
+    /// Normalized (field name, value) iteration in stored order:
+    /// declaration order for `Declared`, supplied order for
+    /// `Custom`. This is the single normalized view equality,
+    /// hashing, repr and transfer snapshot building share.
+    pub fn iter_fields(&self) -> EnumFieldIter<'_> {
+        EnumFieldIter::new(self)
     }
 
     pub fn field_value(&self, name: &str) -> Option<&Value> {
-        // Well-formed values store names exactly in declared order
-        // (checked once at construction), so the earliest stored index
-        // of a name is its declared field position and the indexed
-        // return is exactly the former first-match scan. Deviating
-        // host values keep that scan, preserving old semantics for
-        // every constructible value (#48 review).
-        if self.stored_in_declared_order {
-            if let Some(variant) = self.enum_type.variant(&self.variant) {
-                return variant
-                    .field_position(name)
-                    .and_then(|position| self.fields.get(position))
-                    .map(|(_, value)| value);
+        // Declared values store values exactly in declared order
+        // (checked once at construction), so the declared field
+        // position indexes the value directly — the former
+        // first-match scan result for well-formed values. Custom
+        // (deviating host) values keep that scan, preserving old
+        // semantics for every constructible value (#48 review).
+        match &self.storage {
+            EnumStorage::Declared { variant_index, values } => {
+                let declared = self.enum_type.variants().get(*variant_index)?;
+                let position = declared.field_position(name)?;
+                values.get(position)
+            }
+            EnumStorage::Custom { fields, .. } => {
+                fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)
             }
         }
-        self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)
     }
 
     /// Display/repr form: Name.Variant for a zero-field variant, else
@@ -344,6 +465,81 @@ impl EnumVal {
         out
     }
 }
+
+/// Normalized field iterator for `EnumVal::iter_fields` (#100):
+/// zips declared names with values for `Declared` storage, walks
+/// the stored pairs for `Custom`. Borrows only; allocates nothing.
+pub struct EnumFieldIter<'a> {
+    inner: EnumFieldIterInner<'a>,
+}
+
+enum EnumFieldIterInner<'a> {
+    Declared { names: std::slice::Iter<'a, String>, values: std::slice::Iter<'a, Value> },
+    Custom { fields: std::slice::Iter<'a, (String, Value)> },
+}
+
+impl<'a> EnumFieldIter<'a> {
+    fn new(value: &'a EnumVal) -> Self {
+        let inner = match &value.storage {
+            EnumStorage::Declared { variant_index, values } => {
+                let empty: &'a [String] = &[];
+                let names = value
+                    .enum_type
+                    .variants()
+                    .get(*variant_index)
+                    .map_or(empty, |declared| declared.fields())
+                    .iter();
+                EnumFieldIterInner::Declared { names, values: values.iter() }
+            }
+            EnumStorage::Custom { fields, .. } => {
+                EnumFieldIterInner::Custom { fields: fields.iter() }
+            }
+        };
+        EnumFieldIter { inner }
+    }
+}
+
+impl<'a> Iterator for EnumFieldIter<'a> {
+    type Item = (&'a str, &'a Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            EnumFieldIterInner::Declared { names, values } => {
+                let name = names.next()?;
+                let value = values.next()?;
+                Some((name.as_str(), value))
+            }
+            EnumFieldIterInner::Custom { fields } => {
+                fields.next().map(|(name, value)| (name.as_str(), value))
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = match &self.inner {
+            EnumFieldIterInner::Declared { names, values } => names.len().min(values.len()),
+            EnumFieldIterInner::Custom { fields } => fields.len(),
+        };
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for EnumFieldIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            EnumFieldIterInner::Declared { names, values } => {
+                let name = names.next_back()?;
+                let value = values.next_back()?;
+                Some((name.as_str(), value))
+            }
+            EnumFieldIterInner::Custom { fields } => {
+                fields.next_back().map(|(name, value)| (name.as_str(), value))
+            }
+        }
+    }
+}
+
+impl ExactSizeIterator for EnumFieldIter<'_> {}
 
 
 /// A std.cell shared box (SPEC 10.5): a shared-handle cell whose interior can be mutated through any alias. Identity is the Rc allocation. The interior is an Option so the scoped cycle collector can clear unreachable cells to break Cell-rooted cycles (SPEC 10.5); cleared cells are unreachable garbage and read as none.
@@ -1028,12 +1224,14 @@ fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Res
         match task {
             ReprTask::Text(text) => out.write_str(text)?,
             ReprTask::Enum(ev) => {
-                if ev.fields().is_empty() {
+                let field_count = ev.field_count();
+                if field_count == 0 {
                     write!(out, "{}.{}", ev.enum_type().name(), ev.variant())?;
                 } else {
                     write!(out, "{}.{} {{ ", ev.enum_type().name(), ev.variant())?;
                     work.push(ReprTask::Text(" }"));
-                    for (i, (name, v)) in ev.fields().iter().enumerate().rev() {
+                    for i in (0..field_count).rev() {
+                        let (name, v) = ev.field_at(i).expect("field_count bounds field_at");
                         work.push(ReprTask::Value(v));
                         work.push(ReprTask::Text(": "));
                         work.push(ReprTask::Text(name));
@@ -1412,11 +1610,16 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
             Some(eq_hash_finish(seed))
         }
         Value::EnumValue(enum_value) => {
+            // Hash over the normalized sequence (#100): variant name
+            // plus (field name, value) pairs in stored order, so a
+            // Declared and a Custom value with identical normalized
+            // sequences hash equal (and a formerly stored-names value
+            // hashes exactly as before).
             let mut seed = TAG_ENUM_VALUE;
             eq_hash_add(&mut seed, Rc::as_ptr(enum_value.enum_type()) as usize as u64);
             eq_hash_add(&mut seed, eq_hash_bytes(enum_value.variant().as_bytes()));
-            eq_hash_add(&mut seed, enum_value.fields().len() as u64);
-            for (name, field) in enum_value.fields().iter() {
+            eq_hash_add(&mut seed, enum_value.field_count() as u64);
+            for (name, field) in enum_value.iter_fields() {
                 eq_hash_add(&mut seed, eq_hash_bytes(name.as_bytes()));
                 eq_hash_add(&mut seed, value_equality_hash(field)?);
             }
@@ -1539,10 +1742,15 @@ impl PartialEq for Value {
                     && a.fields.iter().zip(b.fields.iter()).all(|(x, y)| x == y)
             }
             (Value::EnumValue(a), Value::EnumValue(b)) => {
+                // Normalized equality (#100): same declaration, same
+                // variant name, and identical (name, value) sequences
+                // — a Declared and a Custom value with the same
+                // normalized sequence are equal, exactly as their
+                // former stored (name, value) pairs were.
                 Rc::ptr_eq(a.enum_type(), b.enum_type())
                     && a.variant() == b.variant()
-                    && a.fields().len() == b.fields().len()
-                    && a.fields().iter().zip(b.fields().iter()).all(|((an, av), (bn, bv))| an == bn && av == bv)
+                    && a.field_count() == b.field_count()
+                    && a.iter_fields().zip(b.iter_fields()).all(|((an, av), (bn, bv))| an == bn && av == bv)
             }
             (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
@@ -1578,7 +1786,7 @@ pub fn contains_nan(value: &Value) -> bool {
             }
             Value::EnumValue(ev) => {
                 if !seen.insert(Rc::as_ptr(ev) as usize) { return false; }
-                ev.fields().iter().any(|(_, f)| scan(f, seen))
+                ev.iter_fields().any(|(_, f)| scan(f, seen))
             }
             Value::Record(rec) => {
                 if !seen.insert(Rc::as_ptr(rec) as usize) { return false; }
@@ -2574,11 +2782,13 @@ mod tests {
             assert_eq!(ev.field_value(name), Some(&Value::int(index as i64)));
         }
         assert_eq!(ev.field_value("nope"), None);
-        let reversed = EnumVal::new(enum_type.clone(), "V", ev.fields().iter().rev().cloned().collect());
+        let reversed_pairs: Vec<(String, Value)> = ev.iter_fields().map(|(n, v)| (n.to_string(), v.clone())).collect();
+        let reversed = EnumVal::new(enum_type.clone(), "V", reversed_pairs.into_iter().rev().collect());
         assert_eq!(reversed.field_value("f0"), Some(&Value::int(0)));
         assert_eq!(reversed.field_value("f63"), Some(&Value::int(63)));
         assert_eq!(reversed.field_value("nope"), None);
-        let undeclared = EnumVal::new(enum_type, "Nope", ev.fields().to_vec());
+        let undeclared_pairs: Vec<(String, Value)> = ev.iter_fields().map(|(n, v)| (n.to_string(), v.clone())).collect();
+        let undeclared = EnumVal::new(enum_type, "Nope", undeclared_pairs);
         assert_eq!(undeclared.field_value("f1"), Some(&Value::int(1)));
         // F1 regression (#48 review): deviating duplicate stored names
         // keep exact first-match semantics; the declared index alone
@@ -2602,6 +2812,92 @@ mod tests {
         let dup_decl_type = Rc::new(EnumTypeVal::new("DD", vec![EnumVariantVal::new("V", vec!["x".to_string(), "x".to_string()])]));
         let dup_decl = EnumVal::new(dup_decl_type, "V", vec![("x".to_string(), Value::int(1)), ("x".to_string(), Value::int(2))]);
         assert_eq!(dup_decl.field_value("x"), Some(&Value::int(1)));    }
+    #[test]
+    fn enum_cross_representation_eq_hash_repr_and_map_key_100() {
+        let enum_type = Rc::new(EnumTypeVal::new("AB", vec![
+            EnumVariantVal::new("V", vec!["a".to_string(), "b".to_string()]),
+            EnumVariantVal::new("U", vec![]),
+        ]));
+        // Declared via the hot-path constructor and via host ::new
+        // with a declared-matching sequence (both classify Declared).
+        let declared = EnumVal::new_declared(enum_type.clone(), 0, vec![Value::int(1), Value::int(2)]);
+        let host_declared = EnumVal::new(enum_type.clone(), "V", vec![("a".to_string(), Value::int(1)), ("b".to_string(), Value::int(2))]);
+        assert!(declared.is_declared() && host_declared.is_declared());
+        assert_eq!(declared.variant_index(), Some(0));
+        assert_eq!(host_declared.variant_index(), Some(0));
+        // Custom storage with the identical normalized sequence.
+        // Public ::new classifies matching sequences as Declared, so
+        // this representation is built directly here; normalization
+        // must still make it equal/hash-equal to Declared (#100).
+        let custom = EnumVal {
+            enum_type: enum_type.clone(),
+            storage: EnumStorage::Custom {
+                variant: Rc::from("V"),
+                fields: vec![("a".to_string(), Value::int(1)), ("b".to_string(), Value::int(2))],
+            },
+        };
+        assert!(!custom.is_declared());
+        assert_eq!(custom.variant_index(), None);
+        assert_eq!(custom.variant(), "V");
+        let dv = Value::EnumValue(Rc::new(declared));
+        let hv = Value::EnumValue(Rc::new(host_declared));
+        let cv = Value::EnumValue(Rc::new(custom));
+        assert_eq!(dv, cv);
+        assert_eq!(cv, dv);
+        assert_eq!(dv, hv);
+        assert_eq!(value_equality_hash(&dv), value_equality_hash(&cv));
+        assert_eq!(value_equality_hash(&dv), value_equality_hash(&hv));
+        // Map-key interchangeability across representations.
+        let map = Value::map(vec![(dv.clone(), Value::str("hit"))]).expect("map");
+        match &map {
+            Value::Map(pairs) => {
+                assert_eq!(map_get(pairs, &cv), Some(&Value::str("hit")));
+                assert_eq!(map_get(pairs, &hv), Some(&Value::str("hit")));
+            }
+            other => panic!("expected map, got {}", other.repr()),
+        }
+        // Repr/Display/render byte-identical across representations.
+        assert_eq!(dv.repr(), "AB.V { a: 1, b: 2 }");
+        assert_eq!(cv.repr(), dv.repr());
+        assert_eq!(hv.repr(), dv.repr());
+        assert_eq!(format!("{}", cv), dv.repr());
+        if let Value::EnumValue(ev) = &cv {
+            assert_eq!(ev.render(), dv.repr());
+            assert_eq!(ev.field_value("a"), Some(&Value::int(1)));
+            assert_eq!(ev.field_value("b"), Some(&Value::int(2)));
+            assert_eq!(ev.field_count(), 2);
+            assert_eq!(ev.field_at(1), Some(("b", &Value::int(2))));
+            let names: Vec<&str> = ev.iter_fields().map(|(n, _)| n).collect();
+            assert_eq!(names, vec!["a", "b"]);
+        } else { panic!("expected enum value"); }
+        // A deviating Custom order is a different normalized sequence.
+        let reordered = EnumVal::new(enum_type.clone(), "V", vec![("b".to_string(), Value::int(2)), ("a".to_string(), Value::int(1))]);
+        assert!(!reordered.is_declared());
+        assert_ne!(Value::EnumValue(Rc::new(reordered)), dv);
+        // Nullary Declared vs Custom with an empty normalized sequence.
+        let null_declared = Value::EnumValue(Rc::new(EnumVal::new_declared(enum_type.clone(), 1, Vec::new())));
+        let null_custom = Value::EnumValue(Rc::new(EnumVal {
+            enum_type: enum_type.clone(),
+            storage: EnumStorage::Custom { variant: Rc::from("U"), fields: vec![] },
+        }));
+        assert_eq!(null_declared, null_custom);
+        assert_eq!(value_equality_hash(&null_declared), value_equality_hash(&null_custom));
+        assert_eq!(null_declared.repr(), "AB.U");
+        assert_eq!(null_custom.repr(), "AB.U");
+        // Duplicate variant slots with the same name/fields normalize
+        // equal (former variant-string semantics), unlike raw indices.
+        let dup_type = Rc::new(EnumTypeVal::new("D", vec![
+            EnumVariantVal::new("V", vec!["x".to_string()]),
+            EnumVariantVal::new("V", vec!["x".to_string()]),
+        ]));
+        let slot0 = Value::EnumValue(Rc::new(EnumVal::new_declared(dup_type.clone(), 0, vec![Value::int(7)])));
+        let slot1 = Value::EnumValue(Rc::new(EnumVal::new_declared(dup_type, 1, vec![Value::int(7)])));
+        assert_eq!(slot0, slot1);
+        assert_eq!(value_equality_hash(&slot0), value_equality_hash(&slot1));
+        assert_eq!(slot0.repr(), slot1.repr());
+        // Storage shrank from the pre-#100 64 bytes.
+        assert!(std::mem::size_of::<EnumVal>() < 64, "EnumVal size {} must be < pre-#100 64", std::mem::size_of::<EnumVal>());
+    }
     struct CountingWriter {
         bytes: usize,
         calls: usize,

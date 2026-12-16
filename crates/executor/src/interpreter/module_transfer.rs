@@ -609,7 +609,7 @@ fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value) -> Result
             if !st.visited.insert(Rc::as_ptr(ev) as usize) {
                 return Ok(());
             }
-            let fields: Vec<Value> = ev.fields().iter().map(|(_, v)| v.clone()).collect();
+            let fields: Vec<Value> = ev.iter_fields().map(|(_, v)| v.clone()).collect();
             for field in &fields {
                 walk_value(interp, st, field)?;
             }

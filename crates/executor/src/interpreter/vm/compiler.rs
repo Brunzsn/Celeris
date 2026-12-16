@@ -639,7 +639,7 @@ struct FnCompiler<'a> {
     methods: Vec<MethodMeta>,
     assigns: Vec<AssignMeta>,
     constructs: Vec<ConstructMeta>,
-    prepares: Vec<String>,
+    prepares: Vec<Rc<str>>,
     slices: Vec<SliceMeta>,
     formats: Vec<FormatMeta>,
     attr_paths: Vec<AttrPathMeta>,
@@ -2652,7 +2652,7 @@ impl<'a> FnCompiler<'a> {
             let last = segs[prefix_len];
             let flag_reg = self.alloc_temp();
             let prep_idx = self.prepares.len() as u32;
-            self.prepares.push(last.to_string());
+            self.prepares.push(Rc::from(last));
             self.emit(OP_CONSTRUCT_PREPARE, prefix_reg as u32, prep_idx, flag_reg as u32, line);
             ConstructHead::Prepared { reg: prefix_reg, variant: last.to_string(), is_variant_reg: flag_reg }
         } else {
@@ -3214,9 +3214,8 @@ fn encode_const_key(value: &Value, top: bool) -> ConstKey {
         Value::EnumValue(ev) => ConstKey::EnumValue(
             Rc::as_ptr(ev.enum_type()) as usize,
             Rc::from(ev.variant()),
-            ev.fields()
-                .iter()
-                .map(|(n, v)| (Rc::from(n.as_str()), encode_const_key(v, false)))
+            ev.iter_fields()
+                .map(|(n, v)| (Rc::from(n), encode_const_key(v, false)))
                 .collect(),
         ),
         Value::Module(m) => ConstKey::Module(m.interpreter_id, Rc::from(m.identity.as_str())),
