@@ -3490,26 +3490,15 @@ impl Interpreter {
             OP_TEST_PATTERN => {
                 let value = self.reg_get(fi, b)?;
                 let desc = &proto.patterns[a as usize];
-                let mut bindings = Vec::new();
-                let matched = self.vm_match_pattern(fi, proto, desc, &value, &mut bindings, line)?;
-                if matched {
-                    for (target, val) in bindings {
-                        self.vm_assign_binding(fi, &target, val, line)?;
-                    }
-                }
+                let matched = self.vm_test_pattern(fi, proto, desc, &value, line)?;
                 self.reg_set(fi, c, Value::Bool(matched));
             }
             OP_TEST_PATTERN_JUMP => {
                 let meta = &proto.pattern_branches[c as usize];
                 let value = self.reg_get_named(fi, proto, b, meta.read_line as usize)?;
                 let desc = &proto.patterns[a as usize];
-                let mut bindings = Vec::new();
-                let matched = self.vm_match_pattern(fi, proto, desc, &value, &mut bindings, line)?;
-                if matched {
-                    for (target, val) in bindings {
-                        self.vm_assign_binding(fi, &target, val, line)?;
-                    }
-                } else {
+                let matched = self.vm_test_pattern(fi, proto, desc, &value, line)?;
+                if !matched {
                     *ip = meta.target_ip as usize;
                 }
             }
@@ -4457,23 +4446,53 @@ impl Interpreter {
         }
     }
 
-    fn vm_match_pattern(
+    /// Test desc against value and, only on a full match, perform
+    /// its bindings (#86).
+    ///
+    /// Two passes keep this allocation-free on both paths: the shape
+    /// pass (vm_pattern_matches) performs no binding writes and no
+    /// heap allocation, so a failed arm -- including one whose deep
+    /// subpattern fails after earlier fields would have bound -- leaves
+    /// every destination untouched (failure atomicity). Only when the
+    /// whole pattern matched does the binding pass (vm_bind_pattern)
+    /// walk the tree again writing each binding directly, in the same
+    /// depth-first field order the previous collected-bindings
+    /// assignment used. Nothing runs user code between the passes (the
+    /// shape pass only reads registers, enum fields, and compares
+    /// literals), so the binding pass cannot newly fail on shape; its
+    /// only errors are the assignment errors themselves (e.g. an
+    /// imported target), raised in the same order and after the same
+    /// preceding assignments as before. Assignments still happen
+    /// before any guard is evaluated by the caller, exactly as before.
+    fn vm_test_pattern(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        desc: &PatternDesc,
+        value: &Value,
+        line: usize,
+    ) -> IResult<bool> {
+        if !self.vm_pattern_matches(fi, proto, desc, value, line)? {
+            return Ok(false);
+        }
+        self.vm_bind_pattern(fi, proto, desc, value, line)?;
+        Ok(true)
+    }
+
+    /// Shape-only pattern test: no binding writes, no allocation.
+    fn vm_pattern_matches(
         &self,
         fi: usize,
         proto: &Proto,
         desc: &PatternDesc,
         value: &Value,
-        bindings: &mut Vec<(BindingTarget, Value)>,
         line: usize,
     ) -> IResult<bool> {
         match desc {
             PatternDesc::Wildcard => Ok(true),
             PatternDesc::Literal(lit) => Ok(lit == value),
             PatternDesc::Invalid | PatternDesc::List(_) => Ok(false),
-            PatternDesc::Binding { target } => {
-                bindings.push((target.clone(), value.clone()));
-                Ok(true)
-            }
+            PatternDesc::Binding { .. } => Ok(true),
             PatternDesc::Variant { head_reg, variant, fields } => {
                 let Value::EnumValue(ev) = value else {
                     return Ok(false);
@@ -4485,17 +4504,56 @@ impl Interpreter {
                 if !Rc::ptr_eq(ev.enum_type(), &decl) || ev.variant() != *variant {
                     return Ok(false);
                 }
-                let mut collected = Vec::new();
                 for (fname, sub) in fields {
                     let Some(fv) = ev.field_value(fname) else {
                         return Ok(false);
                     };
-                    if !self.vm_match_pattern(fi, proto, sub, fv, &mut collected, line)? {
+                    if !self.vm_pattern_matches(fi, proto, sub, fv, line)? {
                         return Ok(false);
                     }
                 }
-                bindings.extend(collected);
                 Ok(true)
+            }
+        }
+    }
+
+    /// Write a pattern's bindings directly to their destinations.
+    /// Callers must have established vm_pattern_matches for the same
+    /// pattern and value first; the shape re-checks here therefore
+    /// cannot fail (no user code runs between the passes), and any
+    /// mismatch is an internal error rather than a silent partial
+    /// bind. Traversal order matches the old collected-bindings order.
+    fn vm_bind_pattern(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        desc: &PatternDesc,
+        value: &Value,
+        line: usize,
+    ) -> IResult<()> {
+        match desc {
+            PatternDesc::Wildcard | PatternDesc::Literal(_) | PatternDesc::Invalid | PatternDesc::List(_) => {
+                Ok(())
+            }
+            PatternDesc::Binding { target } => self.vm_assign_binding(fi, target, value.clone(), line),
+            PatternDesc::Variant { head_reg, variant, fields } => {
+                let Value::EnumValue(ev) = value else {
+                    return Err(err_kind(line, "type", "internal error: pattern binding out of sync with match"));
+                };
+                let head = self.reg_get(fi, *head_reg as u32)?;
+                let Value::EnumType(decl) = head else {
+                    return Err(err_kind(line, "type", "internal error: unresolved enum head"));
+                };
+                if !Rc::ptr_eq(ev.enum_type(), &decl) || ev.variant() != *variant {
+                    return Err(err_kind(line, "type", "internal error: pattern binding out of sync with match"));
+                }
+                for (fname, sub) in fields {
+                    let Some(fv) = ev.field_value(fname) else {
+                        return Err(err_kind(line, "type", "internal error: pattern binding out of sync with match"));
+                    };
+                    self.vm_bind_pattern(fi, proto, sub, fv, line)?;
+                }
+                Ok(())
             }
         }
     }

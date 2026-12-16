@@ -437,6 +437,26 @@ fn match_bindings_are_function_wide_locals() {
 }
 
 #[test]
+fn match_failed_arm_leaves_no_partial_bindings() {
+    // #86: a failed arm must not leak bindings it would have made before
+    // the failing subpattern. The sentinel survives into the fallback arm.
+    let pre = "enum E { P { a, b }, Wrap { inner } }\n";
+    assert_eq!(num(&format!("{pre}function f() {{ x = 111 return match (E.Wrap {{ inner: E.P {{ a: 5, b: 7 }} }}) {{ E.Wrap {{ inner: E.P {{ a: x, b: 0 }} }} => 1 _ => x }} }}\nf()")), 111.0);
+    // Same-name binding in the next arm takes that arm's value, not the
+    // failed arm's partial one.
+    assert_eq!(num(&format!("{pre}function f() {{ x = 111 return match (E.Wrap {{ inner: E.P {{ a: 5, b: 7 }} }}) {{ E.Wrap {{ inner: E.P {{ a: x, b: 0 }} }} => 1 E.Wrap {{ inner: E.P {{ a: x, b }} }} => x + b }} }}\nf()")), 12.0);
+    // Flat variant: an earlier field binds, a later literal fails.
+    assert_eq!(num(&format!("{pre}function f() {{ x = 111 return match (E.P {{ a: 5, b: 7 }}) {{ E.P {{ a: x, b: 0 }} => 1 _ => x }} }}\nf()")), 111.0);
+    // Nested literal mismatch falls through to the correct nested arm.
+    let src = "enum Expr { Num { value }, Add { left, right } }\nfunction f() { return match (Expr.Add { left: Expr.Num { value: 5 }, right: Expr.Num { value: 9 } }) { Expr.Add { left: Expr.Num { value: 0 }, right } => -1 Expr.Add { left: Expr.Num { value: v }, right: Expr.Num { value: w } } => v + w _ => -2 } }\n";
+    assert_eq!(num(&format!("{src}f()")), 14.0);
+    // The recursive-eval shape from the allocation report still evaluates
+    // correctly with fallthrough across variant arms.
+    let src = "enum Expr { Num { value }, Add { left, right }, Neg { operand } }\nfunction eval(e) { return match e { Expr.Num { value } => value Expr.Add { left, right } => eval(left) + eval(right) Expr.Neg { operand } => -eval(operand) } }\n";
+    assert_eq!(num(&format!("{src}eval(Expr.Add {{ left: Expr.Num {{ value: 2 }}, right: Expr.Neg {{ operand: Expr.Num {{ value: 5 }} }} }})")), -3.0);
+}
+
+#[test]
 fn upstream_error_kinds_and_try_catch() {
     // No-match is catchable with kind value (SPEC 6.6/11.4).
     assert_eq!(string("r = ''\ntry { match 1 { 2 => 'x' } } catch e { r = e.kind }\nr"), "value");
