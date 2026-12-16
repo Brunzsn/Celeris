@@ -406,18 +406,21 @@ impl PreparedModuleTransfer {
         // If this transfer was handed across a spawn thread, its
         // snapshot's internal channel edges are released after the
         // external charges land (and by Drop on any error path).
+        // One batch adoption across every root of this
+        // materialization (globals, exports, callable, args), in
+        // the same order as before: a single seen set means aliased
+        // roots sharing a large graph are scanned once, not once
+        // per root (#61). callable/args are clones of values
+        // entries, so rooting through values covers them too.
+        let mut root_indices: Vec<usize> = Vec::new();
         for entry in &self.modules {
-            for root in entry.global_roots.iter().flatten() {
-                dest.adopt_values_deep(&values[*root]);
-            }
-            for (_, root) in &entry.export_roots {
-                dest.adopt_values_deep(&values[*root]);
-            }
+            root_indices.extend(entry.global_roots.iter().flatten().copied());
+            root_indices.extend(entry.export_roots.iter().map(|(_, r)| *r));
         }
-        dest.adopt_values_deep(&callable);
-        for arg in &args {
-            dest.adopt_values_deep(arg);
-        }
+        root_indices.push(self.callable_root);
+        root_indices.extend(self.arg_roots.iter().copied());
+        let roots: Vec<&Value> = root_indices.iter().map(|r| &values[*r]).collect();
+        dest.adopt_values_deep_roots(&roots);
         self.release_channel_edges();
 
         Ok(MaterializedModuleTransfer {

@@ -701,6 +701,79 @@ fn cell_wrapped_channel_is_adopt_charged_in_destination() {
     assert_eq!(shared.external_ref_count(), 0);
     assert!(shared.is_swept());
 }
+
+/// #61: many module global/export roots (plus the callable arg)
+/// aliasing one large shared graph must be adopted with work
+/// linear in distinct nodes + roots — one shared seen set for the
+/// whole materialization — and the channel inside must be charged
+/// exactly once, however many roots reach it.
+#[test]
+fn aliased_roots_adopt_shared_graph_once_and_charge_channel_once() {
+    let _serial = serial_lock();
+    CHANPROBE_CREATED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // graph = [boxed(cell(ch)), ch, 1..=200]; 32 globals alias it,
+    // and frozen exports re-root every global, so the destination
+    // graph is reachable through ~70 roots in the source script.
+    let mut script = String::from(
+        "from std.cell import cell\nfrom myapp.chanprobe import make_channel\nch = make_channel()\nboxed = cell(ch)\ngraph = [boxed, ch",
+    );
+    for i in 1..=200 {
+        script.push_str(&format!(", {}", i));
+    }
+    script.push_str("]\n");
+    for i in 0..32 {
+        script.push_str(&format!("alias{} = graph\n", i));
+    }
+    script.push_str("function probe(arg) { return [arg == graph, boxed.get() == ch] }\n");
+    let (_project, source) = run_project(
+        "aliased-roots",
+        &[("main.lv", script.as_str())],
+        |i| {
+            i.register_bundled_modules().expect("bundled modules");
+            i.register_native_module(chanprobe_module()).expect("chanprobe");
+        },
+    );
+    let shared = chanprobe_created(0);
+    assert_eq!(shared.external_ref_count(), 1, "source creation charge only");
+
+    let probe = global(&source, "probe");
+    let graph_arg = global(&source, "graph");
+    let prepared = source
+        .prepare_module_transfer(&probe, &[graph_arg.clone()])
+        .expect("prepare probe");
+    let mut dest = Interpreter::new();
+    dest.register_bundled_modules().expect("bundled in dest");
+    dest.register_native_module(chanprobe_module()).expect("chanprobe in dest");
+    dest.share_compiled_program_from(&source).expect("share program");
+    let materialized = prepared.materialize_into(&mut dest).expect("materialize into dest");
+
+    // Exactly one destination charge despite globals + exports +
+    // bare cell/channel globals + all 32 aliases + the callable arg
+    // reaching the same materialized wrapper.
+    assert_eq!(shared.external_ref_count(), 2, "source + one dest charge");
+    assert_eq!(dest.live_channel_count(), 1);
+    assert_eq!(dest.live_cell_count(), 1, "only the boxed cell is copied");
+    // Deterministic adoption work: the distinct graph has ~204
+    // nodes and there are ~70 roots, so linear adoption is a few
+    // hundred pops; per-root rescanning would be ~70 x 204.
+    let work = dest.deep_registration_nodes_visited();
+    assert!(work <= 600, "adoption rescanned shared graph per root: {} pops", work);
+    assert!(work < 70 * 204 / 8, "adoption work {} not linear in distinct nodes + roots", work);
+
+    let (callable, args) = materialized.into_parts();
+    // Callable/arg sharing with globals preserved in destination.
+    assert_eq!(call(&mut dest, &callable, &args).repr(), "[true, true]");
+
+    drop(graph_arg);
+    drop(probe);
+    drop(source);
+    assert_eq!(shared.external_ref_count(), 1, "destination charge remains");
+    assert!(!shared.is_swept(), "destination channel swept prematurely");
+
+    drop(dest);
+    assert_eq!(shared.external_ref_count(), 0, "destination charge released exactly once");
+    assert!(shared.is_swept());
+}
 #[test]
 fn prepare_rejects_local_native_constant_and_reachable_only_allows_unrelated() {
     let _serial = serial_lock();
