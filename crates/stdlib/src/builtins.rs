@@ -117,7 +117,7 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             };
             Ok(Value::int(n as i64))
         }
-        "type" => { arity("type()", args, &[1], line)?; Ok(Value::str(args[0].type_name())) }
+        "type" => { arity("type()", args, &[1], line)?; Ok(args[0].type_name_value()) }
         "string" => {
             arity("string()", args, &[1], line)?;
             // A string argument's Display form is its raw content, so the
@@ -353,6 +353,97 @@ mod tests {
             self.flushes += 1;
             Ok(())
         }
+    }
+
+    #[test]
+    fn type_builtin_every_variant_exact_strings() {
+        use levitas_core::host::{Arity, HostContext, HostType, NativeFnVal, NativeResult};
+        use levitas_core::value::{
+            EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, RecordTypeVal, RecordVal,
+            VmFunctionVal,
+        };
+        use std::rc::Rc;
+
+        fn dummy_native(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+            Ok(Value::None)
+        }
+
+        let record_type = Rc::new(RecordTypeVal::new("Point", vec!["x".to_string()]));
+        let enum_type = Rc::new(EnumTypeVal::new(
+            "Color",
+            vec![EnumVariantVal::new("Red", vec![])],
+        ));
+        let cases: Vec<(Value, &str)> = vec![
+            (Value::None, "none"),
+            (Value::Bool(false), "bool"),
+            (Value::int(3), "number"),
+            (Value::float(3.5), "number"),
+            (Value::str("s"), "string"),
+            (Value::bytes(vec![9]), "bytes"),
+            (Value::list(vec![Value::int(1)]), "list"),
+            (Value::map(vec![(Value::int(1), Value::int(2))]).unwrap(), "map"),
+            (
+                Value::VmFunction(Rc::new(VmFunctionVal {
+                    name: None,
+                    proto_id: 0,
+                    captures: Rc::from(vec![]),
+                    module_id: 0,
+                    module_identity: None,
+                    interpreter_id: 0,
+                })),
+                "function",
+            ),
+            (
+                Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
+                    "m",
+                    "f",
+                    Arity::exact(0),
+                    dummy_native,
+                    0,
+                ))),
+                "function",
+            ),
+            (Value::Builtin("print".to_string()), "function"),
+            (Value::BuiltinRef("print"), "function"),
+            (HostType::<i64>::new("thing").wrap(7).unwrap(), "host"),
+            (Value::cell(Value::int(1)), "cell"),
+            (task(), "task"),
+            (channel(), "channel"),
+            (
+                Value::Module(Rc::new(ModuleVal {
+                    id: 0,
+                    display: "m".to_string(),
+                    identity: "file:m".to_string(),
+                    interpreter_id: 0,
+                })),
+                "module",
+            ),
+            (Value::error("kind", "msg"), "error"),
+            (Value::EnumType(enum_type.clone()), "type"),
+            (Value::RecordType(record_type.clone()), "type"),
+            (
+                Value::Record(Rc::new(RecordVal {
+                    typ: record_type,
+                    fields: vec![Value::int(1)],
+                })),
+                "Point",
+            ),
+            (
+                Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Red", vec![]))),
+                "Color",
+            ),
+        ];
+        for (value, expected) in &cases {
+            assert_eq!(
+                call_builtin("type", std::slice::from_ref(value), 1, &[]).unwrap(),
+                Value::str(*expected),
+                "type() for {value:?}"
+            );
+        }
+        // Arity error path is unchanged.
+        let err = call_builtin("type", &[], 7, &[]).unwrap_err();
+        assert_eq!(err.kind, "arity");
+        assert_eq!(err.line, 7);
     }
 
     #[test]

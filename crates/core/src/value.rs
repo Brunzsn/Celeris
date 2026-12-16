@@ -516,6 +516,49 @@ pub enum Value {
     Channel(Rc<ChannelVal>),
 }
 
+/// Borrowed classification behind Value::type_name and type_name_value:
+/// one match is the single source of the exact label strings, so the
+/// borrowed view and the materialized type() result cannot diverge.
+enum TypeName<'a> {
+    /// One of the fifteen fixed labels (none, bool, number, string,
+    /// bytes, list, map, function, host, cell, task, channel, module,
+    /// error, type); eligible for the intern cache below.
+    Static(&'static str),
+    /// A record/enum declaration name borrowed from the descriptor Rc
+    /// held by the value; unbounded, never interned.
+    Dynamic(&'a str),
+}
+
+thread_local! {
+    // Interned Value::Str payloads for the fixed static type labels.
+    // Bounded by construction: interned_static_type_name is called
+    // only with TypeName::Static payloads (the fifteen literals in
+    // type_name_parts), so dynamic record/enum names are never
+    // inserted and the map holds at most fifteen entries per thread.
+    // Thread-local because the cached Rc<String> payloads are not
+    // Send and Value itself is Rc-based (not Send/Sync): a cached
+    // clone is only ever produced and consumed on the thread that
+    // built it, each thread lazily builds (and at thread exit drops)
+    // its own copies, and thread_local! gives that lazy per-thread
+    // initialization with no unsafe and no Sync bound.
+    static STATIC_TYPE_NAME_STRINGS: RefCell<HashMap<&'static str, Rc<String>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The interned Value::Str for a static type label: the first call for
+/// a label builds its Rc<String> payload, later calls clone that Rc
+/// (a refcount bump, no allocation).
+fn interned_static_type_name(label: &'static str) -> Value {
+    let payload = STATIC_TYPE_NAME_STRINGS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(label)
+            .or_insert_with(|| Rc::new(label.to_string()))
+            .clone()
+    });
+    Value::Str(payload)
+}
+
 impl Value {
     pub fn number(n: Number) -> Value { Value::Number(n) }
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
@@ -585,25 +628,49 @@ impl Value {
         }
     }
 
-    pub fn type_name(&self) -> String {
+    fn type_name_parts(&self) -> TypeName<'_> {
         match self {
-            Value::None => "none".to_string(),
-            Value::Bool(_) => "bool".to_string(),
-            Value::Number(_) => "number".to_string(),
-            Value::Str(_) => "string".to_string(),
-            Value::Bytes(_) => "bytes".to_string(),
-            Value::List(_) => "list".to_string(),
-            Value::Map(_) => "map".to_string(),
-            Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_) => "function".to_string(),
-            Value::Host(_) => "host".to_string(),
-            Value::Cell(_) => "cell".to_string(),
-            Value::Task(_) => "task".to_string(),
-            Value::Channel(_) => "channel".to_string(),
-            Value::Module(_) => "module".to_string(),
-            Value::Error(_) => "error".to_string(),
-            Value::EnumType(_) | Value::RecordType(_) => "type".to_string(),
-            Value::EnumValue(v) => v.enum_type().name().to_string(),
-            Value::Record(rec) => rec.typ.name().to_string(),
+            Value::None => TypeName::Static("none"),
+            Value::Bool(_) => TypeName::Static("bool"),
+            Value::Number(_) => TypeName::Static("number"),
+            Value::Str(_) => TypeName::Static("string"),
+            Value::Bytes(_) => TypeName::Static("bytes"),
+            Value::List(_) => TypeName::Static("list"),
+            Value::Map(_) => TypeName::Static("map"),
+            Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_) => TypeName::Static("function"),
+            Value::Host(_) => TypeName::Static("host"),
+            Value::Cell(_) => TypeName::Static("cell"),
+            Value::Task(_) => TypeName::Static("task"),
+            Value::Channel(_) => TypeName::Static("channel"),
+            Value::Module(_) => TypeName::Static("module"),
+            Value::Error(_) => TypeName::Static("error"),
+            Value::EnumType(_) | Value::RecordType(_) => TypeName::Static("type"),
+            Value::EnumValue(v) => TypeName::Dynamic(v.enum_type().name()),
+            Value::Record(rec) => TypeName::Dynamic(rec.typ.name()),
+        }
+    }
+
+    /// Borrowed type name (#89): static labels are &'static str;
+    /// enum/record names borrow the declaration name from the
+    /// descriptor Rc held by self, so no allocation is made.
+    /// Callers that format immediately can use the &str directly;
+    /// callers that store the name must copy it (to_owned()).
+    pub fn type_name(&self) -> &str {
+        match self.type_name_parts() {
+            TypeName::Static(label) => label,
+            TypeName::Dynamic(name) => name,
+        }
+    }
+
+    /// The type() builtin result for this value (#89): static labels
+    /// return a clone of the interned Value::Str (no allocation after
+    /// the per-label warm-up); dynamic enum/record names allocate only
+    /// the result string (its buffer plus the Rc<String> box), with
+    /// no temporary type-name String.
+    pub fn type_name_value(&self) -> Value {
+        match self.type_name_parts() {
+            TypeName::Static(label) => interned_static_type_name(label),
+            TypeName::Dynamic(name) => Value::str(name),
         }
     }
 
@@ -2125,6 +2192,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn type_name_borrowed_and_interned_value_for_every_variant() {
+        use crate::host::{Arity, HostContext, HostType, NativeResult};
+
+        fn dummy_native(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+            Ok(Value::None)
+        }
+
+        let vm_function = Value::VmFunction(Rc::new(VmFunctionVal {
+            name: None,
+            proto_id: 0,
+            captures: Rc::from(vec![]),
+            module_id: 0,
+            module_identity: None,
+            interpreter_id: 0,
+        }));
+        let native_function = Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
+            "m",
+            "f",
+            Arity::exact(0),
+            dummy_native,
+            0,
+        )));
+        let host = HostType::<i64>::new("thing").wrap(7).expect("host value");
+        let record_type = Rc::new(RecordTypeVal::new("Point", vec!["x".to_string()]));
+        let enum_type = Rc::new(EnumTypeVal::new(
+            "Color",
+            vec![EnumVariantVal::new("Red", vec![])],
+        ));
+
+        let cases: Vec<(Value, &str)> = vec![
+            (Value::None, "none"),
+            (Value::Bool(true), "bool"),
+            (Value::int(1), "number"),
+            (Value::float(1.5), "number"),
+            (Value::str("x"), "string"),
+            (Value::bytes(vec![1, 2]), "bytes"),
+            (Value::list(vec![Value::int(1)]), "list"),
+            (raw_map(vec![(Value::int(1), Value::int(2))]), "map"),
+            (vm_function, "function"),
+            (native_function, "function"),
+            (Value::Builtin("print".to_string()), "function"),
+            (Value::BuiltinRef("print"), "function"),
+            (host, "host"),
+            (Value::cell(Value::int(1)), "cell"),
+            (Value::task(1), "task"),
+            (Value::channel(1), "channel"),
+            (
+                Value::Module(Rc::new(ModuleVal {
+                    id: 0,
+                    display: "m".to_string(),
+                    identity: "file:m".to_string(),
+                    interpreter_id: 0,
+                })),
+                "module",
+            ),
+            (Value::error("kind", "msg"), "error"),
+            (Value::EnumType(enum_type.clone()), "type"),
+            (Value::RecordType(record_type.clone()), "type"),
+            (record_value("Point", &["x"], vec![Value::int(1)]), "Point"),
+            (
+                Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Red", vec![]))),
+                "Color",
+            ),
+        ];
+        for (value, expected) in &cases {
+            assert_eq!(value.type_name(), *expected, "type_name for {value:?}");
+            assert_eq!(
+                value.type_name_value(),
+                Value::str(*expected),
+                "type_name_value for {value:?}"
+            );
+        }
+
+        // Static labels share one interned payload per label: two
+        // distinct values with the same static type name return the
+        // identical Rc<String> allocation, while a dynamic name equal
+        // to a static label (a record type named "number") is not
+        // interned and returns a fresh payload.
+        let number_a = Value::int(1).type_name_value();
+        let number_b = Value::float(2.5).type_name_value();
+        match (&number_a, &number_b) {
+            (Value::Str(a), Value::Str(b)) => assert!(Rc::ptr_eq(a, b)),
+            other => panic!("expected interned strings, got {other:?}"),
+        }
+        let dynamic_number = record_value("number", &[], vec![]).type_name_value();
+        match (&dynamic_number, &number_a) {
+            (Value::Str(a), Value::Str(b)) => assert!(!Rc::ptr_eq(a, b)),
+            other => panic!("expected distinct payloads, got {other:?}"),
+        }
+    }
     fn record_value(name: &str, field_names: &[&str], values: Vec<Value>) -> Value {
         Value::Record(Rc::new(RecordVal {
             typ: Rc::new(RecordTypeVal::new(name, field_names.iter().map(|f| f.to_string()).collect())),
