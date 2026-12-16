@@ -1,49 +1,55 @@
-record Point { row, col }
-record Step { dr, dc }
-record Node { row, col, steps }
-
-enum SearchResult {
-  Found { steps },
-  Missing,
-}
-
-function shortest_path(grid, start, target) {
+function shortest_path(grid, sr, sc, tr, tc) {
   rows = length(grid)
   cols = length(grid[0])
   wall = bytes("#")[0]
-
-  visited = [[false] * cols] * rows
-  queue = [Node { row: start.row, col: start.col, steps: 0 }]
-  visited[start.row][start.col] = true
-  directions = [
-    Step { dr: 1, dc: 0 },
-    Step { dr: -1, dc: 0 },
-    Step { dr: 0, dc: 1 },
-    Step { dr: 0, dc: -1 },
-  ]
-
-  while length(queue) > 0 {
-    current = queue.pop(0)
-    if current.row == target.row and current.col == target.col {
-      return SearchResult.Found { steps: current.steps }
+  visited = bytes([0]) * (rows * cols)
+  visited[sr * cols + sc] = 1
+  q_rows = [sr]
+  q_cols = [sc]
+  q_steps = [0]
+  qlen = 1
+  head = 0
+  while head < qlen {
+    row = q_rows[head]
+    col = q_cols[head]
+    steps = q_steps[head]
+    head += 1
+    if row == tr and col == tc {
+      return steps
     }
-    for step in directions {
-      next_row = current.row + step.dr
-      next_col = current.col + step.dc
-      if next_row < 0 or next_row >= rows or next_col < 0 or next_col >= cols {
-        continue
-      }
-      if visited[next_row][next_col] {
-        continue
-      }
-      if grid[next_row][next_col] == wall {
-        continue
-      }
-      visited[next_row][next_col] = true
-      queue.append(Node { row: next_row, col: next_col, steps: current.steps + 1 })
+    base = row * cols
+    nr = row + 1
+    if nr < rows and visited[base + cols + col] == 0 and grid[nr][col] != wall {
+      visited[base + cols + col] = 1
+      q_rows.append(nr)
+      q_cols.append(col)
+      q_steps.append(steps + 1)
+      qlen += 1
+    }
+    if row > 0 and visited[base - cols + col] == 0 and grid[row - 1][col] != wall {
+      visited[base - cols + col] = 1
+      q_rows.append(row - 1)
+      q_cols.append(col)
+      q_steps.append(steps + 1)
+      qlen += 1
+    }
+    nc = col + 1
+    if nc < cols and visited[base + nc] == 0 and grid[row][nc] != wall {
+      visited[base + nc] = 1
+      q_rows.append(row)
+      q_cols.append(nc)
+      q_steps.append(steps + 1)
+      qlen += 1
+    }
+    if col > 0 and visited[base + col - 1] == 0 and grid[row][col - 1] != wall {
+      visited[base + col - 1] = 1
+      q_rows.append(row)
+      q_cols.append(col - 1)
+      q_steps.append(steps + 1)
+      qlen += 1
     }
   }
-  return SearchResult.Missing
+  return -1
 }
 
 function run_once() {
@@ -57,15 +63,11 @@ function run_once() {
     }
     grid.append(row)
   }
-
-  start = Point { row: 0, col: 0 }
-  target = Point { row: size - 1, col: size - 1 }
   total = 0
   for attempt in range(60) {
-    result = shortest_path(grid, start, target)
-    total += match result {
-      SearchResult.Found { steps } => steps
-      SearchResult.Missing => 0
+    result = shortest_path(grid, 0, 0, size - 1, size - 1)
+    if result >= 0 {
+      total += result
     }
   }
   return f"{total}"

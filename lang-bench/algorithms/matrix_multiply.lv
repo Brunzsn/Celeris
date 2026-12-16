@@ -1,46 +1,42 @@
-record Matrix { size, cells }
-
-function make_matrix(size, value_at) {
-  cells = []
+function run_once() {
+  size = 56
+  a = []
+  b = []
   for i in range(size) {
-    row = []
+    row_a = []
+    row_b = []
     for j in range(size) {
-      row.append(value_at(i, j))
+      row_a.append(((i * 7 + j * 3) % 11) - 5)
+      row_b.append(((i * 5 + j * 11) % 13) - 6)
     }
-    cells.append(row)
+    a.append(row_a)
+    b.append(row_b)
   }
-  return Matrix { size: size, cells: cells }
-}
-
-function multiply(a, b) {
-  size = a.size
-  c = make_matrix(size, (i, j) => 0)
+  c = []
   for i in range(size) {
+    c.append([0] * size)
+  }
+  for i in range(size) {
+    a_row = a[i]
+    c_row = c[i]
     for k in range(size) {
-      aik = a.cells[i][k]
+      aik = a_row[k]
       if aik != 0 {
+        b_row = b[k]
         for j in range(size) {
-          c.cells[i][j] += aik * b.cells[k][j]
+          c_row[j] += aik * b_row[j]
         }
       }
     }
+    c[i] = c_row
   }
-  return c
-}
-
-function run_once() {
-  size = 56
-  a = make_matrix(size, (i, j) => ((i * 7 + j * 3) % 11) - 5)
-  b = make_matrix(size, (i, j) => ((i * 5 + j * 11) % 13) - 6)
-  c = multiply(a, b)
-
   checksum = 0
-  for row in c.cells {
+  for row in c {
     for value in row {
       checksum += value
     }
   }
-  last = c.cells[size - 1][size - 1]
+  last = c[size - 1][size - 1]
   return f"{checksum} {last}"
 }
 

@@ -5,26 +5,31 @@ function merge_sort(values) {
   mid = length(values) >> 1
   left = merge_sort(values[:mid])
   right = merge_sort(values[mid:])
-
-  merged = []
+  ln = length(left)
+  rn = length(right)
+  merged = [0] * (ln + rn)
+  pos = 0
   i = 0
   j = 0
-  while i < length(left) and j < length(right) {
+  while i < ln and j < rn {
     if left[i] <= right[j] {
-      merged.append(left[i])
+      merged[pos] = left[i]
       i += 1
     } else {
-      merged.append(right[j])
+      merged[pos] = right[j]
       j += 1
     }
+    pos += 1
   }
-  while i < length(left) {
-    merged.append(left[i])
+  while i < ln {
+    merged[pos] = left[i]
     i += 1
+    pos += 1
   }
-  while j < length(right) {
-    merged.append(right[j])
+  while j < rn {
+    merged[pos] = right[j]
     j += 1
+    pos += 1
   }
   return merged
 }
@@ -36,7 +41,6 @@ function run_once() {
     seed = (seed * 48271) % 1000003
     values.append(seed % 100000)
   }
-
   sorted = merge_sort(values)
   checksum = 0
   for [idx, value] in enumerate(sorted) {
