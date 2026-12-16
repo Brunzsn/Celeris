@@ -287,10 +287,59 @@ pub fn to_byte(value: &Value, line: usize) -> IResult<u8> {
 }
 
 /// 0-based index of the first occurrence of `needle` in `haystack`.
+///
+/// Knuth-Morris-Pratt search (std only, SPEC 13.3): building the prefix
+/// function is O(needle) and the scan is O(haystack) -- on a mismatch the
+/// matched length falls back through the prefix function instead of
+/// rescanning, so repetitive partial matches (for example a long run of
+/// one byte against the same run plus a different byte) stay linear
+/// overall rather than O(haystack * needle). The first match is returned,
+/// preserving the previous semantics exactly (empty needle gives Some(0),
+/// needle longer than haystack gives None). Tiny needles use a stack
+/// prefix table and no allocation; only larger needles allocate
+/// O(needle) for the table.
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() { return Some(0); }
     if needle.len() > haystack.len() { return None; }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    if needle.len() == 1 {
+        return haystack.iter().position(|&b| b == needle[0]);
+    }
+    const SMALL_NEEDLE: usize = 32;
+    if needle.len() <= SMALL_NEEDLE {
+        let mut pi = [0usize; SMALL_NEEDLE];
+        return kmp_find(haystack, needle, &mut pi[..needle.len()]);
+    }
+    let mut pi = vec![0usize; needle.len()];
+    kmp_find(haystack, needle, &mut pi)
+}
+
+/// KMP scan with a caller-supplied prefix-function table (its length is
+/// the needle length, and the needle is non-empty). `pi[i]` is the length
+/// of the longest proper prefix of `needle[..=i]` that is also a suffix.
+fn kmp_find(haystack: &[u8], needle: &[u8], pi: &mut [usize]) -> Option<usize> {
+    for i in 1..needle.len() {
+        let mut j = pi[i - 1];
+        while j > 0 && needle[i] != needle[j] {
+            j = pi[j - 1];
+        }
+        if needle[i] == needle[j] {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    let mut matched = 0usize;
+    for (i, &b) in haystack.iter().enumerate() {
+        while matched > 0 && b != needle[matched] {
+            matched = pi[matched - 1];
+        }
+        if b == needle[matched] {
+            matched += 1;
+        }
+        if matched == needle.len() {
+            return Some(i + 1 - needle.len());
+        }
+    }
+    None
 }
 
 /// Shared `in`/`contains`/`find` operand handling for bytes targets:
@@ -640,5 +689,140 @@ mod tests {
             assert_eq!(index_value(&utf8, &Value::int(i), 1).unwrap(), Value::str(utf8_pat[(i as usize) % 4].to_string()));
             assert_eq!(index_value(&utf8, &Value::int(-i - 1), 1).unwrap(), Value::str(utf8_pat[(2047 - i as usize) % 4].to_string()));
         }
+    }
+
+    #[test]
+    fn find_bytes_semantics() {
+        // Empty needle, equal, at start / middle / end, missing, longer.
+        assert_eq!(find_bytes(b"", b""), Some(0));
+        assert_eq!(find_bytes(b"abc", b""), Some(0));
+        assert_eq!(find_bytes(b"", b"a"), None);
+        assert_eq!(find_bytes(b"abc", b"abc"), Some(0));
+        assert_eq!(find_bytes(b"abc", b"a"), Some(0));
+        assert_eq!(find_bytes(b"abc", b"bc"), Some(1));
+        assert_eq!(find_bytes(b"abc", b"c"), Some(2));
+        assert_eq!(find_bytes(b"0123456789", b"789"), Some(7));
+        assert_eq!(find_bytes(b"abc", b"abcd"), None);
+        assert_eq!(find_bytes(b"abc", b"d"), None);
+        assert_eq!(find_bytes(b"mississippi", b"xyz"), None);
+        // Overlapping occurrences: the first match wins.
+        assert_eq!(find_bytes(b"aaaaa", b"aaa"), Some(0));
+        assert_eq!(find_bytes(b"ababab", b"abab"), Some(0));
+        assert_eq!(find_bytes(b"mississippi", b"issi"), Some(1));
+        // Partial prefix then a real match exercises the KMP fallback.
+        assert_eq!(find_bytes(b"aabaaab", b"aaab"), Some(3));
+        assert_eq!(find_bytes(b"aaaaab", b"aaab"), Some(2));
+        // Single-byte needles, including 0x00 and 0xff.
+        assert_eq!(find_bytes(&[0, 255, 0], &[255]), Some(1));
+        assert_eq!(find_bytes(&[0, 255, 0], &[0]), Some(0));
+        assert_eq!(find_bytes(&[0, 255, 0], &[1]), None);
+        assert_eq!(find_bytes(&[], &[1]), None);
+        // Needles straddling the stack/heap prefix-table threshold (32):
+        // a 32-byte all-a needle, plus a 33-byte a-run+b needle whose only
+        // match is at the very end of a 64 x a + b haystack.
+        assert_eq!(find_bytes(&vec![b'a'; 64], &vec![b'a'; 32]), Some(0));
+        let mut hay = vec![b'a'; 64];
+        hay.push(b'b');
+        let mut needle33 = vec![b'a'; 32];
+        needle33.push(b'b');
+        assert_eq!(find_bytes(&hay, &needle33), Some(32));
+        let mut needle32b = vec![b'a'; 31];
+        needle32b.push(b'b');
+        assert_eq!(find_bytes(&hay, &needle32b), Some(33));
+        // A long needle equal to the haystack, and one differing at the end.
+        let long = vec![b'x'; 1000];
+        assert_eq!(find_bytes(&long, &long.clone()), Some(0));
+        let mut long_needle = long.clone();
+        *long_needle.last_mut().unwrap() = b'y';
+        assert_eq!(find_bytes(&long, &long_needle), None);
+    }
+
+    #[test]
+    fn find_bytes_exhaustive_small_oracle() {
+        // Every {a,b} haystack up to length 8 against every needle up to
+        // length 6, checked against the naive windows() definition that
+        // find_bytes replaced (first match, empty needle Some(0)).
+        fn naive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+            if needle.is_empty() { return Some(0); }
+            if needle.len() > haystack.len() { return None; }
+            haystack.windows(needle.len()).position(|w| w == needle)
+        }
+        for hlen in 0..=8usize {
+            for hmask in 0..(1usize << hlen) {
+                let haystack: Vec<u8> = (0..hlen)
+                    .map(|i| if (hmask >> i) & 1 == 1 { b'b' } else { b'a' })
+                    .collect();
+                for nlen in 0..=6usize {
+                    for nmask in 0..(1usize << nlen) {
+                        let needle: Vec<u8> = (0..nlen)
+                            .map(|i| if (nmask >> i) & 1 == 1 { b'b' } else { b'a' })
+                            .collect();
+                        assert_eq!(
+                            find_bytes(&haystack, &needle),
+                            naive(&haystack, &needle),
+                            "haystack={haystack:?} needle={needle:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_find_arg_and_in_preserve_byte_int_and_errors() {
+        let haystack = [1u8, 2, 3, 2];
+        // Bytes needle goes through find_bytes; a number uses the byte rule.
+        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![2, 3]), 7, "unused".into()).unwrap(), Some(1));
+        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![]), 7, "unused".into()).unwrap(), Some(0));
+        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![9]), 7, "unused".into()).unwrap(), None);
+        assert_eq!(bytes_find_arg(&haystack, &Value::int(2), 7, "unused".into()).unwrap(), Some(1));
+        assert_eq!(bytes_find_arg(&haystack, &Value::int(0), 7, "unused".into()).unwrap(), None);
+        assert_eq!(bytes_find_arg(&haystack, &Value::int(255), 7, "unused".into()).unwrap(), None);
+        // Errors are unchanged (kind + exact message).
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::int(256), 7, "unused".into())), ("value".into(), "byte value must be in 0..255".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::int(-1), 7, "unused".into())), ("value".into(), "byte value must be in 0..255".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::float(1.5), 7, "unused".into())), ("value".into(), "byte must be an integer".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::str("x"), 7, "wrong type here".into())), ("type".into(), "wrong type here".into()));
+        // The bytes `in` path (apply_binary) for both operand forms.
+        assert_eq!(apply_binary(BinaryOp::In, &Value::bytes(vec![3, 2]), &Value::bytes(haystack.to_vec()), 1).unwrap(), Value::Bool(true));
+        assert_eq!(apply_binary(BinaryOp::In, &Value::bytes(vec![2, 9]), &Value::bytes(haystack.to_vec()), 1).unwrap(), Value::Bool(false));
+        assert_eq!(apply_binary(BinaryOp::In, &Value::int(2), &Value::bytes(haystack.to_vec()), 1).unwrap(), Value::Bool(true));
+        assert_eq!(apply_binary(BinaryOp::In, &Value::int(9), &Value::bytes(haystack.to_vec()), 1).unwrap(), Value::Bool(false));
+        assert_eq!(err(apply_binary(BinaryOp::In, &Value::str("x"), &Value::bytes(vec![1]), 1)), ("type".into(), "left side of 'in' for bytes must be a byte integer or bytes, got string".into()));
+        assert_eq!(err(apply_binary(BinaryOp::In, &Value::int(300), &Value::bytes(vec![1]), 1)), ("value".into(), "byte value must be in 0..255".into()));
+    }
+
+    #[test]
+    fn find_bytes_adversarial_repetitive_input_stays_linear() {
+        // The classic quadratic trigger for naive windows(): a haystack of
+        // one repeated byte against the same run plus a different byte, so
+        // almost every position partially matches for the full needle
+        // length. Under the old O(H * N) search these shapes need on the
+        // order of 1e10 byte comparisons; KMP scans each input once. No
+        // timing assertion -- the case simply completes (the test harness
+        // would time out under a quadratic search) with the right answer.
+        let haystack = vec![b'a'; 1_000_000];
+        let mut needle = vec![b'a'; 100_000];
+        needle.push(b'b');
+        assert_eq!(find_bytes(&haystack, &needle), None);
+
+        // Same shape with the only match at the very end.
+        let mut haystack = vec![b'a'; 200_000];
+        haystack.push(b'b');
+        assert_eq!(find_bytes(&haystack, &needle), Some(100_000));
+
+        // Periodic partial matches that never complete.
+        let mut haystack = Vec::with_capacity(200_000);
+        for _ in 0..100_000 {
+            haystack.extend_from_slice(b"ab");
+        }
+        let mut needle = Vec::new();
+        for _ in 0..50_000 {
+            needle.extend_from_slice(b"ab");
+        }
+        needle.push(b'c');
+        assert_eq!(find_bytes(&haystack, &needle), None);
+        haystack.push(b'c');
+        assert_eq!(find_bytes(&haystack, &needle), Some(100_000));
     }
 }
