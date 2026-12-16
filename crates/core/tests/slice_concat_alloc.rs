@@ -10,12 +10,14 @@
 //! bench PeakAlloc/StatsAlloc distinction.
 //!
 //! Expected counts (buffer + Rc box, inherent to the result value):
-//! - list/bytes/string slices with a non-empty result: 2 allocations
-//!   (one exact-capacity output buffer + the Rc box), 0 reallocations.
-//!   Step-1 string paths keep their exact to_owned() substring copy.
-//!   Non-ASCII stepped string slices reserve min(count*4, byte-span),
-//!   an upper bound on output bytes: 2 allocations, 0 reallocations,
-//!   with any spare capacity retained in the Rc<String> (#84 class).
+//! - list/bytes slices with a non-empty result: 2 allocations (one
+//!   exact-capacity output buffer + the Rc box), 0 reallocations.
+//!   Step-1 string slices copy the source slice straight into the
+//!   single Rc<str> box: 1 allocation (#91). Stepped string slices
+//!   build one buffer (min(count*4, byte-span) upper-bound capacity
+//!   for non-ASCII) then copy it into the exact-fit Rc<str> box:
+//!   2 allocations, 0 reallocations, spare capacity dropped (#91).
+//!   String concat/repeat likewise: builder buffer + Rc<str> box = 2.
 //! - empty slices/concats/repeats: 1 allocation (the Rc box only;
 //!   with_capacity(0) allocates no buffer), 0 reallocations.
 //! - list/bytes/string concat of non-empty operands: 2 allocations
@@ -129,9 +131,11 @@ fn bytes_cap(v: &Value) -> usize {
     v.bytes_items().expect("bytes").capacity()
 }
 
-fn str_len_cap(v: &Value) -> (usize, usize) {
+fn str_len(v: &Value) -> usize {
     match v {
-        Value::Str(s) => (s.len(), s.capacity()),
+        // Rc<str> payloads are exact-fit by construction (#91):
+        // there is no spare capacity to observe.
+        Value::Str(s) => s.len(),
         other => panic!("expected string, got {other:?}"),
     }
 }
@@ -144,8 +148,8 @@ fn ints(n: i64) -> Vec<Value> {
 fn slice_and_concat_buffers_are_presized() {
     let xs = Value::list(ints(64));
     let bs = Value::bytes((0..64u8).collect());
-    let ascii = Value::str("abcd".repeat(16));
-    let e_acute = Value::str("é".repeat(32));
+    let ascii = Value::str_owned("abcd".repeat(16));
+    let e_acute = Value::str_owned("é".repeat(32));
     let uni = Value::str("aé€\u{1f600}b");
     let list16a = Value::list(ints(16));
     let list16b = Value::list((16..32).map(Value::int).collect());
@@ -169,11 +173,11 @@ fn slice_and_concat_buffers_are_presized() {
     black_box(repeat(&bytes16a, 2, 1).unwrap());
     black_box(repeat(&ascii, 2, 1).unwrap());
 
-    // Sanity: the counter really counts -- a temporary Value::str is a
-    // String buffer plus an Rc<String> box (2 allocs, 0 reallocs). The
+    // Sanity: the counter really counts -- a temporary Value::str is
+    // the single Rc<str> allocation (1 alloc, 0 reallocs, #91). The
     // exact deltas below are therefore not vacuous.
     let (s, _) = measure(|| Value::str("probe"));
-    check("probe Value::str", &s, 2);
+    check("probe Value::str", &s, 1);
 
     // List slice [1:32] of 64: buffer capacity exactly 31 + Rc box.
     let (s, r) = measure(|| index_slice(&xs, Some(&Value::int(1)), Some(&Value::int(32)), None, 1).unwrap());
@@ -230,14 +234,14 @@ fn slice_and_concat_buffers_are_presized() {
     assert_eq!(r, Value::bytes((0..32u8).collect()));
 
     // String concat: String::with_capacity(a.len()+b.len()) buffer
-    // moved into the Rc box -- 2 allocations, capacity exact.
+    // copied into the Rc<str> box -- 2 allocations (str_owned, #91).
     // Operands are pre-built so their own buffers/Rc boxes are
     // outside the measured window.
     let lhs = Value::str("hello");
     let rhs = Value::str(" world");
     let (s, r) = measure(|| apply_binary(BinaryOp::Add, &lhs, &rhs, 1).unwrap());
     check("str concat prebuilt", &s, 2);
-    assert_eq!(str_len_cap(&r), (11, 11));
+    assert_eq!(str_len(&r), 11);
     assert_eq!(r, Value::str("hello world"));
 
     // Empty concats: Rc box only for each kind.
@@ -254,42 +258,43 @@ fn slice_and_concat_buffers_are_presized() {
     // ASCII string stepped slice [::2] of 64 chars: exact capacity 32.
     let (s, r) = measure(|| index_slice(&ascii, None, None, Some(&Value::int(2)), 1).unwrap());
     check("ascii str[::2]64", &s, 2);
-    assert_eq!(str_len_cap(&r), (32, 32));
-    assert_eq!(r, Value::str("ac".repeat(16)));
+    assert_eq!(str_len(&r), 32);
+    assert_eq!(r, Value::str_owned("ac".repeat(16)));
 
-    // ASCII string step-1 slice keeps the exact to_owned() path.
+    // ASCII string step-1 slice copies the source slice directly
+    // into the Rc<str> box: 1 allocation (#91).
     let (s, r) = measure(|| index_slice(&ascii, Some(&Value::int(1)), Some(&Value::int(4)), None, 1).unwrap());
-    check("ascii str[1:4]", &s, 2);
-    assert_eq!(str_len_cap(&r), (3, 3));
+    check("ascii str[1:4]", &s, 1);
+    assert_eq!(str_len(&r), 3);
     assert_eq!(r, Value::str("bcd"));
 
     // Non-ASCII stepped slice: 32 x 'é' (2 bytes each), [::2] selects
     // 16 scalars = 32 output bytes; capacity min(16*4, 64-span) = 64
-    // is an upper bound, retained in the Rc<String>.
+    // is an upper bound; the spare is dropped in the Rc<str> copy.
     let (s, r) = measure(|| index_slice(&e_acute, None, None, Some(&Value::int(2)), 1).unwrap());
     check("non-ascii str[::2]", &s, 2);
-    assert_eq!(str_len_cap(&r), (32, 64));
-    assert_eq!(r, Value::str("é".repeat(16)));
+    assert_eq!(str_len(&r), 32);
+    assert_eq!(r, Value::str_owned("é".repeat(16)));
 
     // Sparse non-ASCII stepped slice: [::8] of 32 scalars selects
     // indices 0, 8, 16, 24 (4 scalars, 8 output bytes); capacity
     // min(4*4, 64-byte span) = 16 (not the whole span).
     let (s, r) = measure(|| index_slice(&e_acute, None, None, Some(&Value::int(8)), 1).unwrap());
     check("non-ascii str[::8]", &s, 2);
-    assert_eq!(str_len_cap(&r), (8, 16));
-    assert_eq!(r, Value::str("é".repeat(4)));
+    assert_eq!(str_len(&r), 8);
+    assert_eq!(r, Value::str_owned("é".repeat(4)));
 
     // Non-ASCII reverse slice: span is 11 bytes, count*4 = 20, so
     // capacity is exactly the span and also the output length.
     let (s, r) = measure(|| index_slice(&uni, None, None, Some(&Value::int(-1)), 1).unwrap());
     check("non-ascii str[::-1]", &s, 2);
-    assert_eq!(str_len_cap(&r), (11, 11));
+    assert_eq!(str_len(&r), 11);
     assert_eq!(r, Value::str("b\u{1f600}€éa"));
 
-    // Non-ASCII step-1 slice keeps the exact to_owned() substring.
+    // Non-ASCII step-1 slice copies the source slice directly: 1.
     let (s, r) = measure(|| index_slice(&uni, Some(&Value::int(1)), Some(&Value::int(4)), None, 1).unwrap());
-    check("non-ascii str[1:4]", &s, 2);
-    assert_eq!(str_len_cap(&r), (9, 9));
+    check("non-ascii str[1:4]", &s, 1);
+    assert_eq!(str_len(&r), 9);
     assert_eq!(r, Value::str("é€\u{1f600}"));
 
     // Empty string slice: Rc box only (early empty return).
@@ -313,7 +318,7 @@ fn slice_and_concat_buffers_are_presized() {
     let small_str = Value::str("ab");
     let (s, r) = measure(|| repeat(&small_str, 3, 1).unwrap());
     check("str repeat x3", &s, 2);
-    assert_eq!(str_len_cap(&r), (6, 6));
+    assert_eq!(str_len(&r), 6);
     assert_eq!(r, Value::str("ababab"));
 
     // Zero-count repeats: Rc box only for each kind.

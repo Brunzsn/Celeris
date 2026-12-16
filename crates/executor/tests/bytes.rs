@@ -441,7 +441,7 @@ fn bytes_errors_carry_upstream_kinds() {
             Value::List(items) => items
                 .iter()
                 .map(|x| match x {
-                    Value::Str(s) => (**s).clone(),
+                    Value::Str(s) => (**s).to_owned(),
                     other => panic!("expected string, got {}", other.repr()),
                 })
                 .collect(),

@@ -3444,8 +3444,8 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
             Some(pos) => Ok(rec.fields[pos].clone()),
             None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))),
         },
-        Value::Error(payload) if name == "message" => Ok(Value::str(payload.message.clone())),
-        Value::Error(payload) if name == "kind" => Ok(Value::str(payload.kind.clone())),
+        Value::Error(payload) if name == "message" => Ok(Value::str(&payload.message)),
+        Value::Error(payload) if name == "kind" => Ok(Value::str(&payload.kind)),
         Value::EnumType(decl) => match decl.variant_position(name) {
             // #100: index-based storage — no variant name String is
             // allocated for a nullary variant evaluation.
@@ -5124,8 +5124,8 @@ mod tests {
 
     #[test]
     fn fluent_chain_on_next_lines_evaluates() {
-        assert!(matches!(value_of("s = \"  ABC \"\n.strip()\n.lower()\ns"), Value::Str(s) if s.as_str() == "abc"));
-        assert!(matches!(value_of("s = \"  AB \"\nt = s.\nstrip()\nt"), Value::Str(s) if s.as_str() == "AB"));
+        assert!(matches!(&value_of("s = \"  ABC \"\n.strip()\n.lower()\ns"), Value::Str(s) if &**s == "abc"));
+        assert!(matches!(&value_of("s = \"  AB \"\nt = s.\nstrip()\nt"), Value::Str(s) if &**s == "AB"));
         assert!(matches!(value_of("x = .5\nx"), Value::Number(Number::Float(0.5))));
     }
 
@@ -6703,7 +6703,7 @@ f()
         assert_eq!(err.msg, "cannot use NaN as a map key");
         assert_eq!(err.kind, "value");
         let order = run_on(&mut interp, "log[0] + \",\" + log[1]").unwrap().expect("order");
-        assert!(matches!(&order, Value::Str(s) if s.as_str() == "rhs,idx"), "{}", order.repr());
+        assert!(matches!(&order, Value::Str(s) if &**s == "rhs,idx"), "{}", order.repr());
         let len = run_on(&mut interp, "length(d)").unwrap().expect("length");
         assert!(matches!(len, Value::Number(Number::Int(0))));
     }
@@ -6810,11 +6810,11 @@ f()
 
     #[test]
     fn catch_finally_on_new_lines_evaluate() {
-        assert!(matches!(value_of("result = \"\"\ntry { throw \"boom\" }\ncatch e { result = e.message }\nresult"), Value::Str(s) if s.as_str() == "boom"));
-        assert!(matches!(value_of("result = \"\"\ntry { throw \"boom\" }\ncatch e { result = e.kind }\nresult"), Value::Str(s) if s.as_str() == "user"));
+        assert!(matches!(&value_of("result = \"\"\ntry { throw \"boom\" }\ncatch e { result = e.message }\nresult"), Value::Str(s) if &**s == "boom"));
+        assert!(matches!(&value_of("result = \"\"\ntry { throw \"boom\" }\ncatch e { result = e.kind }\nresult"), Value::Str(s) if &**s == "user"));
         assert!(matches!(value_of("x = 0\ntry { x = 1 }\nfinally { x = x + 10 }\nx"), Value::Number(Number::Int(11))));
         assert!(matches!(value_of("x = 0\ntry { throw \"e\" }\ncatch e { x = 2 }\nfinally { x = x + 10 }\nx"), Value::Number(Number::Int(12))));
-        assert!(matches!(value_of("result = \"\"\ntry\n{\n throw\n \"zap\"\n}\ncatch e\n{\n result = e.message\n}\nresult"), Value::Str(s) if s.as_str() == "zap"));
+        assert!(matches!(&value_of("result = \"\"\ntry\n{\n throw\n \"zap\"\n}\ncatch e\n{\n result = e.message\n}\nresult"), Value::Str(s) if &**s == "zap"));
     }
 
     #[test]
@@ -6832,11 +6832,11 @@ f()
     }
     #[test]
     fn formatted_strings_with_newline_termination_when_run() {
-        assert!(matches!(value_of("name = \"ada\"\nx = f\"hi {name}\"\nx"), Value::Str(s) if s.as_str() == "hi ada"));
-        assert!(matches!(value_of("x = f\"a\" +\n\"b\"\nx"), Value::Str(s) if s.as_str() == "ab"));
-        assert!(matches!(value_of("s = \" AB \"\nx = f\" {s} \"\n.strip()\nx"), Value::Str(s) if s.as_str() == "AB"));
-        assert!(matches!(value_of("name = \"ada\"\nx = [\nf\"{name}\",\n]\nx[0]"), Value::Str(s) if s.as_str() == "ada"));
-        assert!(matches!(value_of("v = 3\nx = f\"outer {f'inner {v}'}\"\nx"), Value::Str(s) if s.as_str() == "outer inner 3"));
+        assert!(matches!(&value_of("name = \"ada\"\nx = f\"hi {name}\"\nx"), Value::Str(s) if &**s == "hi ada"));
+        assert!(matches!(&value_of("x = f\"a\" +\n\"b\"\nx"), Value::Str(s) if &**s == "ab"));
+        assert!(matches!(&value_of("s = \" AB \"\nx = f\" {s} \"\n.strip()\nx"), Value::Str(s) if &**s == "AB"));
+        assert!(matches!(&value_of("name = \"ada\"\nx = [\nf\"{name}\",\n]\nx[0]"), Value::Str(s) if &**s == "ada"));
+        assert!(matches!(&value_of("v = 3\nx = f\"outer {f'inner {v}'}\"\nx"), Value::Str(s) if &**s == "outer inner 3"));
     }
 
     #[test]
@@ -6969,7 +6969,7 @@ result
     fn num(n: f64) -> Value { Value::float(n) }
     fn list(items: Vec<Value>) -> Value { Value::list(items) }
     fn map_of(items: Vec<(Value, Value)>) -> Value { Value::map(items).expect("valid map") }
-    fn s(text: &str) -> Value { Value::str(text.to_string()) }
+    fn s(text: &str) -> Value { Value::str(text) }
 
     #[test]
     fn readonly_methods_work_on_captured_bindings() {
@@ -7796,13 +7796,13 @@ try { getlist().append(x=mark(1)) } catch e { r = e.message }
         assert_eq!(short(&Value::list(vec![Value::int(1), Value::int(2)])), "[1, 2]");
         assert_eq!(short(&Value::str("hi")), "\"hi\"");
         // Exactly 40 chars (quote + 38 + quote): still kept whole.
-        assert_eq!(short(&Value::str("a".repeat(38))), format!("\"{}\"", "a".repeat(38)));
+        assert_eq!(short(&Value::str_owned("a".repeat(38))), format!("\"{}\"", "a".repeat(38)));
         // 41 chars: first 40 chars plus "..." (the closing quote drops).
-        assert_eq!(short(&Value::str("a".repeat(39))), format!("\"{}...", "a".repeat(39)));
+        assert_eq!(short(&Value::str_owned("a".repeat(39))), format!("\"{}...", "a".repeat(39)));
         // Long reprs cut at 40 chars, not bytes: 20 euro signs are 22
         // repr chars (kept whole) though well over 40 bytes.
-        assert_eq!(short(&Value::str("€".repeat(20))), format!("\"{}\"", "€".repeat(20)));
-        assert_eq!(short(&Value::str("€".repeat(39))), format!("\"{}...", "€".repeat(39)));
+        assert_eq!(short(&Value::str_owned("€".repeat(20))), format!("\"{}\"", "€".repeat(20)));
+        assert_eq!(short(&Value::str_owned("€".repeat(39))), format!("\"{}...", "€".repeat(39)));
         // The cut is by char of the repr text, even mid-escape: 30
         // newlines repr as quote, 60 escape chars, quote; the first
         // 40 chars end on the backslash of the 20th escape.
@@ -7812,7 +7812,7 @@ try { getlist().append(x=mark(1)) } catch e { r = e.message }
         }
         expected.push('\\');
         expected.push_str("...");
-        assert_eq!(short(&Value::str("\n".repeat(30))), expected);
+        assert_eq!(short(&Value::str_owned("\n".repeat(30))), expected);
         // Deeply nested values truncate after the 40-char prefix.
         let mut deep = Value::int(1);
         for _ in 0..2_000 {

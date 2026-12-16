@@ -239,13 +239,13 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
                 out.push(HEX[(b >> 4) as usize] as char);
                 out.push(HEX[(b & 0x0f) as usize] as char);
             }
-            Ok(Value::str(out))
+            Ok(Value::str_owned(out))
         }
         "decode" => {
             arity("decode()", args, &[0], line)?;
             let data = receiver.bytes_items().unwrap();
             match std::str::from_utf8(data) {
-                Ok(s) => Ok(Value::str(s.to_string())),
+                Ok(s) => Ok(Value::str(s)),
                 Err(e) => Err(err_kind(line, "value", format!("invalid UTF-8 at byte {}", e.valid_up_to()))),
             }
         }
@@ -288,7 +288,7 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
 }
 
 fn need_str<'a>(v: &'a Value, what: &str, line: usize) -> IResult<&'a str> {
-    match v { Value::Str(s) => Ok(s.as_str()), other => Err(err_kind(line, "type", format!("{} must be a string, got {}", what, other.type_name()))) }
+    match v { Value::Str(s) => Ok(&**s), other => Err(err_kind(line, "type", format!("{} must be a string, got {}", what, other.type_name()))) }
 }
 
 fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
@@ -296,22 +296,22 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
     // (length/contains/find/starts_with/ends_with) must not copy the
     // payload per call. Allocation happens only for the new value a
     // transforming method returns (upper/lower/strip/split/replace/join).
-    let text: &str = match receiver { Value::Str(s) => s.as_str(), _ => unreachable!() };
+    let text: &str = match receiver { Value::Str(s) => &**s, _ => unreachable!() };
     match method {
-        "upper" => { arity("upper()", args, &[0], line)?; Ok(Value::str(text.to_uppercase())) }
-        "lower" => { arity("lower()", args, &[0], line)?; Ok(Value::str(text.to_lowercase())) }
-        "strip" | "trim" => { arity_method(method, args, &[0], line)?; Ok(Value::str(text.trim().to_string())) }
-        "lstrip" => { arity("lstrip()", args, &[0], line)?; Ok(Value::str(text.trim_start().to_string())) }
-        "rstrip" => { arity("rstrip()", args, &[0], line)?; Ok(Value::str(text.trim_end().to_string())) }
+        "upper" => { arity("upper()", args, &[0], line)?; Ok(Value::str_owned(text.to_uppercase())) }
+        "lower" => { arity("lower()", args, &[0], line)?; Ok(Value::str_owned(text.to_lowercase())) }
+        "strip" | "trim" => { arity_method(method, args, &[0], line)?; Ok(Value::str(text.trim())) }
+        "lstrip" => { arity("lstrip()", args, &[0], line)?; Ok(Value::str(text.trim_start())) }
+        "rstrip" => { arity("rstrip()", args, &[0], line)?; Ok(Value::str(text.trim_end())) }
         "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(text.chars().count() as i64)) }
         "split" => {
             arity("split()", args, &[0, 1], line)?;
             if args.is_empty() {
-                Ok(Value::list(text.split_whitespace().map(|p| Value::str(p.to_string())).collect()))
+                Ok(Value::list(text.split_whitespace().map(Value::str).collect()))
             } else {
                 let sep = need_str(&args[0], "split() separator", line)?;
                 if sep.is_empty() { return Err(err_kind(line, "value", "split() separator must not be empty")); }
-                Ok(Value::list(text.split(sep).map(|p| Value::str(p.to_string())).collect()))
+                Ok(Value::list(text.split(sep).map(Value::str).collect()))
             }
         }
         "join" => {
@@ -330,11 +330,11 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
                     for (i, v) in items.iter().enumerate() {
                         if i > 0 { out.push_str(text); }
                         match v {
-                            Value::Str(s) => out.push_str(s.as_str()),
+                            Value::Str(s) => out.push_str(&**s),
                             other => out.push_str(&format!("{}", other)),
                         }
                     }
-                    Ok(Value::str(out))
+                    Ok(Value::str_owned(out))
                 }
                 other => Err(err_kind(line, "type", format!("join() expects a list, got {}", other.type_name()))),
             }
@@ -343,7 +343,7 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
             arity("replace()", args, &[2], line)?;
             let from = need_str(&args[0], "replace() first argument", line)?;
             let to = need_str(&args[1], "replace() second argument", line)?;
-            Ok(Value::str(text.replace(from, to)))
+            Ok(Value::str_owned(text.replace(from, to)))
         }
         "contains" => { arity("contains()", args, &[1], line)?; Ok(Value::Bool(text.contains(need_str(&args[0], "contains() argument", line)?))) }
         "starts_with" => { arity("starts_with()", args, &[1], line)?; Ok(Value::Bool(text.starts_with(need_str(&args[0], "starts_with() argument", line)?))) }

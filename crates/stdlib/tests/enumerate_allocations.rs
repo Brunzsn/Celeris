@@ -15,16 +15,18 @@
 //! - outer result list: Vec buffer (1) + `Rc<Vec>` box (1) = 2
 //!   (0-sized outer Vec for empty inputs needs no buffer: 1 total);
 //! - each pair list: Vec buffer (1) + `Rc<Vec>` box (1) = 2 per pair;
-//! - each string char value: String buffer (1) + `Rc<String>` box (1)
-//!   = 2 per char (the sliced char is converted directly into the
-//!   result String; there is no separate temporary char String and no
+//! - each string char value: the single `Rc<str>` box (1) per char
+//!   (the sliced char range is copied directly into the result box,
+//!   #91; there is no separate temporary char String and no
 //!   intermediate items Vec).
 //!
 //! Expected counts per call are therefore `2 + 2n` for list/bytes/map
-//! with n elements, and `2 + 4n` for a string with n chars. The old
-//! mechanism added exactly 1 more allocation per call in every case
-//! (the intermediate/source-clone Vec buffer): 67 for a 32-element
-//! list/bytes, 35 for a 16-entry map, 43 for a 10-char string.
+//! with n elements, and `2 + 3n` for a string with n chars (char box
+//! 1 + pair Vec/Rc 2). The old mechanism added exactly 1 more
+//! allocation per call in every case (the intermediate/source-clone
+//! Vec buffer): 67 for a 32-element list/bytes, 35 for a 16-entry
+//! map, 43 for a 10-char string (pre-#91 string shape, since removed:
+//! char String buffer + Rc<String> box was 2 per char).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -132,16 +134,15 @@ fn enumerate_allocates_only_the_returned_pair_lists() {
     // nothing.
     assert_eq!(enumerate_allocations("map16", &map16), 34);
 
-    // String: 10 chars. Outer 2 + per char (result String buffer +
-    // Rc<String> box + pair Vec buffer + pair Rc box) 4 x 10 = 42
-    // (old: +1 intermediate items Vec = 43; the per-char temporary
-    // char String is gone, the String inside each returned char Value
-    // is inherent to the representation).
-    assert_eq!(enumerate_allocations("string10", &string10), 42);
+    // String: 10 chars. Outer 2 + per char (Rc<str> box + pair Vec
+    // buffer + pair Rc box) 3 x 10 = 32 (#91: the char box is one
+    // allocation from the source slice; formerly String buffer +
+    // Rc<String> box and the total was 42).
+    assert_eq!(enumerate_allocations("string10", &string10), 32);
 
     // Multibyte string: 5 Unicode scalar chars (1-, 2-, 3- and 4-byte
-    // plus ASCII), counted per char, not per byte: 2 + 4 x 5 = 22.
-    assert_eq!(enumerate_allocations("string_multibyte_5chars", &string_multibyte), 22);
+    // plus ASCII), counted per char, not per byte: 2 + 3 x 5 = 17.
+    assert_eq!(enumerate_allocations("string_multibyte_5chars", &string_multibyte), 17);
 
     // Empty inputs: a zero-capacity outer Vec allocates no buffer, so
     // only the outer Rc box remains: exactly 1 per kind, and no pairs.

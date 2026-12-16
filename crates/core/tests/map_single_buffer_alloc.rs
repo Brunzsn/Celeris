@@ -131,13 +131,13 @@ fn value_map_is_single_buffer() {
     black_box(Value::map(int_pairs(64)).expect("warm indexed"));
 
     // Sanity: the counter really counts — a temporary Value::str key
-    // is a String buffer plus an Rc<String> box (2 allocations). The
+    // is the single Rc<str> allocation (1 allocation, #91). The
     // exact deltas below are therefore not vacuous.
     start();
     black_box(Value::str("probe"));
     let probe = stop();
     println!("probe Value::str: count={} bytes={}", probe.count, probe.bytes);
-    assert_eq!(probe.count, 2);
+    assert_eq!(probe.count, 1);
 
     // Small map (4 pairs, linear path): Value::map itself allocates
     // exactly once — the Rc box. The input buffer was built outside

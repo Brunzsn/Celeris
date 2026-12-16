@@ -767,7 +767,7 @@ pub enum Value {
     None,
     Bool(bool),
     Number(Number),
-    Str(Rc<String>),
+    Str(Rc<str>),
     Bytes(Rc<Vec<u8>>),
     List(Rc<Vec<Value>>),
     /// Insertion-ordered map: pairs stay in first-insertion order, and that
@@ -814,25 +814,25 @@ thread_local! {
     // only with TypeName::Static payloads (the fifteen literals in
     // type_name_parts), so dynamic record/enum names are never
     // inserted and the map holds at most fifteen entries per thread.
-    // Thread-local because the cached Rc<String> payloads are not
+    // Thread-local because the cached Rc<str> payloads are not
     // Send and Value itself is Rc-based (not Send/Sync): a cached
     // clone is only ever produced and consumed on the thread that
     // built it, each thread lazily builds (and at thread exit drops)
     // its own copies, and thread_local! gives that lazy per-thread
     // initialization with no unsafe and no Sync bound.
-    static STATIC_TYPE_NAME_STRINGS: RefCell<HashMap<&'static str, Rc<String>>> =
+    static STATIC_TYPE_NAME_STRINGS: RefCell<HashMap<&'static str, Rc<str>>> =
         RefCell::new(HashMap::new());
 }
 
 /// The interned Value::Str for a static type label: the first call for
-/// a label builds its Rc<String> payload, later calls clone that Rc
+/// a label builds its Rc<str> payload, later calls clone that Rc
 /// (a refcount bump, no allocation).
 fn interned_static_type_name(label: &'static str) -> Value {
     let payload = STATIC_TYPE_NAME_STRINGS.with(|cache| {
         cache
             .borrow_mut()
             .entry(label)
-            .or_insert_with(|| Rc::new(label.to_string()))
+            .or_insert_with(|| Rc::from(label))
             .clone()
     });
     Value::Str(payload)
@@ -902,7 +902,16 @@ impl Value {
     pub fn number(n: Number) -> Value { Value::Number(n) }
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
     pub fn float(n: f64) -> Value { Value::Number(Number::Float(n)) }
-    pub fn str(s: impl Into<String>) -> Value { Value::Str(Rc::new(s.into())) }
+    /// String value from a borrowed slice (#91): exactly one allocation
+    /// (the `Rc<str>` box with its bytes inline); no separate `String`
+    /// buffer is built.
+    pub fn str(s: &str) -> Value { Value::Str(Rc::from(s)) }
+    /// String value from an already-owned `String` (#91): the caller's
+    /// buffer (already built, e.g. `format!`/`to_lowercase`) plus the
+    /// `Rc<str>` box copied from its slice, after which the buffer is
+    /// freed -- two allocations in total, the same count as the former
+    /// buffer + `Rc<String>` box, with no extra shrink copy.
+    pub fn str_owned(s: String) -> Value { Value::Str(Rc::from(s.as_str())) }
     pub fn bytes(data: Vec<u8>) -> Value { Value::Bytes(Rc::new(data)) }
     pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
         Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
@@ -1012,8 +1021,8 @@ impl Value {
     /// The type() builtin result for this value (#89): static labels
     /// return a clone of the interned Value::Str (no allocation after
     /// the per-label warm-up); dynamic enum/record names allocate only
-    /// the result string (its buffer plus the Rc<String> box), with
-    /// no temporary type-name String.
+    /// the result string (the single Rc<str> box from the borrowed
+    /// name slice), with no temporary type-name String.
     pub fn type_name_value(&self) -> Value {
         match self.type_name_parts() {
             TypeName::Static(label) => interned_static_type_name(label),
@@ -1122,7 +1131,7 @@ impl fmt::Display for Value {
             Value::None => write!(f, "none"),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Number(n) => write_number(f, *n),
-            Value::Str(s) => write!(f, "{}", s),
+            Value::Str(s) => write!(f, "{}", &**s),
             Value::Bytes(data) => write_bytes_repr(data, f),
             Value::List(_) | Value::Map(_) | Value::Record(_) => write_repr(self, f),
             Value::RecordType(typ) => write!(f, "<record {}>", typ.name),
@@ -1831,7 +1840,7 @@ pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
 
 /// Borrowed-string-key lookup (#88): the `&str` analogue of
 /// `map_get(pairs, &Value::str(key))` without allocating the temporary
-/// `String`/`Rc<String>` key.
+/// `Rc<str>` key.
 ///
 /// Semantics are identical: `Value` equality matches `Str` only against
 /// `Str` (by content — see `PartialEq for Value`); every cross-variant
@@ -1843,7 +1852,7 @@ pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
 pub fn map_get_str<'a>(pairs: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
     pairs
         .iter()
-        .find(|(k, _)| matches!(k, Value::Str(s) if s.as_str() == key))
+        .find(|(k, _)| matches!(k, Value::Str(s) if &**s == key))
         .map(|(_, v)| v)
 }
 
@@ -1851,14 +1860,14 @@ pub fn map_get_str<'a>(pairs: &'a [(Value, Value)], key: &str) -> Option<&'a Val
 pub fn map_position_str(pairs: &[(Value, Value)], key: &str) -> Option<usize> {
     pairs
         .iter()
-        .position(|(k, _)| matches!(k, Value::Str(s) if s.as_str() == key))
+        .position(|(k, _)| matches!(k, Value::Str(s) if &**s == key))
 }
 
 /// Insert or replace by borrowed string key (#88): the `&str` analogue
 /// of `map_insert(pairs, Value::str(key), value)`. On a hit only the
 /// value is replaced — the existing key `Value` stays in place, exactly
 /// as `map_insert` leaves it (string keys compare by content, so
-/// retaining the old `Rc<String>` is unobservable) — and no key
+/// retaining the old `Rc<str>` is unobservable) — and no key
 /// allocation happens. A fresh `Value::str(key)` is allocated only when
 /// appending a genuinely new key, preserving insertion order.
 pub fn map_insert_str(pairs: &mut Vec<(Value, Value)>, key: &str, value: Value) {
@@ -2017,7 +2026,7 @@ mod tests {
     /// path; both sides of a comparison get identical pads.
     fn padded_pairs(mut pairs: Vec<(Value, Value)>) -> Vec<(Value, Value)> {
         for i in 0..24 {
-            pairs.push((Value::str(format!("pad{i}")), Value::int(i)));
+            pairs.push((Value::str_owned(format!("pad{i}")), Value::int(i)));
         }
         pairs
     }
@@ -2194,7 +2203,7 @@ mod tests {
         ];
         let key_ptr = |pairs: &[(Value, Value)], pos: usize| -> usize {
             match &pairs[pos].0 {
-                Value::Str(s) => Rc::as_ptr(s) as usize,
+                Value::Str(s) => Rc::as_ptr(s) as *const u8 as usize,
                 other => panic!("expected string key at {pos}, got {}", other.repr()),
             }
         };
@@ -2285,7 +2294,7 @@ mod tests {
             (Value::list(vec![Value::float(1.0)]), Value::str("l2")),
         ];
         for i in 0..24 {
-            pairs.push((Value::str(format!("pad{i}")), Value::int(i)));
+            pairs.push((Value::str_owned(format!("pad{i}")), Value::int(i)));
         }
         let indexed = map_fold_indexed(pairs.clone()).expect("all keys indexable above threshold");
         let m = Value::map(pairs).expect("valid map");
@@ -2317,7 +2326,7 @@ mod tests {
         let mut rev: Vec<(Value, Value)> = vec![(Value::float(2.0), Value::str("first"))];
         rev.push((Value::int(2), Value::str("second")));
         for i in 0..24 {
-            rev.push((Value::str(format!("pad{i}")), Value::int(i)));
+            rev.push((Value::str_owned(format!("pad{i}")), Value::int(i)));
         }
         let m2 = Value::map(rev).expect("valid map");
         let built2 = m2.map_pairs().expect("map");
@@ -2328,7 +2337,7 @@ mod tests {
         // The exact-integer near miss (9007199254740993 vs the float
         // 9007199254740992.0) stays distinct at scale.
         let mut big_pairs: Vec<(Value, Value)> = (0..20)
-            .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+            .map(|i| (Value::str_owned(format!("pad{i}")), Value::int(i)))
             .collect();
         big_pairs.push((Value::int(9007199254740993), Value::str("a")));
         big_pairs.push((Value::float(9007199254740992.0), Value::str("b")));
@@ -2343,7 +2352,7 @@ mod tests {
     fn map_construction_large_nan_keys_rejected() {
         let pads = |n: i64| {
             (0..n)
-                .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+                .map(|i| (Value::str_owned(format!("pad{i}")), Value::int(i)))
                 .collect::<Vec<(Value, Value)>>()
         };
         // Every bad key sits above the linear threshold, so the
@@ -2411,7 +2420,7 @@ mod tests {
         let c_host = descriptor.wrap(EqBox { v: 4 }).expect("wrap c");
 
         let mut pairs: Vec<(Value, Value)> = (0..20)
-            .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+            .map(|i| (Value::str_owned(format!("pad{i}")), Value::int(i)))
             .collect();
         pairs.push((a_host.clone(), Value::str("x")));
         pairs.push((b_host.clone(), Value::str("y")));
@@ -2445,7 +2454,7 @@ mod tests {
         assert_eq!(value_equality_hash(&dup_a), None);
         let build = |first: Value, second: Value| {
             let mut pairs: Vec<(Value, Value)> = (0..20)
-                .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+                .map(|i| (Value::str_owned(format!("pad{i}")), Value::int(i)))
                 .collect();
             pairs.push((first, Value::int(1)));
             pairs.push((second, Value::int(2)));
@@ -2468,7 +2477,7 @@ mod tests {
         const LARGE: usize = 4096;
         let build_pairs = |n: usize| {
             (0..n)
-                .map(|i| (Value::str(format!("key{i}")), Value::int(i as i64)))
+                .map(|i| (Value::str_owned(format!("key{i}")), Value::int(i as i64)))
                 .collect::<Vec<(Value, Value)>>()
         };
         // Structural checks at scale, and deterministic evidence that
@@ -2481,7 +2490,7 @@ mod tests {
         let m = Value::map(large_pairs.clone()).expect("build large map");
         assert_eq!(m.map_pairs().expect("map"), &indexed);
         assert_eq!(indexed.first().expect("first").0, Value::str("key0"));
-        assert_eq!(indexed.last().expect("last").0, Value::str(format!("key{}", LARGE - 1)));
+        assert_eq!(indexed.last().expect("last").0, Value::str_owned(format!("key{}", LARGE - 1)));
         assert_eq!(indexed.last().expect("last").1, Value::int((LARGE - 1) as i64));
 
         let best = |template: &Vec<(Value, Value)>, reps: usize| {
@@ -2706,7 +2715,7 @@ mod tests {
 
         // Static labels share one interned payload per label: two
         // distinct values with the same static type name return the
-        // identical Rc<String> allocation, while a dynamic name equal
+        // identical Rc<str> allocation, while a dynamic name equal
         // to a static label (a record type named "number") is not
         // interned and returns a fresh payload.
         let number_a = Value::int(1).type_name_value();
@@ -3248,7 +3257,7 @@ mod tests {
         // shadowed b-entry is never consulted; b == a instead compares
         // b's (1, "second") against a's first (1, "first") and fails.
         let fillers: Vec<(Value, Value)> = (0..18)
-            .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+            .map(|i| (Value::str_owned(format!("pad{i}")), Value::int(i)))
             .collect();
         let mut a_pairs = vec![
             (Value::int(1), Value::str("first")),
@@ -3773,11 +3782,11 @@ mod tests {
         let build = |n: usize| {
             let a = raw_map(
                 (0..n)
-                    .map(|i| (Value::str(format!("key{i}")), Value::int(i as i64)))
+                    .map(|i| (Value::str_owned(format!("key{i}")), Value::int(i as i64)))
                     .collect(),
             );
             let mut b_pairs: Vec<(Value, Value)> = (0..n)
-                .map(|i| (Value::str(format!("key{i}")), Value::int(i as i64)))
+                .map(|i| (Value::str_owned(format!("key{i}")), Value::int(i as i64)))
                 .collect();
             b_pairs.reverse();
             (a, raw_map(b_pairs))

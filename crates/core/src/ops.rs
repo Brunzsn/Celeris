@@ -35,9 +35,11 @@ fn str_byte_offset(s: &str, char_pos: usize) -> Option<usize> {
     }
 }
 
-fn str_char_at(s: &str, char_pos: usize) -> Option<char> {
+fn str_char_slice_at(s: &str, char_pos: usize) -> Option<&str> {
     let byte_idx = str_byte_offset(s, char_pos)?;
-    s.get(byte_idx..)?.chars().next()
+    let rest = s.get(byte_idx..)?;
+    let ch = rest.chars().next()?;
+    Some(&rest[..ch.len_utf8()])
 }
 
 /// Start byte of the scalar ending at a char boundary end (end > 0):
@@ -53,13 +55,15 @@ fn prev_char_start(s: &str, end: usize) -> usize {
 
 /// The scalar back positions from the end of s (0 is the last scalar),
 /// walking byte offsets backwards. Returns None when back is past the start.
-fn str_char_from_end(s: &str, back: usize) -> Option<char> {
+fn str_char_slice_from_end(s: &str, back: usize) -> Option<&str> {
     let mut end = s.len();
     for _ in 0..=back {
         if end == 0 { return None; }
         end = prev_char_start(s, end);
     }
-    s.get(end..)?.chars().next()
+    let rest = s.get(end..)?;
+    let ch = rest.chars().next()?;
+    Some(&rest[..ch.len_utf8()])
 }
 
 /// Slice bound resolution shared by strings, lists and bytes: negative
@@ -123,7 +127,7 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
         let bytes = s.as_bytes();
         if step == 1 {
             let out = s.get(lo as usize..hi as usize).expect("validated ASCII slice bounds");
-            return Ok(Value::str(out.to_owned()));
+            return Ok(Value::str(out));
         }
         // ASCII: each selected char is exactly 1 byte, so the exact
         // selected count is the output byte length -- one allocation.
@@ -135,13 +139,13 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
             out.push(bytes[i as usize] as char);
             match i.checked_add(step) { Some(next) => i = next, None => break }
         }
-        return Ok(Value::str(out));
+        return Ok(Value::str_owned(out));
     }
     if step == 1 {
         let byte_lo = str_byte_offset(s, lo as usize).expect("validated slice bounds");
         let byte_hi = str_byte_offset(s, hi as usize).expect("validated slice bounds");
         let out = s.get(byte_lo..byte_hi).expect("validated char boundaries");
-        return Ok(Value::str(out.to_owned()));
+        return Ok(Value::str(out));
     }
     if step > 0 {
         let byte_lo = str_byte_offset(s, lo as usize).expect("validated slice bounds");
@@ -150,8 +154,8 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
         // bytes, and all selected scalars lie inside [byte_lo,
         // byte_hi), so output bytes <= min(count * 4, span) and the
         // buffer never grows. Spare capacity (1-byte scalars picked
-        // sparsely) is retained in the result Rc<String> -- the same
-        // retained-capacity tradeoff as #84.
+        // sparsely) lives only in this builder buffer and is dropped
+        // when the result is copied into its exact-fit Rc<str> (#91).
         let capacity = slice_output_count(lo, hi, step).saturating_mul(4).min(byte_hi - byte_lo);
         let mut out = String::with_capacity(capacity);
         let mut byte_idx = byte_lo;
@@ -171,13 +175,14 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
                 }
             }
         }
-        return Ok(Value::str(out));
+        return Ok(Value::str_owned(out));
     }
     // step < 0: walk backwards by byte offset (end is the exclusive end of scalar i).
     let mut end = str_byte_offset(s, (lo + 1) as usize).expect("validated slice bounds");
     // Same capacity bound as the forward walk: selected scalars lie
     // in [range_lo, end) and each is at most 4 bytes, so output bytes
-    // <= min(count * 4, span); spare capacity is retained (#84 class).
+    // <= min(count * 4, span); spare capacity lives only in this
+    // builder buffer and is dropped in the exact-fit Rc<str> (#91).
     let range_lo = str_byte_offset(s, (hi + 1) as usize).expect("validated slice bounds");
     let capacity = slice_output_count(lo, hi, step).saturating_mul(4).min(end - range_lo);
     let mut out = String::with_capacity(capacity);
@@ -197,7 +202,7 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
             end = prev_char_start(s, end);
         }
     }
-    Ok(Value::str(out))
+    Ok(Value::str_owned(out))
 }
 
 /// Python-style slicing for lists and strings: [start:stop:step], all parts optional.
@@ -273,18 +278,18 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
                     let want = i as usize;
                     let bytes = s.as_bytes();
                     if bytes[want].is_ascii() && bytes[..want].is_ascii() {
-                        return Ok(Value::str((bytes[want] as char).to_string()));
+                        return Ok(Value::str(&s[want..want + 1]));
                     }
                 }
                 if let Ok(pos) = usize::try_from(i) {
-                    if let Some(ch) = str_char_at(s, pos) {
-                        return Ok(Value::str(ch.to_string()));
+                    if let Some(slice) = str_char_slice_at(s, pos) {
+                        return Ok(Value::str(slice));
                     }
                 }
             } else if let Some(back) = i.checked_neg().and_then(|n| n.checked_sub(1)) {
                 if let Ok(back) = usize::try_from(back) {
-                    if let Some(ch) = str_char_from_end(s, back) {
-                        return Ok(Value::str(ch.to_string()));
+                    if let Some(slice) = str_char_slice_from_end(s, back) {
+                        return Ok(Value::str(slice));
                     }
                 }
             }
@@ -292,7 +297,7 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             // exact resolve_index message. Counting scalars allocates
             // nothing; no Vec<char> is built for any string index.
             let pos = resolve_index(key, s.chars().count(), line)?;
-            Ok(Value::str(str_char_at(s, pos).expect("resolve_index validated the position").to_string()))
+            Ok(Value::str(str_char_slice_at(s, pos).expect("resolve_index validated the position")))
         }
         Value::Bytes(data) => {
             let pos = resolve_index(key, data.len(), line)?;
@@ -447,7 +452,7 @@ pub fn repeat(value: &Value, count: i64, line: usize) -> IResult<Value> {
     }
     if count > 1_000_000 { return Err(err_kind(line, "value", "repeat count is too large")); }
     Ok(match value {
-        Value::Str(s) => Value::str(s.repeat(count as usize)),
+        Value::Str(s) => Value::str_owned(s.repeat(count as usize)),
         Value::Bytes(data) => {
             let mut out = Vec::with_capacity(data.len() * count as usize);
             for _ in 0..count { out.extend(data.iter().copied()); }
@@ -472,7 +477,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
                 Ok(Value::Bool(map_get(pairs, l).is_some()))
             }
             Value::Str(haystack) => match l {
-                Value::Str(needle) => Ok(Value::Bool(haystack.contains(needle.as_str()))),
+                Value::Str(needle) => Ok(Value::Bool(haystack.contains(&**needle))),
                 other => Err(err_kind(line, "type", format!("left side of 'in' for a string must be a string, got {}", other.type_name()))),
             },
             Value::Bytes(haystack) => {
@@ -504,7 +509,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
                 let mut out = String::with_capacity(a.len() + b.len());
                 out.push_str(a);
                 out.push_str(b);
-                Ok(Value::str(out))
+                Ok(Value::str_owned(out))
             }
             (Value::List(a), Value::List(b)) => {
                 let mut out: Vec<Value> = Vec::with_capacity(a.len() + b.len());
@@ -774,16 +779,16 @@ mod tests {
         // allocation-free paths (no per-operation Vec<char> build) on both
         // ASCII and multi-byte scalars and checks every scalar/position,
         // including negative positions counted back from the end.
-        let ascii = Value::str("abcd".repeat(1024));
+        let ascii = Value::str_owned("abcd".repeat(1024));
         let ascii_pat = ['a', 'b', 'c', 'd'];
         for i in 0..4096i64 {
-            assert_eq!(index_value(&ascii, &Value::int(i), 1).unwrap(), Value::str(ascii_pat[(i as usize) % 4].to_string()));
+            assert_eq!(index_value(&ascii, &Value::int(i), 1).unwrap(), Value::str_owned(ascii_pat[(i as usize) % 4].to_string()));
         }
-        let utf8 = Value::str("aé€\u{1f600}".repeat(512));
+        let utf8 = Value::str_owned("aé€\u{1f600}".repeat(512));
         let utf8_pat = ['a', 'é', '€', '\u{1f600}'];
         for i in 0..2048i64 {
-            assert_eq!(index_value(&utf8, &Value::int(i), 1).unwrap(), Value::str(utf8_pat[(i as usize) % 4].to_string()));
-            assert_eq!(index_value(&utf8, &Value::int(-i - 1), 1).unwrap(), Value::str(utf8_pat[(2047 - i as usize) % 4].to_string()));
+            assert_eq!(index_value(&utf8, &Value::int(i), 1).unwrap(), Value::str_owned(utf8_pat[(i as usize) % 4].to_string()));
+            assert_eq!(index_value(&utf8, &Value::int(-i - 1), 1).unwrap(), Value::str_owned(utf8_pat[(2047 - i as usize) % 4].to_string()));
         }
     }
 

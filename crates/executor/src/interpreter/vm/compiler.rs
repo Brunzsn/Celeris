@@ -39,7 +39,7 @@ fn try_const_eval(expr: &Expr) -> Option<Value> {
         ExprKind::NoneLit => Some(Value::None),
         ExprKind::BoolLit(b) => Some(Value::Bool(*b)),
         ExprKind::NumberLit(n) => Some(Value::Number(*n)),
-        ExprKind::StrLit(s) => Some(Value::str(s.clone())),
+        ExprKind::StrLit(s) => Some(Value::str(s)),
         ExprKind::BytesLit(data) => Some(Value::bytes(data.clone())),
         ExprKind::Paren(inner) => try_const_eval(inner),
         ExprKind::Unary(op, operand) if !matches!(op, UnaryOp::Await) => {
@@ -2171,7 +2171,7 @@ impl<'a> FnCompiler<'a> {
                 self.emit(op, dest as u32, 0, 0, line);
             }
             ExprKind::NumberLit(n) => self.load_const(dest, Value::Number(*n), line),
-            ExprKind::StrLit(s) => self.load_const(dest, Value::str(s.clone()), line),
+            ExprKind::StrLit(s) => self.load_const(dest, Value::str(s), line),
             ExprKind::BytesLit(data) => self.load_const(dest, Value::bytes(data.clone()), line),
             ExprKind::FormattedString(parts) => {
                 let mark = self.next_reg;
@@ -2854,7 +2854,7 @@ impl<'a> FnCompiler<'a> {
             Pattern::NoneLit => Ok(PatternDesc::Literal(Value::None)),
             Pattern::BoolLit(b) => Ok(PatternDesc::Literal(Value::Bool(*b))),
             Pattern::NumberLit(n) => Ok(PatternDesc::Literal(Value::Number(*n))),
-            Pattern::StrLit(s) => Ok(PatternDesc::Literal(Value::str(s.clone()))),
+            Pattern::StrLit(s) => Ok(PatternDesc::Literal(Value::str(s))),
             Pattern::BytesLit(d) => Ok(PatternDesc::Literal(Value::bytes(d.clone()))),
             Pattern::Variant { head, variant, fields } => {
                 let field_names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
@@ -3132,7 +3132,7 @@ enum ConstKey {
     /// Top-level floats by bit pattern: NaN payloads and -0.0 stay distinct,
     /// exactly as `same_constant` compares them.
     Float(u64),
-    Str(Rc<String>),
+    Str(Rc<str>),
     Bytes(Rc<Vec<u8>>),
     /// `Builtin` and `BuiltinRef` compare equal by name, so they share a key.
     Builtin(Rc<str>),
@@ -3559,7 +3559,7 @@ mod tests {
             .constants
             .iter()
             .filter_map(|v| match v {
-                Value::Str(s) => Some(s.as_str()),
+                Value::Str(s) => Some(&**s),
                 _ => None,
             })
             .collect();

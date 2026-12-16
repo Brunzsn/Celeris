@@ -12,7 +12,7 @@
 //! growth/realloc, `format!` temp, `format_number` temp, Rc box); after
 //! the direct-write fix it allocates only the result: output String
 //! buffer (pre-sized from the literal parts + per-register estimate) +
-//! `Rc<String>` box = 2 per iteration, with no growth realloc inside
+//! `Rc<str>` box = 2 per iteration, with no growth realloc inside
 //! the measured shapes and no per-interpolation temporaries.
 
 use std::alloc::{GlobalAlloc, Layout, System};

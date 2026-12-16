@@ -67,11 +67,11 @@ fn borrowed_str_map_keys_allocate_only_on_new_key_insert() {
     assert_eq!(map_get_str(&pairs, "x"), Some(&Value::int(3)));
 
     // Sanity: the counter really counts -- a temporary Value::str key is
-    // a String buffer plus an Rc<String> box (2 allocations). The zero
+    // the single Rc<str> allocation (1 allocation, #91). The zero
     // deltas below are therefore not vacuous.
     reset();
     black_box(Value::str("probe"));
-    assert_eq!(allocations(), 2);
+    assert_eq!(allocations(), 1);
 
     // Borrowed-key read hit and miss allocate nothing.
     reset();
@@ -94,12 +94,12 @@ fn borrowed_str_map_keys_allocate_only_on_new_key_insert() {
     assert_eq!(pairs.len(), 3);
 
     // Inserting a genuinely new key allocates exactly the owned key
-    // (String buffer + Rc<String> box). Capacity is pre-reserved so
+    // (the single Rc<str> box, #91). Capacity is pre-reserved so
     // pair-vector growth is not part of this measurement.
     pairs.reserve(1);
     reset();
     map_insert_str(&mut pairs, "new", Value::int(5));
-    assert_eq!(allocations(), 2);
+    assert_eq!(allocations(), 1);
     assert_eq!(pairs.len(), 4);
     assert_eq!(pairs[3].0, Value::str("new"));
     assert_eq!(pairs[3].1, Value::int(5));

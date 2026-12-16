@@ -6,18 +6,16 @@
 //! over a &str with a byte pos, see crates/levitas-std/json/src/lib.rs):
 //! - literals and numbers: 0 — numbers parse from the ASCII token
 //!   slice in place (formerly one token String per number).
-//! - no-escape strings (keys and values): exactly 2 per string — the
-//!   one exact-size String copy of the input slice plus the
-//!   Rc<String> box of Value::str (the inherent cost of the current
-//!   representation; #91 tracks reducing it). No growth reallocs,
-//!   however long the string: the slice length is known before
-//!   copying (formerly String::new grown char by char).
+//! - no-escape strings (keys and values): exactly 1 per string —
+//!   the single exact-size Rc<str> allocation of Value::str over
+//!   the input slice (#91). No growth reallocs, however long the
+//!   string: the slice length is known before copying (formerly
+//!   String::new grown char by char, then String buffer + Rc box).
 //! - escaped strings: exactly 2 — one buffer pre-sized to the raw
-//!   content span (an upper bound on the decoded length) plus the Rc
-//!   box, with plain ranges copied as slices; no growth reallocs for
-//!   long escaped strings. The retained capacity can exceed the
-//!   decoded length for escape-heavy strings (pinned by the
-//!   long-escaped case below).
+//!   content span (an upper bound on the decoded length) plus the
+//!   Rc<str> box copied from it, with plain ranges copied as slices;
+//!   no growth reallocs for long escaped strings. The buffer's
+//!   spare capacity is dropped in the exact-fit box (#91).
 //! - empty string/container results: 1 (Rc box only; empty buffers
 //!   allocate nothing).
 //! - arrays/objects: one buffer + one Rc box, plus amortized growth
@@ -210,14 +208,14 @@ fn json_parser_allocation_counts() {
     // Single test in this binary: no sibling test can allocate between
     // the counter snapshots.
 
-    // Sanity: the counter really counts — a temporary Value::str is a
-    // String buffer plus an Rc<String> box (2 allocations). The exact
+    // Sanity: the counter really counts — a temporary Value::str is
+    // the single Rc<str> allocation (1 allocation, #91). The exact
     // deltas below are therefore not vacuous.
     start();
     black_box(Value::str("probe"));
     let probe = stop();
     println!("probe Value::str: count={} bytes={}", probe.count, probe.bytes);
-    assert_eq!(probe.count, 2);
+    assert_eq!(probe.count, 1);
 
     // Literals and numbers allocate nothing (static Values; numbers
     // parse from the token slice with no token String).
@@ -245,27 +243,28 @@ fn json_parser_allocation_counts() {
     let (v, _) = measure("empty object", "{}", 1);
     assert_eq!(v.map_pairs().expect("object").len(), 0);
 
-    // Short no-escape string: String buffer + Rc box = 2.
-    let (v, _) = measure("short string", "\"hello\"", 2);
+    // Short no-escape string: single Rc<str> box = 1 (#91).
+    let (v, _) = measure("short string", "\"hello\"", 1);
     assert_eq!(v, Value::str("hello"));
 
     // Short escaped string: pre-sized buffer + Rc box = 2.
     let (v, _) = measure("short escaped string", r#""a\nbé""#, 2);
     assert_eq!(v, Value::str("a\nbé"));
 
-    // Long no-escape string (512 chars): one exact-size copy + Rc = 2,
-    // zero growth reallocs (the former char-by-char String grew).
+    // Long no-escape string (512 chars): one exact-size Rc<str>
+    // copy = 1, zero growth reallocs (the former char-by-char
+    // String grew).
     let plain = "a".repeat(512);
     let long_plain = format!("\"{plain}\"");
-    let (v, _) = measure("long plain string", &long_plain, 2);
+    let (v, _) = measure("long plain string", &long_plain, 1);
     assert_eq!(v, Value::str(plain.as_str()));
     let Value::Str(s) = &v else { panic!("expected string") };
-    assert_eq!(s.capacity(), 512);
+    assert_eq!(s.len(), 512);
 
     // Long escaped string: 256 \n escapes (512 raw content bytes)
-    // decode to 256 newlines in one pre-sized buffer + Rc = 2, no
-    // growth. Retained capacity is the raw span (512), twice the
-    // decoded length — the documented upper-bound tradeoff.
+    // decode to 256 newlines in one pre-sized buffer + Rc<str> box
+    // copy = 2, no growth. The buffer's spare capacity (the raw span
+    // is twice the decoded length) is dropped in the exact-fit box.
     let raw = "\\n".repeat(256);
     let long_escaped = format!("\"{raw}\"");
     let (v, _) = measure("long escaped string", &long_escaped, 2);
@@ -273,26 +272,26 @@ fn json_parser_allocation_counts() {
     assert_eq!(v, Value::str(expected.as_str()));
     let Value::Str(s) = &v else { panic!("expected string") };
     assert_eq!(s.len(), 256);
-    assert_eq!(s.capacity(), 512);
 
     // parse_small bench shape: {"a": 1, "b": [true, false, null],
-    // "c": "text"} -> keys a/b/c (2 each) + "text" (2) + array
-    // buffer/Rc (2) + object pairs buffer (1) + map Rc (1) = 12.
+    // "c": "text"} -> keys a/b/c (1 each, #91) + "text" (1) + array
+    // buffer/Rc (2) + object pairs buffer (1) + map Rc (1) = 8.
     // The number token allocates nothing and there is no Vec<char>.
     // (Former parser shape, after the #84 single-buffer map fold:
     // the same plus Vec<char> 1 and the number token 1.)
     let small = "{\"a\": 1, \"b\": [true, false, null], \"c\": \"text\"}";
-    let (v, _) = measure("parse_small shape", small, 12);
+    let (v, _) = measure("parse_small shape", small, 8);
     assert_eq!(v.repr(), "{\"a\": 1, \"b\": [true, false, none], \"c\": \"text\"}");
 
-    // parse_medium bench shape: per object, 4 strings x 2 (3 keys +
-    // name) = 8, pairs buffer 1 + map Rc 1, values array buffer + Rc
-    // 2, five number tokens 0 -> 12 per object x 8 = 96; root array:
-    // buffer alloc + 1 growth realloc (4 -> 8) + Rc = 3. Total 99.
+    // parse_medium bench shape: per object, 4 strings x 1 (3 keys +
+    // name, #91) = 4, pairs buffer 1 + map Rc 1, values array buffer
+    // + Rc 2, five number tokens 0 -> 8 per object x 8 = 64; root
+    // array: buffer alloc + 1 growth realloc (4 -> 8) + Rc = 3.
+    // Total 67.
     // (Former parser shape, after #84: 99 + Vec<char> 1 + 40 number
     // tokens + any string-growth reallocs.)
     let medium = medium_text();
-    let (v, _) = measure("parse_medium shape", &medium, 99);
+    let (v, _) = measure("parse_medium shape", &medium, 67);
     let Value::List(items) = &v else { panic!("expected list") };
     assert_eq!(items.len(), 8);
     assert_eq!(items[0].repr(), "{\"id\": 0, \"name\": \"item0\", \"values\": [1, 2, 3, 4]}");

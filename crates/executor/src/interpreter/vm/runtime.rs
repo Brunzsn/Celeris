@@ -3431,7 +3431,7 @@ impl Interpreter {
                         }
                     }
                 }
-                self.reg_set(fi, a, Value::str(out));
+                self.reg_set(fi, a, Value::str_owned(out));
             }
             OP_CALL | OP_CALL_STATIC => {
                 #[cfg(feature = "vm-counters")]
@@ -3909,7 +3909,7 @@ impl Interpreter {
                 let value = self.reg_get_named(fi, proto, a, line)?;
                 return Err(match &value {
                     Value::Error(_) => RuntimeError::from_value(&value, line).expect("error checked"),
-                    Value::Str(s) => err_kind(line, "user", (**s).clone()),
+                    Value::Str(s) => err_kind(line, "user", (**s).to_owned()),
                     _ => err_kind(line, "type", "can only throw an error or string"),
                 });
             }
@@ -4080,7 +4080,8 @@ impl Interpreter {
                             }
                             Some(Value::Str(s)) => {
                                 if let Some(ch) = s.get(idx..).and_then(|rest| rest.chars().next()) {
-                                    next = Some((Value::str(ch.to_string()), (idx + ch.len_utf8()) as u64));
+                                    let mut buf = [0u8; 4];
+                                    next = Some((Value::str(ch.encode_utf8(&mut buf)), (idx + ch.len_utf8()) as u64));
                                 }
                             }
                             _ => {}
