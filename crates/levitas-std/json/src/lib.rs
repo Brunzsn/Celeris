@@ -43,14 +43,11 @@ fn stringify_native(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult 
 /// Every failure is a HostError of kind "parse" whose message reports
 /// the line and column where the problem was found.
 pub fn parse_json(text: &str) -> Result<Value, HostError> {
-    let mut parser = Parser {
-        chars: text.chars().collect(),
-        pos: 0,
-    };
+    let mut parser = Parser { text, pos: 0 };
     parser.skip_ws();
     let value = parser.parse_value(0)?;
     parser.skip_ws();
-    if parser.pos != parser.chars.len() {
+    if parser.pos != parser.text.len() {
         return Err(parser.err_at(parser.pos, "trailing characters after JSON value"));
     }
     Ok(value)
@@ -64,16 +61,27 @@ pub fn stringify_json(value: &Value) -> Result<String, HostError> {
     Ok(out)
 }
 
-struct Parser {
-    chars: Vec<char>,
+/// Byte-offset parser over the input text (no char copy): `pos` is a
+/// byte offset in `text`, always on a UTF-8 char boundary at every
+/// observable point (byte-wise advances only cross ASCII bytes or
+/// pass through multi-byte sequences inside string segment copies).
+/// JSON syntax characters are ASCII, so dispatch and scanning work
+/// on bytes; multi-byte decoding happens only in `peek` (escape
+/// chars, error messages) and `line_col` (error path only). Columns
+/// count chars since the last '\n', exactly as the former
+/// `Vec<char>` parser counted from a char index, so error
+/// positions — including inputs with multi-byte characters before
+/// the error — are byte-for-byte identical.
+struct Parser<'a> {
+    text: &'a str,
     pos: usize,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn line_col(&self, pos: usize) -> (usize, usize) {
         let mut line = 1usize;
         let mut col = 1usize;
-        for &c in &self.chars[..pos.min(self.chars.len())] {
+        for c in self.text[..pos.min(self.text.len())].chars() {
             if c == '\n' {
                 line += 1;
                 col = 1;
@@ -102,56 +110,67 @@ impl Parser {
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+        self.text[self.pos..].chars().next()
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
     }
 
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+        while matches!(self.peek_byte(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
         }
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<Value, HostError> {
-        match self.peek() {
+        match self.peek_byte() {
             None => Err(self.err("unexpected end of input")),
-            Some('n') => self.parse_literal("null", Value::None),
-            Some('t') => self.parse_literal("true", Value::Bool(true)),
-            Some('f') => self.parse_literal("false", Value::Bool(false)),
-            Some('"') => Ok(Value::str(self.parse_string()?)),
-            Some('[') => {
+            Some(b'n') => self.parse_literal("null", Value::None),
+            Some(b't') => self.parse_literal("true", Value::Bool(true)),
+            Some(b'f') => self.parse_literal("false", Value::Bool(false)),
+            Some(b'"') => self.parse_string_value(),
+            Some(b'[') => {
                 if depth + 1 > MAX_DEPTH {
                     return Err(self.nesting_err(self.pos));
                 }
                 self.pos += 1;
                 self.parse_array(depth + 1)
             }
-            Some('{') => {
+            Some(b'{') => {
                 if depth + 1 > MAX_DEPTH {
                     return Err(self.nesting_err(self.pos));
                 }
                 self.pos += 1;
                 self.parse_object(depth + 1)
             }
-            Some('-' | '0'..='9') => self.parse_number(),
-            Some(c) => Err(self.err(&format!("unexpected character '{}'", c))),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(_) => Err(self.err(&format!(
+                "unexpected character '{}'",
+                self.peek().expect("a present byte implies a present char")
+            ))),
         }
     }
 
     fn parse_literal(&mut self, word: &str, value: Value) -> Result<Value, HostError> {
         let start = self.pos;
-        for expected in word.chars() {
-            if self.peek() != Some(expected) {
-                return Err(self.err_at(start, &format!("invalid literal, expected '{}'", word)));
-            }
-            self.pos += 1;
+        if self.text[self.pos..].starts_with(word) {
+            self.pos += word.len();
+            Ok(value)
+        } else {
+            Err(self.err_at(start, &format!("invalid literal, expected '{}'", word)))
         }
-        Ok(value)
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Value, HostError> {
+        // The items buffer grows amortized (4, 8, ...): counting
+        // entries first would cost an extra scan of the array, so an
+        // array longer than 4 pays amortized reallocs (one for the
+        // 8-element root array in parse_medium; pinned honestly in
+        // tests/parse_alloc.rs).
         let mut items = Vec::new();
         self.skip_ws();
-        if self.peek() == Some(']') {
+        if self.peek_byte() == Some(b']') {
             self.pos += 1;
             return Ok(Value::list(items));
         }
@@ -159,9 +178,9 @@ impl Parser {
             self.skip_ws();
             items.push(self.parse_value(depth)?);
             self.skip_ws();
-            match self.peek() {
-                Some(',') => self.pos += 1,
-                Some(']') => {
+            match self.peek_byte() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
                     self.pos += 1;
                     return Ok(Value::list(items));
                 }
@@ -171,20 +190,23 @@ impl Parser {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<Value, HostError> {
+        // Same amortized-growth tradeoff as parse_array: the pairs
+        // buffer is the single buffer Value::map folds in place
+        // (#84), so only its initial growth reallocs remain.
         let mut pairs: Vec<(Value, Value)> = Vec::new();
         self.skip_ws();
-        if self.peek() == Some('}') {
+        if self.peek_byte() == Some(b'}') {
             self.pos += 1;
             return Value::map(pairs);
         }
         loop {
             self.skip_ws();
-            if self.peek() != Some('"') {
+            if self.peek_byte() != Some(b'"') {
                 return Err(self.err("expected string key in object"));
             }
-            let key = self.parse_string()?;
+            let key = self.parse_string_value()?;
             self.skip_ws();
-            if self.peek() != Some(':') {
+            if self.peek_byte() != Some(b':') {
                 return Err(self.err("expected ':' after object key"));
             }
             self.pos += 1;
@@ -198,11 +220,11 @@ impl Parser {
             // reorder anything: syntax errors later in the input are
             // still reported first, in input order, and the collected
             // pairs are simply discarded on error, as before.
-            pairs.push((Value::str(key), value));
+            pairs.push((key, value));
             self.skip_ws();
-            match self.peek() {
-                Some(',') => self.pos += 1,
-                Some('}') => {
+            match self.peek_byte() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
                     self.pos += 1;
                     return Value::map(pairs);
                 }
@@ -211,25 +233,111 @@ impl Parser {
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, HostError> {
-        self.pos += 1;
-        let mut out = String::new();
+    /// Parse a string starting at the opening quote and return the
+    /// finished `Value::Str` directly (no intermediate owned String
+    /// in the common no-escape case).
+    ///
+    /// Pass 1 scans bytes once to locate the closing quote, note
+    /// whether any escape is present, and record the first unescaped
+    /// control character. This is safe on bytes: quote, backslash and
+    /// bytes < 0x20 can never appear inside a multi-byte UTF-8
+    /// sequence (lead/continuation bytes are >= 0x80). Pass 1 never
+    /// reports errors, so error precedence stays exactly the former
+    /// loop's: the first error in input order, at the same position.
+    ///
+    /// No escapes and no controls: the content is a `&str` slice of
+    /// the input, copied exactly once by `Value::str` (String buffer
+    /// + Rc box — the inherent 2 allocations of the current
+    /// `Rc<String>` representation, and no growth reallocs for long
+    /// strings). With escapes, `decode_string` walks the same bytes
+    /// copying plain ranges between escapes with `push_str` (memcpy)
+    /// into a buffer pre-sized to the raw content span, an upper
+    /// bound on the decoded length (every escape occupies at least 2
+    /// input bytes and produces at most 4 output bytes; `\uXXXX` is
+    /// 6 input bytes for at most 3 output bytes), so escaped strings
+    /// allocate once with no growth reallocs — retaining up to the
+    /// span as capacity in the resulting `Rc<String>`.
+    fn parse_string_value(&mut self) -> Result<Value, HostError> {
+        let bytes = self.text.as_bytes();
+        let total_len = bytes.len();
+        let content_start = self.pos + 1;
+        let mut i = content_start;
+        let mut has_escape = false;
+        let mut first_control: Option<usize> = None;
+        let mut end: Option<usize> = None;
+        while i < total_len {
+            match bytes[i] {
+                b'"' => {
+                    end = Some(i);
+                    break;
+                }
+                b'\\' => {
+                    has_escape = true;
+                    i += 2;
+                }
+                b if b < 0x20 => {
+                    if first_control.is_none() {
+                        first_control = Some(i);
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        match end {
+            Some(end) if !has_escape => {
+                if let Some(control_pos) = first_control {
+                    return Err(
+                        self.err_at(control_pos, "unescaped control character in string")
+                    );
+                }
+                self.pos = end + 1;
+                Ok(Value::str(&self.text[content_start..end]))
+            }
+            Some(end) => {
+                self.pos = content_start;
+                Ok(Value::str(self.decode_string(end - content_start)?))
+            }
+            None => {
+                // No closing quote: run the decode pass over the rest
+                // of the input so the first error in input order wins,
+                // exactly as the former loop did (invalid escape, bad
+                // hex digit, lone surrogate, unescaped control, then
+                // unterminated escape/string at EOF). The capacity is
+                // the remaining span; the buffer is discarded on error.
+                self.pos = content_start;
+                match self.decode_string(total_len - content_start) {
+                    Ok(_) => Err(self.err("unterminated string")),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Decode a string whose content starts at `self.pos`, copying
+    /// plain ranges between escapes as slices. `capacity`
+    /// upper-bounds the decoded length (see `parse_string_value`).
+    /// Escape and surrogate handling — kinds, messages and positions
+    /// — is identical to the former char-by-char loop.
+    fn decode_string(&mut self, capacity: usize) -> Result<String, HostError> {
+        let mut out = String::with_capacity(capacity);
+        let mut seg_start = self.pos;
         loop {
-            let Some(c) = self.peek() else {
-                return Err(self.err("unterminated string"));
-            };
-            match c {
-                '"' => {
+            match self.peek_byte() {
+                None => return Err(self.err("unterminated string")),
+                Some(b'"') => {
+                    out.push_str(&self.text[seg_start..self.pos]);
                     self.pos += 1;
                     return Ok(out);
                 }
-                '\\' => {
+                Some(b'\\') => {
+                    out.push_str(&self.text[seg_start..self.pos]);
                     let escape_start = self.pos;
                     self.pos += 1;
                     let Some(esc) = self.peek() else {
                         return Err(self.err_at(escape_start, "unterminated escape in string"));
                     };
-                    self.pos += 1;
+                    self.pos += esc.len_utf8();
                     match esc {
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
@@ -242,8 +350,8 @@ impl Parser {
                         'u' => {
                             let cp = self.parse_hex4(escape_start)?;
                             if (0xD800..=0xDBFF).contains(&cp) {
-                                if self.peek() == Some('\\')
-                                    && self.chars.get(self.pos + 1) == Some(&'u')
+                                if self.peek_byte() == Some(b'\\')
+                                    && self.text.as_bytes().get(self.pos + 1) == Some(&b'u')
                                 {
                                     let pair_start = self.pos;
                                     self.pos += 2;
@@ -280,12 +388,12 @@ impl Parser {
                             );
                         }
                     }
+                    seg_start = self.pos;
                 }
-                c if (c as u32) < 0x20 => {
+                Some(b) if b < 0x20 => {
                     return Err(self.err("unescaped control character in string"));
                 }
-                c => {
-                    out.push(c);
+                Some(_) => {
                     self.pos += 1;
                 }
             }
@@ -309,48 +417,52 @@ impl Parser {
 
     fn parse_number(&mut self) -> Result<Value, HostError> {
         let start = self.pos;
-        if self.peek() == Some('-') {
+        if self.peek_byte() == Some(b'-') {
             self.pos += 1;
         }
-        match self.peek() {
-            Some('0') => {
+        match self.peek_byte() {
+            Some(b'0') => {
                 self.pos += 1;
-                if matches!(self.peek(), Some('0'..='9')) {
+                if matches!(self.peek_byte(), Some(b'0'..=b'9')) {
                     return Err(self.err_at(start, "leading zero in number"));
                 }
             }
-            Some('1'..='9') => {
-                while matches!(self.peek(), Some('0'..='9')) {
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
                     self.pos += 1;
                 }
             }
             _ => return Err(self.err_at(start, "invalid number")),
         }
         let mut is_float_token = false;
-        if self.peek() == Some('.') {
+        if self.peek_byte() == Some(b'.') {
             is_float_token = true;
             self.pos += 1;
-            if !matches!(self.peek(), Some('0'..='9')) {
+            if !matches!(self.peek_byte(), Some(b'0'..=b'9')) {
                 return Err(self.err("expected digit after decimal point in number"));
             }
-            while matches!(self.peek(), Some('0'..='9')) {
+            while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
         }
-        if matches!(self.peek(), Some('e' | 'E')) {
+        if matches!(self.peek_byte(), Some(b'e' | b'E')) {
             is_float_token = true;
             self.pos += 1;
-            if matches!(self.peek(), Some('+' | '-')) {
+            if matches!(self.peek_byte(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            if !matches!(self.peek(), Some('0'..='9')) {
+            if !matches!(self.peek_byte(), Some(b'0'..=b'9')) {
                 return Err(self.err("expected digit in number exponent"));
             }
-            while matches!(self.peek(), Some('0'..='9')) {
+            while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
         }
-        let token: String = self.chars[start..self.pos].iter().collect();
+        // The token is a pure-ASCII slice of the input: parse it in
+        // place (no token String allocation). Range behavior is the
+        // base behavior: integer tokens that overflow i64 are an
+        // "integer number out of range" error, not a float fallback.
+        let token = &self.text[start..self.pos];
         if !is_float_token {
             match token.parse::<i64>() {
                 Ok(i) => Ok(Value::int(i)),
@@ -773,6 +885,155 @@ mod tests {
         assert!(e.message().contains("line 2"), "{}", e.message());
         let e = parse_err("1\n\n2");
         assert!(e.message().contains("line 3, column 1"), "{}", e.message());
+    }
+
+    #[test]
+    fn parse_error_positions_count_chars_not_bytes() {
+        // Columns count CHARS since the last newline (the former
+        // Vec<char> index semantics), never bytes: every multi-byte
+        // character below occupies exactly one column.
+        // ["éé", @] — '@' is char index 7 (bytes would give col 10).
+        let e = parse_err("[\"éé\", @]");
+        assert!(
+            e.message().contains("unexpected character '@' at line 1, column 8"),
+            "{}",
+            e.message()
+        );
+        // Second line: '"' é é '"' ' ' '@' — '@' is the 6th char on
+        // line 2 (bytes would give column 8).
+        let e = parse_err("[\"a\",\n\"éé\" @]");
+        assert!(e.message().contains("line 2, column 6"), "{}", e.message());
+        // Invalid hex reports the backslash of the escape: char
+        // index 3 in "\"éé\\u12G4\"".
+        let e = parse_err(r#""éé\u12G4""#);
+        assert!(
+            e.message()
+                .contains(r#"invalid hex digit in \u escape at line 1, column 4"#),
+            "{}",
+            e.message()
+        );
+        // Lone high surrogate reports its backslash: char index 2.
+        let e = parse_err(r#""é\uD83D""#);
+        assert!(
+            e.message()
+                .contains("lone high surrogate in string escape at line 1, column 3"),
+            "{}",
+            e.message()
+        );
+        // Unterminated string reports EOF: 3 chars consumed.
+        let e = parse_err("\"éé");
+        assert!(
+            e.message().contains("unterminated string at line 1, column 4"),
+            "{}",
+            e.message()
+        );
+        // Tab counts as one char: '"' é '"' TAB '@' — '@' index 4.
+        let e = parse_err("\"é\"\t@");
+        assert!(
+            e.message()
+                .contains("trailing characters after JSON value at line 1, column 5"),
+            "{}",
+            e.message()
+        );
+        // Unescaped control after multi-byte content (no escapes):
+        // the control char is char index 3.
+        let e = parse_err("\"éé\u{1}\"");
+        assert!(
+            e.message().contains(
+                "unescaped control character in string at line 1, column 4"
+            ),
+            "{}",
+            e.message()
+        );
+        // Unescaped control after a decoded escape and multi-byte
+        // content: '"' '\\' 'n' 'é' ctrl — ctrl is char index 4.
+        let e = parse_err("\"\\né\u{1}\"");
+        assert!(
+            e.message().contains(
+                "unescaped control character in string at line 1, column 5"
+            ),
+            "{}",
+            e.message()
+        );
+        // Error precedence with no closing quote: the invalid escape
+        // (backslash at char index 1) beats unterminated string.
+        let e = parse_err(r#""\x"#);
+        assert!(
+            e.message()
+                .contains("invalid escape '\\x' at line 1, column 2"),
+            "{}",
+            e.message()
+        );
+        // Unterminated escape after multi-byte content: backslash at
+        // char index 2.
+        let e = parse_err("\"é\\");
+        assert!(
+            e.message()
+                .contains("unterminated escape in string at line 1, column 3"),
+            "{}",
+            e.message()
+        );
+        // Multi-byte content inside an escape error's own argument:
+        // surrogate pair check happens after plain multi-byte text,
+        // backslash of the pair's first escape at char index 2.
+        let e = parse_err(r#""é\uD83D\u0041""#);
+        assert!(
+            e.message()
+                .contains("lone high surrogate in string escape at line 1, column 3"),
+            "{}",
+            e.message()
+        );
+    }
+
+    #[test]
+    fn parse_long_strings_capacities_and_large_arrays() {
+        // Long no-escape string: the slice path copies it exactly
+        // once, so the resulting String capacity equals its length
+        // (no growth-doubling slack, no reallocs while parsing).
+        let plain = "a".repeat(512);
+        let text = format!("\"{plain}\"");
+        let v = parse_ok(&text);
+        assert_eq!(v, Value::str(plain.as_str()));
+        let Value::Str(s) = &v else { panic!("expected string") };
+        assert_eq!(s.len(), 512);
+        assert_eq!(s.capacity(), 512);
+        // Long escaped string: decoded length is half the raw span
+        // here; the buffer is pre-sized to the span (the documented
+        // upper bound) and never grows.
+        let raw = "\\n".repeat(256);
+        let text = format!("\"{raw}\"");
+        let v = parse_ok(&text);
+        let expected = "\n".repeat(256);
+        assert_eq!(v, Value::str(expected.as_str()));
+        let Value::Str(s) = &v else { panic!("expected string") };
+        assert_eq!(s.len(), 256);
+        assert_eq!(s.capacity(), 512);
+        // Mixed plain/escaped segments decode identically to the
+        // former char-by-char loop.
+        assert_eq!(
+            parse_ok(r#""ab\ncd\u00e9\uD83D\uDE00xyz""#),
+            Value::str("ab\ncdé\u{1F600}xyz")
+        );
+        // Long object keys take the same slice path.
+        let key = "k".repeat(200);
+        let text = format!("{{\"{key}\":1}}");
+        let v = parse_ok(&text);
+        let pairs = v.map_pairs().expect("object");
+        assert_eq!(pairs[0].0, Value::str(key.as_str()));
+        // Large flat array parses completely and in order.
+        let mut text = String::from("[");
+        for i in 0..1000 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&i.to_string());
+        }
+        text.push(']');
+        let v = parse_ok(&text);
+        let Value::List(items) = &v else { panic!("expected list") };
+        assert_eq!(items.len(), 1000);
+        assert_eq!(items[0], Value::int(0));
+        assert_eq!(items[999], Value::int(999));
     }
 
     fn deep_array_text(depth: usize) -> String {
