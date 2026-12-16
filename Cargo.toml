@@ -1,6 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "lang-bench"]
+members = [
+    "crates/analysis",
+    "crates/bench",
+    "crates/cli",
+    "crates/core",
+    "crates/diagnostics",
+    "crates/executor",
+    "crates/fmt",
+    "crates/levitas",
+    "crates/lint",
+    "crates/repl",
+    "crates/stdlib",
+    "crates/syntax",
+    "crates/test",
+    "crates/levitas-std/*",
+    "lang-bench",
+]
 default-members = ["crates/cli"]
 
 [workspace.package]
@@ -13,6 +29,14 @@ levitas-core = { path = "crates/core" }
 levitas-diagnostics = { path = "crates/diagnostics" }
 levitas-syntax = { path = "crates/syntax" }
 levitas-stdlib = { path = "crates/stdlib" }
+levitas-std-math = { path = "crates/levitas-std/math" }
+levitas-std-json = { path = "crates/levitas-std/json" }
+levitas-std-fs = { path = "crates/levitas-std/fs" }
+levitas-std-time = { path = "crates/levitas-std/time" }
+levitas-std-cell = { path = "crates/levitas-std/cell" }
+levitas-std-channel = { path = "crates/levitas-std/channel" }
+levitas-std-isolate = { path = "crates/levitas-std/isolate" }
+levitas-std-task = { path = "crates/levitas-std/task" }
 levitas-executor = { path = "crates/executor" }
 levitas-analysis = { path = "crates/analysis" }
 levitas-lint = { path = "crates/lint" }

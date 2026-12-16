@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Bundled native module `std.time` (SPEC 10.5): wall-clock access and
 //! the asynchronous `sleep(ms)` timer operation. `sleep` is an async
 //! native function: calling it returns an unstarted lazy task, and when

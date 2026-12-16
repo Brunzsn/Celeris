@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Bundled native module `std.fs` (SPEC 10.5): filesystem access with
 //! path helpers, text/binary whole-file operations, directory operations,
 //! local file handles, streaming line/chunk iterator host values, and the

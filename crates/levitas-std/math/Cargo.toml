@@ -1,0 +1,10 @@
+[package]
+name = "levitas-std-math"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+levitas-core.workspace = true

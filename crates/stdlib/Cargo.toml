@@ -8,3 +8,11 @@ doctest = false
 
 [dependencies]
 levitas-core.workspace = true
+levitas-std-cell.workspace = true
+levitas-std-channel.workspace = true
+levitas-std-fs.workspace = true
+levitas-std-isolate.workspace = true
+levitas-std-json.workspace = true
+levitas-std-math.workspace = true
+levitas-std-task.workspace = true
+levitas-std-time.workspace = true

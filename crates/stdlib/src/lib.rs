@@ -1,26 +1,20 @@
 #![forbid(unsafe_code)]
 
 mod builtins;
-mod isolate;
-mod cell;
-mod channel;
-mod fs;
-mod json;
-mod math;
 mod methods;
-mod task;
-mod time;
 
 pub use builtins::{builtin_static, call_builtin, call_builtin_with_stdio, is_builtin};
-pub use cell::std_cell_module;
-pub use channel::std_channel_module;
-pub use fs::std_fs_module;
-pub use json::{json_module, parse_json, stringify_json, MAX_DEPTH as JSON_MAX_DEPTH};
-pub use math::math_module;
+pub use levitas_std_cell::std_cell_module;
+pub use levitas_std_channel::std_channel_module;
+pub use levitas_std_fs::std_fs_module;
+pub use levitas_std_isolate::std_isolate_module;
+pub use levitas_std_json::{
+    MAX_DEPTH as JSON_MAX_DEPTH, json_module, parse_json, stringify_json,
+};
+pub use levitas_std_math::math_module;
+pub use levitas_std_task::std_task_module;
+pub use levitas_std_time::{LazyTimerDriver, std_time_module};
 pub use methods::call_method_on_value;
-pub use isolate::std_isolate_module;
-pub use task::std_task_module;
-pub use time::{std_time_module, LazyTimerDriver};
 
 use levitas_core::NativeModule;
 

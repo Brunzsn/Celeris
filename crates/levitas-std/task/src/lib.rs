@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
 use levitas_core::Value;
 

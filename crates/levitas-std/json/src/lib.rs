@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Bundled native module std.json (SPEC 10.5): strict RFC 8259 JSON
 //! parsing (parse) and compact serialization (stringify) over core
 //! Levitas values. Hand-written; no external dependencies.
