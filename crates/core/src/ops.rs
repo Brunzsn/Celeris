@@ -87,6 +87,27 @@ fn slice_bounds(len: i64, start: Option<&Value>, stop: Option<&Value>, step: i64
     }
 }
 
+/// Exact number of elements the slice walk visits for resolved
+/// bounds `(lo, hi)` and `step`, computed arithmetically so output
+/// buffers can be pre-sized with no growth reallocations. Matches
+/// the push loops in `slice_str`/`index_slice`: for step > 0 the
+/// visited indices are lo, lo+step, ... while < hi; for step < 0
+/// they are lo, lo+step, ... while > hi. Empty ranges give 0.
+/// All arithmetic is i128 so `step == i64::MIN` cannot overflow
+/// (its negation is taken in i128). Callers guarantee step != 0;
+/// a zero step defensively yields 0.
+fn slice_output_count(lo: i64, hi: i64, step: i64) -> usize {
+    if step > 0 {
+        if lo >= hi { return 0; }
+        ((hi as i128 - lo as i128 - 1) / step as i128 + 1) as usize
+    } else if step < 0 {
+        if lo <= hi { return 0; }
+        ((lo as i128 - hi as i128 - 1) / (-(step as i128)) + 1) as usize
+    } else {
+        0
+    }
+}
+
 /// String slicing without collecting every char first (#45): ASCII strings
 /// slice by byte (bytes and scalars coincide); other strings walk scalar
 /// byte offsets forwards (step > 0) or backwards (step < 0), allocating
@@ -104,7 +125,9 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
             let out = s.get(lo as usize..hi as usize).expect("validated ASCII slice bounds");
             return Ok(Value::str(out.to_owned()));
         }
-        let mut out = String::new();
+        // ASCII: each selected char is exactly 1 byte, so the exact
+        // selected count is the output byte length -- one allocation.
+        let mut out = String::with_capacity(slice_output_count(lo, hi, step));
         let mut i = lo;
         loop {
             let cont = if step > 0 { i < hi } else { i > hi };
@@ -121,8 +144,17 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
         return Ok(Value::str(out.to_owned()));
     }
     if step > 0 {
-        let mut out = String::new();
-        let mut byte_idx = str_byte_offset(s, lo as usize).expect("validated slice bounds");
+        let byte_lo = str_byte_offset(s, lo as usize).expect("validated slice bounds");
+        let byte_hi = str_byte_offset(s, hi as usize).expect("validated slice bounds");
+        // Capacity upper bound: each selected scalar is at most 4
+        // bytes, and all selected scalars lie inside [byte_lo,
+        // byte_hi), so output bytes <= min(count * 4, span) and the
+        // buffer never grows. Spare capacity (1-byte scalars picked
+        // sparsely) is retained in the result Rc<String> -- the same
+        // retained-capacity tradeoff as #84.
+        let capacity = slice_output_count(lo, hi, step).saturating_mul(4).min(byte_hi - byte_lo);
+        let mut out = String::with_capacity(capacity);
+        let mut byte_idx = byte_lo;
         let mut i = lo;
         loop {
             if i >= hi { break; }
@@ -142,8 +174,13 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
         return Ok(Value::str(out));
     }
     // step < 0: walk backwards by byte offset (end is the exclusive end of scalar i).
-    let mut out = String::new();
     let mut end = str_byte_offset(s, (lo + 1) as usize).expect("validated slice bounds");
+    // Same capacity bound as the forward walk: selected scalars lie
+    // in [range_lo, end) and each is at most 4 bytes, so output bytes
+    // <= min(count * 4, span); spare capacity is retained (#84 class).
+    let range_lo = str_byte_offset(s, (hi + 1) as usize).expect("validated slice bounds");
+    let capacity = slice_output_count(lo, hi, step).saturating_mul(4).min(end - range_lo);
+    let mut out = String::with_capacity(capacity);
     let mut i = lo;
     loop {
         if i <= hi { break; }
@@ -183,7 +220,7 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
     let (lo, hi) = slice_bounds(len, start, stop, step, line)?;
 
     if let Elems::Bytes(data) = &elems {
-        let mut out: Vec<u8> = Vec::new();
+        let mut out: Vec<u8> = Vec::with_capacity(slice_output_count(lo, hi, step));
         if step > 0 {
             let mut i = lo;
             while i < hi {
@@ -205,7 +242,7 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
         }
         return Ok(Value::bytes(out));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(slice_output_count(lo, hi, step));
     let mut i = lo;
     loop {
         let cont = if step > 0 { i < hi } else { i > hi };
@@ -412,7 +449,6 @@ pub fn repeat(value: &Value, count: i64, line: usize) -> IResult<Value> {
     Ok(match value {
         Value::Str(s) => Value::str(s.repeat(count as usize)),
         Value::Bytes(data) => {
-            let data = (**data).clone();
             let mut out = Vec::with_capacity(data.len() * count as usize);
             for _ in 0..count { out.extend(data.iter().copied()); }
             Value::bytes(out)
@@ -460,15 +496,26 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         }
         BinaryOp::Add => match (l, r) {
             (Value::Number(a), Value::Number(b)) => add_numbers(*a, *b, line),
-            (Value::Str(a), Value::Str(b)) => Ok(Value::str(format!("{}{}", a, b))),
+            (Value::Str(a), Value::Str(b)) => {
+                // Each operand length already fits in a live allocation
+                // (<= isize::MAX bytes), so a.len() + b.len() fits usize;
+                // with_capacity panics only where the former growth path
+                // would have failed allocation likewise.
+                let mut out = String::with_capacity(a.len() + b.len());
+                out.push_str(a);
+                out.push_str(b);
+                Ok(Value::str(out))
+            }
             (Value::List(a), Value::List(b)) => {
-                let mut out: Vec<Value> = (**a).clone();
+                let mut out: Vec<Value> = Vec::with_capacity(a.len() + b.len());
+                out.extend(a.iter().cloned());
                 out.extend(b.iter().cloned());
                 Ok(Value::list(out))
             }
             (Value::Bytes(a), Value::Bytes(b)) => {
-                let mut out: Vec<u8> = (**a).clone();
-                out.extend(b.iter().copied());
+                let mut out: Vec<u8> = Vec::with_capacity(a.len() + b.len());
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
                 Ok(Value::bytes(out))
             }
             _ => Err(err_kind(line, "type", format!("cannot add {} and {}", l.type_name(), r.type_name()))),
@@ -738,6 +785,99 @@ mod tests {
             assert_eq!(index_value(&utf8, &Value::int(i), 1).unwrap(), Value::str(utf8_pat[(i as usize) % 4].to_string()));
             assert_eq!(index_value(&utf8, &Value::int(-i - 1), 1).unwrap(), Value::str(utf8_pat[(2047 - i as usize) % 4].to_string()));
         }
+    }
+
+    #[test]
+    fn slice_output_count_matches_walk_and_edges() {
+        // Pinned edge cases, including empty ranges, one element,
+        // exact divisions, steps larger than the range, and i64 extremes.
+        let pinned: &[(i64, i64, i64, usize)] = &[
+            (0, 0, 1, 0),
+            (3, 3, 1, 0),
+            (5, 1, 1, 0),
+            (0, 5, 1, 5),
+            (1, 32, 1, 31),
+            (0, 6, 2, 3),
+            (0, 6, 3, 2),
+            (0, 64, 2, 32),
+            (0, 3, i64::MAX, 1),
+            (2, -1, i64::MIN, 1),
+            (0, 64, -1, 0),
+            (63, -1, -1, 64),
+            (63, -1, -64, 1),
+            (5, 0, -2, 3),
+            (-1, -1, -1, 0),
+            (-1, 0, 1, 1),
+            (0, 0, -1, 0),
+        ];
+        for &(lo, hi, step, expected) in pinned {
+            assert_eq!(slice_output_count(lo, hi, step), expected, "lo={lo} hi={hi} step={step}");
+        }
+        // Cross-check the formula against an independent walk over the
+        // full small bound/step grid (the same walk the push loops do,
+        // including checked_add break on overflow for extreme steps).
+        for len in 0..=8i64 {
+            for lo in -1..=len {
+                for hi in -1..=len {
+                    for &step in &[1i64, 2, 3, 8, 100, i64::MAX, -1, -2, -3, -8, -100, i64::MIN] {
+                        let mut expected = 0usize;
+                        let mut i = lo;
+                        loop {
+                            let cont = if step > 0 { i < hi } else { i > hi };
+                            if !cont { break; }
+                            expected += 1;
+                            match i.checked_add(step) { Some(next) => i = next, None => break }
+                        }
+                        assert_eq!(slice_output_count(lo, hi, step), expected, "len={len} lo={lo} hi={hi} step={step}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concat_and_repeat_results_match_former_semantics() {
+        // List concat: contents, empty sides, and input independence
+        // (mutating the fresh result buffer never touches the inputs).
+        let a = Value::list(vec![Value::int(1), Value::int(2)]);
+        let b = Value::list(vec![Value::int(3)]);
+        let empty = Value::list(vec![]);
+        let mut joined = apply_binary(BinaryOp::Add, &a, &b, 1).unwrap();
+        assert_eq!(joined, Value::list(vec![Value::int(1), Value::int(2), Value::int(3)]));
+        assert_eq!(apply_binary(BinaryOp::Add, &empty, &b, 1).unwrap(), b);
+        assert_eq!(apply_binary(BinaryOp::Add, &a, &empty, 1).unwrap(), a);
+        assert_eq!(apply_binary(BinaryOp::Add, &empty, &empty, 1).unwrap(), empty);
+        joined.make_list_mut().unwrap().push(Value::int(99));
+        assert_eq!(a.list_items().unwrap().len(), 2);
+        assert_eq!(b.list_items().unwrap().len(), 1);
+
+        // Bytes concat: same contents/independence, empty sides included.
+        let ba = Value::bytes(vec![1, 2]);
+        let bb = Value::bytes(vec![3, 4, 5]);
+        let bempty = Value::bytes(vec![]);
+        assert_eq!(apply_binary(BinaryOp::Add, &ba, &bb, 1).unwrap(), Value::bytes(vec![1, 2, 3, 4, 5]));
+        assert_eq!(apply_binary(BinaryOp::Add, &bempty, &bb, 1).unwrap(), bb);
+        assert_eq!(apply_binary(BinaryOp::Add, &ba, &bempty, 1).unwrap(), ba);
+        assert_eq!(apply_binary(BinaryOp::Add, &bempty, &bempty, 1).unwrap(), bempty);
+
+        // String concat: exact bytes (Unicode included), empty sides.
+        assert_eq!(apply_binary(BinaryOp::Add, &Value::str("ab"), &Value::str("cd"), 1).unwrap(), Value::str("abcd"));
+        assert_eq!(apply_binary(BinaryOp::Add, &Value::str("é"), &Value::str("€x"), 1).unwrap(), Value::str("é€x"));
+        assert_eq!(apply_binary(BinaryOp::Add, &Value::str(""), &Value::str("x"), 1).unwrap(), Value::str("x"));
+        assert_eq!(apply_binary(BinaryOp::Add, &Value::str(""), &Value::str(""), 1).unwrap(), Value::str(""));
+
+        // Repeat: list/bytes/str contents, both operand orders via Mul,
+        // zero/negative counts, and the oversized-count error.
+        assert_eq!(repeat(&a, 3, 1).unwrap(), Value::list(vec![Value::int(1), Value::int(2), Value::int(1), Value::int(2), Value::int(1), Value::int(2)]));
+        assert_eq!(repeat(&ba, 2, 1).unwrap(), Value::bytes(vec![1, 2, 1, 2]));
+        assert_eq!(repeat(&Value::str("ab"), 3, 1).unwrap(), Value::str("ababab"));
+        assert_eq!(apply_binary(BinaryOp::Mul, &Value::str("x"), &Value::int(3), 1).unwrap(), Value::str("xxx"));
+        assert_eq!(apply_binary(BinaryOp::Mul, &Value::int(2), &ba, 1).unwrap(), Value::bytes(vec![1, 2, 1, 2]));
+        assert_eq!(repeat(&a, 0, 1).unwrap(), Value::list(vec![]));
+        assert_eq!(repeat(&a, -2, 1).unwrap(), Value::list(vec![]));
+        assert_eq!(repeat(&ba, 0, 1).unwrap(), Value::bytes(vec![]));
+        assert_eq!(repeat(&Value::str("ab"), 0, 1).unwrap(), Value::str(""));
+        assert_eq!(err(repeat(&a, 1_000_001, 1)), ("value".into(), "repeat count is too large".into()));
     }
 
     #[test]
