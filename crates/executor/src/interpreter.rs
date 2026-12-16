@@ -6,13 +6,14 @@ use levitas_core::host::{
     validate_exports, Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
     NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
+use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, write_repr, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
 use levitas_core::transfer::{EnumTypeKey, NativeFunctionIdentity, RecordTypeKey, TransferResolver, TransferSnapshot, VmFunctionIdentity};
 use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
 use levitas_stdlib::call_builtin_with_stdio;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -2828,11 +2829,51 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
     }
 }
 
+/// A sink retaining at most `limit` chars: once the limit is reached
+/// the next char fails the write, so a `write_repr` walk aborts
+/// instead of streaming a whole (possibly huge or deeply nested)
+/// repr just to keep a bounded prefix.
+struct CappedReprSink<'a> {
+    out: &'a mut String,
+    chars: usize,
+    limit: usize,
+}
+
+impl fmt::Write for CappedReprSink<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for ch in s.chars() {
+            if self.chars >= self.limit {
+                return Err(fmt::Error);
+            }
+            self.out.push(ch);
+            self.chars += 1;
+        }
+        Ok(())
+    }
+}
+
 /// If `expr` is a pure dotted name path (`a.b.c`, parens transparent),
 /// return its segments in order; otherwise None.
 fn short(v: &Value) -> String {
-    let s = v.repr();
-    if s.chars().count() > 40 { format!("{}...", s.chars().take(40).collect::<String>()) } else { s }
+    // Identical truncation semantics to building the full repr and
+    // cutting it: if the repr has more than 40 chars, keep the first
+    // 40 chars (Unicode scalars, never splitting one) plus "...";
+    // otherwise keep it whole. The capped sink retains the first 41
+    // chars -- enough to decide -- and aborts the walk beyond them,
+    // so the cost is bounded by the prefix, not the full repr (#64).
+    let mut out = String::new();
+    let truncated = {
+        let mut sink = CappedReprSink { out: &mut out, chars: 0, limit: 41 };
+        let _ = write_repr(v, &mut sink);
+        sink.chars > 40
+    };
+    if truncated {
+        // Exactly 41 chars were retained; dropping the last char
+        // (String::pop removes one Unicode scalar) leaves the first 40.
+        out.pop();
+        out.push_str("...");
+    }
+    out
 }
 
 
@@ -6712,5 +6753,37 @@ try { getlist().append(x=mark(1)) } catch e { r = e.message }
         assert_eq!(cancels.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(unregisters.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn short_keeps_first_40_chars_and_appends_ellipsis() {
+        // At or under 40 chars the repr is kept whole.
+        assert_eq!(short(&Value::int(1)), "1");
+        assert_eq!(short(&Value::list(vec![Value::int(1), Value::int(2)])), "[1, 2]");
+        assert_eq!(short(&Value::str("hi")), "\"hi\"");
+        // Exactly 40 chars (quote + 38 + quote): still kept whole.
+        assert_eq!(short(&Value::str("a".repeat(38))), format!("\"{}\"", "a".repeat(38)));
+        // 41 chars: first 40 chars plus "..." (the closing quote drops).
+        assert_eq!(short(&Value::str("a".repeat(39))), format!("\"{}...", "a".repeat(39)));
+        // Long reprs cut at 40 chars, not bytes: 20 euro signs are 22
+        // repr chars (kept whole) though well over 40 bytes.
+        assert_eq!(short(&Value::str("€".repeat(20))), format!("\"{}\"", "€".repeat(20)));
+        assert_eq!(short(&Value::str("€".repeat(39))), format!("\"{}...", "€".repeat(39)));
+        // The cut is by char of the repr text, even mid-escape: 30
+        // newlines repr as quote, 60 escape chars, quote; the first
+        // 40 chars end on the backslash of the 20th escape.
+        let mut expected = String::from("\"");
+        for _ in 0..19 {
+            expected.push_str("\\n");
+        }
+        expected.push('\\');
+        expected.push_str("...");
+        assert_eq!(short(&Value::str("\n".repeat(30))), expected);
+        // Deeply nested values truncate after the 40-char prefix.
+        let mut deep = Value::int(1);
+        for _ in 0..2_000 {
+            deep = Value::list(vec![deep]);
+        }
+        assert_eq!(short(&deep), format!("{}...", "[".repeat(40)));
     }
 }
