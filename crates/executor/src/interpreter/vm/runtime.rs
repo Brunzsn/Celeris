@@ -6,7 +6,7 @@ use super::compiler::{self, ModuleContext, RootOptions};
 use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, OwnedChildren, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
 use super::super::{
     call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
-    uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment, SegRef,
+    uninitialized_error, EvaluatedArgs, Interpreter, RootKind, SegRef,
 };
 use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
@@ -90,26 +90,112 @@ enum SliceResult {
     Failed(RuntimeError),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum RootStorage {
     Local(usize),
     Global(usize),
     None,
 }
 
-struct RootInfo {
-    name: String,
+/// Root resolution for one Place access (#98). The name is borrowed
+/// from the proto metadata (`local_names`/`capture_names`) or from the
+/// `RootRef::Name` itself, so resolving a root allocates no name
+/// String on the success path; the name is only formatted into an
+/// owned String when constructing an error. Resolved once per Place
+/// call and threaded through the read/mutate helpers below instead of
+/// re-deriving it (the former `vm_root_name` + repeated `vm_root_info`
+/// calls cloned the name up to three times per method call).
+struct RootInfo<'a> {
+    name: &'a str,
     kind: RootKind,
     value: Option<Value>,
-    #[allow(dead_code)]
     storage: RootStorage,
 }
 
-struct MutableRoot {
-    name: String,
+impl<'a> RootInfo<'a> {
+    /// The borrowable identity of this root (name/kind/storage),
+    /// extracted before the cloned `value` is dropped so no alias
+    /// survives into a mutating `make_*_mut` call. The returned meta
+    /// borrows the proto/`RootRef` name (`'a`), not this `info`, so
+    /// `info` can be dropped while the meta lives on.
+    fn meta(&self) -> RootMeta<'a> {
+        RootMeta { name: self.name, kind: self.kind, storage: self.storage }
+    }
+}
+
+/// Copyable root identity carried across a mutation (and across any
+/// user code such as a sort comparator) without holding the root
+/// value itself.
+#[derive(Clone, Copy)]
+struct RootMeta<'a> {
+    name: &'a str,
+    kind: RootKind,
+    storage: RootStorage,
+}
+
+struct MutableRoot<'a> {
+    name: &'a str,
     kind: RootKind,
     value: Value,
     storage: RootStorage,
+}
+
+/// One resolved place segment (#98): key segments borrow the compiled
+/// name from proto `SegmentDesc` metadata; index segments hold the
+/// already-read register value (a `Value` clone is an Rc bump or a
+/// scalar copy, never a fresh heap buffer). Unlike the former owned
+/// `Segment` list, building these clones no key String.
+enum SegView<'a> {
+    Key(&'a str),
+    Index(Value),
+}
+
+impl SegView<'_> {
+    fn seg_ref(&self) -> SegRef<'_> {
+        match self {
+            SegView::Key(k) => SegRef::Key(k),
+            SegView::Index(v) => SegRef::Index(v),
+        }
+    }
+}
+
+/// Resolved place segments for one Place access (#98): up to eight
+/// segments live in a stack array; longer paths fall back to a heap
+/// Vec (still with borrowed keys). Index registers are read in
+/// `SegmentDesc` order while building, exactly as the former
+/// `vm_place_segments` materialization did, before any root read or
+/// segment traversal runs user/host code.
+enum SegViews<'a> {
+    Stack { buf: [Option<SegView<'a>>; 8], len: usize },
+    Heap(Vec<SegView<'a>>),
+}
+
+impl<'a> SegViews<'a> {
+    fn len(&self) -> usize {
+        match self {
+            SegViews::Stack { len, .. } => *len,
+            SegViews::Heap(v) => v.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, i: usize) -> &SegView<'a> {
+        match self {
+            SegViews::Stack { buf, .. } => buf[i].as_ref().expect("segview slot"),
+            SegViews::Heap(v) => &v[i],
+        }
+    }
+
+    fn first(&self) -> Option<&SegView<'a>> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(self.get(0))
+        }
+    }
 }
 
 enum VmFlow {
@@ -523,7 +609,8 @@ impl Interpreter {
     pub(in crate::interpreter) fn call_vm_function_with_args(
         &mut self,
         f: Rc<VmFunctionVal>,
-        args: EvaluatedArgs,
+        positional: &[Value],
+        keywords: &[(String, Value)],
         line: usize,
     ) -> IResult<Value> {
         if f.interpreter_id != 0 && f.interpreter_id != self.id {
@@ -533,7 +620,7 @@ impl Interpreter {
         if is_async {
             // Lazy call (SPEC 6.7): binding checks 1-3 ran while building
             // the frame; defaults and body run only when the task starts.
-            let frame = self.vm_build_callee_frame(&f, args, line, None, true)?;
+            let frame = self.vm_build_callee_frame(&f, positional, keywords, line, None, true)?;
             return Ok(self.vm_make_task(TaskKind::VmFrame(frame), false));
         }
         // Synchronous VM-function call boundary safepoint (SPEC 6.7):
@@ -542,7 +629,7 @@ impl Interpreter {
         // not a boundary. (`OP_CALL` checks the same boundary inline
         // for its fast path.)
         self.vm_check_safepoint(line)?;
-        let frame = self.vm_build_callee_frame(&f, args, line, None, true)?;
+        let frame = self.vm_build_callee_frame(&f, positional, keywords, line, None, true)?;
         if self.current_task.is_none() && !self.driving {
             // External synchronous entry (embedding call_function or a
             // host callback invoked outside any task): run the function
@@ -561,7 +648,8 @@ impl Interpreter {
     fn vm_build_callee_frame(
         &mut self,
         f: &Rc<VmFunctionVal>,
-        args: EvaluatedArgs,
+        positional: &[Value],
+        keywords: &[(String, Value)],
         line: usize,
         return_reg: Option<u16>,
         external: bool,
@@ -571,16 +659,16 @@ impl Interpreter {
             .get(f.proto_id)
             .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?
             .clone();
-        let display_name = f.name.clone().unwrap_or_else(|| "<function>".to_string());
-        if args.positional.len() > proto.params.len() {
+        let display_name = || f.name.as_deref().unwrap_or("<function>");
+        if positional.len() > proto.params.len() {
             return Err(err_kind(
                 line,
                 "arity",
                 format!(
                     "function '{}' expects at most {} argument(s), got {}",
-                    display_name,
+                    display_name(),
                     proto.params.len(),
-                    args.positional.len()
+                    positional.len()
                 ),
             ));
         }
@@ -605,28 +693,28 @@ impl Interpreter {
         if let Some(slot) = self_slot {
             frame.registers[slot as usize] = Some(Value::VmFunction(f.clone()));
         }
-        for (i, arg) in args.positional.into_iter().enumerate() {
+        for (i, arg) in positional.iter().enumerate() {
             let pm = &proto.params[i];
-            frame.registers[pm.slot as usize] = Some(arg);
+            frame.registers[pm.slot as usize] = Some(arg.clone());
             frame.bound_params[i] = true;
         }
-        let param_index = vm_kw_param_index(&proto.params, args.keywords.len());
-        for (keyword, value) in args.keywords {
+        let param_index = vm_kw_param_index(&proto.params, keywords.len());
+        for (keyword, value) in keywords {
             let Some(idx) = vm_param_position(&proto.params, param_index.as_ref(), &keyword) else {
                 return Err(err_kind(
                     line,
                     "arity",
-                    format!("function '{}' got an unexpected keyword argument '{}'", display_name, keyword),
+                    format!("function '{}' got an unexpected keyword argument '{}'", display_name(), keyword),
                 ));
             };
             if frame.bound_params[idx] {
                 return Err(err_kind(
                     line,
                     "arity",
-                    format!("function '{}' got multiple values for argument '{}'", display_name, keyword),
+                    format!("function '{}' got multiple values for argument '{}'", display_name(), keyword),
                 ));
             }
-            frame.registers[proto.params[idx].slot as usize] = Some(value);
+            frame.registers[proto.params[idx].slot as usize] = Some(value.clone());
             frame.bound_params[idx] = true;
         }
         let missing: Vec<String> = proto
@@ -642,7 +730,7 @@ impl Interpreter {
                 "arity",
                 format!(
                     "function '{}' missing required argument(s): {}",
-                    display_name,
+                    display_name(),
                     missing.join(", ")
                 ),
             ));
@@ -4129,11 +4217,11 @@ impl Interpreter {
         self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)
     }
 
-    fn vm_root_info(&self, fi: usize, proto: &Proto, root: &RootRef) -> RootInfo {
+    fn vm_root_info<'a>(&self, fi: usize, proto: &'a Proto, root: &'a RootRef) -> RootInfo<'a> {
         match root {
             RootRef::Local(slot) => {
                 let idx = *slot as usize;
-                let name = proto.local_names.get(idx).cloned().unwrap_or_else(|| "<local>".to_string());
+                let name = proto.local_names.get(idx).map(|s| s.as_str()).unwrap_or("<local>");
                 match self.vm_frames[fi].registers.get(idx).and_then(|v| v.clone()) {
                     Some(v) => RootInfo {
                         name,
@@ -4151,7 +4239,7 @@ impl Interpreter {
             }
             RootRef::Capture(idx) => {
                 let i = *idx as usize;
-                let name = proto.capture_names.get(i).cloned().unwrap_or_else(|| "<capture>".to_string());
+                let name = proto.capture_names.get(i).map(|s| s.as_str()).unwrap_or("<capture>");
                 match self.vm_frames[fi].captures.get(i).and_then(|v| v.clone()) {
                     Some(v) => RootInfo {
                         name,
@@ -4168,33 +4256,34 @@ impl Interpreter {
                 }
             }
             RootRef::Name(name) => {
+                let name: &'a str = name.as_str();
                 let module_id = self.vm_frames[fi].module_id;
                 let env = &self.modules[module_id];
                 if let Some(v) = env.global_get(name) {
                     let slot = *env.global_index.get(name).unwrap();
                     RootInfo {
-                        name: name.clone(),
+                        name,
                         kind: RootKind::Global,
                         value: Some(v.clone()),
                         storage: RootStorage::Global(slot),
                     }
                 } else if let Some(v) = env.imports.get(name) {
                     RootInfo {
-                        name: name.clone(),
+                        name,
                         kind: RootKind::Imported,
                         value: Some(v.clone()),
                         storage: RootStorage::None,
                     }
                 } else if let Some(s) = builtin_static(name) {
                     RootInfo {
-                        name: name.clone(),
+                        name,
                         kind: RootKind::BuiltinOnly,
                         value: Some(Value::BuiltinRef(s)),
                         storage: RootStorage::None,
                     }
                 } else {
                     RootInfo {
-                        name: name.clone(),
+                        name,
                         kind: RootKind::Undefined,
                         value: None,
                         storage: RootStorage::None,
@@ -4204,15 +4293,7 @@ impl Interpreter {
         }
     }
 
-    fn vm_root_name(proto: &Proto, root: &RootRef) -> String {
-        match root {
-            RootRef::Local(slot) => proto.local_names.get(*slot as usize).cloned().unwrap_or_else(|| "<local>".to_string()),
-            RootRef::Capture(idx) => proto.capture_names.get(*idx as usize).cloned().unwrap_or_else(|| "<capture>".to_string()),
-            RootRef::Name(name) => name.clone(),
-        }
-    }
-
-    fn vm_read_root(info: &RootInfo, line: usize) -> IResult<Value> {
+    fn vm_read_root(info: &RootInfo<'_>, line: usize) -> IResult<Value> {
         match info.kind {
             RootKind::Local | RootKind::Captured | RootKind::Global | RootKind::Imported | RootKind::BuiltinOnly => {
                 info.value.clone().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", info.name)))
@@ -4248,31 +4329,38 @@ impl Interpreter {
         Ok(cur)
     }
 
-    fn vm_place_segments(&self, fi: usize, desc: &PlaceDesc) -> IResult<Vec<Segment>> {
+    fn vm_place_seg_views<'a>(&self, fi: usize, desc: &'a PlaceDesc) -> IResult<SegViews<'a>> {
+        if desc.segments.len() <= 8 {
+            let mut buf: [Option<SegView<'_>>; 8] = std::array::from_fn(|_| None);
+            for (i, seg) in desc.segments.iter().enumerate() {
+                buf[i] = Some(match seg {
+                    SegmentDesc::Key(k) => SegView::Key(k.as_str()),
+                    SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
+                });
+            }
+            return Ok(SegViews::Stack { buf, len: desc.segments.len() });
+        }
         let mut segments = Vec::with_capacity(desc.segments.len());
         for seg in &desc.segments {
-            match seg {
-                SegmentDesc::Key(k) => segments.push(Segment::Key(k.clone())),
-                SegmentDesc::Index(r) => segments.push(Segment::Index(self.reg_get(fi, *r as u32)?)),
-            }
+            segments.push(match seg {
+                SegmentDesc::Key(k) => SegView::Key(k.as_str()),
+                SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
+            });
         }
-        Ok(segments)
+        Ok(SegViews::Heap(segments))
     }
 
     fn vm_read_place(
         &mut self,
-        fi: usize,
-        proto: &Proto,
-        root: &RootRef,
-        segments: &[Segment],
+        info: &RootInfo<'_>,
+        segments: &SegViews<'_>,
         line: usize,
     ) -> IResult<Value> {
-        let info = self.vm_root_info(fi, proto, root);
-        let mut cur = Self::vm_read_root(&info, line)?;
-        for seg in segments {
-            cur = match seg {
-                Segment::Index(v) => index_value(&cur, v, line)?,
-                Segment::Key(k) => match &cur {
+        let mut cur = Self::vm_read_root(info, line)?;
+        for i in 0..segments.len() {
+            cur = match segments.get(i) {
+                SegView::Index(v) => index_value(&cur, v, line)?,
+                SegView::Key(k) => match &cur {
                     Value::Module(mv) => {
                         let mv = mv.clone();
                         self.module_export_value(&mv, k, line)?
@@ -4284,56 +4372,60 @@ impl Interpreter {
         Ok(cur)
     }
 
-    fn vm_take_mutable_root(
+    /// Take the mutable root value for a place mutation (#98). The
+    /// name/kind/storage identity comes from the caller-resolved
+    /// `RootMeta` (borrowed name, no re-derivation or clone); only the
+    /// storage extraction itself re-reads the current slot value, so a
+    /// value reassigned by intervening user code (e.g. a sort
+    /// comparator) is the one mutated, exactly as the former fresh
+    /// resolution observed. Local/Global values are still `take()`n
+    /// out of their slot so no alias survives into the mutation.
+    fn vm_take_mutable_root<'a>(
         &mut self,
         fi: usize,
-        proto: &Proto,
         root: &RootRef,
+        meta: RootMeta<'a>,
         line: usize,
-    ) -> IResult<MutableRoot> {
+    ) -> IResult<MutableRoot<'a>> {
         match root {
             RootRef::Local(slot) => {
                 let slot = *slot as usize;
-                let name = proto.local_names.get(slot).cloned().unwrap_or_else(|| "<local>".to_string());
                 let value = self.vm_frames[fi].registers.get_mut(slot)
                     .and_then(|v| v.take())
-                    .ok_or_else(|| uninitialized_error(line, &name))?;
-                Ok(MutableRoot { name, kind: RootKind::Local, value, storage: RootStorage::Local(slot) })
+                    .ok_or_else(|| uninitialized_error(line, meta.name))?;
+                Ok(MutableRoot { name: meta.name, kind: RootKind::Local, value, storage: RootStorage::Local(slot) })
             }
             RootRef::Capture(idx) => {
                 let idx = *idx as usize;
-                let name = proto.capture_names.get(idx).cloned().unwrap_or_else(|| "<capture>".to_string());
                 let value = self.vm_frames[fi].captures.get(idx).and_then(|v| v.clone())
-                    .ok_or_else(|| uninitialized_error(line, &name))?;
+                    .ok_or_else(|| uninitialized_error(line, meta.name))?;
                 if matches!(value, Value::Module(_)) {
-                    Ok(MutableRoot { name, kind: RootKind::Captured, value, storage: RootStorage::None })
+                    Ok(MutableRoot { name: meta.name, kind: RootKind::Captured, value, storage: RootStorage::None })
                 } else {
-                    Err(captured_mutation_error(line, &name))
+                    Err(captured_mutation_error(line, meta.name))
                 }
             }
             RootRef::Name(name) => {
                 let module_id = self.vm_frames[fi].module_id;
-                if self.modules[module_id].global_get(name).is_some() {
-                    let slot = *self.modules[module_id].global_index.get(name).expect("slot");
+                if let RootStorage::Global(slot) = meta.storage {
                     let value = self.modules[module_id].global_slots[slot].take()
-                        .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
-                    return Ok(MutableRoot { name: name.clone(), kind: RootKind::Global, value, storage: RootStorage::Global(slot) });
+                        .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", meta.name)))?;
+                    return Ok(MutableRoot { name: meta.name, kind: RootKind::Global, value, storage: RootStorage::Global(slot) });
                 }
-                if let Some(value) = self.modules[module_id].imports.get(name).cloned() {
-                    if matches!(value, Value::Module(_)) {
-                        return Ok(MutableRoot { name: name.clone(), kind: RootKind::Imported, value, storage: RootStorage::None });
+                if meta.kind == RootKind::Imported {
+                    if let Some(value) = self.modules[module_id].imports.get(name).cloned() {
+                        if matches!(value, Value::Module(_)) {
+                            return Ok(MutableRoot { name: meta.name, kind: RootKind::Imported, value, storage: RootStorage::None });
+                        }
+                        return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", meta.name)));
                     }
-                    return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", name)));
                 }
-                if is_builtin(name) {
-                    return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
-                }
-                Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)))
+                Err(err_kind(line, "undefined", format!("undefined variable '{}'", meta.name)))
             }
         }
     }
 
-    fn vm_root_is_builtin_only(&self, fi: usize, _proto: &Proto, root: &RootRef) -> Option<String> {
+    fn vm_root_is_builtin_only<'a>(&self, fi: usize, root: &'a RootRef) -> Option<&'a str> {
         match root {
             RootRef::Local(_) | RootRef::Capture(_) => None,
             RootRef::Name(name) => {
@@ -4342,7 +4434,7 @@ impl Interpreter {
                 if env.global_get(name).is_some() || env.imports.contains_key(name) {
                     None
                 } else if is_builtin(name) {
-                    Some(name.clone())
+                    Some(name.as_str())
                 } else {
                     None
                 }
@@ -4370,17 +4462,16 @@ impl Interpreter {
     fn vm_mutate_root<R>(
         &mut self,
         fi: usize,
-        proto: &Proto,
         root: &RootRef,
+        meta: RootMeta<'_>,
         line: usize,
         op: impl FnOnce(&mut Interpreter, &mut Value) -> IResult<R>,
     ) -> IResult<R> {
-        let mut mutable = self.vm_take_mutable_root(fi, proto, root, line)?;
+        let mut mutable = self.vm_take_mutable_root(fi, root, meta, line)?;
         let result = op(self, &mut mutable.value);
         let value = std::mem::replace(&mut mutable.value, Value::None);
         self.vm_put_root(fi, &mutable.storage, value);
-        let _ = mutable.name;
-        let _ = mutable.kind;
+        let _ = (mutable.name, mutable.kind);
         result
     }
 
@@ -4395,8 +4486,8 @@ impl Interpreter {
             let mut root = match self.vm_frames[fi].registers.get_mut(slot).and_then(|v| v.take()) {
                 Some(v) => v,
                 None => {
-                    let name = proto.local_names.get(slot).cloned().unwrap_or_else(|| "<local>".to_string());
-                    return Err(uninitialized_error(line, &name));
+                    let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
+                    return Err(uninitialized_error(line, name));
                 }
             };
             let result = (|| -> IResult<()> {
@@ -4435,39 +4526,46 @@ impl Interpreter {
             self.vm_frames[fi].registers[slot] = Some(root);
             return result;
         }
-        let segments = self.vm_place_segments(fi, &meta.place)?;
+        // Resolve the root once (#98): `info` serves the compound read,
+        // its borrowed name/kind/storage (`meta_root`) serve the
+        // mutation, and the cloned root value is dropped before mutating
+        // so no alias survives into a `make_*_mut` call. Segment index
+        // registers are still read (in order) before the read/mutation,
+        // exactly as the former owned-segment materialization did.
+        let info = self.vm_root_info(fi, proto, &meta.place.root);
+        let segments = self.vm_place_seg_views(fi, &meta.place)?;
         if let Some(bop) = meta.op {
-            if let Some(name) = self.vm_root_is_builtin_only(fi, proto, &meta.place.root) {
+            if let Some(name) = self.vm_root_is_builtin_only(fi, &meta.place.root) {
                 return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
             }
-            let old = self.vm_read_place(fi, proto, &meta.place.root, &segments, line)?;
+            let old = self.vm_read_place(&info, &segments, line)?;
             let computed = apply_binary(bop, &old, &rhs, line)?;
             if segments.is_empty() {
                 return Err(err_kind(line, "value", "invalid assignment target"));
             }
+            let meta_root = info.meta();
+            drop(info);
             let last = segments.len() - 1;
-            let parent_segments = segments[..last].to_vec();
-            let final_seg = segments[last].clone();
-            self.vm_mutate_root(fi, proto, &meta.place.root, line, |_interp, root_value| {
+            self.vm_mutate_root(fi, &meta.place.root, meta_root, line, |_interp, root_value| {
                 let mut parent: &mut Value = root_value;
-                for seg in &parent_segments {
-                    parent = descend_mut(parent, SegRef::from(seg), line)?;
+                for i in 0..last {
+                    parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
                 }
-                set_final(parent, SegRef::from(&final_seg), computed, line)
+                set_final(parent, segments.get(last).seg_ref(), computed, line)
             })?;
         } else {
             if segments.is_empty() {
                 return Err(err_kind(line, "value", "invalid assignment target"));
             }
+            let meta_root = info.meta();
+            drop(info);
             let last = segments.len() - 1;
-            let parent_segments = segments[..last].to_vec();
-            let final_seg = segments[last].clone();
-            self.vm_mutate_root(fi, proto, &meta.place.root, line, |_interp, root_value| {
+            self.vm_mutate_root(fi, &meta.place.root, meta_root, line, |_interp, root_value| {
                 let mut parent: &mut Value = root_value;
-                for seg in &parent_segments {
-                    parent = descend_mut(parent, SegRef::from(seg), line)?;
+                for i in 0..last {
+                    parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
                 }
-                set_final(parent, SegRef::from(&final_seg), rhs, line)
+                set_final(parent, segments.get(last).seg_ref(), rhs, line)
             })?;
         }
         Ok(())
@@ -4861,11 +4959,11 @@ impl Interpreter {
                             &args_vec
                         };
                         let Some(probe) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.clone()) else {
-                            let name = proto.local_names.get(slot).cloned().unwrap_or_else(|| "<local>".to_string());
-                            return Err(uninitialized_error(line, &name));
+                            let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
+                            return Err(uninitialized_error(line, name));
                         };
                         if matches!(probe, Value::Module(_)) && method != "copy" {
-                            let out = self.vm_call_module_export(&probe, method, EvaluatedArgs { positional: args_slice.to_vec(), keywords: Vec::new() }, line)?;
+                            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
                             self.vm_store_dest(fi, dest, out);
                             return Ok(());
                         }
@@ -4895,69 +4993,103 @@ impl Interpreter {
                 }
             }
         }
-        let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
         if method == "sort" {
+            let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
             return self.vm_sort_call(fi, proto, &meta.receiver, args, dest, line);
         }
+        // Stack-args slow path (#98): keywords-free calls with at most
+        // four arguments (the captured/imported/global/module-receiver
+        // shapes the local fast path above cannot take) evaluate into a
+        // stack array — the same pattern as that fast path and the
+        // OP_CALL small-arg paths — and dispatch on the slice, so no
+        // `EvaluatedArgs` Vec materializes. Arguments are still
+        // evaluated, in source order, before the receiver is resolved.
+        // Keyword or larger calls keep the pre-sized `vm_collect_args`
+        // fallback in `vm_method_call_inner`.
+        if meta.keywords.is_empty() && meta.args.len() <= 4 {
+            let mut stack = [Value::None, Value::None, Value::None, Value::None];
+            for i in 0..meta.args.len() {
+                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
+            }
+            return self.vm_method_call_inner(fi, proto, meta, dest, line, &stack[..meta.args.len()], &[]);
+        }
+        let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
+        self.vm_method_call_inner(fi, proto, meta, dest, line, &args.positional, &args.keywords)
+    }
+
+    fn vm_method_call_inner(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        dest: u16,
+        line: usize,
+        positional: &[Value],
+        keywords: &[(String, Value)],
+    ) -> IResult<()> {
+        let method = &meta.method;
         match &meta.receiver {
             MethodReceiver::Value(reg) => {
                 let mut owned = self.reg_get(fi, *reg as u32)?;
                 if matches!(owned, Value::Module(_)) && method != "copy" {
-                    let out = self.vm_call_module_export(&owned, &method, args, line)?;
+                    let out = self.vm_call_module_export_args(&owned, method, positional, keywords, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
                 self.register_cell_value(&owned);
-                if !args.keywords.is_empty() {
+                if !keywords.is_empty() {
                     return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
                 }
                 if method != "copy" && matches!(owned, Value::Host(_)) {
-                    let out = self.dispatch_host_method(&owned, &method, &args.positional, line)?;
+                    let out = self.dispatch_host_method(&owned, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
                 if method != "copy" && matches!(owned, Value::Channel(_)) {
-                    let out = self.vm_channel_method(&owned, &method, &args.positional, line)?;
+                    let out = self.vm_channel_method(&owned, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                let out = call_method_on_value(&mut owned, &method, &args.positional, line)?;
+                let out = call_method_on_value(&mut owned, method, positional, line)?;
                 self.vm_store_dest(fi, dest, out);
                 Ok(())
             }
             MethodReceiver::Place(place) => {
                 let root = &place.root;
-                let root_name = Self::vm_root_name(proto, root);
+                // Resolve the root once (#98): the borrowed name and the
+                // cloned value in `info` serve every check and the place
+                // read below; no name String is cloned on the success path.
                 let info = self.vm_root_info(fi, proto, root);
+                let root_name = info.name;
                 let is_enum = matches!(info.value, Some(Value::EnumType(_)) | Some(Value::EnumValue(_)));
                 let by_value = method == "copy" || is_enum;
-                let segments = self.vm_place_segments(fi, place)?;
+                let segments = self.vm_place_seg_views(fi, place)?;
                 if by_value {
-                    let mut owned = self.vm_read_place(fi, proto, root, &segments, line)?;
+                    let mut owned = self.vm_read_place(&info, &segments, line)?;
                     self.register_cell_value(&owned);
-                    if !args.keywords.is_empty() {
+                    if !keywords.is_empty() {
                         return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
                     }
-                    let out = call_method_on_value(&mut owned, &method, &args.positional, line)?;
+                    let out = call_method_on_value(&mut owned, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
                 let kind = info.kind;
-                if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(&method) {
+                if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(method) {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
                 }
-                let mut receiver_value = self.vm_read_place(fi, proto, root, &segments, line)?;
+                let mut receiver_value = self.vm_read_place(&info, &segments, line)?;
                 self.register_cell_value(&receiver_value);
                 if matches!(receiver_value, Value::Module(_)) {
-                    let out = self.vm_call_module_export(&receiver_value, &method, args, line)?;
+                    let out = self.vm_call_module_export_args(&receiver_value, method, positional, keywords, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                if !args.keywords.is_empty() {
+                if !keywords.is_empty() {
                     return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
                 }
                 if matches!(receiver_value, Value::Host(_)) {
-                    let out = self.dispatch_host_method(&receiver_value, &method, &args.positional, line)?;
+                    let out = self.dispatch_host_method(&receiver_value, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
@@ -4967,19 +5099,19 @@ impl Interpreter {
                 // shared-handle mutating exception, including on
                 // captured/imported bindings and temporaries.
                 if method != "copy" && matches!(receiver_value, Value::Channel(_)) {
-                    let out = self.vm_channel_method(&receiver_value, &method, &args.positional, line)?;
+                    let out = self.vm_channel_method(&receiver_value, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                if !Self::is_mutating_method(&receiver_value, &method) {
-                    let out = call_method_on_value(&mut receiver_value, &method, &args.positional, line)?;
+                if !Self::is_mutating_method(&receiver_value, method) {
+                    let out = call_method_on_value(&mut receiver_value, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
                 // Mutating COW methods on a place.
                 if let Ok(rv) = Self::vm_read_root(&info, line) {
                     if let Value::Module(mv) = rv {
-                        if let Some(Segment::Key(k)) = segments.first() {
+                        if let Some(SegView::Key(k)) = segments.first() {
                             return Err(err_kind(
                                 line,
                                 "immutable",
@@ -4988,10 +5120,14 @@ impl Interpreter {
                         }
                     }
                 }
+                // Drop both root-value clones before mutating so no alias
+                // survives into the `make_*_mut` call (COW); only the
+                // borrowed identity crosses into `vm_mutate_root`.
+                let meta_root = info.meta();
                 drop(info);
                 drop(receiver_value);
                 match kind {
-                    RootKind::Captured => return Err(captured_mutation_error(line, &root_name)),
+                    RootKind::Captured => return Err(captured_mutation_error(line, root_name)),
                     RootKind::Imported => {
                         return Err(err_kind(
                             line,
@@ -5000,19 +5136,19 @@ impl Interpreter {
                         ));
                     }
                     RootKind::Local | RootKind::Global => {
-                        let out = self.vm_mutate_root(fi, proto, root, line, |interp, root_value| {
+                        let out = self.vm_mutate_root(fi, root, meta_root, line, |interp, root_value| {
                             let mut target: &mut Value = root_value;
-                            for seg in &segments {
-                                target = descend_mut(target, SegRef::from(seg), line)?;
+                            for i in 0..segments.len() {
+                                target = descend_mut(target, segments.get(i).seg_ref(), line)?;
                             }
                             let _ = interp;
-                            call_method_on_value(target, &method, &args.positional, line)
+                            call_method_on_value(target, method, positional, line)
                         })?;
                         self.vm_store_dest(fi, dest, out);
                         return Ok(());
                     }
                     RootKind::LocalUninitialized | RootKind::CapturedUninitialized => {
-                        return Err(uninitialized_error(line, &root_name));
+                        return Err(uninitialized_error(line, root_name));
                     }
                     RootKind::BuiltinOnly | RootKind::Undefined => {
                         return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
@@ -5030,6 +5166,30 @@ impl Interpreter {
         self.call_module_export_value(receiver, name, args, line)
     }
 
+    fn vm_call_module_export_slice(&mut self, receiver: &Value, name: &str, args: &[Value], line: usize) -> IResult<Value> {
+        self.call_module_export_value_slice(receiver, name, args, line)
+    }
+
+    /// Module-export call from evaluated slices (#98): keywords-free
+    /// calls (the overwhelmingly common shape, including every stack-args
+    /// dispatch) borrow the positional slice end to end; only a call
+    /// carrying keywords materializes an owned `EvaluatedArgs` for the
+    /// positional/keyword entry point, because the slice entry points
+    /// are positional-only and keyword binding (VM functions) and
+    /// keyword rejection (native/builtin functions) are defined there.
+    fn vm_call_module_export_args(&mut self, receiver: &Value, name: &str, positional: &[Value], keywords: &[(String, Value)], line: usize) -> IResult<Value> {
+        if keywords.is_empty() {
+            self.vm_call_module_export_slice(receiver, name, positional, line)
+        } else {
+            self.vm_call_module_export(
+                receiver,
+                name,
+                EvaluatedArgs { positional: positional.to_vec(), keywords: keywords.to_vec() },
+                line,
+            )
+        }
+    }
+
     fn vm_sort_call(
         &mut self,
         fi: usize,
@@ -5042,13 +5202,13 @@ impl Interpreter {
         match receiver {
             MethodReceiver::Place(place) => {
                 let root = &place.root;
-                let root_name = Self::vm_root_name(proto, root);
                 let info = self.vm_root_info(fi, proto, root);
+                let root_name = info.name;
                 if info.kind == RootKind::BuiltinOnly {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
                 }
-                let segments = self.vm_place_segments(fi, place)?;
-                let base = self.vm_read_place(fi, proto, root, &segments, line)?;
+                let segments = self.vm_place_seg_views(fi, place)?;
+                let base = self.vm_read_place(&info, &segments, line)?;
                 if !args.keywords.is_empty() {
                     return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
                 }
@@ -5080,7 +5240,7 @@ impl Interpreter {
                 };
                 if let Ok(rv) = Self::vm_read_root(&info, line) {
                     if let Value::Module(mv) = rv {
-                        if let Some(Segment::Key(k)) = segments.first() {
+                        if let Some(SegView::Key(k)) = segments.first() {
                             return Err(err_kind(
                                 line,
                                 "immutable",
@@ -5097,15 +5257,23 @@ impl Interpreter {
                     ));
                 }
                 if info.kind == RootKind::Captured {
-                    return Err(captured_mutation_error(line, &root_name));
+                    return Err(captured_mutation_error(line, root_name));
                 }
+                // The borrowed identity crosses the comparator call below
+                // (its name/kind/storage cannot change: slots are fixed
+                // and captured/imported kinds already returned above);
+                // the cloned root values are dropped first so no alias
+                // survives into the mutation. `vm_mutate_root` re-reads
+                // the current slot value, so a list the comparator
+                // reassigned into this place is the one sorted in place.
+                let meta_root = info.meta();
                 drop(base);
                 drop(info);
                 let sorted = self.sorted_items(&items, &args.positional, line)?;
-                self.vm_mutate_root(fi, proto, root, line, |_interp, root_value| {
+                self.vm_mutate_root(fi, root, meta_root, line, |_interp, root_value| {
                     let mut target: &mut Value = root_value;
-                    for seg in &segments {
-                        target = descend_mut(target, SegRef::from(seg), line)?;
+                    for i in 0..segments.len() {
+                        target = descend_mut(target, segments.get(i).seg_ref(), line)?;
                     }
                     *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
                     Ok(())
