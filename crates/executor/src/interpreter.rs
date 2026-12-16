@@ -1637,12 +1637,11 @@ impl Interpreter {
             other => return Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
         };
         if let Value::Host(h) = receiver {
-            if h.is_async_method(method) {
+            if h.check_async_method_call_if_async(method, args.len()).map_err(|e| host_err(line, &e))? {
                 // Async host method (SPEC 10.6): arity/closed checks run
                 // at the call site now; the producer runs only when the
                 // returned lazy task starts. Keywords were rejected by
                 // the caller paths before dispatch (positional-only).
-                h.check_async_method_call(method, args.len()).map_err(|e| host_err(line, &e))?;
                 for arg in args { self.register_cells_deep(arg); }
                 return Ok(self.engine_make_async_host_method_task(receiver.clone(), method.to_string(), args.to_vec(), line));
             }

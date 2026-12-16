@@ -42,7 +42,7 @@ use crate::value::{
     RecordVal, Value, VmFunctionVal,
 };
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -482,11 +482,61 @@ impl TransferResolver for DefaultTransferResolver {}
 /// lets a receiver peek-materialize a head message before committing
 /// to consume it (SPEC 10.7 atomic transfer) and still recognize
 /// the popped original by id.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TransferSnapshot {
     id: u64,
     nodes: Vec<TransferNode>,
     roots: Vec<NodeId>,
+    // Cached handle indexes derived from `nodes` once at build
+    // (nodes are immutable afterwards): first-encountered node ids
+    // per distinct channel / shared host, plus identity-pointer sets
+    // for O(1) membership. They hold no `Arc` clones of their own,
+    // so snapshot strong-reference counts are exactly as before.
+    channel_node_ids: Vec<NodeId>,
+    channel_ptrs: HashSet<usize>,
+    shared_host_node_ids: Vec<NodeId>,
+    shared_host_ptrs: HashSet<usize>,
+}
+
+impl fmt::Debug for TransferSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Derived handle indexes are omitted: they are a pure
+        // function of `nodes`, so the debug output is unchanged.
+        f.debug_struct("TransferSnapshot")
+            .field("id", &self.id)
+            .field("nodes", &self.nodes)
+            .field("roots", &self.roots)
+            .finish()
+    }
+}
+
+/// First-encounter handle indexes over a finished arena, in one
+/// linear pass: node ids of the first node holding each distinct
+/// channel (`Arc` core identity) or shared host resource, in arena
+/// order, plus the identity-pointer set for membership tests.
+fn index_snapshot_handles(
+    nodes: &[TransferNode],
+) -> (Vec<NodeId>, HashSet<usize>, Vec<NodeId>, HashSet<usize>) {
+    let mut channel_node_ids = Vec::new();
+    let mut channel_ptrs = HashSet::new();
+    let mut shared_host_node_ids = Vec::new();
+    let mut shared_host_ptrs = HashSet::new();
+    for (index, node) in nodes.iter().enumerate() {
+        match node {
+            TransferNode::Channel(shared) => {
+                if channel_ptrs.insert(Arc::as_ptr(shared) as usize) {
+                    channel_node_ids.push(NodeId(index));
+                }
+            }
+            TransferNode::Host(HostTransferSnapshot::Shared(handle)) => {
+                if shared_host_ptrs.insert(handle.identity_ptr()) {
+                    shared_host_node_ids.push(NodeId(index));
+                }
+            }
+            _ => {}
+        }
+    }
+    (channel_node_ids, channel_ptrs, shared_host_node_ids, shared_host_ptrs)
 }
 
 static NEXT_SNAPSHOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -515,10 +565,16 @@ impl TransferSnapshot {
         for value in values {
             roots.push(builder.build(value)?);
         }
+        let (channel_node_ids, channel_ptrs, shared_host_node_ids, shared_host_ptrs) =
+            index_snapshot_handles(&builder.nodes);
         Ok(TransferSnapshot {
             id: NEXT_SNAPSHOT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             nodes: builder.nodes,
             roots,
+            channel_node_ids,
+            channel_ptrs,
+            shared_host_node_ids,
+            shared_host_ptrs,
         })
     }
 
@@ -563,12 +619,10 @@ impl TransferSnapshot {
     /// (containers, cells, captures, records, map keys/values) are
     /// included because the arena is a flat enumeration of every node.
     pub fn channel_handles(&self) -> Vec<Arc<ChannelShared>> {
-        let mut out: Vec<Arc<ChannelShared>> = Vec::new();
-        for node in &self.nodes {
-            if let TransferNode::Channel(shared) = node {
-                if !out.iter().any(|seen| Arc::ptr_eq(seen, shared)) {
-                    out.push(shared.clone());
-                }
+        let mut out = Vec::with_capacity(self.channel_node_ids.len());
+        for node_id in &self.channel_node_ids {
+            if let TransferNode::Channel(shared) = &self.nodes[node_id.0] {
+                out.push(shared.clone());
             }
         }
         out
@@ -579,9 +633,10 @@ impl TransferSnapshot {
         self.channel_handles().into_iter()
     }
 
-    /// Whether this snapshot holds a strong reference to `shared`.
+    /// Whether this snapshot holds a strong reference to `shared`
+    /// (O(1) membership in the build-time handle index).
     pub fn contains_channel(&self, shared: &Arc<ChannelShared>) -> bool {
-        self.nodes.iter().any(|node| matches!(node, TransferNode::Channel(s) if Arc::ptr_eq(s, shared)))
+        self.channel_ptrs.contains(&(Arc::as_ptr(shared) as usize))
     }
 
     /// Strong shared host handles stored in this snapshot, deduplicated
@@ -591,19 +646,19 @@ impl TransferSnapshot {
     /// alias of the same resource, dropping releases it. Shared host
     /// handles are opaque leaves, never traversed beyond this list.
     pub fn shared_host_handles(&self) -> Vec<SharedHostHandle> {
-        let mut out: Vec<SharedHostHandle> = Vec::new();
-        for node in &self.nodes {
-            if let TransferNode::Host(HostTransferSnapshot::Shared(handle)) = node {
-                if !out.iter().any(|seen| seen.same_resource(handle)) {
-                    out.push(handle.clone());
-                }
+        let mut out = Vec::with_capacity(self.shared_host_node_ids.len());
+        for node_id in &self.shared_host_node_ids {
+            if let TransferNode::Host(HostTransferSnapshot::Shared(handle)) = &self.nodes[node_id.0] {
+                out.push(handle.clone());
             }
         }
         out
     }
 
+    /// Whether this snapshot holds a strong reference to `handle`
+    /// (O(1) membership in the build-time handle index).
     pub fn contains_shared_host(&self, handle: &SharedHostHandle) -> bool {
-        self.nodes.iter().any(|node| matches!(node, TransferNode::Host(HostTransferSnapshot::Shared(h)) if h.same_resource(handle)))
+        self.shared_host_ptrs.contains(&handle.identity_ptr())
     }
 
     /// Materialize all roots in order with one shared memoization
