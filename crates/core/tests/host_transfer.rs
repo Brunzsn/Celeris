@@ -459,6 +459,49 @@ fn shared_snapshot_identity_aliasing_and_strong_refs() {
 }
 
 #[test]
+fn shared_host_handles_many_distinct_preserve_first_encounter_order_and_dedupe_aliases() {
+    const N: i64 = 128;
+    let desc = shared_counter_descriptor().expect("desc");
+    let sources: Vec<Value> = (0..N)
+        .map(|value| desc.wrap_shared_arc(shared_counter_arc(value)).expect("shared source"))
+        .collect();
+    let handles: Vec<SharedHostHandle> = sources
+        .iter()
+        .map(|source| host_of(source).shared_handle().expect("shared handle"))
+        .collect();
+    let baseline: Vec<usize> = handles.iter().map(|handle| handle.strong_count()).collect();
+    // Distinct hosts first (in order), then aliases in reverse.
+    let mut items: Vec<Value> = sources.clone();
+    items.extend(sources.iter().rev().cloned());
+    items.push(sources[0].clone());
+    let snap = TransferSnapshot::from_value(&Value::list(items)).expect("snapshot");
+
+    let enumerated = snap.shared_host_handles();
+    assert_eq!(enumerated.len(), N as usize);
+    for (index, handle) in enumerated.iter().enumerate() {
+        assert!(handle.same_resource(&handles[index]), "shared host {index} out of first-encounter order");
+    }
+    drop(enumerated);
+
+    for handle in &handles {
+        assert!(snap.contains_shared_host(handle));
+    }
+    let outsider = desc.wrap_shared_arc(shared_counter_arc(-1)).expect("outsider");
+    let outsider_handle = host_of(&outsider).shared_handle().expect("shared handle");
+    assert!(!snap.contains_shared_host(&outsider_handle));
+
+    // The handle index holds no handle clones of its own: exactly one
+    // snapshot strong reference per distinct host, aliases aside.
+    for (index, handle) in handles.iter().enumerate() {
+        assert_eq!(handle.strong_count(), baseline[index] + 1, "shared host {index}");
+    }
+    drop(snap);
+    for (index, handle) in handles.iter().enumerate() {
+        assert_eq!(handle.strong_count(), baseline[index], "shared host {index} after drop");
+    }
+}
+
+#[test]
 fn shared_snapshot_moves_to_another_thread_and_materializes() {
     let source = shared_counter_value(3).expect("source");
     let snap = TransferSnapshot::from_value(&source).expect("snapshot");
