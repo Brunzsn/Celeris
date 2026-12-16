@@ -439,6 +439,10 @@ pub(crate) enum InitStep {
 /// runtime for the duration of each scheduler slice.
 pub(crate) struct ModuleInitProgress {
     pub loaded: Vec<super::LoadedModule>,
+    /// `id -> position in loaded`, built once when the drive starts so
+    /// each Run step resolves its module in O(1) (first entry wins, as
+    /// the former linear `find` did); `loaded` keeps load order.
+    pub loaded_by_id: HashMap<usize, usize>,
     pub steps: Vec<InitStep>,
     pub pos: usize,
     pub frame_started: bool,

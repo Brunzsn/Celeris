@@ -347,6 +347,43 @@ fn same_module_via_aliases_is_one_module() {
 }
 
 #[test]
+fn many_module_graph_runs_once_in_dependency_order() {
+    // Wide diamond generated programmatically: main imports COUNT
+    // leaves in order, every leaf imports one shared base and bumps
+    // its counter at init time. The expected per-leaf values pin
+    // dependency-first order (shared before every leaf), leaves in
+    // import order, and shared initializing exactly once.
+    const COUNT: usize = 160;
+    let project = TempProject::new("many-modules");
+    project.write(
+        "shared.lv",
+        "base = 1\ncounter = [0]\nfunction bump() { counter[0] += 1\nreturn counter[0] }\n",
+    );
+    for i in 0..COUNT {
+        project.write(&format!("m{i}.lv"), "import shared\nv = shared.bump() + shared.base\n");
+    }
+    let mut main_src = String::new();
+    let mut expected: Vec<String> = Vec::new();
+    for i in 0..COUNT {
+        main_src.push_str(&format!("import m{i}\n"));
+        expected.push((i + 2).to_string());
+    }
+    main_src.push_str("result = [");
+    for i in 0..COUNT {
+        if i > 0 {
+            main_src.push_str(", ");
+        }
+        main_src.push_str(&format!("m{i}.v"));
+    }
+    main_src.push_str("]\n");
+    project.write("main.lv", &main_src);
+    let mut interp = Interpreter::new();
+    interp.run_entry_file(&project.entry()).expect("entry should run");
+    let value = eval(&mut interp, "result");
+    assert_eq!(value.repr(), format!("[{}]", expected.join(", ")));
+}
+
+#[test]
 fn from_import_missing_and_private_abort_with_module_errors() {
     let (_p, err) = run_project_err(
         "frommissing",

@@ -224,11 +224,61 @@ pub(crate) struct LoadedModule {
     decls: Vec<ImportDeclInfo>,
 }
 
+/// Build the `id -> position` index for a loaded-module table once, so
+/// init planning/progress look modules up in O(1) instead of scanning
+/// the Vec per module. First entry wins for a duplicate id, matching
+/// the previous linear search for the first matching id; the Vec
+/// itself is retained for load-order iteration.
+pub(crate) fn loaded_module_index(loaded: &[LoadedModule]) -> HashMap<usize, usize> {
+    let mut by_id = HashMap::with_capacity(loaded.len());
+    for (pos, lm) in loaded.iter().enumerate() {
+        by_id.entry(lm.id).or_insert(pos);
+    }
+    by_id
+}
+
 #[allow(dead_code)]
 struct LoadFrame {
     id: usize,
     identity: String,
     display: String,
+}
+
+/// In-progress module load chain (`load_module_graph` recursion) with an
+/// identity -> stack-position index for O(1) cycle checks. The Vec keeps
+/// load order for cycle messages; the map mirrors it (identities on the
+/// stack are unique: a repeat is reported as a cycle before it is pushed).
+struct LoadStack {
+    frames: Vec<LoadFrame>,
+    pos_by_identity: HashMap<String, usize>,
+}
+
+impl LoadStack {
+    fn new() -> Self {
+        Self { frames: Vec::new(), pos_by_identity: HashMap::new() }
+    }
+
+    fn with_root(frame: LoadFrame) -> Self {
+        let mut stack = Self::new();
+        stack.push(frame);
+        stack
+    }
+
+    fn push(&mut self, frame: LoadFrame) {
+        let pos = self.frames.len();
+        self.pos_by_identity.insert(frame.identity.clone(), pos);
+        self.frames.push(frame);
+    }
+
+    fn pop(&mut self) {
+        if let Some(frame) = self.frames.pop() {
+            self.pos_by_identity.remove(&frame.identity);
+        }
+    }
+
+    fn position(&self, identity: &str) -> Option<usize> {
+        self.pos_by_identity.get(identity).copied()
+    }
 }
 
 fn uninitialized_error(line: usize, name: &str) -> RuntimeError {
@@ -2259,14 +2309,14 @@ impl Interpreter {
         }
     }
 
-    fn load_module_graph(&mut self, loaded: &mut Vec<LoadedModule>, stack: &mut Vec<LoadFrame>, dotted: &str, root: &Path) -> IResult<usize> {
+    fn load_module_graph(&mut self, loaded: &mut Vec<LoadedModule>, stack: &mut LoadStack, dotted: &str, root: &Path) -> IResult<usize> {
         let segments: Vec<&str> = dotted.split('.').collect();
         let is_native_name = segments.first() == Some(&"std") || self.native_modules.contains_key(dotted);
         if is_native_name {
             let identity = format!("native:{}", dotted);
-            if let Some(pos) = stack.iter().position(|f| f.identity == identity) {
-                let mut names: Vec<String> = stack[pos..].iter().map(|f| f.display.clone()).collect();
-                names.push(stack[pos].display.clone());
+            if let Some(pos) = stack.position(&identity) {
+                let mut names: Vec<String> = stack.frames[pos..].iter().map(|f| f.display.clone()).collect();
+                names.push(stack.frames[pos].display.clone());
                 return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
             }
             if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
@@ -2343,9 +2393,9 @@ impl Interpreter {
             }
         };
         let identity = canonical_identity(&canonical);
-        if let Some(pos) = stack.iter().position(|f| f.identity == identity) {
-            let mut names: Vec<String> = stack[pos..].iter().map(|f| f.display.clone()).collect();
-            names.push(stack[pos].display.clone());
+        if let Some(pos) = stack.position(&identity) {
+            let mut names: Vec<String> = stack.frames[pos..].iter().map(|f| f.display.clone()).collect();
+            names.push(stack.frames[pos].display.clone());
             return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
         }
         if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
@@ -2367,14 +2417,38 @@ impl Interpreter {
         let decls = extract_import_decls(&loaded[pos].stmts);
         loaded[pos].decls = decls;
         stack.push(LoadFrame { id, identity: identity.clone(), display: dotted.to_string() });
-        let dotted_list: Vec<String> = loaded[pos].decls.iter().map(|d| d.dotted.clone()).collect();
-        for (i, dep_dotted) in dotted_list.iter().enumerate() {
-            let dep_id = self.load_module_graph(loaded, stack, dep_dotted, root)?;
+        for i in 0..loaded[pos].decls.len() {
+            let dep_dotted = loaded[pos].decls[i].dotted.clone();
+            let dep_id = self.load_module_graph(loaded, stack, &dep_dotted, root)?;
             loaded[pos].decls[i].dep_id = Some(dep_id);
         }
         stack.pop();
         self.module_cache.insert(identity, id);
         Ok(id)
+    }
+
+    /// Drop cache entries for modules among `candidate_ids` that never
+    /// finished initializing, in one pass over the cache: build the
+    /// failed-id set once instead of scanning the whole cache per
+    /// failed module. Root module 0 is never evicted (the VM REPL
+    /// guards already skip it; load-path callers never pass it).
+    /// Final cache contents are identical to the per-id scans.
+    fn evict_uninitialized_from_module_cache(&mut self, candidate_ids: &[usize]) {
+        let targets: HashSet<usize> = candidate_ids
+            .iter()
+            .copied()
+            .filter(|id| *id != 0 && !self.modules[*id].initialized)
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let stale: Vec<String> = self.module_cache.iter()
+            .filter(|(_, v)| targets.contains(v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            self.module_cache.remove(&key);
+        }
     }
 
     fn prepare_repl_imports(&mut self, stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<(Vec<LoadedModule>, Vec<ImportDeclInfo>)> {
@@ -2388,24 +2462,15 @@ impl Interpreter {
             // so a retry must reload them rather than find a cached id with
             // no program to initialize. Modules that did finish initializing
             // stay cached (initialized at most once, \u00a79.7).
-            for lm in &loaded {
-                if !self.modules[lm.id].initialized {
-                    let stale: Vec<String> = self.module_cache.iter()
-                        .filter(|(_, v)| **v == lm.id)
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for key in stale {
-                        self.module_cache.remove(&key);
-                    }
-                }
-            }
+            let candidate_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
+            self.evict_uninitialized_from_module_cache(&candidate_ids);
         }
         result.map(|()| (loaded, resolved))
     }
 
     fn prepare_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>, resolved: &mut Vec<ImportDeclInfo>) -> IResult<()> {
         let root = self.project_root.clone();
-        let mut stack: Vec<LoadFrame> = vec![LoadFrame { id: 0, identity: "repl:root".to_string(), display: "main".to_string() }];
+        let mut stack = LoadStack::with_root(LoadFrame { id: 0, identity: "repl:root".to_string(), display: "main".to_string() });
         for decl in resolved.iter_mut() {
             let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root)?;
             decl.dep_id = Some(dep_id);
@@ -2482,17 +2547,17 @@ impl Interpreter {
             env.initialized = false;
         }
         self.module_cache.insert(identity.clone(), 0);
-        let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls: decls.clone() }];
-        let mut stack: Vec<LoadFrame> = vec![LoadFrame { id: 0, identity: identity.clone(), display: stem.clone() }];
-        let dotted_list: Vec<String> = decls.iter().map(|d| d.dotted.clone()).collect();
-        for (i, dotted) in dotted_list.iter().enumerate() {
-            let dep_id = self.load_module_graph(&mut loaded, &mut stack, dotted, &root)?;
+        let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls }];
+        let mut stack = LoadStack::with_root(LoadFrame { id: 0, identity: identity.clone(), display: stem.clone() });
+        for i in 0..loaded[0].decls.len() {
+            let dotted = loaded[0].decls[i].dotted.clone();
+            let dep_id = self.load_module_graph(&mut loaded, &mut stack, &dotted, &root)?;
             loaded[0].decls[i].dep_id = Some(dep_id);
         }
         for lm in loaded.iter() {
             validate_import_decls(&lm.stmts, &lm.decls)?;
         }
-        let steps = self.module_init_steps(&loaded, 0);
+        let steps = self.module_init_steps(&mut loaded, 0);
         let result = self.vm_drive_module_init(loaded, steps).map(|_| ());
         self.collect_cell_cycles();
         result
@@ -2508,17 +2573,23 @@ impl Interpreter {
         }
         let root = self.project_root.clone();
         let mut loaded: Vec<LoadedModule> = Vec::new();
-        let mut stack: Vec<LoadFrame> = Vec::new();
+        let mut stack = LoadStack::new();
+        // Snapshot ids right after loading, before `loaded` moves
+        // into the init drive: a drive failure evicts by snapshot,
+        // an earlier load/validate failure by the still-owned table.
+        let mut loaded_ids: Vec<usize> = Vec::new();
         let result = (|| -> IResult<usize> {
             let id = self.load_module_graph(&mut loaded, &mut stack, dotted, &root)?;
+            loaded_ids = loaded.iter().map(|m| m.id).collect();
             if self.modules[id].initialized {
                 return Ok(id);
             }
             for lm in loaded.iter() {
                 validate_import_decls(&lm.stmts, &lm.decls)?;
             }
-            let steps = self.module_init_steps(&loaded, id);
-            self.vm_drive_module_init(loaded.clone(), steps)?;
+            let steps = self.module_init_steps(&mut loaded, id);
+            let to_drive = std::mem::take(&mut loaded);
+            self.vm_drive_module_init(to_drive, steps)?;
             Ok(id)
         })();
         // Forced full sweep on both arms (#51 F2), mirroring
@@ -2528,17 +2599,10 @@ impl Interpreter {
         match result {
             Ok(id) => Ok(self.namespace_value(id)),
             Err(e) => {
-                for lm in &loaded {
-                    if !self.modules[lm.id].initialized {
-                        let stale: Vec<String> = self.module_cache.iter()
-                            .filter(|(_, v)| **v == lm.id)
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for key in stale {
-                            self.module_cache.remove(&key);
-                        }
-                    }
+                if loaded_ids.is_empty() {
+                    loaded_ids = loaded.iter().map(|m| m.id).collect();
                 }
+                self.evict_uninitialized_from_module_cache(&loaded_ids);
                 Err(e)
             }
         }
@@ -5787,6 +5851,104 @@ p
         assert!(interp.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
         let visited = interp.scoped_collector_nodes_visited();
         assert!(visited <= 8 * 4000, "nodes visited {visited} must stay linear for 4000 retained cells");
+    }
+
+    #[test]
+    fn loaded_module_index_preserves_first_match() {
+        let loaded = vec![
+            LoadedModule { id: 7, stmts: Vec::new(), decls: Vec::new() },
+            LoadedModule { id: 3, stmts: Vec::new(), decls: Vec::new() },
+            LoadedModule { id: 7, stmts: Vec::new(), decls: Vec::new() },
+        ];
+        let by_id = loaded_module_index(&loaded);
+        assert_eq!(by_id.len(), 2);
+        assert_eq!(by_id[&7], 0, "duplicate id keeps the first entry, as the old linear search did");
+        assert_eq!(by_id[&3], 1);
+    }
+
+    #[test]
+    fn module_init_planning_scales_linearly_with_module_count() {
+        use std::time::{Duration, Instant};
+        // Wide diamond: root imports COUNT leaves, every leaf imports
+        // one shared base. `loaded` is in reverse visitation order
+        // (leaves COUNT..1, base, root) — the worst case for the old
+        // per-module linear scan of `loaded` (quadratic in COUNT).
+        const COUNT: usize = 50_000;
+        const BASE: usize = COUNT + 1;
+        fn decl(binding: &str, dep: usize) -> ImportDeclInfo {
+            ImportDeclInfo {
+                dotted: format!("m{dep}"),
+                kind: ImportKind::Import { binding: binding.to_string() },
+                dep_id: Some(dep),
+            }
+        }
+        let mut interp = Interpreter::new();
+        for i in 1..=BASE {
+            interp.modules.push(ModuleEnv::new(format!("m{i}"), format!("test:{i}"), None));
+        }
+        let mut loaded: Vec<LoadedModule> = Vec::with_capacity(COUNT + 2);
+        for dep in (1..=COUNT).rev() {
+            loaded.push(LoadedModule { id: dep, stmts: Vec::new(), decls: vec![decl("base", BASE)] });
+        }
+        loaded.push(LoadedModule { id: BASE, stmts: Vec::new(), decls: Vec::new() });
+        let mut root_decls = Vec::with_capacity(COUNT);
+        for dep in 1..=COUNT {
+            root_decls.push(decl(&format!("m{dep}"), dep));
+        }
+        loaded.push(LoadedModule { id: 0, stmts: Vec::new(), decls: root_decls });
+
+        let started = Instant::now();
+        let steps = interp.module_init_steps(&mut loaded, 0);
+        let elapsed = started.elapsed();
+        eprintln!("module_init_steps COUNT={COUNT} elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "init planning must stay linear in module count, took {elapsed:?}");
+
+        // Dependency-first order, shared base exactly once (planned
+        // dedupe), leaves in decl order, root last.
+        let runs: Vec<usize> = steps.iter().filter_map(|s| match s {
+            vm::InitStep::Run { module_id, .. } => Some(*module_id),
+            _ => None,
+        }).collect();
+        let freezes: Vec<usize> = steps.iter().filter_map(|s| match s {
+            vm::InitStep::Freeze { module_id } => Some(*module_id),
+            _ => None,
+        }).collect();
+        let mut expected_runs: Vec<usize> = Vec::with_capacity(COUNT + 2);
+        expected_runs.push(BASE);
+        expected_runs.extend(1..=COUNT);
+        expected_runs.push(0);
+        assert_eq!(runs, expected_runs);
+        assert_eq!(freezes, expected_runs, "each module freezes right after its run, in run order");
+        let binds: Vec<(usize, usize)> = steps.iter().filter_map(|s| match s {
+            vm::InitStep::Bind { importer, decl } => Some((*importer, decl.dep_id.expect("resolved dep"))),
+            _ => None,
+        }).collect();
+        assert_eq!(binds.len(), 2 * COUNT, "one bind per import edge (root->leaf and leaf->base)");
+        assert_eq!(binds[0], (1, BASE));
+        assert_eq!(binds[1], (0, 1));
+        assert_eq!(binds[2], (2, BASE));
+        assert_eq!(binds[3], (0, 2));
+        assert_eq!(*binds.last().expect("binds present"), (0, COUNT));
+        assert_eq!(binds.iter().filter(|b| b.1 == BASE).count(), COUNT, "every leaf binds the shared base");
+        assert_eq!(steps.len(), 4 * COUNT + 4);
+    }
+
+    #[test]
+    fn evict_uninitialized_from_module_cache_keeps_initialized_and_root() {
+        let mut interp = Interpreter::new();
+        for i in 1..=3 {
+            interp.modules.push(ModuleEnv::new(format!("m{i}"), format!("test:{i}"), None));
+        }
+        interp.modules[2].initialized = true;
+        interp.module_cache.insert("repl:root".to_string(), 0);
+        interp.module_cache.insert("test:1".to_string(), 1);
+        interp.module_cache.insert("test:1-alias".to_string(), 1);
+        interp.module_cache.insert("test:2".to_string(), 2);
+        interp.module_cache.insert("test:3".to_string(), 3);
+        interp.evict_uninitialized_from_module_cache(&[0, 1, 2, 3]);
+        assert_eq!(interp.module_cache.len(), 2, "only root and the initialized module stay cached");
+        assert_eq!(interp.module_cache.get("repl:root"), Some(&0));
+        assert_eq!(interp.module_cache.get("test:2"), Some(&2));
     }
 
     #[test]
