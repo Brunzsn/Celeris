@@ -94,10 +94,15 @@ pub struct Parser {
     // `await` is allowed at the top level and in async callables only;
     // see `AwaitContext`.
     await_context: AwaitContext,
+    // Lazily built table mapping each '(' token index to its matching ')'
+    // index (-1 when unmatched), built once by the first is_arrow_ahead
+    // query. Programs without parenthesized expressions never pay for
+    // it; when built it costs one i32 per token.
+    paren_matches: std::cell::OnceCell<Vec<i32>>,
 }
 
 pub fn parse(tokens: Vec<Token>) -> PResult<Vec<Stmt>> {
-    let mut parser = Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: AwaitContext::Allowed };
+    let mut parser = Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: AwaitContext::Allowed, paren_matches: std::cell::OnceCell::new() };
     parser.parse_program()
 }
 
@@ -844,25 +849,40 @@ impl Parser {
         Ok(params)
     }
 
+    /// True when the '(' at the current position opens an arrow parameter
+    /// list: its matching ')' is immediately followed by '=>'. Matching
+    /// considers parentheses only (every other token kind is inert) and
+    /// stops at Eof, exactly like the forward scan this replaced; the
+    /// table is built in one stack pass over the suffix starting at the
+    /// first queried '(' (pos never moves backward, and tokens at or
+    /// after pos are unmutated when first queried).
     fn is_arrow_ahead(&self) -> bool {
         if !self.check(&TokenKind::LParen) { return false; }
-        let mut depth = 0i32;
-        let mut i = self.pos;
-        while i < self.tokens.len() {
-            match self.tokens[i].kind {
-                TokenKind::LParen => depth += 1,
+        let open = self.pos;
+        let matches = self.paren_matches.get_or_init(|| Self::matching_parens(&self.tokens, open));
+        let close = matches[open];
+        close >= 0 && matches!(self.tokens.get(close as usize + 1).map(|t| &t.kind), Some(TokenKind::Arrow))
+    }
+
+    /// For every '(' at or after `from`, the index of its matching ')' or
+    /// -1. One stack pass; an Eof token clears the stack so a '(' never
+    /// matches across it (and a later '(' matches in its own segment).
+    fn matching_parens(tokens: &[Token], from: usize) -> Vec<i32> {
+        let mut table = vec![-1; tokens.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for (i, tok) in tokens.iter().enumerate().skip(from) {
+            match tok.kind {
+                TokenKind::LParen => stack.push(i),
                 TokenKind::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return matches!(self.tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Arrow));
+                    if let Some(open) = stack.pop() {
+                        table[open] = i as i32;
                     }
                 }
-                TokenKind::Eof => return false,
+                TokenKind::Eof => stack.clear(),
                 _ => {}
             }
-            i += 1;
         }
-        false
+        table
     }
 
     /// After `=>`: the body is a single expression, desugared to `return expr`.
@@ -1510,7 +1530,7 @@ impl Parser {
                     let mut sub_tokens = tokens;
                     let eof_span = sub_tokens.last().map(|t| Span::point(t.span.end)).unwrap_or(span);
                     sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col, span: eof_span });
-                    let mut sub = Parser { tokens: sub_tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: self.await_context };
+                    let mut sub = Parser { tokens: sub_tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: self.await_context, paren_matches: std::cell::OnceCell::new() };
                     let expr = sub.parse_expr()?;
                     sub.expect(&TokenKind::Eof, "end of input")?;
                     out.push(FormattedPart::Expr(expr));
@@ -2883,4 +2903,287 @@ mod tests {
             }
         }
     }
+
+    fn parser_for(tokens: Vec<Token>) -> Parser {
+        Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: AwaitContext::Allowed, paren_matches: std::cell::OnceCell::new() }
+    }
+
+    #[test]
+    fn arrow_ahead_queries_stay_linear_under_deep_nesting() {
+        use std::time::{Duration, Instant};
+        fn arrow_flags(n: usize, arrow: bool) -> Vec<bool> {
+            let suffix = if arrow { " => y" } else { "" };
+            let src = format!("{}x{}{suffix}\n", "(".repeat(n), ")".repeat(n));
+            let tokens = lex(&src).expect("lex");
+            let mut parser = parser_for(tokens);
+            let mut flags = Vec::new();
+            for i in 0..parser.tokens.len() {
+                if matches!(parser.tokens[i].kind, TokenKind::LParen) {
+                    parser.pos = i;
+                    flags.push(parser.is_arrow_ahead());
+                }
+            }
+            flags
+        }
+        // Correctness at every nesting level, with and without an arrow
+        // after the outermost matching ')'.
+        let flags = arrow_flags(2_000, true);
+        assert_eq!(flags.len(), 2_000);
+        assert!(flags[0] && flags[1..].iter().all(|f| !f));
+        assert!(arrow_flags(2_000, false).iter().all(|f| !f));
+        // Quadrupling the depth must stay linear-ish (not the 16x growth
+        // of rescanning to the matching ')' per '('), with generous slack.
+        let best = |n: usize| {
+            let src = format!("{}x{} => y\n", "(".repeat(n), ")".repeat(n));
+            let tokens = lex(&src).expect("lex");
+            let positions: Vec<usize> = tokens
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| matches!(t.kind, TokenKind::LParen))
+                .map(|(i, _)| i)
+                .collect();
+            let mut elapsed = Duration::MAX;
+            for _ in 0..3 {
+                let mut parser = parser_for(tokens.clone());
+                let start = Instant::now();
+                for &i in &positions {
+                    parser.pos = i;
+                    assert_eq!(parser.is_arrow_ahead(), i == 0);
+                }
+                elapsed = elapsed.min(start.elapsed());
+            }
+            elapsed
+        };
+        let small_time = best(2_000);
+        let large_time = best(8_000);
+        assert!(
+            large_time < small_time * 10 + Duration::from_millis(100),
+            "arrow lookahead for 8000 nested parens took {large_time:?}, vs {small_time:?} for 2000 (expected linear-ish scaling)"
+        );
+    }
+
+    #[test]
+    fn arrow_ahead_matches_forward_scan_at_every_paren() {
+        // For each '(' in source order: does a matching ')' exist with an
+        // Arrow token immediately after it? (The pre-cache forward scan's
+        // semantics, including stopping at Eof and ignoring every other
+        // token kind inside the parens.)
+        let cases: &[(&str, &[bool])] = &[
+            ("(((x)))", &[false, false, false]),
+            ("(((x))) => y", &[true, false, false]),
+            ("((x) => y)", &[false, true]),
+            ("((x) => y", &[false, true]),
+            ("(x", &[false]),
+            ("(", &[false]),
+            ("()", &[false]),
+            ("() => y", &[true]),
+            ("(x)) => y", &[false]),
+            (") (x) => y", &[true]),
+            ("(f(x)) => y", &[true, false]),
+            ("([x]) => y", &[true]),
+            ("([)] ) =>", &[false]),
+            ("(\")\") => y", &[true]),
+            ("(\" => \")", &[false]),
+            ("(x)\n=> y", &[false]),
+            ("(x) => (y) => y", &[true, true]),
+            ("f((a) => a)", &[false, true]),
+            ("async (a) => a", &[true]),
+            ("x = (a)\n", &[false]),
+        ];
+        for &(src, expected) in cases {
+            let tokens = lex(src).expect("lex");
+            let mut parser = parser_for(tokens);
+            let mut got = Vec::new();
+            for i in 0..parser.tokens.len() {
+                if matches!(parser.tokens[i].kind, TokenKind::LParen) {
+                    parser.pos = i;
+                    got.push(parser.is_arrow_ahead());
+                }
+            }
+            assert_eq!(got, expected, "source: {src:?}");
+        }
+    }
+
+    #[test]
+    fn arrow_ahead_stops_at_eof_tokens() {
+        // The lexer only emits a trailing Eof, but the scan semantics stop
+        // at any Eof: a '(' before it never matches across it, while a '('
+        // after it matches within its own segment.
+        let tok = |kind: TokenKind| Token { kind, line: 1, col: 1, span: Span::default() };
+        let tokens = vec![
+            tok(TokenKind::LParen),
+            tok(TokenKind::Eof),
+            tok(TokenKind::Ident("x".to_string())),
+            tok(TokenKind::LParen),
+            tok(TokenKind::RParen),
+            tok(TokenKind::Arrow),
+            tok(TokenKind::Eof),
+        ];
+        let mut parser = parser_for(tokens);
+        parser.pos = 0;
+        assert!(!parser.is_arrow_ahead(), "Eof before the match stops the scan");
+        parser.pos = 3;
+        assert!(parser.is_arrow_ahead(), "'(' after the Eof matches in its segment");
+    }
+
+    #[test]
+    fn arrow_heads_and_paren_exprs_keep_their_shapes() {
+        let param_counts: &[(&str, usize)] = &[
+            ("f = (a) => a + 1\n", 1),
+            ("f = () => 1\n", 0),
+            ("f = (a, b = 2) => a\n", 2),
+            ("f = async (a) => await a\n", 1),
+            ("f = (a) => (b) => a + b\n", 1),
+        ];
+        for &(src, expected) in param_counts {
+            let stmts = parse_ok(src);
+            assert_eq!(stmts.len(), 1, "{src}");
+            match &assign_parts(&stmts[0]).2.kind {
+                ExprKind::Function { params, .. } => assert_eq!(params.len(), expected, "{src}"),
+                other => panic!("expected arrow function for {src:?}, got {:?}", std::mem::discriminant(other)),
+            }
+        }
+        let stmts = parse_ok("f = (a, b = 2) => a\n");
+        match &assign_parts(&stmts[0]).2.kind {
+            ExprKind::Function { params, .. } => {
+                assert!(params[0].default.is_none());
+                assert!(params[1].default.is_some());
+            }
+            other => panic!("expected arrow function, got {:?}", std::mem::discriminant(other)),
+        }
+        // Parenthesized arrow: the outer parens group, they are not params.
+        let stmts = parse_ok("f = ((a) => a)\n");
+        let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assignment") };
+        assert!(
+            matches!(&value.kind, ExprKind::Paren(inner) if matches!(&inner.kind, ExprKind::Function { .. })),
+            "expected Paren(Function), got {value:?}"
+        );
+        // Calling a parenthesized arrow.
+        let stmts = parse_ok("((a) => a)(1)\n");
+        assert!(
+            matches!(&expr_stmt(&stmts[0]).kind, ExprKind::Call(callee, _) if matches!(&unwrap_paren(callee).kind, ExprKind::Function { .. })),
+            "expected call of arrow, got {:?}",
+            stmts[0]
+        );
+        // Arrows among call arguments and list items.
+        let stmts = parse_ok("g(1, (a) => a, 2)\n");
+        match &expr_stmt(&stmts[0]).kind {
+            ExprKind::Call(_, args) => assert!(matches!(args[1].expr.kind, ExprKind::Function { .. })),
+            other => panic!("expected call, got {:?}", std::mem::discriminant(other)),
+        }
+        let stmts = parse_ok("xs = [(a) => a, ((b))]\n");
+        match &assign_parts(&stmts[0]).2.kind {
+            ExprKind::List(items) => {
+                assert!(matches!(items[0].kind, ExprKind::Function { .. }));
+                assert_eq!(as_var(&items[1]), "b");
+            }
+            other => panic!("expected list, got {:?}", std::mem::discriminant(other)),
+        }
+        // Plain parenthesized expressions stay grouping parens.
+        let stmts = parse_ok("x = ((a))\n");
+        assert_eq!(as_var(assign_parts(&stmts[0]).2), "a");
+        for src in ["x = (f((a)))\n", "x = ([1, (2)])\n", "m = ({ \"k\": (1) })\n", "x = (a + b) * c\n"] {
+            parse_ok(src);
+        }
+        // Parens and arrows inside string literals are single tokens.
+        let stmts = parse_ok("x = (\") => (\")\n");
+        let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assignment") };
+        match &value.kind {
+            ExprKind::Paren(inner) => match &inner.kind {
+                ExprKind::StrLit(s) => assert_eq!(s, ") => ("),
+                other => panic!("expected string literal, got {:?}", std::mem::discriminant(other)),
+            },
+            other => panic!("expected parenthesized string, got {:?}", std::mem::discriminant(other)),
+        }
+        let stmts = parse_ok("f = (a) => \") => (\"\n");
+        assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::Function { .. }));
+        // Formatted-string interpolations sub-parse their own token streams.
+        parse_ok("x = f\"{(a) => a}\"\n");
+        parse_ok("x = (f\"{((1))}\")\n");
+        // Match guards: a parenthesized guard expression before the arm
+        // arrow is not a lambda, but delimiters inside the guard
+        // re-enable lambdas.
+        let stmts = parse_ok("r = match x {\n  _ if (ok) => 1\n  _ => 2\n}\n");
+        match &assign_parts(&stmts[0]).2.kind {
+            ExprKind::Match { arms, .. } => {
+                assert_eq!(arms.len(), 2);
+                let guard = arms[0].guard.as_ref().expect("guard");
+                assert_eq!(as_var(guard), "ok");
+                assert!(matches!(&arms[0].body, MatchBody::Expr(e) if matches!(e.kind, ExprKind::NumberLit(_))));
+            }
+            other => panic!("expected match, got {:?}", std::mem::discriminant(other)),
+        }
+        let stmts = parse_ok("r = match x {\n  _ if f((a) => a) => 1\n  _ => 2\n}\n");
+        match &assign_parts(&stmts[0]).2.kind {
+            ExprKind::Match { arms, .. } => {
+                let guard = arms[0].guard.as_ref().expect("guard");
+                match &unwrap_paren(guard).kind {
+                    ExprKind::Call(_, args) => assert!(matches!(args[0].expr.kind, ExprKind::Function { .. })),
+                    other => panic!("expected guard call, got {:?}", std::mem::discriminant(other)),
+                }
+            }
+            other => panic!("expected match, got {:?}", std::mem::discriminant(other)),
+        }
+        // An async parenthesized lambda in a guard is not a lambda either.
+        let err = parse_err("r = match x {\n  _ if async (a) => a => 1\n  _ => 2\n}\n");
+        assert!(err.msg.contains("expected 'function' or a lambda after 'async'"), "{err}");
+    }
+
+    #[test]
+    fn arrow_detection_errors_keep_their_positions() {
+        let cases: &[(&str, usize, usize, &str)] = &[
+            ("x = (\n", 2, 1, "expected expression, found end of input"),
+            ("x = (a", 1, 7, "expected ')', found end of input"),
+            ("x = ((a)\n", 2, 1, "expected ')', found end of input"),
+            ("x = (a))\n", 1, 8, "expected expression, found ')'"),
+            ("x = (a, b)\n", 1, 7, "expected ')', found ','"),
+            ("f = ((a)\n) => a\n", 1, 7, "expected parameter name, found '('"),
+            ("x = (a)\n=> a\n", 2, 1, "expected expression, found '=>'"),
+            ("f = (a) =>\n", 2, 1, "expected expression, found end of input"),
+            ("x = ((a) => a\n", 2, 1, "expected ')', found end of input"),
+        ];
+        for &(src, line, col, msg) in cases {
+            let err = parse_err(src);
+            assert_eq!((err.line, err.col, err.msg.as_str()), (line, col, msg), "source: {src:?}");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_parens_parse_to_matching_depth() {
+        // Parser recursion, not arrow lookahead, bounds the nesting depth
+        // a test thread can parse; 64 levels keeps a wide margin under
+        // that while still exercising every nesting level's arrow check.
+        let depth = 64;
+        let src = format!("x = {}a{}\n", "(".repeat(depth), ")".repeat(depth));
+        let stmts = parse_ok(&src);
+        let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assignment") };
+        let (mut layers, mut cur) = (0usize, value);
+        while let ExprKind::Paren(inner) = &cur.kind {
+            layers += 1;
+            cur = inner;
+        }
+        assert_eq!(layers, depth);
+        assert_eq!(as_var(cur), "a");
+        // The same nesting around an arrow: 63 grouping parens, then the
+        // arrow head at the bottom.
+        let src = format!("x = {}(a) => a{}\n", "(".repeat(depth - 1), ")".repeat(depth - 1));
+        let stmts = parse_ok(&src);
+        let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assignment") };
+        let (mut layers, mut cur) = (0usize, value);
+        while let ExprKind::Paren(inner) = &cur.kind {
+            layers += 1;
+            cur = inner;
+        }
+        assert_eq!(layers, depth - 1);
+        assert!(matches!(cur.kind, ExprKind::Function { .. }), "expected arrow at the bottom, got {cur:?}");
+        // Nesting around a would-be parameter name is not a parameter
+        // list, even though the outermost match is followed by '=>'.
+        let src = format!("f = {}a{} => a\n", "(".repeat(depth), ")".repeat(depth));
+        let err = parse_err(&src);
+        assert!(err.msg.contains("expected parameter name, found '('"), "{err}");
+    }
+
 }
+
+
+
