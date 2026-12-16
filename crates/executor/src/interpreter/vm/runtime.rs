@@ -6,7 +6,7 @@ use super::compiler::{self, ModuleContext, RootOptions};
 use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, OwnedChildren, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
 use super::super::{
     call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
-    uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment,
+    uninitialized_error, EvaluatedArgs, Interpreter, RootKind, Segment, SegRef,
 };
 use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
@@ -4155,13 +4155,6 @@ impl Interpreter {
         }
     }
 
-    fn vm_make_segment(&self, fi: usize, desc: &SegmentDesc) -> IResult<Segment> {
-        match desc {
-            SegmentDesc::Key(k) => Ok(Segment::Key(k.clone())),
-            SegmentDesc::Index(r) => Ok(Segment::Index(self.reg_get(fi, *r as u32)?)),
-        }
-    }
-
     fn vm_read_segments_local(
         &mut self,
         fi: usize,
@@ -4351,12 +4344,26 @@ impl Interpreter {
                 }
                 let last = meta.place.segments.len() - 1;
                 let mut parent: &mut Value = &mut root;
+                // Borrowed segments (#88): key names borrow the proto
+                // metadata and index registers are read in the same order
+                // (and at the same points) as the former owned-Segment
+                // materialization, so evaluation order is unchanged.
                 for seg_desc in &meta.place.segments[..last] {
-                    let seg = self.vm_make_segment(fi, seg_desc)?;
-                    parent = descend_mut(parent, &seg, line)?;
+                    parent = match seg_desc {
+                        SegmentDesc::Key(name) => descend_mut(parent, SegRef::Key(name), line)?,
+                        SegmentDesc::Index(reg) => {
+                            let key = self.reg_get(fi, *reg as u32)?;
+                            descend_mut(parent, SegRef::Index(&key), line)?
+                        }
+                    };
                 }
-                let final_seg = self.vm_make_segment(fi, &meta.place.segments[last])?;
-                set_final(parent, &final_seg, computed, line)
+                match &meta.place.segments[last] {
+                    SegmentDesc::Key(name) => set_final(parent, SegRef::Key(name), computed, line),
+                    SegmentDesc::Index(reg) => {
+                        let key = self.reg_get(fi, *reg as u32)?;
+                        set_final(parent, SegRef::Index(&key), computed, line)
+                    }
+                }
             })();
             self.vm_frames[fi].registers[slot] = Some(root);
             return result;
@@ -4377,9 +4384,9 @@ impl Interpreter {
             self.vm_mutate_root(fi, proto, &meta.place.root, line, |_interp, root_value| {
                 let mut parent: &mut Value = root_value;
                 for seg in &parent_segments {
-                    parent = descend_mut(parent, seg, line)?;
+                    parent = descend_mut(parent, SegRef::from(seg), line)?;
                 }
-                set_final(parent, &final_seg, computed, line)
+                set_final(parent, SegRef::from(&final_seg), computed, line)
             })?;
         } else {
             if segments.is_empty() {
@@ -4391,9 +4398,9 @@ impl Interpreter {
             self.vm_mutate_root(fi, proto, &meta.place.root, line, |_interp, root_value| {
                 let mut parent: &mut Value = root_value;
                 for seg in &parent_segments {
-                    parent = descend_mut(parent, seg, line)?;
+                    parent = descend_mut(parent, SegRef::from(seg), line)?;
                 }
-                set_final(parent, &final_seg, rhs, line)
+                set_final(parent, SegRef::from(&final_seg), rhs, line)
             })?;
         }
         Ok(())
@@ -4860,7 +4867,7 @@ impl Interpreter {
                         let out = self.vm_mutate_root(fi, proto, root, line, |interp, root_value| {
                             let mut target: &mut Value = root_value;
                             for seg in &segments {
-                                target = descend_mut(target, seg, line)?;
+                                target = descend_mut(target, SegRef::from(seg), line)?;
                             }
                             let _ = interp;
                             call_method_on_value(target, &method, &args.positional, line)
@@ -4962,7 +4969,7 @@ impl Interpreter {
                 self.vm_mutate_root(fi, proto, root, line, |_interp, root_value| {
                     let mut target: &mut Value = root_value;
                     for seg in &segments {
-                        target = descend_mut(target, seg, line)?;
+                        target = descend_mut(target, SegRef::from(seg), line)?;
                     }
                     *target.make_list_mut().map_err(|e| err_kind(line, "type", e))? = sorted;
                     Ok(())

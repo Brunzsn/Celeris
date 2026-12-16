@@ -6,7 +6,7 @@ use levitas_core::host::{
     validate_exports, Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
     NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, write_repr, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
+use levitas_core::value::{map_get_str, map_insert, map_insert_str, map_position, map_position_str, validate_map_key, write_repr, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
 use levitas_core::transfer::{EnumTypeKey, NativeFunctionIdentity, RecordTypeKey, TransferResolver, TransferSnapshot, VmFunctionIdentity};
 use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
@@ -291,6 +291,27 @@ fn captured_mutation_error(line: usize, name: &str) -> RuntimeError {
 
 #[derive(Clone)]
 enum Segment { Index(Value), Key(String) }
+
+/// Borrowed view of a [`Segment`] for place traversal (#88): key
+/// segments borrow the compiled name (proto `SegmentDesc` metadata or
+/// an owned `Segment`) instead of cloning it into a fresh segment or a
+/// temporary `Value::Str` map key, so map dot access allocates no
+/// temporary key name. Index segments borrow the already-resolved key
+/// value. The borrowed key is never stored in the traversed value.
+#[derive(Clone, Copy)]
+enum SegRef<'a> {
+    Index(&'a Value),
+    Key(&'a str),
+}
+
+impl<'a> From<&'a Segment> for SegRef<'a> {
+    fn from(seg: &'a Segment) -> Self {
+        match seg {
+            Segment::Index(key) => SegRef::Index(key),
+            Segment::Key(name) => SegRef::Key(name),
+        }
+    }
+}
 
 /// One channel tracked by this isolate (SPEC 10.7): the strong shared
 /// core (kept so the channel's queue and its snapshots' internal-edge
@@ -3356,7 +3377,7 @@ fn enum_cannot_access(field: &str, enum_name: &str, line: usize) -> levitas_core
 /// a nullary variant on an enum type value, or an error.
 fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
     match base {
-        Value::Map(pairs) => match map_get(pairs, &Value::str(name.to_string())) {
+        Value::Map(pairs) => match map_get_str(pairs, name) {
             Some(v) => Ok(v.clone()),
             None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
         },
@@ -3425,9 +3446,9 @@ fn short(v: &Value) -> String {
 
 
 /// Descend one segment into a uniquely-owned container, path-copying with `Rc::make_mut`.
-fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'a mut Value> {
+fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) -> IResult<&'a mut Value> {
     match seg {
-        Segment::Index(key) => match cur {
+        SegRef::Index(key) => match cur {
             Value::List(_) => {
                 let items = cur.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
                 let pos = resolve_index(key, items.len(), line)?;
@@ -3444,12 +3465,11 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
             Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot index {} (type {})", cur.repr(), cur.type_name()))),
             other => Err(err_kind(line, "type", format!("cannot index {} (type {})", other.repr(), other.type_name()))),
         },
-        Segment::Key(name) => match cur {
+        SegRef::Key(name) => match cur {
             Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, name))),
             Value::Map(_) => {
                 let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
-                let key = Value::str(name.clone());
-                let pos = map_position(pairs, &key).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
+                let pos = map_position_str(pairs, name).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
                 Ok(&mut pairs[pos].1)
             }
             Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
@@ -3468,9 +3488,9 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
     }
 }
 
-fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IResult<()> {
+fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line: usize) -> IResult<()> {
     match seg {
-        Segment::Index(key) => match parent {
+        SegRef::Index(key) => match parent {
             Value::List(_) => {
                 let items = parent.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
                 let pos = resolve_index(key, items.len(), line)?;
@@ -3495,11 +3515,11 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
             Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot assign index on {} (type {})", parent.repr(), parent.type_name()))),
             other => Err(err_kind(line, "type", format!("cannot assign index on {} (type {})", other.repr(), other.type_name()))),
         },
-        Segment::Key(name) => match parent {
+        SegRef::Key(name) => match parent {
             Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot assign '.{}'", mv.display, name))),
             Value::Map(_) => {
                 let pairs = parent.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
-                map_insert(pairs, Value::str(name.clone()), value);
+                map_insert_str(pairs, name, value);
                 Ok(())
             }
             Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type().name()))),
@@ -7120,6 +7140,85 @@ m.get(\"f\")(41)"), num(42.0));
         assert_eq!(err_msg("m = {\"a\": 1}
 m.b"), "key not found: \"b\"");
         assert_eq!(val("m = {\"f\": (x) => x}\ntype(m.f)"), s("function"));
+    }
+
+    #[test]
+    fn map_dot_access_with_mixed_key_types() {
+        // Dot reads/writes match only string keys, by content; numeric,
+        // bool and bytes keys stay reachable only through indexing (#88).
+        assert_eq!(
+            val("m = {1: \"one\", true: \"yes\", b\"k\": \"bytes\", \"x\": 10}\nm.x"),
+            num(10.0)
+        );
+        // Dot read and the equivalent string-index read hit the same entry.
+        assert_eq!(
+            val("m = {\"x\": 10}\n[m.x, m[\"x\"]]"),
+            list(vec![num(10.0), num(10.0)])
+        );
+        // Misses keep the exact key-not-found message with the quoted
+        // name, even when only non-string keys are present.
+        assert_eq!(err_msg("m = {1: \"one\", \"x\": 10}\nm.y"), "key not found: \"y\"");
+        assert_eq!(err_msg("m = {b\"k\": 1}\nm.k"), "key not found: \"k\"");
+        // Dot-set of an existing string key replaces in place: length and
+        // non-string keys are unchanged.
+        assert_eq!(
+            val("m = {1: \"one\", true: \"yes\", \"x\": 10}\nm.x = 20\n[m[1], m[true], m.x, m.length()]"),
+            list(vec![s("one"), s("yes"), num(20.0), num(3.0)])
+        );
+        // Dot-set of a new name appends a string key; a numeric key with
+        // lookalike text is not matched by a string index.
+        assert_eq!(
+            val("m = {1: \"one\"}\nm.x = 5\n[m[1], m.x, m.length()]"),
+            list(vec![s("one"), num(5.0), num(2.0)])
+        );
+        assert_eq!(
+            val("m = {1: \"one\"}\nm[\"1\"] = 11\n[m[1], m[\"1\"], m.length()]"),
+            list(vec![s("one"), num(11.0), num(2.0)])
+        );
+        // Insertion order: new dot keys append, existing dot sets keep position.
+        assert_repr("m = {\"b\": 1, \"a\": 2}\nm.c = 3\nm.a = 9\nm", "{\"b\": 1, \"a\": 9, \"c\": 3}");
+        // Local-rooted dot-set (VM fast path) behaves the same in a loop.
+        assert_eq!(
+            val("function run() { m = {\"x\": 0}\nfor i in range(3) { m.x = i }\nreturn m.x }\nrun()"),
+            num(2.0)
+        );
+    }
+
+    #[test]
+    fn map_dot_nested_paths_and_cow_alias_isolation() {
+        assert_eq!(val("a = {\"b\": {\"c\": 42}}\na.b.c"), num(42.0));
+        assert_eq!(
+            val("a = {\"b\": {\"c\": 42}}\na.b.c = 7\na"),
+            map_of(vec![(s("b"), map_of(vec![(s("c"), num(7.0))]))])
+        );
+        assert_eq!(
+            val("a = {\"b\": {\"c\": 42}}\na.b.d = 8\na"),
+            map_of(vec![(s("b"), map_of(vec![(s("c"), num(42.0)), (s("d"), num(8.0))]))])
+        );
+        assert_eq!(
+            val("a = {\"b\": {\"c\": 42}}\na.b.c += 1\na.b.c"),
+            num(43.0)
+        );
+        // Intermediate and final misses keep the exact key-not-found message.
+        assert_eq!(err_msg("a = {\"b\": {\"c\": 42}}\na.z.c = 1"), "key not found: \"z\"");
+        assert_eq!(err_msg("a = {\"b\": {\"c\": 42}}\na.b.z"), "key not found: \"z\"");
+        assert_eq!(err_msg("a = {\"b\": {\"c\": 42}}\na.z.c"), "key not found: \"z\"");
+        // COW isolation: dot-set clones an aliased map first (make_map_mut),
+        // for existing and new keys, at the top level and nested.
+        assert_eq!(
+            val("m = {\"x\": 1}\nn = m\nn.x = 99\nn.y = 2\n[m, n]"),
+            list(vec![
+                map_of(vec![(s("x"), num(1.0))]),
+                map_of(vec![(s("x"), num(99.0)), (s("y"), num(2.0))]),
+            ])
+        );
+        assert_eq!(
+            val("a = {\"b\": {\"c\": 1}}\nb = a\nb.b.c = 9\n[a, b]"),
+            list(vec![
+                map_of(vec![(s("b"), map_of(vec![(s("c"), num(1.0))]))]),
+                map_of(vec![(s("b"), map_of(vec![(s("c"), num(9.0))]))]),
+            ])
+        );
     }
 
     #[test]
