@@ -607,6 +607,14 @@ impl Value {
     /// (`map_fold_indexed`), which makes construction expected-linear
     /// instead of the former O(N^2) scan-per-insert while producing
     /// byte-identical pair lists.
+    ///
+    /// Every path folds in place on the owned input Vec (#84): no
+    /// second pair-buffer Vec is allocated on any path (linear,
+    /// indexed, or indexed-to-linear fallback), so construction costs
+    /// the caller's buffer plus, for large inputs, the indexed fold's
+    /// temporary hash index, plus the `Rc` box. The input buffer's
+    /// capacity is retained after duplicate compaction (no
+    /// `shrink_to_fit` realloc); see `map_checked_linear`.
     pub fn map(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
         if pairs.len() <= MAP_CONSTRUCTION_LINEAR_THRESHOLD {
             return map_checked_linear(pairs);
@@ -1426,45 +1434,87 @@ pub fn map_insert_str(pairs: &mut Vec<(Value, Value)>, key: &str, value: Value) 
     }
 }
 
-/// The original checked construction fold (#66 reference semantics):
-/// per pair, deep-NaN-check the key, then `map_insert`. Small maps and
+/// The original checked construction fold (#66 reference semantics),
+/// in place on the owned input buffer (#84): per pair, deep-NaN-check
+/// the key, then fold it into the compacted prefix. Small maps and
 /// every fallback in `Value::map` run exactly this, so their behaviour
 /// — error kind/message and first-bad-key order, duplicate folding,
-/// key retention, ordering — is unchanged by construction.
-fn map_checked_linear(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
-    let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
-    for (key, value) in pairs {
+/// key retention, ordering — is unchanged by construction, and no
+/// second pair-buffer Vec is allocated.
+///
+/// In-place mechanics: iteration reads each input pair by index,
+/// taking ownership with `mem::replace` (leaving a `Value::None`
+/// placeholder), and `w` is the compacted length. A miss writes the
+/// taken pair at `pairs[w]` (overwriting the placeholder of an
+/// earlier duplicate, or the placeholder just taken when `w == i`);
+/// a hit searches the compacted prefix `pairs[..w]` with the same
+/// first-match `map_position` rule as `map_insert`, replaces only
+/// the value at that position, and drops the taken duplicate pair,
+/// retaining the first key object. Slots at or after `w` hold
+/// placeholders, so the final `truncate(w)` drops no live pair and
+/// nothing leaks or double-drops. The buffer's capacity is retained
+/// as-is (no `shrink_to_fit`, which would realloc): after duplicate
+/// compaction the `Rc` Vec's capacity may exceed its length by the
+/// number of folded duplicates — at most the input length, since
+/// callers such as `OP_MAKE_MAP` reserve the exact pair count.
+fn map_checked_linear(mut pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
+    let mut w = 0usize;
+    for i in 0..pairs.len() {
+        let (key, value) =
+            std::mem::replace(&mut pairs[i], (Value::None, Value::None));
         if contains_nan(&key) {
             return Err(HostError::value(NAN_MAP_KEY_MESSAGE));
         }
-        map_insert(&mut built, key, value);
+        match map_position(&pairs[..w], &key) {
+            Some(pos) => {
+                pairs[pos].1 = value;
+            }
+            None => {
+                pairs[w] = (key, value);
+                w += 1;
+            }
+        }
     }
-    Ok(Value::Map(Rc::new(built)))
+    pairs.truncate(w);
+    Ok(Value::Map(Rc::new(pairs)))
 }
 
 /// Indexed construction fold (#66) for large, NaN-free inputs (the
-/// caller, `Value::map`, performs the NaN check in input order first).
-/// Returns `Err` with the input pairs untouched when any key is not
-/// indexable per `value_equality_hash` — host values (descriptor
-/// equality / shared-resource identity cannot be hashed provably),
-/// maps with duplicate keys (their equality is asymmetric, so no
-/// order-insensitive hash is consistent), and anything containing
-/// those parts — so the caller falls back to `map_checked_linear`.
+/// caller, `Value::map`, performs the NaN check in input order first),
+/// in place on the owned input buffer (#84). Indexability is validated
+/// for every key on `&pairs` before any mutation, so the `Err` path
+/// returns the input pairs untouched and the caller's linear fallback
+/// re-reads them exactly as with the former two-buffer fold. Returns
+/// `Err` when any key is not indexable per `value_equality_hash` —
+/// host values (descriptor equality / shared-resource identity cannot
+/// be hashed provably), maps with duplicate keys (their equality is
+/// asymmetric, so no order-insensitive hash is consistent), and
+/// anything containing those parts — so the caller falls back to
+/// `map_checked_linear` on the same Vec (no second buffer either way).
 ///
-/// When it returns `Ok`, the built pairs are exactly the linear fold's:
+/// When it returns `Ok`, the compacted pairs are exactly the linear
+/// fold's:
 /// - equal keys hash alike (`value_equality_hash` contract, in either
 ///   equality direction — numeric 1 / 1.0 included via the canonical
 ///   numeric hash), so every true match sits in the new key's bucket;
-/// - candidates for a hash are its built indices in insertion order
-///   (first index inline, later colliding indices in a side list) and
-///   are scanned with the same `existing_key == new_key` test and
-///   first-match rule as `map_position`/`map_insert` (hash collisions
-///   are skipped by the real `==`, never trusted);
+/// - candidates for a hash are its compacted indices in insertion
+///   order (first index inline, later colliding indices in a side
+///   list) and are scanned with the same `existing_key == new_key`
+///   test and first-match rule as `map_position`/`map_insert` (hash
+///   collisions are skipped by the real `==`, never trusted);
 /// - a match replaces only the value: the first key object stays in
 ///   place (observable for e.g. an `Int(1)` key later duplicated by
-///   `Float(1.0)`), and a non-match appends, preserving
-///   first-occurrence order.
-fn map_fold_indexed(pairs: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>, Vec<(Value, Value)>> {
+///   `Float(1.0)`), and a non-match writes at the compacted cursor
+///   `w`, preserving first-occurrence order.
+///
+/// In-place mechanics mirror `map_checked_linear`: each pair is taken
+/// by index with `mem::replace` (a `Value::None` placeholder is left
+/// behind), the hash index maps to compacted positions in
+/// `pairs[..w]`, a hit drops the taken duplicate after replacing the
+/// value at its compacted position, and a miss writes the taken pair
+/// at `pairs[w]`. The final `truncate(w)` drops only placeholders;
+/// capacity is retained exactly as in the linear fold.
+fn map_fold_indexed(mut pairs: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>, Vec<(Value, Value)>> {
     let mut hashes: Vec<u64> = Vec::with_capacity(pairs.len());
     for (key, _) in &pairs {
         match value_equality_hash(key) {
@@ -1472,23 +1522,26 @@ fn map_fold_indexed(pairs: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>, V
             None => return Err(pairs),
         }
     }
-    let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
-    // Temporary index: first built index per key hash inline, with a
-    // collision side-list only for hashes shared by distinct keys
+    // Temporary index: first compacted index per key hash inline, with
+    // a collision side-list only for hashes shared by distinct keys
     // (equal keys share a hash but fold onto the first index, so the
     // side list stays empty in the overwhelmingly common case).
-    // Scanning [first, ...collisions] visits candidates in built
+    // Scanning [first, ...collisions] visits candidates in compacted
     // (insertion) order, matching map_position's first-match rule.
     let mut first_index: HashMap<u64, usize> = HashMap::with_capacity(pairs.len());
     let mut collision_index: HashMap<u64, Vec<usize>> = HashMap::new();
-    for ((key, value), hash) in pairs.into_iter().zip(hashes) {
+    let mut w = 0usize;
+    for i in 0..pairs.len() {
+        let hash = hashes[i];
+        let (key, value) =
+            std::mem::replace(&mut pairs[i], (Value::None, Value::None));
         let mut matched: Option<usize> = None;
         if let Some(&first) = first_index.get(&hash) {
-            if built[first].0 == key {
+            if pairs[first].0 == key {
                 matched = Some(first);
             } else if let Some(candidates) = collision_index.get(&hash) {
                 for &pos in candidates {
-                    if built[pos].0 == key {
+                    if pairs[pos].0 == key {
                         matched = Some(pos);
                         break;
                     }
@@ -1496,9 +1549,11 @@ fn map_fold_indexed(pairs: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>, V
             }
         }
         match matched {
-            Some(pos) => built[pos].1 = value,
+            Some(pos) => {
+                pairs[pos].1 = value;
+            }
             None => {
-                let pos = built.len();
+                let pos = w;
                 match first_index.entry(hash) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         entry.insert(pos);
@@ -1507,11 +1562,13 @@ fn map_fold_indexed(pairs: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>, V
                         collision_index.entry(hash).or_default().push(pos);
                     }
                 }
-                built.push((key, value));
+                pairs[w] = (key, value);
+                w += 1;
             }
         }
     }
-    Ok(built)
+    pairs.truncate(w);
+    Ok(pairs)
 }
 #[cfg(test)]
 mod tests {
