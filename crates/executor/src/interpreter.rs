@@ -342,6 +342,10 @@ pub struct Interpreter {
     next_channel_id: u64,
     channel_wakes: OnceLock<Arc<vm::ChannelWakeQueue>>,
     vm_protos: Vec<Rc<vm::Proto>>,
+    /// Cached per-type field-order indexes for record/enum construction
+    /// (#43); built once per type allocation and keyed by that allocation
+    /// (weakly, so no type is kept alive by the cache).
+    construct_index_cache: vm::ConstructIndexCache,
     /// Shared empty captures slice reused by frames and capture-free
     /// closures so frame recycling/closure creation does not allocate a
     /// fresh empty `Rc` every time.
@@ -456,6 +460,7 @@ impl Interpreter {
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
             vm_protos: Vec::new(),
+            construct_index_cache: vm::ConstructIndexCache::new(),
             empty_captures: Rc::from(Vec::<Option<Value>>::new()),
             shared_program_cache: None,
             vm_frames: Vec::new(),

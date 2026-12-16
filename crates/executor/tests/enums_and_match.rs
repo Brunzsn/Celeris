@@ -610,3 +610,184 @@ fn module_enum_identity_and_privacy() {
     assert_eq!(v.repr(), "9");
 }
 
+#[test]
+fn record_construction_error_precedence_and_ordering_43() {
+    // #43: duplicate/unknown/missing errors and storage ordering for
+    // records, including the interleaved precedence between them.
+    let pre = "record Point { x, y }\n";
+    assert_eq!(ok(&format!("{pre}Point {{ y: 2, x: 1 }}")).repr(), "Point { x: 1, y: 2 }");
+    let kind_msg = |body: &str| -> String {
+        let src = format!(
+            "{pre}r = ''\ntry {{ p = Point {} }} catch e {{ r = e.kind + ':' + e.message }}\nr",
+            body
+        );
+        string(&src)
+    };
+    // Duplicate (kind value), wherever the repeat appears.
+    assert_eq!(kind_msg("{ x: 1, x: 2, y: 3 }"), "value:duplicate field 'x' in record Point");
+    assert_eq!(kind_msg("{ x: 1, y: 2, x: 3 }"), "value:duplicate field 'x' in record Point");
+    // Unknown field (kind key for records).
+    assert_eq!(kind_msg("{ x: 1, y: 2, z: 3 }"), "key:record Point has no field 'z'");
+    // Missing field (kind value): first missing in declaration order.
+    assert_eq!(kind_msg("{ x: 1 }"), "value:missing field 'y' for record Point");
+    assert_eq!(kind_msg("{ y: 2 }"), "value:missing field 'x' for record Point");
+    assert_eq!(kind_msg("{}"), "value:missing field 'x' for record Point");
+    // Supplied-field validation (unknown/duplicate) precedes missing.
+    assert_eq!(kind_msg("{ x: 1, z: 2 }"), "key:record Point has no field 'z'");
+    assert_eq!(kind_msg("{ x: 1, x: 2 }"), "value:duplicate field 'x' in record Point");
+    // Interleaving in supplied order: an earlier duplicate beats a
+    // later unknown, and an earlier unknown beats a later duplicate.
+    assert_eq!(kind_msg("{ x: 1, x: 2, z: 3 }"), "value:duplicate field 'x' in record Point");
+    assert_eq!(kind_msg("{ z: 1, x: 2, x: 3 }"), "key:record Point has no field 'z'");
+    // A repeated unknown name reports unknown (first occurrence).
+    assert_eq!(kind_msg("{ z: 1, z: 2 }"), "key:record Point has no field 'z'");
+    // Dynamic heads (alias / holder map) keep the declared type name
+    // in errors and declaration order in stored values.
+    assert_eq!(
+        ok(&format!("{pre}Alias = Point\nAlias {{ y: 2, x: 1 }}")).repr(),
+        "Point { x: 1, y: 2 }"
+    );
+    assert!(err(&format!("{pre}Alias = Point\nAlias {{ x: 1 }}"))
+        .contains("missing field 'y' for record Point"));
+    assert_eq!(
+        ok(&format!("{pre}holders = {{\"Point\": Point}}\nholders.Point {{ y: 2, x: 1 }}")).repr(),
+        "Point { x: 1, y: 2 }"
+    );
+}
+
+#[test]
+fn enum_construction_error_precedence_and_ordering_43() {
+    // #43: duplicate/unknown/missing errors and storage ordering for
+    // enum variants, including precedence and dynamic heads.
+    assert_eq!(
+        ok(&format!("{SHAPE}Shape.Rect {{ height: 3, width: 2 }}")).repr(),
+        "Shape.Rect { width: 2, height: 3 }"
+    );
+    let kind_msg = |expr: &str| -> String {
+        let src = format!(
+            "{SHAPE}r = ''\ntry {{ v = {} }} catch e {{ r = e.kind + ':' + e.message }}\nr",
+            expr
+        );
+        string(&src)
+    };
+    // Duplicate (kind value), preceding missing fill.
+    assert_eq!(
+        kind_msg("Shape.Rect { width: 1, width: 2 }"),
+        "value:duplicate field 'width' in variant Shape.Rect"
+    );
+    // Unknown field (kind type for variants), preceding missing.
+    assert_eq!(
+        kind_msg("Shape.Rect { width: 1, depth: 2 }"),
+        "type:variant Shape.Rect has no field 'depth'"
+    );
+    // Missing (kind value): first missing in declaration order.
+    assert_eq!(
+        kind_msg("Shape.Rect { height: 2 }"),
+        "value:missing field 'width' for variant Shape.Rect"
+    );
+    assert_eq!(
+        kind_msg("Shape.Rect {}"),
+        "value:missing field 'width' for variant Shape.Rect"
+    );
+    // Interleaving in supplied order, as for records.
+    assert_eq!(
+        kind_msg("Shape.Rect { depth: 1, width: 1, width: 2 }"),
+        "type:variant Shape.Rect has no field 'depth'"
+    );
+    assert_eq!(
+        kind_msg("Shape.Rect { width: 1, width: 2, depth: 3 }"),
+        "value:duplicate field 'width' in variant Shape.Rect"
+    );
+    // A repeated unknown name reports unknown, not duplicate.
+    assert_eq!(
+        kind_msg("Shape.Circle { r: 1, r: 2 }"),
+        "type:variant Shape.Circle has no field 'r'"
+    );
+    // Unknown variant (kind type) precedes every field check.
+    assert_eq!(
+        kind_msg("Shape.Square { radius: 1 }"),
+        "type:enum Shape has no variant 'Square'"
+    );
+    assert_eq!(
+        kind_msg("Shape.Square { bad: 1, bad: 2 }"),
+        "type:enum Shape has no variant 'Square'"
+    );
+    // Dynamic heads (alias / holder map) keep declaration order.
+    assert_eq!(
+        ok(&format!("{SHAPE}E = Shape\nE.Rect {{ height: 3, width: 2 }}")).repr(),
+        "Shape.Rect { width: 2, height: 3 }"
+    );
+    assert_eq!(
+        ok(&format!(
+            "{SHAPE}shapes = {{\"Shape\": Shape}}\nshapes.Shape.Rect {{ height: 3, width: 2 }}"
+        ))
+        .repr(),
+        "Shape.Rect { width: 2, height: 3 }"
+    );
+    assert!(err(&format!("{SHAPE}E = Shape\nE.Rect {{ width: 1 }}"))
+        .contains("missing field 'height' for variant Shape.Rect"));
+}
+
+#[test]
+fn wide_record_construction_in_loop_43() {
+    // #43 scaling, deterministic (no wall-clock assertion): a 160-field
+    // record supplied in reverse declaration order, constructed 2000
+    // times in a loop. Indexed slot filling costs one hash lookup per
+    // supplied field; the previous validation/reordering rescanned the
+    // supplied and declared fields per field (O(F^2) per construction).
+    const F: usize = 160;
+    const ITERS: usize = 2000;
+    let fields: Vec<String> = (0..F).map(|i| format!("f{i}")).collect();
+    let decl = format!("record Wide {{ {} }}\n", fields.join(", "));
+    let supplied: Vec<String> = (0..F)
+        .rev()
+        .map(|i| format!("{}: {}", fields[i], i))
+        .collect();
+    let expected_repr = format!(
+        "Wide {{ {} }}",
+        (0..F)
+            .map(|i| format!("{}: {}", fields[i], i))
+            .collect::<Vec<_>>().join(", ")
+    );
+    let src = format!(
+        "{decl}total = 0\ni = 0\nwhile i < {ITERS} {{\n  w = Wide {{ {} }}\n  total += w.f0 + w.f{}\n  i += 1\n}}\n[total, w]",
+        supplied.join(", "),
+        F - 1
+    );
+    assert_eq!(
+        ok(&src).repr(),
+        format!("[{}, {}]", ITERS * (F - 1), expected_repr)
+    );
+}
+
+#[test]
+fn wide_enum_construction_in_loop_43() {
+    // #43 scaling, deterministic (no wall-clock assertion): the wide
+    // variant sits behind 200 dummy variants, so the per-construction
+    // variant lookup plus the 120-field validation/reordering run
+    // 2000 times; both must stay indexed/linear instead of rescanning
+    // the variant list and fields per construction.
+    const V: usize = 200;
+    const F: usize = 120;
+    const ITERS: usize = 2000;
+    let mut variants: Vec<String> = (0..V).map(|i| format!("V{i} {{ x }}")).collect();
+    let fields: Vec<String> = (0..F).map(|i| format!("f{i}")).collect();
+    variants.push(format!("Wide {{ {} }}", fields.join(", ")));
+    let decl = format!("enum Big {{ {} }}\n", variants.join(", "));
+    let supplied: Vec<String> = (0..F)
+        .rev()
+        .map(|i| format!("{}: {}", fields[i], i))
+        .collect();
+    let expected_repr = format!(
+        "Big.Wide {{ {} }}",
+        (0..F)
+            .map(|i| format!("{}: {}", fields[i], i))
+            .collect::<Vec<_>>().join(", ")
+    );
+    let src = format!(
+        "{decl}total = 0\ni = 0\nwhile i < {ITERS} {{\n  e = Big.Wide {{ {} }}\n  total += 1\n  i += 1\n}}\n[total, e]",
+        supplied.join(", ")
+    );
+    assert_eq!(ok(&src).repr(), format!("[{ITERS}, {expected_repr}]"));
+}
+
