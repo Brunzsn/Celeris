@@ -289,28 +289,16 @@ fn captured_mutation_error(line: usize, name: &str) -> RuntimeError {
     err_kind(line, "immutable", format!("cannot mutate captured binding '{}' (captured by value; use a cell)", name))
 }
 
-#[derive(Clone)]
-enum Segment { Index(Value), Key(String) }
-
-/// Borrowed view of a [`Segment`] for place traversal (#88): key
-/// segments borrow the compiled name (proto `SegmentDesc` metadata or
-/// an owned `Segment`) instead of cloning it into a fresh segment or a
-/// temporary `Value::Str` map key, so map dot access allocates no
-/// temporary key name. Index segments borrow the already-resolved key
-/// value. The borrowed key is never stored in the traversed value.
+/// Borrowed view of a place segment for traversal (#88, #98): key
+/// segments borrow the compiled name (proto `SegmentDesc` metadata)
+/// instead of cloning it into a fresh segment or a temporary
+/// `Value::Str` map key, so map dot access allocates no temporary key
+/// name. Index segments borrow the already-resolved key value. The
+/// borrowed key is never stored in the traversed value.
 #[derive(Clone, Copy)]
 enum SegRef<'a> {
     Index(&'a Value),
     Key(&'a str),
-}
-
-impl<'a> From<&'a Segment> for SegRef<'a> {
-    fn from(seg: &'a Segment) -> Self {
-        match seg {
-            Segment::Index(key) => SegRef::Index(key),
-            Segment::Key(name) => SegRef::Key(name),
-        }
-    }
 }
 
 /// One channel tracked by this isolate (SPEC 10.7): the strong shared
@@ -2181,7 +2169,7 @@ impl Interpreter {
             self.register_cells_deep(arg);
         }
         let callee = callback.resolve().map_err(|e| host_err(line, &e))?;
-        self.call_value(&callee, args.to_vec(), line)
+        self.call_value_slice(&callee, args, line)
     }
 
     fn host_context(&mut self, line: usize) -> EngineHostContext<'_> {
@@ -2200,6 +2188,9 @@ impl Interpreter {
                 // returned lazy task starts. Keywords were rejected by
                 // the caller paths before dispatch (positional-only).
                 for arg in args { self.register_cells_deep(arg); }
+                // Owned copy required (#98 audit): the lazy task outlives
+                // this call and runs the producer only when started, so
+                // the argument slice cannot be borrowed into it.
                 return Ok(self.engine_make_async_host_method_task(receiver.clone(), method.to_string(), args.to_vec(), line));
             }
         }
@@ -2342,13 +2333,42 @@ impl Interpreter {
         }
     }
 
+    /// Keywords-free module-export call on a borrowed positional slice
+    /// (#98): the common dispatch shape (no keyword arguments) avoids
+    /// materializing an `EvaluatedArgs` Vec at the module boundary. The
+    /// slice is caller-owned storage external to the interpreter, so
+    /// callee execution (`&mut self`) cannot mutate it; VM callees clone
+    /// the headers into frame registers, native/builtin callees consume
+    /// the slice directly, and lazy async native callees still copy into
+    /// owned task args inside `call_native_function_slice`.
+    fn call_module_export_value_slice(&mut self, receiver: &Value, name: &str, args: &[Value], line: usize) -> IResult<Value> {
+        let mv = match receiver {
+            Value::Module(mv) => mv.clone(),
+            _ => unreachable!("call_module_export_value_slice on non-module"),
+        };
+        if let Some(env) = self.modules.get(mv.id) {
+            if let Some(v) = env.exports.get(name) {
+                let v = v.clone();
+                return self.call_value_slice(&v, args, line);
+            }
+        }
+        if name.starts_with('_') {
+            Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
+        } else {
+            Err(err_kind(line, "key", format!("module '{}' has no exported name '{}': module has no method '{}'", mv.display, name, name)))
+        }
+    }
+
     fn sorted_items(&mut self, items: &[Value], args: &[Value], line: usize) -> IResult<Vec<Value>> {
         let mut keys: Vec<Value> = Vec::with_capacity(items.len());
         if args.is_empty() {
             keys.extend(items.iter().cloned());
         } else {
             for item in items {
-                keys.push(self.call_value(&args[0], vec![item.clone()], line)?);
+                // Stack temp (#98): the comparator clones the header
+                // into its frame registers; no argument Vec materializes.
+                let arg = [item.clone()];
+                keys.push(self.call_value_slice(&args[0], &arg, line)?);
             }
         }
         // Keys must be mutually comparable in our ordering (all numbers, all
@@ -2747,7 +2767,7 @@ impl Interpreter {
         for arg in args {
             self.register_cells_deep(arg);
         }
-        let result = self.call_value(func, args.to_vec(), 0).map_err(HostError::from);
+        let result = self.call_value_slice(func, args, 0).map_err(HostError::from);
         if let Ok(value) = &result {
             self.register_cells_deep(value);
         }
@@ -2782,26 +2802,52 @@ impl Interpreter {
         result
     }
 
-    /// Positional-only internal call (e.g. a `sort` key function): omitted
+    /// Positional-only internal call on a borrowed argument slice
+    /// (host callbacks, `call_function`, `sort` keys; #98): omitted
     /// optional parameters take their call-time defaults normally (§6.3).
-    fn call_value(&mut self, func: &Value, args: Vec<Value>, line: usize) -> IResult<Value> {
-        self.call_value_with_args(func, EvaluatedArgs { positional: args, keywords: Vec::new() }, line)
+    ///
+    /// Borrow safety: `args` is caller-owned storage external to this
+    /// interpreter (a frame-local stack array or Vec, a host-owned slice
+    /// passed to `HostContext::call`/`invoke`, or a Rust caller's slice),
+    /// so executing the callee with `&mut self` cannot mutate or
+    /// reallocate it — no reference to that storage escapes into
+    /// interpreter state. VM callees clone each header into frame
+    /// registers (async VM callees build their task frame eagerly, so
+    /// the task never borrows the slice); native callees consume the
+    /// slice synchronously, except lazy async natives, which copy into
+    /// owned task args inside `call_native_function_slice` (required,
+    /// since that task outlives this call).
+    fn call_value_slice(&mut self, func: &Value, args: &[Value], line: usize) -> IResult<Value> {
+        match func {
+            Value::VmFunction(f) => {
+                let f = f.clone();
+                self.call_vm_function_with_args(f, args, &[], line)
+            }
+            Value::NativeFunction(nf) => self.call_native_function_slice(nf, args, line),
+            Value::Builtin(name) => {
+                call_builtin_on_stdio(&mut self.stdio, name.as_str(), args, line, &self.script_args)
+            }
+            Value::BuiltinRef(name) => {
+                call_builtin_on_stdio(&mut self.stdio, name, args, line, &self.script_args)
+            }
+            other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
+        }
     }
 
-    fn call_builtin_value(&mut self, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
+    fn call_builtin_value(&mut self, name: &str, positional: &[Value], keywords: &[(String, Value)], line: usize) -> IResult<Value> {
         // Builtins are positional-only; keywords are rejected before the
         // arity check (SPEC §6.3, §8; kind "arity", §11.4).
-        if !args.keywords.is_empty() {
+        if !keywords.is_empty() {
             return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
         }
-        call_builtin_on_stdio(&mut self.stdio, name, &args.positional, line, &self.script_args)
+        call_builtin_on_stdio(&mut self.stdio, name, positional, line, &self.script_args)
     }
 
     fn call_value_with_args(&mut self, func: &Value, args: EvaluatedArgs, line: usize) -> IResult<Value> {
         match func {
             Value::VmFunction(f) => {
                 let f = f.clone();
-                self.call_vm_function_with_args(f, args, line)
+                self.call_vm_function_with_args(f, &args.positional, &args.keywords, line)
             }
             Value::NativeFunction(nf) => {
                 if !args.keywords.is_empty() {
@@ -2809,8 +2855,8 @@ impl Interpreter {
                 }
                 self.call_native_function_slice(nf, &args.positional, line)
             }
-            Value::Builtin(name) => self.call_builtin_value(name.as_str(), args, line),
-            Value::BuiltinRef(name) => self.call_builtin_value(name, args, line),
+            Value::Builtin(name) => self.call_builtin_value(name.as_str(), &args.positional, &args.keywords, line),
+            Value::BuiltinRef(name) => self.call_builtin_value(name, &args.positional, &args.keywords, line),
             other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
     }
@@ -2856,7 +2902,7 @@ impl HostContext for EngineHostContext<'_> {
         for arg in args {
             self.interp.register_cells_deep(arg);
         }
-        let result = self.interp.call_value(callee, args.to_vec(), self.line).map_err(|e| HostError::from(e));
+        let result = self.interp.call_value_slice(callee, args, self.line).map_err(|e| HostError::from(e));
         if let Ok(value) = &result {
             self.interp.register_cells_deep(value);
             self.interp.host_return_safepoint();
