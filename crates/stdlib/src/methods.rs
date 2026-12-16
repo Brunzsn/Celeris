@@ -77,8 +77,8 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
         }
         "extend" => {
             arity("extend()", args, &[1], line)?;
-            let extra = match &args[0] { Value::List(items) => (**items).clone(), other => return Err(err_kind(line, "type", format!("extend() expects a list, got {}", other.type_name()))) };
-            receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.extend(extra);
+            let extra: &[Value] = match &args[0] { Value::List(items) => items.as_slice(), other => return Err(err_kind(line, "type", format!("extend() expects a list, got {}", other.type_name()))) };
+            receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.extend_from_slice(extra);
             Ok(Value::None)
         }
         "pop" => {
@@ -179,37 +179,54 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
     }
 }
 
+fn bytes_find(data: &[u8], arg: &Value, line: usize, method: &str) -> IResult<Option<usize>> {
+    // bytes_find_arg takes an owned wrong-type message; formatting it
+    // (and type_name) eagerly would allocate on every valid call. The
+    // type check here mirrors bytes_find_arg's match exactly, so the
+    // empty message is never used and byte-range errors still come
+    // from to_byte inside bytes_find_arg with identical messages.
+    match arg {
+        Value::Bytes(_) | Value::Number(_) => bytes_find_arg(data, arg, line, String::new()),
+        other => Err(err_kind(line, "type", format!("{}() argument must be a byte integer or bytes, got {}", method, other.type_name()))),
+    }
+}
+
 fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     match method {
         "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.bytes_items().unwrap().len() as i64)) }
         "get" => {
             arity("get()", args, &[1], line)?;
-            let data = receiver.bytes_items().unwrap().clone();
+            let data = receiver.bytes_items().unwrap();
             let pos = resolve_index(&args[0], data.len(), line)?;
             Ok(Value::int(i64::from(data[pos])))
         }
         "contains" => {
             arity("contains()", args, &[1], line)?;
-            let data = receiver.bytes_items().unwrap().clone();
-            let found = bytes_find_arg(&data, &args[0], line, format!("contains() argument must be a byte integer or bytes, got {}", args[0].type_name()))?;
+            let data = receiver.bytes_items().unwrap();
+            let found = bytes_find(data, &args[0], line, "contains")?;
             Ok(Value::Bool(found.is_some()))
         }
         "find" => {
             arity("find()", args, &[1], line)?;
-            let data = receiver.bytes_items().unwrap().clone();
-            let found = bytes_find_arg(&data, &args[0], line, format!("find() argument must be a byte integer or bytes, got {}", args[0].type_name()))?;
+            let data = receiver.bytes_items().unwrap();
+            let found = bytes_find(data, &args[0], line, "find")?;
             Ok(Value::int(found.map(|i| i as i64).unwrap_or(-1)))
         }
         "hex" => {
             arity("hex()", args, &[0], line)?;
-            let mut out = String::with_capacity(receiver.bytes_items().unwrap().len() * 2);
-            for b in receiver.bytes_items().unwrap().iter() { out.push_str(&format!("{:02x}", b)); }
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let data = receiver.bytes_items().unwrap();
+            let mut out = String::with_capacity(data.len() * 2);
+            for &b in data.iter() {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
             Ok(Value::str(out))
         }
         "decode" => {
             arity("decode()", args, &[0], line)?;
-            let data = receiver.bytes_items().unwrap().clone();
-            match std::str::from_utf8(&data) {
+            let data = receiver.bytes_items().unwrap();
+            match std::str::from_utf8(data) {
                 Ok(s) => Ok(Value::str(s.to_string())),
                 Err(e) => Err(err_kind(line, "value", format!("invalid UTF-8 at byte {}", e.valid_up_to()))),
             }
@@ -226,8 +243,8 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
         }
         "extend" => {
             arity("extend()", args, &[1], line)?;
-            let extra = match &args[0] { Value::Bytes(data) => (**data).clone(), other => return Err(err_kind(line, "type", format!("extend() expects bytes, got {}", other.type_name()))) };
-            receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.extend(extra);
+            let extra: &[u8] = match &args[0] { Value::Bytes(data) => data.as_slice(), other => return Err(err_kind(line, "type", format!("extend() expects bytes, got {}", other.type_name()))) };
+            receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.extend_from_slice(extra);
             Ok(Value::None)
         }
         "pop" => {
@@ -251,11 +268,16 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
     }
 }
 
+fn need_str<'a>(v: &'a Value, what: &str, line: usize) -> IResult<&'a str> {
+    match v { Value::Str(s) => Ok(s.as_str()), other => Err(err_kind(line, "type", format!("{} must be a string, got {}", what, other.type_name()))) }
+}
+
 fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
-    let text = match receiver { Value::Str(s) => (**s).clone(), _ => unreachable!() };
-    let need_str = |v: &Value, what: &str| -> IResult<String> {
-        match v { Value::Str(s) => Ok((**s).clone()), other => Err(err_kind(line, "type", format!("{} must be a string, got {}", what, other.type_name()))) }
-    };
+    // Borrow the receiver and string arguments: read-only methods
+    // (length/contains/find/starts_with/ends_with) must not copy the
+    // payload per call. Allocation happens only for the new value a
+    // transforming method returns (upper/lower/strip/split/replace/join).
+    let text: &str = match receiver { Value::Str(s) => s.as_str(), _ => unreachable!() };
     match method {
         "upper" => { arity("upper()", args, &[0], line)?; Ok(Value::str(text.to_uppercase())) }
         "lower" => { arity("lower()", args, &[0], line)?; Ok(Value::str(text.to_lowercase())) }
@@ -268,34 +290,49 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
             if args.is_empty() {
                 Ok(Value::list(text.split_whitespace().map(|p| Value::str(p.to_string())).collect()))
             } else {
-                let sep = need_str(&args[0], "split() separator")?;
+                let sep = need_str(&args[0], "split() separator", line)?;
                 if sep.is_empty() { return Err(err_kind(line, "value", "split() separator must not be empty")); }
-                Ok(Value::list(text.split(&sep).map(|p| Value::str(p.to_string())).collect()))
+                Ok(Value::list(text.split(sep).map(|p| Value::str(p.to_string())).collect()))
             }
         }
         "join" => {
             arity("join()", args, &[1], line)?;
             match &args[0] {
                 Value::List(items) => {
-                    let parts: Vec<String> = items.iter().map(|v| match v { Value::Str(s) => (**s).clone(), other => format!("{}", other) }).collect();
-                    Ok(Value::str(parts.join(&text)))
+                    // Build the result in one allocation-sized String:
+                    // borrow string elements instead of cloning each into
+                    // a temporary Vec<String>; only non-string elements
+                    // are formatted (their Display text is inherent).
+                    let mut cap = text.len().saturating_mul(items.len().saturating_sub(1));
+                    for v in items.iter() {
+                        if let Value::Str(s) = v { cap = cap.saturating_add(s.len()); }
+                    }
+                    let mut out = String::with_capacity(cap);
+                    for (i, v) in items.iter().enumerate() {
+                        if i > 0 { out.push_str(text); }
+                        match v {
+                            Value::Str(s) => out.push_str(s.as_str()),
+                            other => out.push_str(&format!("{}", other)),
+                        }
+                    }
+                    Ok(Value::str(out))
                 }
                 other => Err(err_kind(line, "type", format!("join() expects a list, got {}", other.type_name()))),
             }
         }
         "replace" => {
             arity("replace()", args, &[2], line)?;
-            let from = need_str(&args[0], "replace() first argument")?;
-            let to = need_str(&args[1], "replace() second argument")?;
-            Ok(Value::str(text.replace(&from, &to)))
+            let from = need_str(&args[0], "replace() first argument", line)?;
+            let to = need_str(&args[1], "replace() second argument", line)?;
+            Ok(Value::str(text.replace(from, to)))
         }
-        "contains" => { arity("contains()", args, &[1], line)?; Ok(Value::Bool(text.contains(&need_str(&args[0], "contains() argument")?))) }
-        "starts_with" => { arity("starts_with()", args, &[1], line)?; Ok(Value::Bool(text.starts_with(&need_str(&args[0], "starts_with() argument")?))) }
-        "ends_with" => { arity("ends_with()", args, &[1], line)?; Ok(Value::Bool(text.ends_with(&need_str(&args[0], "ends_with() argument")?))) }
+        "contains" => { arity("contains()", args, &[1], line)?; Ok(Value::Bool(text.contains(need_str(&args[0], "contains() argument", line)?))) }
+        "starts_with" => { arity("starts_with()", args, &[1], line)?; Ok(Value::Bool(text.starts_with(need_str(&args[0], "starts_with() argument", line)?))) }
+        "ends_with" => { arity("ends_with()", args, &[1], line)?; Ok(Value::Bool(text.ends_with(need_str(&args[0], "ends_with() argument", line)?))) }
         "find" => {
             arity("find()", args, &[1], line)?;
-            let needle = need_str(&args[0], "find() argument")?;
-            match text.find(&needle) {
+            let needle = need_str(&args[0], "find() argument", line)?;
+            match text.find(needle) {
                 Some(byte) => Ok(Value::int(text[..byte].chars().count() as i64)),
                 None => Ok(Value::int(-1)),
             }
@@ -396,5 +433,116 @@ mod tests {
         // Executor-only async methods still refuse direct callers.
         let err = call_method_on_value(&mut rendezvous, "send", &[Value::int(1)], 1).unwrap_err();
         assert_eq!(err.kind, "host");
+    }
+
+    #[test]
+    fn string_readonly_methods_preserve_unicode_errors_and_receiver() {
+        // #44: read-only methods borrow the receiver/argument instead of
+        // cloning them per call; Unicode char semantics and exact error
+        // messages are unchanged, and transforming methods still return
+        // correctly owned new values.
+        let mut receiver = Value::str("héllo \u{1f30d} héllo");
+        let saved = match &receiver { Value::Str(s) => s.clone(), _ => panic!("string receiver") };
+        assert_eq!(call_method_on_value(&mut receiver, "length", &[], 1).unwrap(), Value::int(13));
+        assert_eq!(call_method_on_value(&mut receiver, "find", &[Value::str("\u{1f30d}")], 1).unwrap(), Value::int(6));
+        assert_eq!(call_method_on_value(&mut receiver, "find", &[Value::str("z")], 1).unwrap(), Value::int(-1));
+        assert_eq!(call_method_on_value(&mut receiver, "contains", &[Value::str("llo \u{1f30d}")], 1).unwrap(), Value::Bool(true));
+        assert_eq!(call_method_on_value(&mut receiver, "starts_with", &[Value::str("hé")], 1).unwrap(), Value::Bool(true));
+        assert_eq!(call_method_on_value(&mut receiver, "ends_with", &[Value::str("héllo")], 1).unwrap(), Value::Bool(true));
+        assert_eq!(call_method_on_value(&mut receiver, "ends_with", &[Value::str("bye")], 1).unwrap(), Value::Bool(false));
+        match &receiver { Value::Str(s) => assert!(Rc::ptr_eq(&saved, s)), _ => panic!("string receiver") }
+        // Transforming methods allocate only their result values.
+        assert_eq!(call_method_on_value(&mut receiver, "replace", &[Value::str("é"), Value::str("e")], 1).unwrap(), Value::str("hello \u{1f30d} hello"));
+        assert_eq!(call_method_on_value(&mut receiver, "upper", &[], 1).unwrap(), Value::str("HÉLLO \u{1f30d} HÉLLO"));
+        let mut spaced = Value::str("  hi  ");
+        assert_eq!(call_method_on_value(&mut spaced, "strip", &[], 1).unwrap(), Value::str("hi"));
+        let mut csv = Value::str("a,,b");
+        assert_eq!(call_method_on_value(&mut csv, "split", &[Value::str(",")], 1).unwrap(), Value::list(vec![Value::str("a"), Value::str(""), Value::str("b")]));
+        let mut comma = Value::str(",");
+        let joined = call_method_on_value(&mut comma, "join", &[Value::list(vec![Value::str("a"), Value::int(1), Value::Bool(true), Value::None, Value::str("b")])], 1).unwrap();
+        assert_eq!(joined, Value::str("a,1,true,none,b"));
+        for (method, args, msg) in [
+            ("contains", vec![Value::int(1)], "contains() argument must be a string, got number"),
+            ("starts_with", vec![Value::int(1)], "starts_with() argument must be a string, got number"),
+            ("ends_with", vec![Value::int(1)], "ends_with() argument must be a string, got number"),
+            ("find", vec![Value::int(1)], "find() argument must be a string, got number"),
+            ("split", vec![Value::int(1)], "split() separator must be a string, got number"),
+        ] {
+            let e = call_method_on_value(&mut receiver, method, &args, 7).unwrap_err();
+            assert_eq!(e.kind, "type", "{method}");
+            assert_eq!(e.msg, msg, "{method}");
+            assert_eq!(e.line, 7, "{method}");
+        }
+        let e = call_method_on_value(&mut receiver, "split", &[Value::str("")], 1).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("value", "split() separator must not be empty"));
+        let e = call_method_on_value(&mut receiver, "replace", &[Value::int(1), Value::str("y")], 1).unwrap_err();
+        assert_eq!(e.msg, "replace() first argument must be a string, got number");
+        let e = call_method_on_value(&mut receiver, "replace", &[Value::str("y"), Value::int(1)], 1).unwrap_err();
+        assert_eq!(e.msg, "replace() second argument must be a string, got number");
+        let e = call_method_on_value(&mut receiver, "join", &[Value::str("ab")], 1).unwrap_err();
+        assert_eq!(e.msg, "join() expects a list, got string");
+        let e = call_method_on_value(&mut receiver, "foo", &[], 1).unwrap_err();
+        assert_eq!(e.msg, "string has no method 'foo'");
+    }
+
+    #[test]
+    fn bytes_readonly_methods_borrow_and_preserve_errors() {
+        let mut receiver = Value::bytes("héllo".as_bytes().to_vec());
+        let saved = match &receiver { Value::Bytes(b) => b.clone(), _ => panic!("bytes receiver") };
+        assert_eq!(call_method_on_value(&mut receiver, "length", &[], 1).unwrap(), Value::int(6));
+        assert_eq!(call_method_on_value(&mut receiver, "get", &[Value::int(1)], 1).unwrap(), Value::int(0xc3));
+        assert_eq!(call_method_on_value(&mut receiver, "get", &[Value::int(-1)], 1).unwrap(), Value::int(111));
+        assert_eq!(call_method_on_value(&mut receiver, "contains", &[Value::int(0xc3)], 1).unwrap(), Value::Bool(true));
+        assert_eq!(call_method_on_value(&mut receiver, "contains", &[Value::bytes("é".as_bytes().to_vec())], 1).unwrap(), Value::Bool(true));
+        assert_eq!(call_method_on_value(&mut receiver, "find", &[Value::bytes(b"llo".to_vec())], 1).unwrap(), Value::int(3));
+        assert_eq!(call_method_on_value(&mut receiver, "find", &[Value::int(255)], 1).unwrap(), Value::int(-1));
+        assert_eq!(call_method_on_value(&mut receiver, "hex", &[], 1).unwrap(), Value::str("68c3a96c6c6f"));
+        assert_eq!(call_method_on_value(&mut receiver, "decode", &[], 1).unwrap(), Value::str("héllo"));
+        match &receiver { Value::Bytes(b) => assert!(Rc::ptr_eq(&saved, b)), _ => panic!("bytes receiver") }
+        let mut edge = Value::bytes(vec![0, 15, 16, 255, 171]);
+        assert_eq!(call_method_on_value(&mut edge, "hex", &[], 1).unwrap(), Value::str("000f10ffab"));
+        let e = call_method_on_value(&mut receiver, "get", &[Value::int(99)], 3).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("index", "index out of bounds: 99 (length 6)", 3));
+        let e = call_method_on_value(&mut receiver, "contains", &[Value::str("x")], 1).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("type", "contains() argument must be a byte integer or bytes, got string"));
+        let e = call_method_on_value(&mut receiver, "find", &[Value::None], 1).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("type", "find() argument must be a byte integer or bytes, got none"));
+        let e = call_method_on_value(&mut receiver, "contains", &[Value::int(256)], 1).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("value", "byte value must be in 0..255"));
+        let e = call_method_on_value(&mut receiver, "find", &[Value::float(1.5)], 1).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("value", "byte must be an integer"));
+        let mut invalid = Value::bytes(vec![b'a', 0xff]);
+        let e = call_method_on_value(&mut invalid, "decode", &[], 1).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("value", "invalid UTF-8 at byte 1"));
+    }
+
+    #[test]
+    fn bytes_and_list_extend_borrowed_arg_keeps_cow_and_self_alias() {
+        // extend() borrows the argument slice; Rc::make_mut in the
+        // mutating path still clones a shared receiver first, so an
+        // aliased source stays intact and self-extension doubles.
+        let original = Value::bytes(b"hi".to_vec());
+        let mut copy = original.clone();
+        call_method_on_value(&mut copy, "extend", &[Value::bytes(b"!".to_vec())], 1).unwrap();
+        assert_eq!(copy.bytes_items().unwrap().as_slice(), b"hi!");
+        assert_eq!(original.bytes_items().unwrap().as_slice(), b"hi");
+        let mut own = Value::bytes(b"ab".to_vec());
+        let arg = own.clone();
+        call_method_on_value(&mut own, "extend", &[arg], 1).unwrap();
+        assert_eq!(own.bytes_items().unwrap().as_slice(), b"abab");
+        let e = call_method_on_value(&mut own, "extend", &[Value::str("x")], 1).unwrap_err();
+        assert_eq!(e.msg, "extend() expects bytes, got string");
+
+        let original = Value::list(vec![Value::int(1), Value::int(2)]);
+        let mut copy = original.clone();
+        call_method_on_value(&mut copy, "extend", &[Value::list(vec![Value::int(3)])], 1).unwrap();
+        assert_eq!(copy, Value::list(vec![Value::int(1), Value::int(2), Value::int(3)]));
+        assert_eq!(original, Value::list(vec![Value::int(1), Value::int(2)]));
+        let mut own = Value::list(vec![Value::int(1), Value::int(2)]);
+        let arg = own.clone();
+        call_method_on_value(&mut own, "extend", &[arg], 1).unwrap();
+        assert_eq!(own, Value::list(vec![Value::int(1), Value::int(2), Value::int(1), Value::int(2)]));
+        let e = call_method_on_value(&mut own, "extend", &[Value::int(5)], 1).unwrap_err();
+        assert_eq!(e.msg, "extend() expects a list, got number");
     }
 }

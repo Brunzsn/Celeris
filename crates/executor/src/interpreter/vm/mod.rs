@@ -14,9 +14,9 @@ use crate::interpreter::isolates::IsolateShared;
 use levitas_core::error::RuntimeError;
 use levitas_core::channel::{WaitOutcome, WaitToken};
 use levitas_core::host::{BoxedHostOp, HostWaker, NativeFnVal};
-use levitas_core::value::{ChannelShared, Value};
-use std::collections::{HashSet, VecDeque};
-use std::rc::Rc;
+use levitas_core::value::{ChannelShared, EnumTypeVal, RecordTypeVal, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 
 /// Deterministic VM work counters (`vm-counters` feature).
@@ -55,6 +55,112 @@ impl ExecCounters {
     pub fn record_step(&mut self, op: u8) {
         self.steps += 1;
         self.opcodes[op as usize] += 1;
+    }
+}
+
+/// Per-type field-order indexes for record/enum construction (#43),
+/// cached on the interpreter so repeated constructions do not rescan
+/// the declared fields (or, for enums, the declared variants) on
+/// every execution.
+///
+/// Keys are allocation addresses of the type values (nominal identity
+/// is the Rc allocation, as in the collector registries); the stored
+/// Weak keeps no type alive and is checked with Rc::ptr_eq on every
+/// hit, so a descriptor is only reused for the exact allocation it was
+/// built from, and a dead entry is rebuilt (and replaced) instead of
+/// ever being trusted for a different allocation.
+#[derive(Debug, Default)]
+pub(crate) struct ConstructIndexCache {
+    records: HashMap<usize, (Weak<RecordTypeVal>, Rc<RecordConstructIndex>)>,
+    enums: HashMap<usize, (Weak<EnumTypeVal>, Rc<EnumConstructIndex>)>,
+}
+
+/// Declared-field lookup for one record type: each field name maps to
+/// every declared slot carrying that name (exactly one for ordinary
+/// declarations; parser-built types cannot repeat a name, but filling
+/// every matching slot reproduces the previous per-declared find
+/// behavior for that degenerate case too).
+#[derive(Debug)]
+pub(crate) struct RecordConstructIndex {
+    slots_by_field: HashMap<String, Rc<[usize]>>,
+}
+
+impl RecordConstructIndex {
+    pub(crate) fn declared_slots(&self, name: &str) -> Option<&[usize]> {
+        self.slots_by_field.get(name).map(|slots| &**slots)
+    }
+}
+
+/// Declared variant/field lookup for one enum type. The variant map
+/// keeps the first variant of a given name, matching
+/// EnumTypeVal::variant linear find; field maps are parallel to
+/// EnumTypeVal::variants and follow the same multi-slot rule as
+/// records.
+#[derive(Debug)]
+pub(crate) struct EnumConstructIndex {
+    variant_by_name: HashMap<String, usize>,
+    slots_by_variant_field: Vec<HashMap<String, Rc<[usize]>>>,
+}
+
+impl EnumConstructIndex {
+    pub(crate) fn variant_index(&self, name: &str) -> Option<usize> {
+        self.variant_by_name.get(name).copied()
+    }
+
+    pub(crate) fn declared_slots(&self, variant: usize, name: &str) -> Option<&[usize]> {
+        self.slots_by_variant_field[variant].get(name).map(|slots| &**slots)
+    }
+}
+
+fn construct_field_slots(fields: &[String]) -> HashMap<String, Rc<[usize]>> {
+    let mut slots_by_field: HashMap<String, Vec<usize>> = HashMap::new();
+    for (slot, name) in fields.iter().enumerate() {
+        slots_by_field.entry(name.clone()).or_default().push(slot);
+    }
+    slots_by_field
+        .into_iter()
+        .map(|(name, slots)| (name, Rc::from(slots)))
+        .collect()
+}
+
+impl ConstructIndexCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record_index(&mut self, typ: &Rc<RecordTypeVal>) -> Rc<RecordConstructIndex> {
+        let key = Rc::as_ptr(typ) as usize;
+        if let Some((live, index)) = self.records.get(&key) {
+            if live.upgrade().is_some_and(|current| Rc::ptr_eq(&current, typ)) {
+                return index.clone();
+            }
+        }
+        let index = Rc::new(RecordConstructIndex {
+            slots_by_field: construct_field_slots(&typ.fields),
+        });
+        self.records.insert(key, (Rc::downgrade(typ), index.clone()));
+        index
+    }
+
+    pub(crate) fn enum_index(&mut self, decl: &Rc<EnumTypeVal>) -> Rc<EnumConstructIndex> {
+        let key = Rc::as_ptr(decl) as usize;
+        if let Some((live, index)) = self.enums.get(&key) {
+            if live.upgrade().is_some_and(|current| Rc::ptr_eq(&current, decl)) {
+                return index.clone();
+            }
+        }
+        let mut variant_by_name: HashMap<String, usize> = HashMap::new();
+        let mut slots_by_variant_field = Vec::with_capacity(decl.variants.len());
+        for (variant, vdecl) in decl.variants.iter().enumerate() {
+            variant_by_name.entry(vdecl.name.clone()).or_insert(variant);
+            slots_by_variant_field.push(construct_field_slots(&vdecl.fields));
+        }
+        let index = Rc::new(EnumConstructIndex {
+            variant_by_name,
+            slots_by_variant_field,
+        });
+        self.enums.insert(key, (Rc::downgrade(decl), index.clone()));
+        index
     }
 }
 
@@ -448,5 +554,60 @@ mod tests {
         // Each channel wake also bumps the external generation, so a
         // scheduler blocked on the external condvar cannot miss it.
         assert!(external.generation() > generation_before);
+    }
+
+    #[test]
+    fn construct_index_cache_keys_by_allocation_and_keeps_first_variant() {
+        use levitas_core::value::EnumVariantVal;
+        // Same allocation: same descriptor (built once, reused).
+        let typ = Rc::new(RecordTypeVal {
+            name: "P".to_string(),
+            fields: vec!["x".to_string(), "x".to_string(), "y".to_string()],
+        });
+        let mut cache = ConstructIndexCache::new();
+        let first = cache.record_index(&typ);
+        let second = cache.record_index(&typ);
+        assert!(Rc::ptr_eq(&first, &second));
+        // Degenerate repeated declared name maps to every slot, matching
+        // the previous per-declared-field find when filling slots.
+        assert_eq!(first.declared_slots("x"), Some([0, 1].as_slice()));
+        assert_eq!(first.declared_slots("y"), Some([2].as_slice()));
+        assert_eq!(first.declared_slots("z"), None);
+
+        // A distinct allocation with identical contents is a distinct
+        // nominal type: it gets its own descriptor, not the cached one.
+        let twin = Rc::new(RecordTypeVal {
+            name: "P".to_string(),
+            fields: vec!["x".to_string(), "x".to_string(), "y".to_string()],
+        });
+        let twin_index = cache.record_index(&twin);
+        assert!(!Rc::ptr_eq(&first, &twin_index));
+        assert_eq!(twin_index.declared_slots("x"), Some([0, 1].as_slice()));
+
+        // Enum: first variant of a name wins (EnumTypeVal::variant find).
+        let decl = Rc::new(EnumTypeVal {
+            name: "E".to_string(),
+            variants: vec![
+                EnumVariantVal { name: "V".to_string(), fields: vec!["x".to_string()] },
+                EnumVariantVal { name: "V".to_string(), fields: vec!["y".to_string()] },
+            ],
+        });
+        let eindex = cache.enum_index(&decl);
+        assert_eq!(eindex.variant_index("V"), Some(0));
+        assert_eq!(eindex.variant_index("missing"), None);
+        assert_eq!(eindex.declared_slots(0, "x"), Some([0].as_slice()));
+        assert_eq!(eindex.declared_slots(0, "y"), None);
+        assert!(Rc::ptr_eq(&eindex, &cache.enum_index(&decl)));
+
+        // The cache holds types only weakly: dropping the last strong
+        // reference must not be undone by the cached descriptor.
+        let gone = Rc::new(RecordTypeVal {
+            name: "G".to_string(),
+            fields: vec!["a".to_string()],
+        });
+        let gone_key = Rc::as_ptr(&gone) as usize;
+        let _ = cache.record_index(&gone);
+        drop(gone);
+        assert!(cache.records[&gone_key].0.upgrade().is_none());
     }
 }
