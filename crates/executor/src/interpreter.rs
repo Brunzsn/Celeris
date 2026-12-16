@@ -4288,6 +4288,31 @@ mod tests {
         assert_error("m = {1: 2}\nm.set(float(\"NaN\"), 3)", "cannot use NaN as a map key");
     }
     #[test]
+    fn map_literal_large_construction_folds_and_preserves_order() {
+        // OP_MAKE_MAP over a generated literal above the construction
+        // threshold: the numeric duplicate (1, then 1.0) folds to one
+        // entry at the first position with the last value, order is
+        // first-occurrence, and lookups stay exact.
+        let mut src = String::from("m = {1: \"a\"");
+        for i in 0..512 {
+            src.push_str(&format!(", \"k{i}\": {i}"));
+        }
+        src.push_str(", 1.0: \"b\"}\nks = m.keys()\n[length(m), m[1.0], m[\"k511\"], ks[0], ks[1], ks[512]]");
+        assert_eq!(eval_repr(&src), "[513, \"b\", 511, 1, \"k0\", \"k511\"]");
+        // A NaN key above the threshold is still rejected through
+        // the VM map-literal path.
+        let mut src = String::from("m = {");
+        for i in 0..20 {
+            if i > 0 {
+                src.push_str(", ");
+            }
+            src.push_str(&format!("\"k{i}\": {i}"));
+        }
+        src.push_str(", float(\"NaN\"): 1}");
+        assert_error(&src, "cannot use NaN as a map key");
+    }
+
+    #[test]
     fn checked_exact_arithmetic() {
         assert_int("9223372036854775807 - 1", 9223372036854775806);
         assert_display("9007199254740993 * 3", "27021597764222979");

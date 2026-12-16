@@ -1,7 +1,7 @@
 use crate::channel::ChannelInner;
 use crate::host::{HostError, HostValue, NativeFnVal};
 use std::cell::{Cell as StdCell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -403,17 +403,36 @@ impl Value {
     }
     pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
     /// Checked map construction (SPEC 4.8/10.6): rejects keys that are or
-    /// contain NaN and folds duplicate equal keys (first position, last value).
+    /// contain NaN and folds duplicate equal keys (first position, last value;
+    /// the first key object is retained, exactly as `map_insert` leaves it).
     /// The only public map constructor; never panics.
+    ///
+    /// Small inputs, and inputs with any non-indexable key (see
+    /// `value_equality_hash`: host values, duplicate-key inner maps, ...),
+    /// use the original linear fold (`map_checked_linear`). Large
+    /// all-indexable inputs use one temporary hash index
+    /// (`map_fold_indexed`), which makes construction expected-linear
+    /// instead of the former O(N^2) scan-per-insert while producing
+    /// byte-identical pair lists.
     pub fn map(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
-        let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
-        for (key, value) in pairs {
-            if contains_nan(&key) {
+        if pairs.len() <= MAP_CONSTRUCTION_LINEAR_THRESHOLD {
+            return map_checked_linear(pairs);
+        }
+        // NaN validation first, in input order: the first bad key wins,
+        // with the same kind and message as the linear fold. (This is the
+        // only error construction can return and it carries no position,
+        // so validating up front cannot change the observable error.)
+        // The indexed fold is only entered for NaN-free keys; the linear
+        // fallback re-checks standalone.
+        for (key, _) in &pairs {
+            if contains_nan(key) {
                 return Err(HostError::value(NAN_MAP_KEY_MESSAGE));
             }
-            map_insert(&mut built, key, value);
         }
-        Ok(Value::Map(Rc::new(built)))
+        match map_fold_indexed(pairs) {
+            Ok(built) => Ok(Value::Map(Rc::new(built))),
+            Err(pairs) => map_checked_linear(pairs),
+        }
     }
 
     pub fn type_name(&self) -> String {
@@ -691,6 +710,12 @@ pub fn bytes_repr(data: &[u8]) -> String {
 /// sides and sorting an index. Larger maps use `maps_equal_indexed`
 /// (falling back to the same linear scan when a key is not indexable).
 const MAP_EQ_LINEAR_THRESHOLD: usize = 16;
+
+/// Like `MAP_EQ_LINEAR_THRESHOLD`, but for construction: `Value::map`
+/// keeps the original linear checked fold at or below this many pairs
+/// (cheaper than building a temporary hash index for tiny maps) and
+/// uses the indexed fold above it when every key is indexable.
+const MAP_CONSTRUCTION_LINEAR_THRESHOLD: usize = 16;
 
 fn eq_hash_add(seed: &mut u64, word: u64) {
     // boost::hash_combine-style mixing of one word into the seed.
@@ -1143,6 +1168,94 @@ pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
         pairs.push((key, value));
     }
 }
+
+/// The original checked construction fold (#66 reference semantics):
+/// per pair, deep-NaN-check the key, then `map_insert`. Small maps and
+/// every fallback in `Value::map` run exactly this, so their behaviour
+/// — error kind/message and first-bad-key order, duplicate folding,
+/// key retention, ordering — is unchanged by construction.
+fn map_checked_linear(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
+    let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        if contains_nan(&key) {
+            return Err(HostError::value(NAN_MAP_KEY_MESSAGE));
+        }
+        map_insert(&mut built, key, value);
+    }
+    Ok(Value::Map(Rc::new(built)))
+}
+
+/// Indexed construction fold (#66) for large, NaN-free inputs (the
+/// caller, `Value::map`, performs the NaN check in input order first).
+/// Returns `Err` with the input pairs untouched when any key is not
+/// indexable per `value_equality_hash` — host values (descriptor
+/// equality / shared-resource identity cannot be hashed provably),
+/// maps with duplicate keys (their equality is asymmetric, so no
+/// order-insensitive hash is consistent), and anything containing
+/// those parts — so the caller falls back to `map_checked_linear`.
+///
+/// When it returns `Ok`, the built pairs are exactly the linear fold's:
+/// - equal keys hash alike (`value_equality_hash` contract, in either
+///   equality direction — numeric 1 / 1.0 included via the canonical
+///   numeric hash), so every true match sits in the new key's bucket;
+/// - candidates for a hash are its built indices in insertion order
+///   (first index inline, later colliding indices in a side list) and
+///   are scanned with the same `existing_key == new_key` test and
+///   first-match rule as `map_position`/`map_insert` (hash collisions
+///   are skipped by the real `==`, never trusted);
+/// - a match replaces only the value: the first key object stays in
+///   place (observable for e.g. an `Int(1)` key later duplicated by
+///   `Float(1.0)`), and a non-match appends, preserving
+///   first-occurrence order.
+fn map_fold_indexed(pairs: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>, Vec<(Value, Value)>> {
+    let mut hashes: Vec<u64> = Vec::with_capacity(pairs.len());
+    for (key, _) in &pairs {
+        match value_equality_hash(key) {
+            Some(hash) => hashes.push(hash),
+            None => return Err(pairs),
+        }
+    }
+    let mut built: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
+    // Temporary index: first built index per key hash inline, with a
+    // collision side-list only for hashes shared by distinct keys
+    // (equal keys share a hash but fold onto the first index, so the
+    // side list stays empty in the overwhelmingly common case).
+    // Scanning [first, ...collisions] visits candidates in built
+    // (insertion) order, matching map_position's first-match rule.
+    let mut first_index: HashMap<u64, usize> = HashMap::with_capacity(pairs.len());
+    let mut collision_index: HashMap<u64, Vec<usize>> = HashMap::new();
+    for ((key, value), hash) in pairs.into_iter().zip(hashes) {
+        let mut matched: Option<usize> = None;
+        if let Some(&first) = first_index.get(&hash) {
+            if built[first].0 == key {
+                matched = Some(first);
+            } else if let Some(candidates) = collision_index.get(&hash) {
+                for &pos in candidates {
+                    if built[pos].0 == key {
+                        matched = Some(pos);
+                        break;
+                    }
+                }
+            }
+        }
+        match matched {
+            Some(pos) => built[pos].1 = value,
+            None => {
+                let pos = built.len();
+                match first_index.entry(hash) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(pos);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        collision_index.entry(hash).or_default().push(pos);
+                    }
+                }
+                built.push((key, value));
+            }
+        }
+    }
+    Ok(built)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1289,6 +1402,253 @@ mod tests {
         .expect("valid map");
         assert_eq!(m.repr(), "{1: \"b\"}");
         assert_eq!(m.map_pairs().expect("map").len(), 1);
+    }
+
+    #[test]
+    fn map_construction_large_indexed_fold_matches_linear_semantics() {
+        // More than MAP_CONSTRUCTION_LINEAR_THRESHOLD pairs, with
+        // duplicates spanning numeric subtypes and composite keys:
+        // the indexed fold must match map_insert exactly (first key
+        // object retained, last value wins, first-occurrence order).
+        let first_list = Value::list(vec![Value::int(1)]);
+        let mut pairs: Vec<(Value, Value)> = vec![
+            (Value::int(1), Value::str("a")),
+            (Value::str("x"), Value::int(10)),
+            (Value::float(1.0), Value::str("b")),
+            (first_list.clone(), Value::str("l1")),
+            (Value::str("y"), Value::int(20)),
+            (Value::list(vec![Value::float(1.0)]), Value::str("l2")),
+        ];
+        for i in 0..24 {
+            pairs.push((Value::str(format!("pad{i}")), Value::int(i)));
+        }
+        let indexed = map_fold_indexed(pairs.clone()).expect("all keys indexable above threshold");
+        let m = Value::map(pairs).expect("valid map");
+        assert_eq!(m.map_pairs().expect("map"), &indexed);
+        let built = m.map_pairs().expect("map");
+        assert_eq!(built.len(), 28);
+        // First numeric key object retained as Int(1), value from the
+        // later Float(1.0) duplicate.
+        assert!(
+            matches!(&built[0].0, Value::Number(Number::Int(1))),
+            "first key object retained, got {:?}",
+            built[0].0
+        );
+        assert_eq!(built[0].1, Value::str("b"));
+        assert_eq!(built[1].0, Value::str("x"));
+        // First list key object retained (same Rc allocation), even
+        // though the duplicate arrived as [1.0].
+        assert!(
+            matches!(&built[2].0, Value::List(rc) if matches!(&first_list, Value::List(first_rc) if Rc::ptr_eq(rc, first_rc))),
+            "first list key object retained"
+        );
+        assert_eq!(built[2].1, Value::str("l2"));
+        assert_eq!(built[3].0, Value::str("y"));
+        assert_eq!(built[4].0, Value::str("pad0"));
+        assert_eq!(built[27].0, Value::str("pad23"));
+        assert_eq!(built[27].1, Value::int(23));
+
+        // Reversed numeric order retains the Float variant instead.
+        let mut rev: Vec<(Value, Value)> = vec![(Value::float(2.0), Value::str("first"))];
+        rev.push((Value::int(2), Value::str("second")));
+        for i in 0..24 {
+            rev.push((Value::str(format!("pad{i}")), Value::int(i)));
+        }
+        let m2 = Value::map(rev).expect("valid map");
+        let built2 = m2.map_pairs().expect("map");
+        assert!(matches!(&built2[0].0, Value::Number(Number::Float(f)) if *f == 2.0));
+        assert_eq!(built2[0].1, Value::str("second"));
+        assert_eq!(built2.len(), 25);
+
+        // The exact-integer near miss (9007199254740993 vs the float
+        // 9007199254740992.0) stays distinct at scale.
+        let mut big_pairs: Vec<(Value, Value)> = (0..20)
+            .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+            .collect();
+        big_pairs.push((Value::int(9007199254740993), Value::str("a")));
+        big_pairs.push((Value::float(9007199254740992.0), Value::str("b")));
+        let m3 = Value::map(big_pairs).expect("valid map");
+        let built3 = m3.map_pairs().expect("map");
+        assert_eq!(built3.len(), 22);
+        assert_eq!(map_get(built3, &Value::int(9007199254740993)), Some(&Value::str("a")));
+        assert_eq!(map_get(built3, &Value::float(9007199254740992.0)), Some(&Value::str("b")));
+    }
+
+    #[test]
+    fn map_construction_large_nan_keys_rejected() {
+        let pads = |n: i64| {
+            (0..n)
+                .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+                .collect::<Vec<(Value, Value)>>()
+        };
+        // Every bad key sits above the linear threshold, so the
+        // indexed path's up-front NaN validation is what runs.
+        for bad in [
+            nan(),
+            Value::list(vec![Value::int(1), nan()]),
+            Value::list(vec![Value::list(vec![nan()])]),
+            raw_map(vec![(Value::str("a"), nan())]),
+            raw_map(vec![(nan(), Value::int(1))]),
+            Value::list(vec![raw_map(vec![(Value::str("a"), Value::list(vec![nan()]))])]),
+        ] {
+            let mut pairs = pads(20);
+            pairs.push((bad, Value::int(1)));
+            let e = Value::map(pairs).unwrap_err();
+            assert_eq!(e.kind(), "value");
+            assert_eq!(e.message(), NAN_MAP_KEY_MESSAGE);
+        }
+        // A valid duplicate before the bad key changes nothing.
+        let mut pairs = pads(20);
+        pairs.insert(0, (Value::str("pad0"), Value::int(999)));
+        pairs.push((nan(), Value::int(1)));
+        let e = Value::map(pairs).unwrap_err();
+        assert_eq!(e.kind(), "value");
+        assert_eq!(e.message(), NAN_MAP_KEY_MESSAGE);
+
+        // NaN as a value (not a key) is fine at scale.
+        let mut pairs = pads(20);
+        pairs.push((Value::str("k"), nan()));
+        let m = Value::map(pairs).expect("NaN as a value is fine");
+        assert_eq!(m.map_pairs().expect("map").len(), 21);
+
+        // A cell holding NaN is a safe opaque key at scale, folds by
+        // identity, and a distinct cell holding NaN is a distinct key.
+        let nan_cell = Value::cell(nan());
+        let mut pairs = pads(20);
+        pairs.push((nan_cell.clone(), Value::str("a")));
+        pairs.push((nan_cell.clone(), Value::str("b")));
+        pairs.push((Value::cell(nan()), Value::str("c")));
+        let m = Value::map(pairs).expect("cell keys are opaque");
+        let built = m.map_pairs().expect("map");
+        assert_eq!(built.len(), 22);
+        assert_eq!(map_get(built, &nan_cell), Some(&Value::str("b")));
+    }
+
+    #[test]
+    fn map_construction_large_nonindexable_keys_fall_back_to_linear() {
+        use crate::host::HostType;
+
+        struct EqBox {
+            v: i64,
+        }
+        fn eq_box_eq(a: &EqBox, b: &EqBox) -> bool {
+            a.v == b.v
+        }
+        fn eq_box_hash(b: &EqBox) -> u64 {
+            b.v as u64
+        }
+        let descriptor = HostType::<EqBox>::new("eqbox")
+            .value_equality(eq_box_eq, eq_box_hash)
+            .build()
+            .expect("eqbox descriptor");
+        let a_host = descriptor.wrap(EqBox { v: 3 }).expect("wrap a");
+        let b_host = descriptor.wrap(EqBox { v: 3 }).expect("wrap b");
+        let c_host = descriptor.wrap(EqBox { v: 4 }).expect("wrap c");
+
+        let mut pairs: Vec<(Value, Value)> = (0..20)
+            .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+            .collect();
+        pairs.push((a_host.clone(), Value::str("x")));
+        pairs.push((b_host.clone(), Value::str("y")));
+        pairs.push((c_host.clone(), Value::str("z")));
+        // Deterministic fallback trigger: host keys never index, so
+        // Value::map runs the original linear fold over the untouched
+        // input (descriptor equality still folds a_host/b_host).
+        assert!(matches!(map_fold_indexed(pairs.clone()), Err(_)));
+        let m = Value::map(pairs).expect("host keys via linear fold");
+        let built = m.map_pairs().expect("map");
+        assert_eq!(built.len(), 22);
+        assert_eq!(map_get(built, &a_host), Some(&Value::str("y")));
+        assert_eq!(map_get(built, &b_host), Some(&Value::str("y")));
+        assert_eq!(map_get(built, &c_host), Some(&Value::str("z")));
+        assert!(matches!(&built[20].0, Value::Host(rc) if matches!(&a_host, Value::Host(a_rc) if Rc::ptr_eq(rc, a_rc))));
+
+        // Duplicate-key inner maps: raw equality is asymmetric
+        // (dup_a == wide_b but wide_b != dup_a, first-match semantics),
+        // their hash is None, and the linear fallback must preserve
+        // the direction-sensitive fold in both orders.
+        let dup_a = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::int(1), Value::str("a")),
+        ]);
+        let wide_b = raw_map(vec![
+            (Value::int(1), Value::str("a")),
+            (Value::int(2), Value::str("b")),
+        ]);
+        assert_eq!(dup_a, wide_b);
+        assert_ne!(wide_b, dup_a);
+        assert_eq!(value_equality_hash(&dup_a), None);
+        let build = |first: Value, second: Value| {
+            let mut pairs: Vec<(Value, Value)> = (0..20)
+                .map(|i| (Value::str(format!("pad{i}")), Value::int(i)))
+                .collect();
+            pairs.push((first, Value::int(1)));
+            pairs.push((second, Value::int(2)));
+            pairs
+        };
+        assert!(matches!(map_fold_indexed(build(dup_a.clone(), wide_b.clone())), Err(_)));
+        let m = Value::map(build(dup_a.clone(), wide_b.clone())).expect("valid map");
+        assert_eq!(m.map_pairs().expect("map").len(), 21);
+        assert_eq!(m.map_pairs().expect("map")[20].1, Value::int(2));
+        let m = Value::map(build(wide_b, dup_a)).expect("valid map");
+        assert_eq!(m.map_pairs().expect("map").len(), 22);
+        assert_eq!(m.map_pairs().expect("map")[20].1, Value::int(1));
+        assert_eq!(m.map_pairs().expect("map")[21].1, Value::int(2));
+    }
+
+    #[test]
+    fn map_construction_scaling_is_not_quadratic() {
+        use std::time::{Duration, Instant};
+        const SMALL: usize = 512;
+        const LARGE: usize = 4096;
+        let build_pairs = |n: usize| {
+            (0..n)
+                .map(|i| (Value::str(format!("key{i}")), Value::int(i as i64)))
+                .collect::<Vec<(Value, Value)>>()
+        };
+        // Structural checks at scale, and deterministic evidence that
+        // the indexed fold (not the fallback) handles distinct
+        // string keys: map_fold_indexed consumes the same pairs
+        // Value::map would and returns the identical built list.
+        let large_pairs = build_pairs(LARGE);
+        let indexed = map_fold_indexed(large_pairs.clone()).expect("distinct string keys are indexable");
+        assert_eq!(indexed.len(), LARGE);
+        let m = Value::map(large_pairs.clone()).expect("build large map");
+        assert_eq!(m.map_pairs().expect("map"), &indexed);
+        assert_eq!(indexed.first().expect("first").0, Value::str("key0"));
+        assert_eq!(indexed.last().expect("last").0, Value::str(format!("key{}", LARGE - 1)));
+        assert_eq!(indexed.last().expect("last").1, Value::int((LARGE - 1) as i64));
+
+        let best = |template: &Vec<(Value, Value)>, reps: usize| {
+            let mut best = Duration::MAX;
+            for _ in 0..reps {
+                let pairs = template.clone();
+                let started = Instant::now();
+                let built = Value::map(pairs).expect("build map");
+                let elapsed = started.elapsed();
+                assert_eq!(built.map_pairs().expect("map").len(), template.len());
+                best = best.min(elapsed);
+            }
+            best
+        };
+        let small_template = build_pairs(SMALL);
+        let _ = best(&small_template, 3);
+        let _ = best(&large_pairs, 3);
+        let small_best = best(&small_template, 21);
+        let large_best = best(&large_pairs, 21);
+        let small_per_entry = small_best / SMALL as u32;
+        let large_per_entry = large_best / LARGE as u32;
+        eprintln!(
+            "map construction: N={SMALL} best={small_best:?} ({small_per_entry:?}/entry), N={LARGE} best={large_best:?} ({large_per_entry:?}/entry)"
+        );
+        assert!(
+            large_per_entry <= small_per_entry * 4,
+            "per-entry map construction cost grew superlinearly: N={SMALL} {small_per_entry:?}/entry vs N={LARGE} {large_per_entry:?}/entry (expected ~linear)"
+        );
+        assert!(
+            large_best < Duration::from_secs(2),
+            "large map construction must stay fast, took {large_best:?}"
+        );
     }
 
     #[test]
