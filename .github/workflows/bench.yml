@@ -49,8 +49,6 @@ jobs:
     name: criterion bench compare
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - name: Checkout workflow scripts
         uses: actions/checkout@v7
@@ -176,13 +174,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            input -> ../target
-            output -> ../target
+            input -> ../target-input
+            output -> ../target-output
 
       - name: Benchmark input ref
         if: steps.setup.outputs.compare == 'compare' && steps.setup.outputs.run_language == 'true'
         working-directory: input
         env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-input
           CRITERION_HOME: ${{ github.workspace }}/bench-results/input
           BENCH_FILTER: ${{ steps.setup.outputs.bench_filter }}
         shell: bash
@@ -197,6 +196,7 @@ jobs:
         if: steps.setup.outputs.compare == 'compare' && steps.setup.outputs.run_allocations == 'true'
         working-directory: input
         env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-input
           CRITERION_HOME: ${{ github.workspace }}/bench-results/input
         run: cargo bench -p levitas-bench --bench allocations --locked
 
@@ -204,6 +204,7 @@ jobs:
         if: steps.setup.outputs.compare == 'compare' && steps.setup.outputs.run_steps == 'true'
         working-directory: input
         env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-input
           CRITERION_HOME: ${{ github.workspace }}/bench-results/input
         run: cargo bench -p levitas-bench --bench steps --features vm-counters --locked
 
@@ -211,6 +212,7 @@ jobs:
         if: steps.setup.outputs.run_language == 'true'
         working-directory: output
         env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-output
           CRITERION_HOME: ${{ github.workspace }}/bench-results/output
           BENCH_FILTER: ${{ steps.setup.outputs.bench_filter }}
         shell: bash
@@ -225,6 +227,7 @@ jobs:
         if: steps.setup.outputs.run_allocations == 'true'
         working-directory: output
         env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-output
           CRITERION_HOME: ${{ github.workspace }}/bench-results/output
         run: cargo bench -p levitas-bench --bench allocations --locked
 
@@ -232,6 +235,7 @@ jobs:
         if: steps.setup.outputs.run_steps == 'true'
         working-directory: output
         env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-output
           CRITERION_HOME: ${{ github.workspace }}/bench-results/output
         run: cargo bench -p levitas-bench --bench steps --features vm-counters --locked
 
