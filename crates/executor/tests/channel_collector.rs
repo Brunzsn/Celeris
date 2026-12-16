@@ -245,6 +245,63 @@ swept_count()
 }
 
 #[test]
+fn retained_channels_appended_to_list_do_not_resweep_full_heap() {
+    let _guard = serial_lock();
+    reset_created();
+    let mut interp = repl_interp();
+    let v = run_value(&mut interp, r#"
+from myapp.ccoll import make_channel
+chs = []
+for i in range(1000) { chs.append(make_channel()) }
+length(chs)
+"#);
+    assert_eq!(v, Value::int(1000));
+    assert_eq!(created_len(), 1000);
+    for index in [0usize, 500, 999] {
+        assert_eq!(created_at(index).external_ref_count(), 1, "retained channel {index} stays externally referenced");
+    }
+    assert_eq!(interp.live_channel_count(), 1000);
+    // Deterministic #51 scaling bound: nursery sweeps (young
+    // wrappers only) carry the frequent trigger; full sweeps stay
+    // geometrically spaced instead of scanning every retained
+    // channel's wrappers every 16 creations.
+    assert!(interp.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
+    assert!(interp.scoped_sweep_count() <= 24, "full sweeps: {}", interp.scoped_sweep_count());
+}
+
+#[test]
+fn young_cycle_holding_channel_releases_external_exactly_once_under_nursery() {
+    let _guard = serial_lock();
+    reset_created();
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from std.cell import cell
+cells = []
+for i in range(300) { cells.append(cell(i)) }
+"#);
+    run_ok(&mut interp, r#"
+from myapp.ccoll import make_channel
+ch = make_channel()
+c = cell(none)
+c.set([c, ch])
+c = none
+ch = none
+"#);
+    let shared = created_at(0);
+    assert_eq!(shared.external_ref_count(), 1, "held by the young local cycle");
+    let nursery_before = interp.nursery_sweep_count();
+    run_ok(&mut interp, r#"
+for i in range(32) { cells.append(cell(i)) }
+"#);
+    assert!(interp.nursery_sweep_count() > nursery_before, "nursery sweep ran");
+    assert_eq!(shared.external_ref_count(), 0, "nursery released the wrapper exactly once");
+    assert!(shared.is_swept());
+    assert_eq!(interp.live_channel_count(), 0);
+    let _ = interp.collect_scoped_cycles();
+    assert_eq!(shared.external_ref_count(), 0, "no double release at the forced sweep");
+}
+
+#[test]
 fn plain_channel_drop_releases_without_any_cell() {
     let _guard = serial_lock();
     reset_created();

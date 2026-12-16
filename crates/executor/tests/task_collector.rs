@@ -653,6 +653,159 @@ msg
 }
 
 #[test]
+fn retained_tasks_appended_to_list_do_not_resweep_full_heap() {
+    let mut interp = repl_interp();
+    let v = run_value(&mut interp, r#"
+async function work(x) { return x }
+tasks = []
+for i in range(1000) { tasks.append(work(i)) }
+length(tasks)
+"#);
+    assert_eq!(v, Value::int(1000));
+    assert_eq!(interp.live_task_count(), 1000, "every retained task stays registered");
+    // Deterministic #51 scaling bound: full sweeps are
+    // geometrically spaced and total discovered nodes stay
+    // linear in the retained count, not quadratic.
+    assert!(interp.scoped_sweep_count() <= 24, "full sweeps: {}", interp.scoped_sweep_count());
+    assert!(interp.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
+    let visited = interp.scoped_collector_nodes_visited();
+    assert!(visited <= 30_000, "nodes visited {visited} must stay linear for 1000 retained tasks");
+}
+
+#[test]
+fn nursery_owner_barrier_child_awaiting_channel_survives_and_completes() {
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from std.cell import cell
+cells = []
+for i in range(300) { cells.append(cell(i)) }
+"#);
+    let nursery_before = interp.nursery_sweep_count();
+    let v = run_value(&mut interp, r#"
+from std.task import spawn, yield_now
+from std.channel import channel
+async function child(ch, ch2, out) {
+    r = await ch.receive()
+    out.set(r[1])
+    await ch2.send(out.get())
+    return out.get()
+}
+chs = channel(1)
+chs2 = channel(1)
+out = cell(-1)
+t = child(chs, chs2, out)
+spawn(t)
+t = none
+out = none
+await yield_now()
+for i in range(300) { cells.append(cell(i)) }
+await chs.send(42)
+r2 = await chs2.receive()
+r2[1]
+"#);
+    assert_eq!(v, Value::int(42), "suspended dropped-handle child survived nursery sweeps and completed");
+    assert!(interp.nursery_sweep_count() > nursery_before, "nursery sweeps ran while the child was suspended");
+}
+
+#[test]
+fn nursery_waiter_barrier_suspended_main_child_survives_and_completes() {
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from std.cell import cell
+cells = []
+for i in range(300) { cells.append(cell(i)) }
+"#);
+    let nursery_before = interp.nursery_sweep_count();
+    let v = run_value(&mut interp, r#"
+from std.task import spawn, yield_now
+from std.channel import channel
+async function child(ch, ch2, out) {
+    r = await ch.receive()
+    out.set(r[1])
+    await ch2.send(out.get())
+    return out.get()
+}
+async function main(ch, ch2, out) { return await child(ch, ch2, out) }
+chs = channel(1)
+chs2 = channel(1)
+out = cell(-1)
+mt = main(chs, chs2, out)
+spawn(mt)
+mt = none
+out = none
+await yield_now()
+for i in range(300) { cells.append(cell(i)) }
+await chs.send(43)
+r2 = await chs2.receive()
+r2[1]
+"#);
+    assert_eq!(v, Value::int(43), "child awaited by the suspended main task survived nursery sweeps and completed");
+    assert!(interp.nursery_sweep_count() > nursery_before, "nursery sweeps ran while main was suspended awaiting the child");
+}
+
+#[test]
+fn nursery_evicts_young_task_cell_cycle_without_forced_collect() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from std.cell import cell
+cells = []
+for i in range(300) { cells.append(cell(i)) }
+"#);
+    let nursery_before = interp.nursery_sweep_count();
+    let v = run_value(&mut interp, r#"
+from myapp.tcoll import make_dropbox, drop_count
+async function victim(h) { return h }
+h = make_dropbox()
+t = victim(h)
+c = cell(none)
+c.set([c, t])
+h = none
+t = none
+c = none
+for i in range(32) { cells.append(cell(i)) }
+drop_count()
+"#);
+    assert_eq!(v, Value::int(1), "nursery evicted the young task cycle and dropped its host value");
+    assert!(interp.nursery_sweep_count() > nursery_before, "nursery sweep ran (no forced collect in this test)");
+    assert_eq!(drops(), 1);
+    assert_eq!(interp.live_task_count(), 0);
+}
+
+#[test]
+fn nursery_evictable_owner_check_is_constant_per_candidate() {
+    let mut interp = repl_interp();
+    run_ok(&mut interp, r#"
+from std.cell import cell
+cells = []
+for i in range(300) { cells.append(cell(i)) }
+"#);
+    let v = run_value(&mut interp, r#"
+from std.task import spawn, yield_now
+async function bad() { throw "childboom" }
+async function main() {
+    for i in range(400) {
+        t = bad()
+        spawn(t)
+        t = none
+        await yield_now()
+    }
+    for i in range(32) { cells.append(cell(i)) }
+    return 1
+}
+msg = ""
+try { await main() } catch e { msg = e.kind + "|" + e.message }
+msg
+"#);
+    assert_eq!(v.repr(), "\"user|childboom\"");
+    let evaluations = interp.nursery_evictable_evaluations();
+    let steps = interp.nursery_evictable_owner_steps();
+    assert!(evaluations >= 100, "evictable checks exercised on dropped-handle completed children: {evaluations}");
+    assert!(steps <= evaluations, "owner/waiter work per evictable check must be O(1), not an owner-children scan: steps={steps} evaluations={evaluations}");
+}
+
+#[test]
 fn no_shared_handles_pays_zero_collector_cost() {
     let mut interp = repl_interp();
     let v = run_value(&mut interp, "xs = [1, 2, 3]\nxs.append(4)\nxs.length()");
