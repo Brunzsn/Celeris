@@ -180,24 +180,30 @@ impl ScopeGraph {
     ) -> usize {
         let all_locals = collect_function_locals_ref_sorted(name, params, body);
         let mut local_names: Vec<String> = Vec::with_capacity(all_locals.len());
+        // Seen-set for the function name + parameters: the first occurrence
+        // of each name wins its slot (silently dropping later duplicates,
+        // as the old linear scans did), and a collected local is appended
+        // only when it is neither the function name nor a parameter.
+        // `all_locals` is already sorted and de-duplicated, so remaining
+        // locals keep their sorted order; total work is linear in
+        // params + locals instead of O(P^2 + P*L).
+        let mut seen: HashSet<&str> = HashSet::with_capacity(all_locals.len());
+        let mut self_slot: Option<u16> = None;
         if let Some(n) = name {
+            seen.insert(n);
+            self_slot = Some(0);
             local_names.push(n.to_string());
         }
         for p in params {
-            let n = p.name.as_str();
-            if !local_names.iter().any(|existing| existing == n) {
+            if seen.insert(p.name.as_str()) {
                 local_names.push(p.name.clone());
             }
         }
         for n in all_locals {
-            if Some(n) == name || params.iter().any(|p| p.name == n) {
-                continue;
+            if seen.insert(n) {
+                local_names.push(n.to_string());
             }
-            local_names.push(n.to_string());
         }
-        let self_slot = name.and_then(|n| {
-            local_names.iter().position(|existing| existing == n).map(|i| i as u16)
-        });
         let mut locals_sorted: Vec<u16> = (0..local_names.len() as u16).collect();
         locals_sorted.sort_unstable_by(|&a, &b| {
             local_names[a as usize].cmp(&local_names[b as usize])
@@ -3497,4 +3503,144 @@ mod tests {
         for (i, n) in proto.names.iter().enumerate() {
             assert_eq!(n, &format!("u{i}"));
         }
-    }}
+    }
+
+    #[test]
+    fn function_scope_preserves_slot_order_and_duplicate_semantics() {
+        fn param(name: &str) -> Param {
+            Param { name: name.to_string(), default: None }
+        }
+        fn assign(name: &str) -> Stmt {
+            Stmt {
+                line: 1,
+                kind: StmtKind::Assign {
+                    target: Box::new(Expr { line: 1, kind: ExprKind::Var(name.to_string()) }),
+                    op: AssignOp::Set,
+                    value: Expr { line: 1, kind: ExprKind::NoneLit },
+                },
+            }
+        }
+        fn assert_sorted_consistent(scope: &ScopeInfo) {
+            let names = scope.local_names.borrow();
+            let sorted: Vec<&str> = scope
+                .locals_sorted
+                .iter()
+                .map(|&s| names[s as usize].as_str())
+                .collect();
+            let mut expected = sorted.clone();
+            expected.sort_unstable();
+            assert_eq!(sorted, expected);
+            for (slot, name) in names.iter().enumerate() {
+                assert_eq!(scope.local_slot(name), Some(slot as u16), "slot for {name}");
+            }
+        }
+
+        // Named function: slot 0 is the function/self name, then parameters
+        // in declaration order (a parameter repeating the function name or
+        // an earlier parameter is silently dropped -- first occurrence
+        // wins), then the remaining body locals in sorted order. Body
+        // bindings that merely rebind a parameter/function name add no slot.
+        // Parsed source rejects duplicate parameters earlier (parser layer);
+        // this pins the compiler layer's own first-wins rule for
+        // programmatically built ASTs.
+        let body = vec![assign("zed"), assign("alpha"), assign("b"), assign("dup")];
+        let params = vec![param("b"), param("a"), param("b"), param("dup"), param("a")];
+        let mut graph = ScopeGraph::new();
+        let id = graph.create_function_scope(0, Some("dup"), &params, &body);
+        {
+            let scope = &graph.scopes[id];
+            assert_eq!(&*scope.local_names.borrow(), &["dup", "b", "a", "alpha", "zed"]);
+            assert_eq!(scope.self_slot, Some(0));
+            assert_sorted_consistent(scope);
+        }
+
+        // Anonymous function: no self slot; duplicate parameters keep the
+        // first occurrence's position.
+        let body = vec![assign("zed"), assign("alpha"), assign("y")];
+        let params = vec![param("y"), param("x"), param("y")];
+        let mut graph = ScopeGraph::new();
+        let id = graph.create_function_scope(0, None, &params, &body);
+        {
+            let scope = &graph.scopes[id];
+            assert_eq!(&*scope.local_names.borrow(), &["y", "x", "alpha", "zed"]);
+            assert_eq!(scope.self_slot, None);
+            assert_sorted_consistent(scope);
+        }
+    }
+
+    #[test]
+    fn compiled_function_slots_match_scope_order() {
+        let protos = compile_source(
+            "function dup(b, a, dup) {\nzed = b\nalpha = a\nreturn zed\n}\n",
+        );
+        let proto = protos
+            .iter()
+            .find(|p| p.name.as_deref() == Some("dup"))
+            .expect("function proto");
+        assert_eq!(proto.local_names, ["dup", "b", "a", "alpha", "zed"]);
+        assert_eq!(proto.self_slot, Some(0));
+        assert_eq!(proto.local_count, 5);
+        let slots: Vec<(&str, u16)> =
+            proto.params.iter().map(|p| (p.name.as_str(), p.slot)).collect();
+        assert_eq!(slots, [("b", 1), ("a", 2), ("dup", 0)]);
+    }
+
+    #[test]
+    fn function_scope_scales_linearly_with_many_params_and_locals() {
+        use std::time::{Duration, Instant};
+        const PARAMS: usize = 8_000;
+        const LOCALS: usize = 8_000;
+        const PAD: &str = "padding-padding-padding-";
+        // Parameters in reverse order: slot order must remain declaration
+        // order, not sorted order. Locals are bound in ascending order and
+        // collected sorted, so they follow ascending in `local_names`.
+        let params: Vec<Param> = (0..PARAMS)
+            .rev()
+            .map(|i| Param { name: format!("param_{PAD}{i:05}"), default: None })
+            .collect();
+        let body: Vec<Stmt> = (0..LOCALS)
+            .map(|i| Stmt {
+                line: 1,
+                kind: StmtKind::Assign {
+                    target: Box::new(Expr {
+                        line: 1,
+                        kind: ExprKind::Var(format!("local_{PAD}{i:05}")),
+                    }),
+                    op: AssignOp::Set,
+                    value: Expr { line: 1, kind: ExprKind::NoneLit },
+                },
+            })
+            .collect();
+        let mut graph = ScopeGraph::new();
+        let started = Instant::now();
+        let id = graph.create_function_scope(0, Some("scale_fn"), &params, &body);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "function-scope setup must stay linear in params+locals, took {elapsed:?}"
+        );
+        let scope = &graph.scopes[id];
+        assert_eq!(scope.self_slot, Some(0));
+        let names = scope.local_names.borrow();
+        assert_eq!(names.len(), 1 + PARAMS + LOCALS);
+        assert_eq!(names[0], "scale_fn");
+        for i in 0..PARAMS {
+            assert_eq!(names[1 + i], format!("param_{PAD}{:05}", PARAMS - 1 - i));
+        }
+        for i in 0..LOCALS {
+            assert_eq!(names[1 + PARAMS + i], format!("local_{PAD}{i:05}"));
+        }
+        drop(names);
+        assert_eq!(scope.local_slot("scale_fn"), Some(0));
+        assert_eq!(scope.local_slot(&format!("param_{PAD}{:05}", PARAMS - 1)), Some(1));
+        assert_eq!(scope.local_slot(&format!("param_{PAD}{:05}", 0)), Some(PARAMS as u16));
+        assert_eq!(
+            scope.local_slot(&format!("local_{PAD}{:05}", 0)),
+            Some((PARAMS + 1) as u16)
+        );
+        assert_eq!(
+            scope.local_slot(&format!("local_{PAD}{:05}", LOCALS - 1)),
+            Some((PARAMS + LOCALS) as u16)
+        );
+    }
+}
