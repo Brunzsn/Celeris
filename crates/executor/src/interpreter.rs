@@ -3339,7 +3339,7 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
             Some(v) => Ok(v.clone()),
             None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
         },
-        Value::Record(rec) => match rec.typ.fields.iter().position(|f| f == name) {
+        Value::Record(rec) => match rec.typ.field_position(name) {
             Some(pos) => Ok(rec.fields[pos].clone()),
             None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name, name))),
         },

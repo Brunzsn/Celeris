@@ -87,7 +87,7 @@ impl RecordTypeKey {
         RecordTypeKey { name: typ.name.clone(), fields: typ.fields.clone() }
     }
     pub fn to_type(&self) -> Rc<RecordTypeVal> {
-        Rc::new(RecordTypeVal { name: self.name.clone(), fields: self.fields.clone() })
+        Rc::new(RecordTypeVal::new(self.name.clone(), self.fields.clone()))
     }
 }
 
@@ -104,7 +104,7 @@ impl EnumTypeKey {
         EnumTypeKey { name: typ.name.clone(), variants: typ.variants.clone() }
     }
     pub fn to_type(&self) -> Rc<EnumTypeVal> {
-        Rc::new(EnumTypeVal { name: self.name.clone(), variants: self.variants.clone() })
+        Rc::new(EnumTypeVal::new(self.name.clone(), self.variants.clone()))
     }
 }
 

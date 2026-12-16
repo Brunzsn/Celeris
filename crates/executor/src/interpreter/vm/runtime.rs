@@ -3463,7 +3463,7 @@ impl Interpreter {
                         ));
                     };
                     for fname in &check.fields {
-                        if !vdecl.fields.contains(fname) {
+                        if vdecl.field_position(fname).is_none() {
                             return Err(err_kind(
                                 line,
                                 "type",

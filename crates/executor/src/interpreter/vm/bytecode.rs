@@ -651,10 +651,10 @@ impl SharedConstant {
             SharedConstant::BuiltinRef(s) => Value::BuiltinRef(s),
             SharedConstant::Builtin(s) => Value::Builtin(s.clone()),
             SharedConstant::RecordType { name, fields } => {
-                Value::RecordType(Rc::new(RecordTypeVal { name: name.clone(), fields: fields.clone() }))
+                Value::RecordType(Rc::new(RecordTypeVal::new(name.clone(), fields.clone())))
             }
             SharedConstant::EnumType { name, variants } => {
-                Value::EnumType(Rc::new(EnumTypeVal { name: name.clone(), variants: variants.clone() }))
+                Value::EnumType(Rc::new(EnumTypeVal::new(name.clone(), variants.clone())))
             }
         }
     }

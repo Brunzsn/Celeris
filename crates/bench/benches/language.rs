@@ -151,10 +151,7 @@ fn frontend_benches(c: &mut Criterion) {
 // ============================================================================
 
 fn record_point_value() -> Value {
-    let typ = Rc::new(RecordTypeVal {
-        name: "Point".to_string(),
-        fields: vec!["x".to_string(), "y".to_string()],
-    });
+    let typ = Rc::new(RecordTypeVal::new("Point", vec!["x".to_string(), "y".to_string()]));
     Value::Record(Rc::new(RecordVal {
         typ,
         fields: vec![Value::int(1), Value::int(2)],
@@ -162,19 +159,10 @@ fn record_point_value() -> Value {
 }
 
 fn enum_shape_value() -> Value {
-    let enum_type = Rc::new(EnumTypeVal {
-        name: "Shape".to_string(),
-        variants: vec![
-            EnumVariantVal {
-                name: "Circle".to_string(),
-                fields: vec!["radius".to_string()],
-            },
-            EnumVariantVal {
-                name: "Empty".to_string(),
-                fields: vec![],
-            },
-        ],
-    });
+    let enum_type = Rc::new(EnumTypeVal::new("Shape", vec![
+        EnumVariantVal::new("Circle", vec!["radius".to_string()]),
+        EnumVariantVal::new("Empty", vec![]),
+    ]));
     Value::EnumValue(Rc::new(EnumVal {
         enum_type,
         variant: "Circle".to_string(),

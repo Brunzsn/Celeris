@@ -59,10 +59,7 @@ fn vm_function(
 }
 
 fn record_type(name: &str, fields: &[&str]) -> Rc<RecordTypeVal> {
-    Rc::new(RecordTypeVal {
-        name: name.to_string(),
-        fields: fields.iter().map(|f| f.to_string()).collect(),
-    })
+    Rc::new(RecordTypeVal::new(name, fields.iter().map(|f| f.to_string()).collect()))
 }
 
 fn record_value(typ: &Rc<RecordTypeVal>, fields: Vec<Value>) -> Value {
@@ -70,16 +67,13 @@ fn record_value(typ: &Rc<RecordTypeVal>, fields: Vec<Value>) -> Value {
 }
 
 fn enum_type(name: &str, variants: Vec<(&str, Vec<&str>)>) -> Rc<EnumTypeVal> {
-    Rc::new(EnumTypeVal {
-        name: name.to_string(),
-        variants: variants
+    Rc::new(EnumTypeVal::new(
+        name,
+        variants
             .into_iter()
-            .map(|(variant, fields)| EnumVariantVal {
-                name: variant.to_string(),
-                fields: fields.into_iter().map(|f| f.to_string()).collect(),
-            })
+            .map(|(variant, fields)| EnumVariantVal::new(variant, fields.into_iter().map(|f| f.to_string()).collect()))
             .collect(),
-    })
+    ))
 }
 
 fn enum_value(typ: &Rc<EnumTypeVal>, variant: &str, fields: Vec<(&str, Value)>) -> Value {

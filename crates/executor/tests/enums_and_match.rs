@@ -790,4 +790,113 @@ fn wide_enum_construction_in_loop_43() {
     );
     assert_eq!(ok(&src).repr(), format!("[{ITERS}, {expected_repr}]"));
 }
+#[test]
+fn wide_record_field_access_in_loop_48() {
+    // #48 scaling, deterministic (no wall-clock assertion): a
+    // 160-field record is read and written through every field on
+    // each of 200 iterations, flat and through a nested record.
+    // Indexed access costs one hash lookup per access; the former
+    // declaration scan made a full pass over all fields quadratic.
+    // COW aliasing is pinned: writes through one alias never disturb
+    // the other.
+    const F: usize = 160;
+    const ITERS: usize = 200;
+    let fields: Vec<String> = (0..F).map(|i| format!("f{i}")).collect();
+    let decl = format!("record Wide {{ {} }}\n", fields.join(", "));
+    let supplied: Vec<String> = (0..F).map(|i| format!("{}: {}", fields[i], i)).collect();
+    let writes: Vec<String> = fields.iter().map(|f| format!("w.{f} = w.{f} + 1")).collect();
+    let reads: Vec<String> = fields.iter().map(|f| format!("total = total + w.{f}")).collect();
+    let nested_writes: Vec<String> = fields
+        .iter()
+        .map(|f| format!("o.inner.{f} = o.inner.{f} + 1"))
+        .collect();
+    let nested_reads: Vec<String> = fields
+        .iter()
+        .map(|f| format!("ntotal = ntotal + o.inner.{f}"))
+        .collect();
+    let src = format!(
+        "{decl}record Outer {{ inner }}\nw = Wide {{ {} }}\nalias = w\no = Outer {{ inner: Wide {{ {} }} }}\ntotal = 0\nntotal = 0\ni = 0\nwhile i < {ITERS} {{\n{}\n{}\n{}\n{}\n  i += 1\n}}\n[total, ntotal, w.f0, alias.f0, o.inner.f{}]",
+        supplied.join(", "),
+        supplied.join(", "),
+        writes.join("\n"),
+        reads.join("\n"),
+        nested_writes.join("\n"),
+        nested_reads.join("\n"),
+        F - 1
+    );
+    // Each pass reads back supplied_i + iteration for every field, for
+    // the flat and nested records alike; alias keeps the pre-loop
+    // values (copy-on-write), so alias.f0 is still its supplied 0.
+    let supplied_sum: i64 = (0..F as i64).sum();
+    let increments: i64 = (F as i64) * (ITERS as i64) * ((ITERS as i64) + 1) / 2;
+    let per_pass = supplied_sum * (ITERS as i64) + increments;
+    assert_eq!(
+        ok(&src).repr(),
+        format!("[{per_pass}, {per_pass}, {ITERS}, 0, {}]", F - 1 + ITERS)
+    );
+    // Missing-field errors keep kind and message on the direct and
+    // nested (descend) paths, for reads and writes alike.
+    let pre = format!("{decl}w = Wide {{ {} }}\n", supplied.join(", "));
+    let kind_msg = |body: &str| -> String {
+        let src = format!("{pre}r = ''\ntry {{ {body} }} catch e {{ r = e.kind + ':' + e.message }}\nr");
+        string(&src)
+    };
+    assert_eq!(kind_msg("x = w.nope"), "key:record Wide has no field 'nope'");
+    assert_eq!(kind_msg("w.nope = 1"), "key:record Wide has no field 'nope'");
+    assert_eq!(kind_msg("w.nope += 1"), "key:record Wide has no field 'nope'");
+    let nested = format!(
+        "{decl}record Outer {{ inner }}\no = Outer {{ inner: Wide {{ {} }} }}\n",
+        supplied.join(", ")
+    );
+    assert!(err(&format!("{nested}o.inner.nope = 1")).contains("record Wide has no field 'nope'"));
+    assert!(err(&format!("{nested}x = o.inner.nope")).contains("record Wide has no field 'nope'"));
+}
+
+#[test]
+fn wide_enum_variant_access_and_match_48() {
+    // #48 scaling, deterministic (no wall-clock assertion): the wide
+    // variant sits behind 200 dummy variants and carries 120 fields.
+    // Type-attribute variant lookup, pattern-head resolution, and
+    // per-field pattern extraction each run 200 times in a loop;
+    // indexed lookup keeps every one hash-based instead of rescanning
+    // the variant list or the declared/stored fields per name.
+    const V: usize = 200;
+    const F: usize = 120;
+    const ITERS: usize = 200;
+    let fields: Vec<String> = (0..F).map(|i| format!("f{i}")).collect();
+    let mut variants: Vec<String> = (0..V).map(|i| format!("D{i}")).collect();
+    variants.push(format!("Wide {{ {} }}", fields.join(", ")));
+    let decl = format!("enum Big {{ {} }}\n", variants.join(", "));
+    let supplied: Vec<String> = (0..F).rev().map(|i| format!("{}: {}", fields[i], i)).collect();
+    let pattern_fields = fields.join(", ");
+    let sum_expr = fields.join(" + ");
+    let src = format!(
+        "{decl}total = 0\ni = 0\nwhile i < {ITERS} {{\n  e = Big.Wide {{ {} }}\n  r = match e {{ Big.Wide {{ {pattern_fields} }} => {sum_expr} _ => -1 }}\n  total += r\n  i += 1\n}}\n[total, Big.D{}, e]",
+        supplied.join(", "),
+        V - 1
+    );
+    let per_match: i64 = (0..F as i64).sum();
+    let expected_repr = format!(
+        "Big.Wide {{ {} }}",
+        (0..F).map(|i| format!("{}: {}", fields[i], i)).collect::<Vec<_>>().join(", ")
+    );
+    assert_eq!(
+        ok(&src).repr(),
+        format!("[{}, Big.D{}, {}]", per_match * ITERS as i64, V - 1, expected_repr)
+    );
+    // Variant/field errors keep their kind and message on the indexed
+    // paths: bare type access, pattern heads, and enum immutability.
+    let pre = format!("{decl}e = Big.Wide {{ {} }}\n", supplied.join(", "));
+    assert!(err(&format!("{decl}Big.Nope")).contains("enum Big has no variant 'Nope'"));
+    assert!(err(&format!("{decl}Big.Wide"))
+        .contains("variant Big.Wide has fields; construct it with Big.Wide { ... }"));
+    assert!(err(&format!("{pre}match e {{ Big.Wide {{ nope }} => 1 _ => 0 }}"))
+        .contains("variant Big.Wide has no field 'nope'"));
+    assert!(err(&format!("{pre}match e {{ Big.Nope {{ f0 }} => 1 _ => 0 }}"))
+        .contains("enum Big has no variant 'Nope'"));
+    assert!(err(&format!("{pre}e.f0 = 1"))
+        .contains("cannot assign '.f0' on Big (enum values are immutable; construct a new value)"));
+    assert!(err(&format!("{pre}x = e.f0"))
+        .contains("cannot access '.f0' on enum Big (match the value to extract its fields)"));
+}
 
