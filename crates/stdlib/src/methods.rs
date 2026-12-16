@@ -180,15 +180,11 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
 }
 
 fn bytes_find(data: &[u8], arg: &Value, line: usize, method: &str) -> IResult<Option<usize>> {
-    // bytes_find_arg takes an owned wrong-type message; formatting it
-    // (and type_name) eagerly would allocate on every valid call. The
-    // type check here mirrors bytes_find_arg's match exactly, so the
-    // empty message is never used and byte-range errors still come
-    // from to_byte inside bytes_find_arg with identical messages.
-    match arg {
-        Value::Bytes(_) | Value::Number(_) => bytes_find_arg(data, arg, line, String::new()),
-        other => Err(err_kind(line, "type", format!("{}() argument must be a byte integer or bytes, got {}", method, other.type_name()))),
-    }
+    // bytes_find_arg only invokes the message closure on the wrong-type
+    // arm, so valid Bytes/Number calls build neither the message nor
+    // type_name(); byte-range errors still come from to_byte inside
+    // bytes_find_arg with identical messages.
+    bytes_find_arg(data, arg, line, || format!("{}() argument must be a byte integer or bytes, got {}", method, arg.type_name()))
 }
 
 fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {

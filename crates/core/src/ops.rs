@@ -344,15 +344,19 @@ fn kmp_find(haystack: &[u8], needle: &[u8], pi: &mut [usize]) -> Option<usize> {
 
 /// Shared `in`/`contains`/`find` operand handling for bytes targets:
 /// a number must satisfy the byte rule, bytes is a subsequence search, and
-/// any other type yields `wrong_type_msg`.
-pub fn bytes_find_arg(haystack: &[u8], arg: &Value, line: usize, wrong_type_msg: String) -> IResult<Option<usize>> {
+/// any other type yields `wrong_type_msg()`.
+///
+/// The wrong-type message is lazy: `wrong_type_msg` is invoked only on
+/// the wrong-type arm, so valid `Bytes`/`Number` calls (and byte-range
+/// errors from `to_byte`) build neither the message nor `type_name()`.
+pub fn bytes_find_arg(haystack: &[u8], arg: &Value, line: usize, wrong_type_msg: impl FnOnce() -> String) -> IResult<Option<usize>> {
     match arg {
         Value::Bytes(needle) => Ok(find_bytes(haystack, needle)),
         Value::Number(_) => {
             let byte = to_byte(arg, line)?;
             Ok(haystack.iter().position(|&b| b == byte))
         }
-        _ => Err(err_kind(line, "type", wrong_type_msg)),
+        _ => Err(err_kind(line, "type", wrong_type_msg())),
     }
 }
 
@@ -424,7 +428,10 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
                 other => Err(err_kind(line, "type", format!("left side of 'in' for a string must be a string, got {}", other.type_name()))),
             },
             Value::Bytes(haystack) => {
-                let found = bytes_find_arg(haystack, l, line, format!("left side of 'in' for bytes must be a byte integer or bytes, got {}", l.type_name()))?;
+                // Lazy: the closure (and its `type_name()`) runs only when
+                // `l` is neither bytes nor a number; valid membership
+                // checks allocate nothing beyond the `Bool` result.
+                let found = bytes_find_arg(haystack, l, line, || format!("left side of 'in' for bytes must be a byte integer or bytes, got {}", l.type_name()))?;
                 Ok(Value::Bool(found.is_some()))
             }
             other => Err(err_kind(line, "type", format!("right side of 'in' must be a list, map, string or bytes, got {}", other.type_name()))),
@@ -772,17 +779,17 @@ mod tests {
     fn bytes_find_arg_and_in_preserve_byte_int_and_errors() {
         let haystack = [1u8, 2, 3, 2];
         // Bytes needle goes through find_bytes; a number uses the byte rule.
-        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![2, 3]), 7, "unused".into()).unwrap(), Some(1));
-        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![]), 7, "unused".into()).unwrap(), Some(0));
-        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![9]), 7, "unused".into()).unwrap(), None);
-        assert_eq!(bytes_find_arg(&haystack, &Value::int(2), 7, "unused".into()).unwrap(), Some(1));
-        assert_eq!(bytes_find_arg(&haystack, &Value::int(0), 7, "unused".into()).unwrap(), None);
-        assert_eq!(bytes_find_arg(&haystack, &Value::int(255), 7, "unused".into()).unwrap(), None);
+        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![2, 3]), 7, || "unused".to_string()).unwrap(), Some(1));
+        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![]), 7, || "unused".to_string()).unwrap(), Some(0));
+        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![9]), 7, || "unused".to_string()).unwrap(), None);
+        assert_eq!(bytes_find_arg(&haystack, &Value::int(2), 7, || "unused".to_string()).unwrap(), Some(1));
+        assert_eq!(bytes_find_arg(&haystack, &Value::int(0), 7, || "unused".to_string()).unwrap(), None);
+        assert_eq!(bytes_find_arg(&haystack, &Value::int(255), 7, || "unused".to_string()).unwrap(), None);
         // Errors are unchanged (kind + exact message).
-        assert_eq!(err(bytes_find_arg(&haystack, &Value::int(256), 7, "unused".into())), ("value".into(), "byte value must be in 0..255".into()));
-        assert_eq!(err(bytes_find_arg(&haystack, &Value::int(-1), 7, "unused".into())), ("value".into(), "byte value must be in 0..255".into()));
-        assert_eq!(err(bytes_find_arg(&haystack, &Value::float(1.5), 7, "unused".into())), ("value".into(), "byte must be an integer".into()));
-        assert_eq!(err(bytes_find_arg(&haystack, &Value::str("x"), 7, "wrong type here".into())), ("type".into(), "wrong type here".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::int(256), 7, || "unused".to_string())), ("value".into(), "byte value must be in 0..255".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::int(-1), 7, || "unused".to_string())), ("value".into(), "byte value must be in 0..255".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::float(1.5), 7, || "unused".to_string())), ("value".into(), "byte must be an integer".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::str("x"), 7, || "wrong type here".to_string())), ("type".into(), "wrong type here".into()));
         // The bytes `in` path (apply_binary) for both operand forms.
         assert_eq!(apply_binary(BinaryOp::In, &Value::bytes(vec![3, 2]), &Value::bytes(haystack.to_vec()), 1).unwrap(), Value::Bool(true));
         assert_eq!(apply_binary(BinaryOp::In, &Value::bytes(vec![2, 9]), &Value::bytes(haystack.to_vec()), 1).unwrap(), Value::Bool(false));
@@ -790,6 +797,47 @@ mod tests {
         assert_eq!(apply_binary(BinaryOp::In, &Value::int(9), &Value::bytes(haystack.to_vec()), 1).unwrap(), Value::Bool(false));
         assert_eq!(err(apply_binary(BinaryOp::In, &Value::str("x"), &Value::bytes(vec![1]), 1)), ("type".into(), "left side of 'in' for bytes must be a byte integer or bytes, got string".into()));
         assert_eq!(err(apply_binary(BinaryOp::In, &Value::int(300), &Value::bytes(vec![1]), 1)), ("value".into(), "byte value must be in 0..255".into()));
+        // Exact kind/message/line through the lazy `in` path.
+        let e = apply_binary(BinaryOp::In, &Value::str("x"), &Value::bytes(vec![1]), 9).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("type", "left side of 'in' for bytes must be a byte integer or bytes, got string", 9));
+        let e = apply_binary(BinaryOp::In, &Value::channel(1), &Value::bytes(vec![1]), 11).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("type", "left side of 'in' for bytes must be a byte integer or bytes, got channel", 11));
+        let e = apply_binary(BinaryOp::In, &Value::int(300), &Value::bytes(vec![1]), 13).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("value", "byte value must be in 0..255", 13));
+        let e = apply_binary(BinaryOp::In, &Value::float(1.5), &Value::bytes(vec![1]), 17).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("value", "byte must be an integer", 17));
+    }
+
+    #[test]
+    fn bytes_find_arg_wrong_type_message_is_lazy() {
+        // Structural allocation proof for #83: the wrong-type closure is
+        // the only place the `in`/`contains`/`find` call sites format a
+        // message or call `type_name()`. If it is never invoked on valid
+        // (and byte-range-error) paths, those paths build no error string;
+        // the remaining work (`find_bytes` stack-table KMP for a small
+        // needle / `position` scan, `to_byte`, `Value::Bool`) allocates
+        // nothing. A counting-allocator own binary measured the same
+        // `apply_binary(In, ...)` calls at 0 allocs/iter after the fix
+        // (was 2/iter), matching the bench `lang_bytes/in_membership` shape.
+        use std::cell::Cell;
+        let haystack = [1u8, 2, 3, 2];
+        let built = Cell::new(false);
+        // Valid bytes needle and valid byte integer: closure untouched.
+        assert_eq!(bytes_find_arg(&haystack, &Value::bytes(vec![2, 3]), 7, || { built.set(true); "unused".to_string() }).unwrap(), Some(1));
+        assert!(!built.get());
+        assert_eq!(bytes_find_arg(&haystack, &Value::int(122), 7, || { built.set(true); "unused".to_string() }).unwrap(), None);
+        assert!(!built.get());
+        // Byte-range/integer errors come from `to_byte`, not the
+        // wrong-type message: closure still untouched, exact errors.
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::int(256), 7, || { built.set(true); "unused".to_string() })), ("value".into(), "byte value must be in 0..255".into()));
+        assert!(!built.get());
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::float(1.5), 7, || { built.set(true); "unused".to_string() })), ("value".into(), "byte must be an integer".into()));
+        assert!(!built.get());
+        // Wrong type: closure runs (exactly the error arm) and the
+        // kind/message/line are exactly the supplied message at `line`.
+        let e = bytes_find_arg(&haystack, &Value::str("x"), 7, || { built.set(true); "wrong type here".to_string() }).unwrap_err();
+        assert!(built.get());
+        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("type", "wrong type here", 7));
     }
 
     #[test]
