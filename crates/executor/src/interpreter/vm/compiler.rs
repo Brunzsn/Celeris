@@ -612,7 +612,13 @@ struct FnCompiler<'a> {
     labels: Vec<Option<u32>>,
     fixups: Vec<JumpFixup>,
     constants: Vec<Value>,
+    /// Hash index into `constants` by canonical key (see `ConstKey`).
+    /// The vector stays in first-encounter order; the index only speeds
+    /// lookup and is dropped with the compiler in `finish`.
+    const_index: HashMap<ConstKey, u32>,
     names: Vec<String>,
+    /// Hash index into `names`; the vector stays in first-encounter order.
+    name_index: HashMap<String, u32>,
     cmp_branches: Vec<CCmpBranch>,
     pattern_branches: Vec<CPatternBranch>,
     compound_globals: Vec<CompoundGlobalMeta>,
@@ -715,7 +721,9 @@ fn compile_proto(
         labels: Vec::with_capacity((node_est / 16).max(2)),
         fixups: Vec::with_capacity((node_est / 16).max(2)),
         constants: Vec::with_capacity((node_est / 8).max(4)),
+        const_index: HashMap::with_capacity((node_est / 8).max(4)),
         names: Vec::with_capacity((node_est / 32).max(1)),
+        name_index: HashMap::with_capacity((node_est / 32).max(1)),
         cmp_branches: Vec::new(),
         pattern_branches: Vec::new(),
         compound_globals: Vec::new(),
@@ -1043,19 +1051,31 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn add_const(&mut self, value: Value) -> u32 {
-        if let Some(pos) = self.constants.iter().position(|v| same_constant(v, &value)) {
-            return pos as u32;
+        let key = const_key(&value);
+        if let Some(&pos) = self.const_index.get(&key) {
+            if same_constant(&self.constants[pos as usize], &value) {
+                return pos;
+            }
+            // The canonical key collided for a value `same_constant`
+            // distinguishes (e.g. a container holding NaN, whose nested
+            // numbers compare by `Value` equality where NaN != NaN): fall
+            // through and append a fresh entry exactly as the linear scan
+            // did, replacing the index entry.
         }
+        let pos = self.constants.len() as u32;
         self.constants.push(value);
-        (self.constants.len() - 1) as u32
+        self.const_index.insert(key, pos);
+        pos
     }
 
     fn add_name(&mut self, name: &str) -> u32 {
-        if let Some(pos) = self.names.iter().position(|n| n == name) {
-            return pos as u32;
+        if let Some(&pos) = self.name_index.get(name) {
+            return pos;
         }
+        let pos = self.names.len() as u32;
         self.names.push(name.to_string());
-        (self.names.len() - 1) as u32
+        self.name_index.insert(name.to_string(), pos);
+        pos
     }
 
     #[inline]
@@ -3069,6 +3089,117 @@ impl SharedCtx<'_> {
     }
 }
 
+/// Canonical hash key for the constant pool (#56): two values share a key
+/// iff `same_constant` considers them the same constant, for every value
+/// shape the compiler can emit (scalars, builtin references, and
+/// record/enum type declarations) and, recursively, for containers under
+/// `Value` equality. The pool vectors stay in first-encounter order; keys
+/// only index them, so bytecode indices and disassembly are unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ConstKey {
+    None,
+    Bool(bool),
+    /// Top-level integers: distinct from floats even when numerically equal.
+    Int(i64),
+    /// Top-level floats by bit pattern: NaN payloads and -0.0 stay distinct,
+    /// exactly as `same_constant` compares them.
+    Float(u64),
+    Str(Rc<String>),
+    Bytes(Rc<Vec<u8>>),
+    /// `Builtin` and `BuiltinRef` compare equal by name, so they share a key.
+    Builtin(Rc<str>),
+    /// Nested numbers follow `Value` equality (`numbers_eq`), which is what
+    /// `same_constant` falls back to inside containers: an exact integral
+    /// float keys like the integer it equals (`2.0` like `2`, `-0.0` like
+    /// `0`); any other float keys by bit pattern.
+    NestedInt(i64),
+    NestedFloat(u64),
+    List(Vec<ConstKey>),
+    /// Pairs sorted by key: map equality is order-insensitive.
+    Map(Vec<(ConstKey, ConstKey)>),
+    VmFunction(usize),
+    NativeFunction(usize),
+    /// Host equality is opaque (`values_equal_to`), so all hosts share one
+    /// key and `add_const` verifies the hit with `same_constant`.
+    Host,
+    EnumType(usize),
+    RecordType(usize),
+    Record(usize, Vec<ConstKey>),
+    EnumValue(usize, Rc<str>, Vec<(Rc<str>, ConstKey)>),
+    Module(u64, Rc<str>),
+    Error(Rc<str>, Rc<str>),
+    Cell(usize),
+    Task(usize),
+    Channel(usize),
+}
+
+fn const_key(value: &Value) -> ConstKey {
+    encode_const_key(value, true)
+}
+
+fn encode_const_key(value: &Value, top: bool) -> ConstKey {
+    use levitas_core::value::Number;
+    match value {
+        Value::None => ConstKey::None,
+        Value::Bool(b) => ConstKey::Bool(*b),
+        Value::Number(n) => {
+            if top {
+                match n {
+                    Number::Int(i) => ConstKey::Int(*i),
+                    Number::Float(f) => ConstKey::Float(f.to_bits()),
+                }
+            } else {
+                match n.to_i64() {
+                    // Exact integral floats (including -0.0) key as the int.
+                    Some(i) => ConstKey::NestedInt(i),
+                    None => match n {
+                        Number::Float(f) => ConstKey::NestedFloat(f.to_bits()),
+                        Number::Int(i) => ConstKey::NestedInt(*i),
+                    },
+                }
+            }
+        }
+        Value::Str(s) => ConstKey::Str(s.clone()),
+        Value::Bytes(b) => ConstKey::Bytes(b.clone()),
+        Value::Builtin(s) => ConstKey::Builtin(Rc::from(s.as_str())),
+        Value::BuiltinRef(s) => ConstKey::Builtin(Rc::from(*s)),
+        Value::List(items) => {
+            ConstKey::List(items.iter().map(|v| encode_const_key(v, false)).collect())
+        }
+        Value::Map(pairs) => {
+            let mut keyed: Vec<(ConstKey, ConstKey)> = pairs
+                .iter()
+                .map(|(k, v)| (encode_const_key(k, false), encode_const_key(v, false)))
+                .collect();
+            keyed.sort();
+            ConstKey::Map(keyed)
+        }
+        Value::VmFunction(rc) => ConstKey::VmFunction(Rc::as_ptr(rc) as usize),
+        Value::NativeFunction(rc) => ConstKey::NativeFunction(Rc::as_ptr(rc) as usize),
+        Value::Host(_) => ConstKey::Host,
+        Value::EnumType(rc) => ConstKey::EnumType(Rc::as_ptr(rc) as usize),
+        Value::RecordType(rc) => ConstKey::RecordType(Rc::as_ptr(rc) as usize),
+        Value::Record(rec) => ConstKey::Record(
+            Rc::as_ptr(&rec.typ) as usize,
+            rec.fields.iter().map(|v| encode_const_key(v, false)).collect(),
+        ),
+        Value::EnumValue(ev) => ConstKey::EnumValue(
+            Rc::as_ptr(&ev.enum_type) as usize,
+            Rc::from(ev.variant.as_str()),
+            ev.fields
+                .iter()
+                .map(|(n, v)| (Rc::from(n.as_str()), encode_const_key(v, false)))
+                .collect(),
+        ),
+        Value::Module(m) => ConstKey::Module(m.interpreter_id, Rc::from(m.identity.as_str())),
+        Value::Error(e) => ConstKey::Error(Rc::from(e.kind.as_str()), Rc::from(e.message.as_str())),
+        Value::Cell(rc) => ConstKey::Cell(Rc::as_ptr(rc) as usize),
+        Value::Task(rc) => ConstKey::Task(Rc::as_ptr(rc) as usize),
+        // Channel identity is the shared core allocation, not the wrapper.
+        Value::Channel(rc) => ConstKey::Channel(std::sync::Arc::as_ptr(rc.shared()) as usize),
+    }
+}
+
 /// Constant-pool equality preserves numeric subtypes: Value equality treats
 /// 2 and 2.0 as equal, but the constant pool must keep them distinct.
 fn same_constant(a: &Value, b: &Value) -> bool {
@@ -3161,3 +3292,209 @@ fn decompose_place_target(expr: &Expr) -> Option<(String, Vec<RawSeg<'_>>)> {
     raw.reverse();
     Some((root, raw))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use levitas_core::value::{ChannelShared, EnumTypeVal, ModuleVal, Number, RecordTypeVal, RecordVal};
+    use std::sync::Arc;
+
+    fn compile_source(source: &str) -> Vec<Rc<Proto>> {
+        let stmts = levitas_syntax::parse_source(source).unwrap();
+        let mut global_names: Vec<String> =
+            levitas_analysis::bindings::collect_bindings(&stmts).into_iter().collect();
+        global_names.sort();
+        let globals: HashMap<String, u16> = global_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as u16))
+            .collect();
+        let ctx = ModuleContext { globals, imports: HashSet::new(), dynamic: false };
+        compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap()
+    }
+
+    #[test]
+    fn constant_pool_distinguishes_int_float_and_signed_zero() {
+        // First-encounter order: 2 repeats its index, 2.0 is a distinct
+        // float constant, -0.0 keeps its sign bit, and 0.0 repeats.
+        let protos = compile_source("a = 2\nb = 2.0\nc = 2\nd = 0.0\ne = -0.0\nf = 0.0\n");
+        let shape: Vec<String> = protos[0]
+            .constants
+            .iter()
+            .filter_map(|v| match v {
+                Value::Number(Number::Int(i)) => Some(format!("int:{i}")),
+                Value::Number(Number::Float(f)) => Some(format!("float:{:x}", f.to_bits())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                "int:2".to_string(),
+                format!("float:{:x}", 2.0f64.to_bits()),
+                format!("float:{:x}", 0.0f64.to_bits()),
+                format!("float:{:x}", (-0.0f64).to_bits()),
+            ]
+        );
+    }
+
+    #[test]
+    fn const_key_matches_same_constant() {
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+        let record_ty = Rc::new(RecordTypeVal {
+            name: "P".to_string(),
+            fields: vec!["x".to_string()],
+        });
+        let enum_ty = Rc::new(EnumTypeVal { name: "E".to_string(), variants: vec![] });
+        let channel_core = Arc::new(ChannelShared::new(3));
+        // Nested NaN containers are excluded: `Value` equality never matches
+        // them (NaN != NaN), so no canonical key represents them; there
+        // `add_const`'s `same_constant` check on a key hit falls through and
+        // appends a fresh entry, preserving the old scan behavior.
+        let corpus: Vec<Value> = vec![
+            Value::None,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::int(2),
+            Value::float(2.0),
+            Value::float(0.0),
+            Value::float(-0.0),
+            Value::float(nan_a),
+            Value::float(nan_a),
+            Value::float(nan_b),
+            Value::str("s"),
+            Value::str("s"),
+            Value::str("t"),
+            Value::bytes(vec![1, 2]),
+            Value::bytes(vec![1, 2]),
+            Value::Builtin("print".to_string()),
+            Value::BuiltinRef("print"),
+            // Nested numbers follow `Value` equality: 2 and 2.0 match here.
+            Value::list(vec![Value::int(2)]),
+            Value::list(vec![Value::float(2.0)]),
+            Value::list(vec![Value::float(1.5)]),
+            Value::list(vec![Value::float(1.5)]),
+            Value::list(vec![Value::int(1), Value::str("x")]),
+            Value::map(vec![(Value::int(1), Value::str("a")), (Value::str("k"), Value::int(3))])
+                .unwrap(),
+            // Map equality is order-insensitive and 1.0 matches the int key 1.
+            Value::map(vec![(Value::str("k"), Value::int(3)), (Value::float(1.0), Value::str("a"))])
+                .unwrap(),
+            Value::error("value", "boom"),
+            Value::error("value", "boom"),
+            Value::Record(Rc::new(RecordVal {
+                typ: record_ty.clone(),
+                fields: vec![Value::int(1)],
+            })),
+            Value::Record(Rc::new(RecordVal {
+                typ: record_ty.clone(),
+                fields: vec![Value::float(1.0)],
+            })),
+            Value::EnumType(enum_ty.clone()),
+            Value::EnumType(enum_ty.clone()),
+            Value::EnumType(Rc::new(EnumTypeVal { name: "E".to_string(), variants: vec![] })),
+            // Module equality ignores id/display.
+            Value::Module(Rc::new(ModuleVal {
+                id: 0,
+                display: "m".to_string(),
+                identity: "m".to_string(),
+                interpreter_id: 7,
+            })),
+            Value::Module(Rc::new(ModuleVal {
+                id: 9,
+                display: "other".to_string(),
+                identity: "m".to_string(),
+                interpreter_id: 7,
+            })),
+            // Distinct task allocations are distinct constants.
+            Value::task(1),
+            Value::task(1),
+            // Channel wrappers over one shared core are the same constant.
+            Value::channel_with_shared(channel_core.clone()),
+            Value::channel_with_shared(channel_core.clone()),
+        ];
+        for a in &corpus {
+            for b in &corpus {
+                assert_eq!(
+                    same_constant(a, b),
+                    const_key(a) == const_key(b),
+                    "key equivalence mismatch: {a:?} vs {b:?}"
+                );
+            }
+        }
+        // NaN payloads and signed zero are distinct top-level constants.
+        assert!(same_constant(&Value::float(nan_a), &Value::float(nan_a)));
+        assert!(!same_constant(&Value::float(nan_a), &Value::float(nan_b)));
+        assert!(!same_constant(&Value::float(-0.0), &Value::float(0.0)));
+    }
+
+    #[test]
+    fn constant_and_name_pools_scale_linearly() {
+        use std::time::{Duration, Instant};
+        const COUNT: usize = 20_000;
+        const PAD: &str = "padding-padding-padding-padding-";
+        // Distinct string/int/float literals and identifiers in straight-line
+        // statements (a single giant list literal would overflow the u16
+        // temp registers), then a short repeat of the first entries to
+        // exercise index hits. Strings share a long common prefix, so the
+        // old linear pool scan paid that prefix comparison on every probe.
+        let mut source = String::new();
+        fn emit(source: &mut String, i: usize) {
+            source.push_str(&format!(
+                "sink = \"{PAD}{i:05}\"\nsink = u{i}\nsink = {i}\nsink = {i}.5\n"
+            ));
+        }
+        for i in 0..COUNT {
+            emit(&mut source, i);
+        }
+        for i in 0..100 {
+            emit(&mut source, i);
+        }
+        let stmts = levitas_syntax::parse_source(&source).unwrap();
+        let mut global_names: Vec<String> =
+            levitas_analysis::bindings::collect_bindings(&stmts).into_iter().collect();
+        global_names.sort();
+        let globals: HashMap<String, u16> = global_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as u16))
+            .collect();
+        let ctx = ModuleContext { globals, imports: HashSet::new(), dynamic: false };
+        let started = Instant::now();
+        let protos = compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "compile must stay linear in distinct constants/names, took {:?}",
+            started.elapsed()
+        );
+        let proto = &protos[0];
+        let strings: Vec<&str> = proto
+            .constants
+            .iter()
+            .filter_map(|v| match v {
+                Value::Str(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strings.len(), COUNT);
+        for (i, s) in strings.iter().enumerate() {
+            assert_eq!(*s, format!("{PAD}{i:05}"));
+        }
+        let ints = proto
+            .constants
+            .iter()
+            .filter(|v| matches!(v, Value::Number(Number::Int(_))))
+            .count();
+        let floats = proto
+            .constants
+            .iter()
+            .filter(|v| matches!(v, Value::Number(Number::Float(_))))
+            .count();
+        assert_eq!((ints, floats), (COUNT, COUNT));
+        // First-encounter order is the source order, despite the repeat tail.
+        assert_eq!(proto.names.len(), COUNT);
+        for (i, n) in proto.names.iter().enumerate() {
+            assert_eq!(n, &format!("u{i}"));
+        }
+    }}
