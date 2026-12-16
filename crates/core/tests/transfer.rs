@@ -59,10 +59,7 @@ fn vm_function(
 }
 
 fn record_type(name: &str, fields: &[&str]) -> Rc<RecordTypeVal> {
-    Rc::new(RecordTypeVal {
-        name: name.to_string(),
-        fields: fields.iter().map(|f| f.to_string()).collect(),
-    })
+    Rc::new(RecordTypeVal::new(name, fields.iter().map(|f| f.to_string()).collect()))
 }
 
 fn record_value(typ: &Rc<RecordTypeVal>, fields: Vec<Value>) -> Value {
@@ -70,24 +67,17 @@ fn record_value(typ: &Rc<RecordTypeVal>, fields: Vec<Value>) -> Value {
 }
 
 fn enum_type(name: &str, variants: Vec<(&str, Vec<&str>)>) -> Rc<EnumTypeVal> {
-    Rc::new(EnumTypeVal {
-        name: name.to_string(),
-        variants: variants
+    Rc::new(EnumTypeVal::new(
+        name,
+        variants
             .into_iter()
-            .map(|(variant, fields)| EnumVariantVal {
-                name: variant.to_string(),
-                fields: fields.into_iter().map(|f| f.to_string()).collect(),
-            })
+            .map(|(variant, fields)| EnumVariantVal::new(variant, fields.into_iter().map(|f| f.to_string()).collect()))
             .collect(),
-    })
+    ))
 }
 
 fn enum_value(typ: &Rc<EnumTypeVal>, variant: &str, fields: Vec<(&str, Value)>) -> Value {
-    Value::EnumValue(Rc::new(EnumVal {
-        enum_type: typ.clone(),
-        variant: variant.to_string(),
-        fields: fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
-    }))
+    Value::EnumValue(Rc::new(EnumVal::new(typ.clone(), variant, fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect())))
 }
 
 fn dummy_native_a(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
@@ -229,8 +219,8 @@ fn nested_containers_records_and_enums_round_trip() {
     // internally shared within the one materialization.
     if let Value::Record(drec) = &dest[1] {
         assert!(!Rc::ptr_eq(&drec.typ, &point));
-        assert_eq!(drec.typ.name, "Point");
-        assert_eq!(drec.typ.fields, vec!["x".to_string(), "y".to_string()]);
+        assert_eq!(drec.typ.name(), "Point");
+        assert_eq!(drec.typ.fields().to_vec(), vec!["x".to_string(), "y".to_string()]);
         if let Value::RecordType(dtype) = &dest[4] {
             assert!(Rc::ptr_eq(&drec.typ, dtype));
         } else { panic!("expected record type"); }
@@ -243,9 +233,9 @@ fn nested_containers_records_and_enums_round_trip() {
         } else { panic!("expected map"); }
     } else { panic!("expected record"); }
     if let (Value::EnumValue(denv), Value::EnumType(dtype)) = (&dest[2], &dest[5]) {
-        assert!(Rc::ptr_eq(&denv.enum_type, dtype));
-        assert!(!Rc::ptr_eq(&denv.enum_type, &shape));
-        assert_eq!(denv.variant, "Circle");
+        assert!(Rc::ptr_eq(denv.enum_type(), dtype));
+        assert!(!Rc::ptr_eq(denv.enum_type(), &shape));
+        assert_eq!(denv.variant(), "Circle");
     } else { panic!("expected enum + enum type"); }
     // A second materialization is a fresh destination declaration:
     // records from different transfers are not equal.

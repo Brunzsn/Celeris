@@ -428,7 +428,7 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
                 return Err(nesting_value_err());
             }
             out.push('{');
-            for (i, (field, val)) in rec.typ.fields.iter().zip(rec.fields.iter()).enumerate() {
+            for (i, (field, val)) in rec.typ.fields().iter().zip(rec.fields.iter()).enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -1007,10 +1007,7 @@ mod tests {
     #[test]
     fn stringify_record_nesting_counts_toward_limit() {
         // Records serialize as objects, so each record level counts.
-        let typ = Rc::new(RecordTypeVal {
-            name: "Box".to_string(),
-            fields: vec!["v".to_string()],
-        });
+        let typ = Rc::new(RecordTypeVal::new("Box", vec!["v".to_string()]));
         let mut v = Value::int(0);
         for _ in 0..256 {
             v = Value::Record(Rc::new(RecordVal {
@@ -1066,27 +1063,14 @@ mod tests {
             interpreter_id: 0,
         }));
         assert_stringify_err(&native, "cannot serialize function as JSON");
-        let rec_type = Value::RecordType(Rc::new(RecordTypeVal {
-            name: "Point".to_string(),
-            fields: vec!["x".to_string()],
-        }));
+        let rec_type = Value::RecordType(Rc::new(RecordTypeVal::new("Point", vec!["x".to_string()])));
         assert_stringify_err(&rec_type, "cannot serialize record type as JSON");
-        let enum_type = Rc::new(EnumTypeVal {
-            name: "Color".to_string(),
-            variants: vec![EnumVariantVal {
-                name: "Red".to_string(),
-                fields: vec![],
-            }],
-        });
+        let enum_type = Rc::new(EnumTypeVal::new("Color", vec![EnumVariantVal::new("Red", vec![])]));
         assert_stringify_err(
             &Value::EnumType(enum_type.clone()),
             "cannot serialize enum type as JSON",
         );
-        let enum_value = Value::EnumValue(Rc::new(EnumVal {
-            enum_type,
-            variant: "Red".to_string(),
-            fields: vec![],
-        }));
+        let enum_value = Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Red", vec![])));
         assert_stringify_err(&enum_value, "cannot serialize enum as JSON");
         assert_stringify_err(&Value::bytes(vec![1, 2]), "cannot serialize bytes as JSON");
         let host = HostType::<i64>::new("thing").wrap(7).expect("host value");
@@ -1121,10 +1105,7 @@ mod tests {
 
     #[test]
     fn stringify_record_as_object_in_declaration_order() {
-        let typ = Rc::new(RecordTypeVal {
-            name: "Point".to_string(),
-            fields: vec!["y".to_string(), "x".to_string()],
-        });
+        let typ = Rc::new(RecordTypeVal::new("Point", vec!["y".to_string(), "x".to_string()]));
         let point = Value::Record(Rc::new(RecordVal {
             typ: typ.clone(),
             fields: vec![Value::int(2), Value::int(1)],
@@ -1134,10 +1115,7 @@ mod tests {
         assert_eq!(back.type_name(), "map");
         assert_eq!(back.repr(), "{\"y\": 2, \"x\": 1}");
         let empty = Value::Record(Rc::new(RecordVal {
-            typ: Rc::new(RecordTypeVal {
-                name: "Empty".to_string(),
-                fields: vec![],
-            }),
+            typ: Rc::new(RecordTypeVal::new("Empty", vec![])),
             fields: vec![],
         }));
         assert_eq!(stringify_ok(&empty), "{}");

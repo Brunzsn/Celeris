@@ -1555,13 +1555,13 @@ impl<'a> FnCompiler<'a> {
                 return Ok(true);
             }
             StmtKind::EnumDecl { name, variants } => {
-                let decl = EnumTypeVal {
-                    name: name.clone(),
-                    variants: variants
+                let decl = EnumTypeVal::new(
+                    name.clone(),
+                    variants
                         .iter()
-                        .map(|v| EnumVariantVal { name: v.name.clone(), fields: v.fields.clone() })
+                        .map(|v| EnumVariantVal::new(v.name.clone(), v.fields.clone()))
                         .collect(),
-                };
+                );
                 let mark = self.next_reg;
                 let dest = self.alloc_temp();
                 self.load_const(dest, Value::EnumType(Rc::new(decl)), line);
@@ -1570,7 +1570,7 @@ impl<'a> FnCompiler<'a> {
                 return Ok(true);
             }
             StmtKind::RecordDecl { name, fields } => {
-                let typ = RecordTypeVal { name: name.clone(), fields: fields.clone() };
+                let typ = RecordTypeVal::new(name.clone(), fields.clone());
                 let mark = self.next_reg;
                 let dest = self.alloc_temp();
                 self.load_const(dest, Value::RecordType(Rc::new(typ)), line);
@@ -3212,9 +3212,9 @@ fn encode_const_key(value: &Value, top: bool) -> ConstKey {
             rec.fields.iter().map(|v| encode_const_key(v, false)).collect(),
         ),
         Value::EnumValue(ev) => ConstKey::EnumValue(
-            Rc::as_ptr(&ev.enum_type) as usize,
-            Rc::from(ev.variant.as_str()),
-            ev.fields
+            Rc::as_ptr(ev.enum_type()) as usize,
+            Rc::from(ev.variant()),
+            ev.fields()
                 .iter()
                 .map(|(n, v)| (Rc::from(n.as_str()), encode_const_key(v, false)))
                 .collect(),
@@ -3432,11 +3432,8 @@ mod tests {
     fn const_key_matches_same_constant() {
         let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
         let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
-        let record_ty = Rc::new(RecordTypeVal {
-            name: "P".to_string(),
-            fields: vec!["x".to_string()],
-        });
-        let enum_ty = Rc::new(EnumTypeVal { name: "E".to_string(), variants: vec![] });
+        let record_ty = Rc::new(RecordTypeVal::new("P", vec!["x".to_string()]));
+        let enum_ty = Rc::new(EnumTypeVal::new("E", vec![]));
         let channel_core = Arc::new(ChannelShared::new(3));
         // Nested NaN containers are excluded: `Value` equality never matches
         // them (NaN != NaN), so no canonical key represents them; there
@@ -3483,7 +3480,7 @@ mod tests {
             })),
             Value::EnumType(enum_ty.clone()),
             Value::EnumType(enum_ty.clone()),
-            Value::EnumType(Rc::new(EnumTypeVal { name: "E".to_string(), variants: vec![] })),
+            Value::EnumType(Rc::new(EnumTypeVal::new("E", vec![]))),
             // Module equality ignores id/display.
             Value::Module(Rc::new(ModuleVal {
                 id: 0,

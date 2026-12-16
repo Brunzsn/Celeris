@@ -2,6 +2,7 @@ use crate::channel::ChannelInner;
 use crate::host::{HostError, HostValue, NativeFnVal};
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,12 +39,45 @@ pub struct ModuleVal {
     pub interpreter_id: u64,
 }
 
+fn first_positions(names: &[String]) -> HashMap<String, usize> {
+    // First declaration of a name wins, matching the former linear
+    // position/find scans for degenerate repeated names (#48).
+    let mut positions = HashMap::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        positions.entry(name.clone()).or_insert(index);
+    }
+    positions
+}
+
 /// A record declaration: nominal identity is this allocation (Rc identity),
 /// not the name, so two declarations with the same name/fields differ.
+/// Storage is private and descriptors are immutable after construction,
+/// so the field-name index built by new stays in sync with fields (#48).
 #[derive(Debug, Clone)]
 pub struct RecordTypeVal {
-    pub name: String,
-    pub fields: Vec<String>,
+    name: String,
+    fields: Vec<String>,
+    field_positions: HashMap<String, usize>,
+}
+
+impl RecordTypeVal {
+    pub fn new(name: impl Into<String>, fields: Vec<String>) -> Self {
+        let field_positions = first_positions(&fields);
+        Self { name: name.into(), fields, field_positions }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn fields(&self) -> &[String] {
+        &self.fields
+    }
+
+    /// Declaration-order index of name, if declared.
+    pub fn field_position(&self, name: &str) -> Option<usize> {
+        self.field_positions.get(name).copied()
+    }
 }
 
 /// A record value: `fields` are stored in declaration order.
@@ -66,10 +100,51 @@ pub struct ErrorVal {
 
 /// One declared variant of an enum type (name plus declared field names
 /// in declaration order; empty fields means a zero-field variant).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Immutable after construction; new builds the field-name index (#48).
+/// Storage is private so the index cannot desync (#48 review).
+#[derive(Debug, Clone)]
 pub struct EnumVariantVal {
-    pub name: String,
-    pub fields: Vec<String>,
+    name: String,
+    fields: Vec<String>,
+    field_positions: HashMap<String, usize>,
+}
+
+impl EnumVariantVal {
+    pub fn new(name: impl Into<String>, fields: Vec<String>) -> Self {
+        let field_positions = first_positions(&fields);
+        Self { name: name.into(), fields, field_positions }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn fields(&self) -> &[String] {
+        &self.fields
+    }
+
+    /// Declaration-order index of name, if this variant declares it.
+    pub fn field_position(&self, name: &str) -> Option<usize> {
+        self.field_positions.get(name).copied()
+    }
+}
+
+// Equality/hash cover name and declared fields only: the index is a
+// derived function of fields, and EnumTypeKey hashing (#62) must not
+// depend on map iteration or rebuild history.
+impl PartialEq for EnumVariantVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.fields == other.fields
+    }
+}
+
+impl Eq for EnumVariantVal {}
+
+impl Hash for EnumVariantVal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.fields.hash(state);
+    }
 }
 
 /// An enum declaration. Identity is the Rc allocation itself: two
@@ -77,27 +152,102 @@ pub struct EnumVariantVal {
 /// variants (Rc::ptr_eq, spec section 4.11).
 #[derive(Debug, Clone)]
 pub struct EnumTypeVal {
-    pub name: String,
-    pub variants: Vec<EnumVariantVal>,
+    name: String,
+    variants: Vec<EnumVariantVal>,
+    variant_positions: HashMap<String, usize>,
 }
 
 impl EnumTypeVal {
+    pub fn new(name: impl Into<String>, variants: Vec<EnumVariantVal>) -> Self {
+        let mut variant_positions = HashMap::with_capacity(variants.len());
+        for (index, variant) in variants.iter().enumerate() {
+            variant_positions.entry(variant.name.clone()).or_insert(index);
+        }
+        Self { name: name.into(), variants, variant_positions }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn variants(&self) -> &[EnumVariantVal] {
+        &self.variants
+    }
+
     pub fn variant(&self, name: &str) -> Option<&EnumVariantVal> {
-        self.variants.iter().find(|v| v.name == name)
+        self.variant_positions
+            .get(name)
+            .and_then(|&index| self.variants.get(index))
+    }
+
+    /// Declaration-order index of variant name, if declared.
+    pub fn variant_position(&self, name: &str) -> Option<usize> {
+        self.variant_positions.get(name).copied()
     }
 }
 
 /// An enum value: its declaration, variant name, and field values in
 /// declaration order. Immutable pure data (spec section 4.11).
+/// Storage is private; new records whether the stored field names
+/// exactly equal the declared variant's field-name sequence, which is
+/// what makes the declared-index fast path in field_value exact
+/// (#48 review).
 #[derive(Debug, Clone)]
 pub struct EnumVal {
-    pub enum_type: Rc<EnumTypeVal>,
-    pub variant: String,
-    pub fields: Vec<(String, Value)>,
+    enum_type: Rc<EnumTypeVal>,
+    variant: String,
+    fields: Vec<(String, Value)>,
+    stored_in_declared_order: bool,
 }
 
 impl EnumVal {
+    pub fn new(
+        enum_type: Rc<EnumTypeVal>,
+        variant: impl Into<String>,
+        fields: Vec<(String, Value)>,
+    ) -> Self {
+        let variant = variant.into();
+        let stored_in_declared_order = match enum_type.variant(&variant) {
+            Some(declared) => {
+                declared.fields().len() == fields.len()
+                    && declared
+                        .fields()
+                        .iter()
+                        .zip(fields.iter())
+                        .all(|(name, (stored, _))| name == stored)
+            }
+            None => false,
+        };
+        Self { enum_type, variant, fields, stored_in_declared_order }
+    }
+
+    pub fn enum_type(&self) -> &Rc<EnumTypeVal> {
+        &self.enum_type
+    }
+
+    pub fn variant(&self) -> &str {
+        &self.variant
+    }
+
+    pub fn fields(&self) -> &[(String, Value)] {
+        &self.fields
+    }
+
     pub fn field_value(&self, name: &str) -> Option<&Value> {
+        // Well-formed values store names exactly in declared order
+        // (checked once at construction), so the earliest stored index
+        // of a name is its declared field position and the indexed
+        // return is exactly the former first-match scan. Deviating
+        // host values keep that scan, preserving old semantics for
+        // every constructible value (#48 review).
+        if self.stored_in_declared_order {
+            if let Some(variant) = self.enum_type.variant(&self.variant) {
+                return variant
+                    .field_position(name)
+                    .and_then(|position| self.fields.get(position))
+                    .map(|(_, value)| value);
+            }
+        }
         self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)
     }
 
@@ -452,15 +602,15 @@ impl Value {
             Value::Module(_) => "module".to_string(),
             Value::Error(_) => "error".to_string(),
             Value::EnumType(_) | Value::RecordType(_) => "type".to_string(),
-            Value::EnumValue(v) => v.enum_type.name.clone(),
-            Value::Record(rec) => rec.typ.name.clone(),
+            Value::EnumValue(v) => v.enum_type().name().to_string(),
+            Value::Record(rec) => rec.typ.name().to_string(),
         }
     }
 
     /// Declaration-order index of a record field, if this is a record declaring it.
     pub fn record_field_position(&self, name: &str) -> Option<usize> {
         match self {
-            Value::Record(rec) => rec.typ.fields.iter().position(|f| f == name),
+            Value::Record(rec) => rec.typ.field_position(name),
             _ => None,
         }
     }
@@ -577,12 +727,12 @@ fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Res
         match task {
             ReprTask::Text(text) => out.write_str(text)?,
             ReprTask::Enum(ev) => {
-                if ev.fields.is_empty() {
-                    write!(out, "{}.{}", ev.enum_type.name, ev.variant)?;
+                if ev.fields().is_empty() {
+                    write!(out, "{}.{}", ev.enum_type().name(), ev.variant())?;
                 } else {
-                    write!(out, "{}.{} {{ ", ev.enum_type.name, ev.variant)?;
+                    write!(out, "{}.{} {{ ", ev.enum_type().name(), ev.variant())?;
                     work.push(ReprTask::Text(" }"));
-                    for (i, (name, v)) in ev.fields.iter().enumerate().rev() {
+                    for (i, (name, v)) in ev.fields().iter().enumerate().rev() {
                         work.push(ReprTask::Value(v));
                         work.push(ReprTask::Text(": "));
                         work.push(ReprTask::Text(name));
@@ -620,18 +770,18 @@ fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Res
                 Value::EnumValue(v) => work.push(ReprTask::Enum(v)),
                 Value::Record(rec) => {
                     if rec.fields.is_empty() {
-                        write!(out, "{} {{}}", rec.typ.name)?;
+                        write!(out, "{} {{}}", rec.typ.name())?;
                     } else {
-                        write!(out, "{} {{ ", rec.typ.name)?;
+                        write!(out, "{} {{ ", rec.typ.name())?;
                         work.push(ReprTask::Text(" }"));
                         // Declaration order over the zip of declared field
                         // names with stored values, as the former join did:
                         // zipped length is the shorter of the two.
-                        let zipped = rec.typ.fields.len().min(rec.fields.len());
+                        let zipped = rec.typ.fields().len().min(rec.fields.len());
                         for i in (0..zipped).rev() {
                             work.push(ReprTask::Value(&rec.fields[i]));
                             work.push(ReprTask::Text(": "));
-                            work.push(ReprTask::Text(&rec.typ.fields[i]));
+                            work.push(ReprTask::Text(&rec.typ.fields()[i]));
                             if i > 0 {
                                 work.push(ReprTask::Text(", "));
                             }
@@ -962,10 +1112,10 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
         }
         Value::EnumValue(enum_value) => {
             let mut seed = TAG_ENUM_VALUE;
-            eq_hash_add(&mut seed, Rc::as_ptr(&enum_value.enum_type) as usize as u64);
-            eq_hash_add(&mut seed, eq_hash_bytes(enum_value.variant.as_bytes()));
-            eq_hash_add(&mut seed, enum_value.fields.len() as u64);
-            for (name, field) in enum_value.fields.iter() {
+            eq_hash_add(&mut seed, Rc::as_ptr(enum_value.enum_type()) as usize as u64);
+            eq_hash_add(&mut seed, eq_hash_bytes(enum_value.variant().as_bytes()));
+            eq_hash_add(&mut seed, enum_value.fields().len() as u64);
+            for (name, field) in enum_value.fields().iter() {
                 eq_hash_add(&mut seed, eq_hash_bytes(name.as_bytes()));
                 eq_hash_add(&mut seed, value_equality_hash(field)?);
             }
@@ -1088,10 +1238,10 @@ impl PartialEq for Value {
                     && a.fields.iter().zip(b.fields.iter()).all(|(x, y)| x == y)
             }
             (Value::EnumValue(a), Value::EnumValue(b)) => {
-                Rc::ptr_eq(&a.enum_type, &b.enum_type)
-                    && a.variant == b.variant
-                    && a.fields.len() == b.fields.len()
-                    && a.fields.iter().zip(b.fields.iter()).all(|((an, av), (bn, bv))| an == bn && av == bv)
+                Rc::ptr_eq(a.enum_type(), b.enum_type())
+                    && a.variant() == b.variant()
+                    && a.fields().len() == b.fields().len()
+                    && a.fields().iter().zip(b.fields().iter()).all(|((an, av), (bn, bv))| an == bn && av == bv)
             }
             (Value::Error(a), Value::Error(b)) => a.kind == b.kind && a.message == b.message,
             (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
@@ -1127,7 +1277,7 @@ pub fn contains_nan(value: &Value) -> bool {
             }
             Value::EnumValue(ev) => {
                 if !seen.insert(Rc::as_ptr(ev) as usize) { return false; }
-                ev.fields.iter().any(|(_, f)| scan(f, seen))
+                ev.fields().iter().any(|(_, f)| scan(f, seen))
             }
             Value::Record(rec) => {
                 if !seen.insert(Rc::as_ptr(rec) as usize) { return false; }
@@ -1767,28 +1917,93 @@ mod tests {
 
     fn record_value(name: &str, field_names: &[&str], values: Vec<Value>) -> Value {
         Value::Record(Rc::new(RecordVal {
-            typ: Rc::new(RecordTypeVal {
-                name: name.to_string(),
-                fields: field_names.iter().map(|f| f.to_string()).collect(),
-            }),
+            typ: Rc::new(RecordTypeVal::new(name, field_names.iter().map(|f| f.to_string()).collect())),
             fields: values,
         }))
     }
 
     fn enum_value(name: &str, variant: &str, fields: Vec<(&str, Value)>) -> Value {
-        Value::EnumValue(Rc::new(EnumVal {
-            enum_type: Rc::new(EnumTypeVal {
-                name: name.to_string(),
-                variants: vec![EnumVariantVal {
-                    name: variant.to_string(),
-                    fields: fields.iter().map(|(n, _)| n.to_string()).collect(),
-                }],
-            }),
-            variant: variant.to_string(),
-            fields: fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
-        }))
+        Value::EnumValue(Rc::new(EnumVal::new(
+            Rc::new(EnumTypeVal::new(
+                name,
+                vec![EnumVariantVal::new(variant, fields.iter().map(|(n, _)| n.to_string()).collect())],
+            )),
+            variant,
+            fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+        )))
     }
 
+    #[test]
+    fn descriptor_indexes_first_wins_and_enum_field_fallback_48() {
+        // Record descriptor: first declaration wins for a repeated
+        // name, matching the former position scan (#48).
+        let typ = RecordTypeVal::new("R", vec!["x".to_string(), "x".to_string(), "y".to_string()]);
+        assert_eq!(typ.field_position("x"), Some(0));
+        assert_eq!(typ.field_position("y"), Some(2));
+        assert_eq!(typ.field_position("z"), None);
+        let wide_fields: Vec<String> = (0..64).map(|i| format!("f{i}")).collect();
+        let wide_typ = RecordTypeVal::new("W", wide_fields.clone());
+        for (index, name) in wide_fields.iter().enumerate() {
+            assert_eq!(wide_typ.field_position(name), Some(index));
+        }
+        let rec = Value::Record(Rc::new(RecordVal {
+            typ: Rc::new(RecordTypeVal::new("R", vec!["x".to_string(), "x".to_string(), "y".to_string()])),
+            fields: vec![Value::int(1), Value::int(2), Value::int(3)],
+        }));
+        assert_eq!(rec.record_field_position("y"), Some(2));
+        assert_eq!(rec.record_field_position("z"), None);
+        assert_eq!(Value::int(1).record_field_position("x"), None);
+
+        // Enum descriptors: first variant/field declaration wins,
+        // matching the former find scans.
+        let decl = EnumTypeVal::new("E", vec![
+            EnumVariantVal::new("V", vec!["x".to_string()]),
+            EnumVariantVal::new("V", vec!["y".to_string()]),
+        ]);
+        assert_eq!(decl.variant_position("V"), Some(0));
+        assert_eq!(decl.variant("V").map(|v| v.field_position("x")), Some(Some(0)));
+        assert_eq!(decl.variant("V").map(|v| v.field_position("y")), Some(None));
+        assert!(decl.variant("missing").is_none());
+
+        // Enum values stored in declaration order (every in-workspace
+        // construction path) resolve each field through the declared
+        // index; a host-constructed out-of-order value falls back to
+        // the by-name find.
+        let fields: Vec<String> = (0..64).map(|i| format!("f{i}")).collect();
+        let enum_type = Rc::new(EnumTypeVal::new("W", vec![EnumVariantVal::new("V", fields.clone())]));
+        let ev = EnumVal::new(enum_type.clone(), "V", fields.iter().enumerate().map(|(i, name)| (name.clone(), Value::int(i as i64))).collect());
+        for (index, name) in fields.iter().enumerate() {
+            assert_eq!(ev.field_value(name), Some(&Value::int(index as i64)));
+        }
+        assert_eq!(ev.field_value("nope"), None);
+        let reversed = EnumVal::new(enum_type.clone(), "V", ev.fields().iter().rev().cloned().collect());
+        assert_eq!(reversed.field_value("f0"), Some(&Value::int(0)));
+        assert_eq!(reversed.field_value("f63"), Some(&Value::int(63)));
+        assert_eq!(reversed.field_value("nope"), None);
+        let undeclared = EnumVal::new(enum_type, "Nope", ev.fields().to_vec());
+        assert_eq!(undeclared.field_value("f1"), Some(&Value::int(1)));
+        // F1 regression (#48 review): deviating duplicate stored names
+        // keep exact first-match semantics; the declared index alone
+        // would pick the second b.
+        let ab_type = Rc::new(EnumTypeVal::new("AB", vec![EnumVariantVal::new("V", vec!["a".to_string(), "b".to_string()])]));
+        let dup_stored = EnumVal::new(ab_type.clone(), "V", vec![("b".to_string(), Value::int(3)), ("b".to_string(), Value::int(4))]);
+        assert_eq!(dup_stored.field_value("b"), Some(&Value::int(3)));
+        assert_eq!(dup_stored.field_value("a"), None);
+        // Shorter and longer stored lists, and an undeclared stored name.
+        let short = EnumVal::new(ab_type.clone(), "V", vec![("a".to_string(), Value::int(1))]);
+        assert_eq!(short.field_value("a"), Some(&Value::int(1)));
+        assert_eq!(short.field_value("b"), None);
+        let long = EnumVal::new(ab_type.clone(), "V", vec![("a".to_string(), Value::int(1)), ("b".to_string(), Value::int(2)), ("z".to_string(), Value::int(9))]);
+        assert_eq!(long.field_value("b"), Some(&Value::int(2)));
+        assert_eq!(long.field_value("z"), Some(&Value::int(9)));
+        let undeclared_name = EnumVal::new(ab_type, "V", vec![("a".to_string(), Value::int(1)), ("z".to_string(), Value::int(9))]);
+        assert_eq!(undeclared_name.field_value("z"), Some(&Value::int(9)));
+        assert_eq!(undeclared_name.field_value("b"), None);
+        // Degenerate declared duplicates: stored sequence equals the
+        // declared sequence, so the indexed path returns the first.
+        let dup_decl_type = Rc::new(EnumTypeVal::new("DD", vec![EnumVariantVal::new("V", vec!["x".to_string(), "x".to_string()])]));
+        let dup_decl = EnumVal::new(dup_decl_type, "V", vec![("x".to_string(), Value::int(1)), ("x".to_string(), Value::int(2))]);
+        assert_eq!(dup_decl.field_value("x"), Some(&Value::int(1)));    }
     struct CountingWriter {
         bytes: usize,
         calls: usize,
@@ -1832,16 +2047,10 @@ mod tests {
         assert_eq!(Value::float(1.5).repr(), "1.5");
         assert_eq!(Value::Builtin("print".to_string()).repr(), "<builtin print>");
         assert_eq!(format!("{}", Value::BuiltinRef("print")), "<builtin print>");
-        let record_type = Value::RecordType(Rc::new(RecordTypeVal {
-            name: "Point".to_string(),
-            fields: vec!["x".to_string()],
-        }));
+        let record_type = Value::RecordType(Rc::new(RecordTypeVal::new("Point", vec!["x".to_string()])));
         assert_eq!(record_type.repr(), "<record Point>");
         assert_eq!(format!("{}", record_type), "<record Point>");
-        let enum_type = Value::EnumType(Rc::new(EnumTypeVal {
-            name: "Shape".to_string(),
-            variants: vec![],
-        }));
+        let enum_type = Value::EnumType(Rc::new(EnumTypeVal::new("Shape", vec![])));
         assert_eq!(format!("{}", enum_type), "<enum Shape>");
         let module = Value::Module(Rc::new(ModuleVal {
             id: 0,
@@ -2192,10 +2401,7 @@ mod tests {
     fn map_equality_record_enum_list_bytes_and_scalar_keys() {
         // Records: equality needs the same type allocation (Rc identity),
         // then field-wise equality (mixed numeric fields included).
-        let point_typ = Rc::new(RecordTypeVal {
-            name: "Point".to_string(),
-            fields: vec!["x".to_string(), "y".to_string()],
-        });
+        let point_typ = Rc::new(RecordTypeVal::new("Point", vec!["x".to_string(), "y".to_string()]));
         let record = |typ: &Rc<RecordTypeVal>, x: Value, y: Value| {
             Value::Record(Rc::new(RecordVal {
                 typ: typ.clone(),
@@ -2208,10 +2414,7 @@ mod tests {
             padded_map(vec![(r1.clone(), Value::str("p"))]),
             padded_map(vec![(r2, Value::str("p"))])
         );
-        let other_typ = Rc::new(RecordTypeVal {
-            name: "Point".to_string(),
-            fields: vec!["x".to_string(), "y".to_string()],
-        });
+        let other_typ = Rc::new(RecordTypeVal::new("Point", vec!["x".to_string(), "y".to_string()]));
         let r_other = record(&other_typ, Value::int(1), Value::float(2.0));
         assert_ne!(
             padded_map(vec![(r1.clone(), Value::str("p"))]),
@@ -2225,19 +2428,9 @@ mod tests {
         );
 
         // Enums: same enum-type allocation, variant, and named fields.
-        let shape_typ = Rc::new(EnumTypeVal {
-            name: "Shape".to_string(),
-            variants: vec![EnumVariantVal {
-                name: "Rect".to_string(),
-                fields: vec!["w".to_string(), "h".to_string()],
-            }],
-        });
+        let shape_typ = Rc::new(EnumTypeVal::new("Shape", vec![EnumVariantVal::new("Rect", vec!["w".to_string(), "h".to_string()])]));
         let enum_val = |typ: &Rc<EnumTypeVal>, variant: &str, w: Value, h: Value| {
-            Value::EnumValue(Rc::new(EnumVal {
-                enum_type: typ.clone(),
-                variant: variant.to_string(),
-                fields: vec![("w".to_string(), w), ("h".to_string(), h)],
-            }))
+            Value::EnumValue(Rc::new(EnumVal::new(typ.clone(), variant, vec![("w".to_string(), w), ("h".to_string(), h)])))
         };
         let e1 = enum_val(&shape_typ, "Rect", Value::int(1), Value::float(2.0));
         let e2 = enum_val(&shape_typ, "Rect", Value::float(1.0), Value::int(2));
@@ -2250,13 +2443,7 @@ mod tests {
             padded_map(vec![(e1.clone(), Value::int(9))]),
             padded_map(vec![(e_variant, Value::int(9))])
         );
-        let shape_typ2 = Rc::new(EnumTypeVal {
-            name: "Shape".to_string(),
-            variants: vec![EnumVariantVal {
-                name: "Rect".to_string(),
-                fields: vec!["w".to_string(), "h".to_string()],
-            }],
-        });
+        let shape_typ2 = Rc::new(EnumTypeVal::new("Shape", vec![EnumVariantVal::new("Rect", vec!["w".to_string(), "h".to_string()])]));
         let e_other_typ = enum_val(&shape_typ2, "Rect", Value::int(1), Value::float(2.0));
         assert_ne!(
             padded_map(vec![(e1, Value::int(9))]),
@@ -2379,10 +2566,7 @@ mod tests {
 
         // Type values by allocation identity, not by name.
         let record_type = || {
-            Value::RecordType(Rc::new(RecordTypeVal {
-                name: "Point".to_string(),
-                fields: vec!["x".to_string()],
-            }))
+            Value::RecordType(Rc::new(RecordTypeVal::new("Point", vec!["x".to_string()])))
         };
         let shared_type = record_type();
         assert_eq!(
@@ -2487,10 +2671,7 @@ mod tests {
             padded_map(vec![(Value::str("k"), Value::list(vec![inner_a.clone()]))]),
             padded_map(vec![(Value::str("k"), Value::list(vec![inner_b.clone()]))])
         );
-        let box_typ = Rc::new(RecordTypeVal {
-            name: "Box".to_string(),
-            fields: vec!["m".to_string()],
-        });
+        let box_typ = Rc::new(RecordTypeVal::new("Box", vec!["m".to_string()]));
         let record_with = |inner: Value| {
             Value::Record(Rc::new(RecordVal {
                 typ: box_typ.clone(),

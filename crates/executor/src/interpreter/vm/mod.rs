@@ -136,7 +136,7 @@ impl ConstructIndexCache {
             }
         }
         let index = Rc::new(RecordConstructIndex {
-            slots_by_field: construct_field_slots(&typ.fields),
+            slots_by_field: construct_field_slots(typ.fields()),
         });
         self.records.insert(key, (Rc::downgrade(typ), index.clone()));
         index
@@ -150,10 +150,10 @@ impl ConstructIndexCache {
             }
         }
         let mut variant_by_name: HashMap<String, usize> = HashMap::new();
-        let mut slots_by_variant_field = Vec::with_capacity(decl.variants.len());
-        for (variant, vdecl) in decl.variants.iter().enumerate() {
-            variant_by_name.entry(vdecl.name.clone()).or_insert(variant);
-            slots_by_variant_field.push(construct_field_slots(&vdecl.fields));
+        let mut slots_by_variant_field = Vec::with_capacity(decl.variants().len());
+        for (variant, vdecl) in decl.variants().iter().enumerate() {
+            variant_by_name.entry(vdecl.name().to_string()).or_insert(variant);
+            slots_by_variant_field.push(construct_field_slots(vdecl.fields()));
         }
         let index = Rc::new(EnumConstructIndex {
             variant_by_name,
@@ -908,10 +908,7 @@ mod tests {
     fn construct_index_cache_keys_by_allocation_and_keeps_first_variant() {
         use levitas_core::value::EnumVariantVal;
         // Same allocation: same descriptor (built once, reused).
-        let typ = Rc::new(RecordTypeVal {
-            name: "P".to_string(),
-            fields: vec!["x".to_string(), "x".to_string(), "y".to_string()],
-        });
+        let typ = Rc::new(RecordTypeVal::new("P", vec!["x".to_string(), "x".to_string(), "y".to_string()]));
         let mut cache = ConstructIndexCache::new();
         let first = cache.record_index(&typ);
         let second = cache.record_index(&typ);
@@ -924,22 +921,16 @@ mod tests {
 
         // A distinct allocation with identical contents is a distinct
         // nominal type: it gets its own descriptor, not the cached one.
-        let twin = Rc::new(RecordTypeVal {
-            name: "P".to_string(),
-            fields: vec!["x".to_string(), "x".to_string(), "y".to_string()],
-        });
+        let twin = Rc::new(RecordTypeVal::new("P", vec!["x".to_string(), "x".to_string(), "y".to_string()]));
         let twin_index = cache.record_index(&twin);
         assert!(!Rc::ptr_eq(&first, &twin_index));
         assert_eq!(twin_index.declared_slots("x"), Some([0, 1].as_slice()));
 
         // Enum: first variant of a name wins (EnumTypeVal::variant find).
-        let decl = Rc::new(EnumTypeVal {
-            name: "E".to_string(),
-            variants: vec![
-                EnumVariantVal { name: "V".to_string(), fields: vec!["x".to_string()] },
-                EnumVariantVal { name: "V".to_string(), fields: vec!["y".to_string()] },
-            ],
-        });
+        let decl = Rc::new(EnumTypeVal::new("E", vec![
+            EnumVariantVal::new("V", vec!["x".to_string()]),
+            EnumVariantVal::new("V", vec!["y".to_string()]),
+        ]));
         let eindex = cache.enum_index(&decl);
         assert_eq!(eindex.variant_index("V"), Some(0));
         assert_eq!(eindex.variant_index("missing"), None);
@@ -949,10 +940,7 @@ mod tests {
 
         // The cache holds types only weakly: dropping the last strong
         // reference must not be undone by the cached descriptor.
-        let gone = Rc::new(RecordTypeVal {
-            name: "G".to_string(),
-            fields: vec!["a".to_string()],
-        });
+        let gone = Rc::new(RecordTypeVal::new("G", vec!["a".to_string()]));
         let gone_key = Rc::as_ptr(&gone) as usize;
         let _ = cache.record_index(&gone);
         drop(gone);

@@ -3387,12 +3387,12 @@ impl Interpreter {
                         // linear scan of the variants per construction.
                         let index = self.construct_index_cache.enum_index(&decl);
                         if index.variant_index(&variant).is_none() {
-                            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant)));
+                            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), variant)));
                         }
                         self.reg_set(fi, c, Value::Bool(true));
                     }
                     Value::RecordType(rt) => {
-                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)));
+                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name())));
                     }
                     other => {
                         let head_value = match &other {
@@ -3409,13 +3409,13 @@ impl Interpreter {
                                 self.reg_set(fi, c, Value::Bool(false));
                             }
                             Value::EnumType(decl) => {
-                                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                                let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
                                 return Err(err_kind(
                                     line,
                                     "type",
                                     format!(
                                         "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                                        decl.name, decl.name, first
+                                        decl.name(), decl.name(), first
                                     ),
                                 ));
                             }
@@ -3435,13 +3435,13 @@ impl Interpreter {
                 match head {
                     Value::RecordType(_) => {}
                     Value::EnumType(decl) => {
-                        let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                        let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
                         return Err(err_kind(
                             line,
                             "type",
                             format!(
                                 "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                                decl.name, decl.name, first
+                                decl.name(), decl.name(), first
                             ),
                         ));
                     }
@@ -3473,15 +3473,15 @@ impl Interpreter {
                         return Err(err_kind(
                             line,
                             "type",
-                            format!("enum {} has no variant '{}'", decl.name, check.variant),
+                            format!("enum {} has no variant '{}'", decl.name(), check.variant),
                         ));
                     };
                     for fname in &check.fields {
-                        if !vdecl.fields.contains(fname) {
+                        if vdecl.field_position(fname).is_none() {
                             return Err(err_kind(
                                 line,
                                 "type",
-                                format!("variant {}.{} has no field '{}'", decl.name, check.variant, fname),
+                                format!("variant {}.{} has no field '{}'", decl.name(), check.variant, fname),
                             ));
                         }
                     }
@@ -4482,7 +4482,7 @@ impl Interpreter {
                 let Value::EnumType(decl) = head else {
                     return Err(err_kind(line, "type", "internal error: unresolved enum head"));
                 };
-                if !Rc::ptr_eq(&ev.enum_type, &decl) || ev.variant != *variant {
+                if !Rc::ptr_eq(ev.enum_type(), &decl) || ev.variant() != *variant {
                     return Ok(false);
                 }
                 let mut collected = Vec::new();
@@ -4526,7 +4526,7 @@ impl Interpreter {
                 match prefix {
                     Value::EnumType(decl) => self.vm_construct_enum_meta(&decl, last, fi, &meta.fields, line),
                     Value::RecordType(rt) => {
-                        Err(err_kind(line, "type", format!("record type {} has no variants", rt.name)))
+                        Err(err_kind(line, "type", format!("record type {} has no variants", rt.name())))
                     }
                     other => {
                         let head_value = match &other {
@@ -4557,13 +4557,13 @@ impl Interpreter {
     ) -> IResult<Value> {
         match head_value {
             Value::EnumType(decl) => {
-                let first = decl.variants.first().map(|v| v.name.as_str()).unwrap_or("Variant");
+                let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
                 Err(err_kind(
                     line,
                     "type",
                     format!(
                         "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                        decl.name, decl.name, first
+                        decl.name(), decl.name(), first
                     ),
                 ))
             }
@@ -4589,11 +4589,11 @@ impl Interpreter {
         // duplicate (against already-filled slots) before unknown for
         // each name, then missing in declaration order.
         let index = self.construct_index_cache.record_index(&record_type);
-        let mut slot_regs: Vec<Option<u16>> = vec![None; record_type.fields.len()];
+        let mut slot_regs: Vec<Option<u16>> = vec![None; record_type.fields().len()];
         for (name, reg) in fields {
             match index.declared_slots(name) {
                 Some(declared) if declared.iter().any(|&slot| slot_regs[slot].is_some()) => {
-                    return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", name, record_type.name)));
+                    return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", name, record_type.name())));
                 }
                 Some(declared) => {
                     for &slot in declared {
@@ -4601,16 +4601,16 @@ impl Interpreter {
                     }
                 }
                 None => {
-                    return Err(err_kind(line, "key", format!("record {} has no field '{}'", record_type.name, name)));
+                    return Err(err_kind(line, "key", format!("record {} has no field '{}'", record_type.name(), name)));
                 }
             }
         }
-        for (slot, declared) in record_type.fields.iter().enumerate() {
+        for (slot, declared) in record_type.fields().iter().enumerate() {
             if slot_regs[slot].is_none() {
-                return Err(err_kind(line, "value", format!("missing field '{}' for record {}", declared, record_type.name)));
+                return Err(err_kind(line, "value", format!("missing field '{}' for record {}", declared, record_type.name())));
             }
         }
-        let mut values: Vec<Value> = Vec::with_capacity(record_type.fields.len());
+        let mut values: Vec<Value> = Vec::with_capacity(record_type.fields().len());
         for slot_reg in slot_regs {
             let reg = slot_reg.expect("validated");
             values.push(self.vm_frames[fi].registers[reg as usize].clone().unwrap_or(Value::None));
@@ -4633,17 +4633,17 @@ impl Interpreter {
         // then missing in declaration order.
         let index = self.construct_index_cache.enum_index(decl);
         let Some(variant_idx) = index.variant_index(variant_name) else {
-            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, variant_name)));
+            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), variant_name)));
         };
-        let vdecl = &decl.variants[variant_idx];
-        let mut slot_regs: Vec<Option<u16>> = vec![None; vdecl.fields.len()];
+        let vdecl = &decl.variants()[variant_idx];
+        let mut slot_regs: Vec<Option<u16>> = vec![None; vdecl.fields().len()];
         for (name, reg) in fields {
             match index.declared_slots(variant_idx, name) {
                 Some(declared) if declared.iter().any(|&slot| slot_regs[slot].is_some()) => {
                     return Err(err_kind(
                         line,
                         "value",
-                        format!("duplicate field '{}' in variant {}.{}", name, decl.name, variant_name),
+                        format!("duplicate field '{}' in variant {}.{}", name, decl.name(), variant_name),
                     ));
                 }
                 Some(declared) => {
@@ -4655,31 +4655,27 @@ impl Interpreter {
                     return Err(err_kind(
                         line,
                         "type",
-                        format!("variant {}.{} has no field '{}'", decl.name, variant_name, name),
+                        format!("variant {}.{} has no field '{}'", decl.name(), variant_name, name),
                     ));
                 }
             }
         }
-        for (slot, f) in vdecl.fields.iter().enumerate() {
+        for (slot, f) in vdecl.fields().iter().enumerate() {
             if slot_regs[slot].is_none() {
                 return Err(err_kind(
                     line,
                     "value",
-                    format!("missing field '{}' for variant {}.{}", f, decl.name, variant_name),
+                    format!("missing field '{}' for variant {}.{}", f, decl.name(), variant_name),
                 ));
             }
         }
-        let mut ordered: Vec<(String, Value)> = Vec::with_capacity(vdecl.fields.len());
-        for (slot, f) in vdecl.fields.iter().enumerate() {
+        let mut ordered: Vec<(String, Value)> = Vec::with_capacity(vdecl.fields().len());
+        for (slot, f) in vdecl.fields().iter().enumerate() {
             let reg = slot_regs[slot].expect("missing checked");
             let value = self.vm_frames[fi].registers[reg as usize].clone().unwrap_or(Value::None);
             ordered.push((f.clone(), value));
         }
-        Ok(Value::EnumValue(Rc::new(EnumVal {
-            enum_type: decl.clone(),
-            variant: variant_name.to_string(),
-            fields: ordered,
-        })))
+        Ok(Value::EnumValue(Rc::new(EnumVal::new(decl.clone(), variant_name, ordered))))
     }
 
     fn vm_method_call(

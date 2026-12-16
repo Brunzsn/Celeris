@@ -1267,7 +1267,7 @@ impl Interpreter {
                 }
                 Value::EnumValue(ev) => {
                     if seen.insert(Rc::as_ptr(ev) as usize) {
-                        stack.extend(ev.fields.iter().map(|(_, v)| v.clone()));
+                        stack.extend(ev.fields().iter().map(|(_, v)| v.clone()));
                     }
                 }
                 Value::VmFunction(func) => {
@@ -3148,7 +3148,7 @@ impl CycleNode {
                 for field in rec.fields.iter() { f(field); }
             }
             CycleNode::Enum(ev) => {
-                for (_, field) in ev.fields.iter() { f(field); }
+                for (_, field) in ev.fields().iter() { f(field); }
             }
             CycleNode::VmFunction(func) => {
                 for value in func.captures.iter().flatten() { f(value); }
@@ -3339,22 +3339,18 @@ fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
             Some(v) => Ok(v.clone()),
             None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
         },
-        Value::Record(rec) => match rec.typ.fields.iter().position(|f| f == name) {
+        Value::Record(rec) => match rec.typ.field_position(name) {
             Some(pos) => Ok(rec.fields[pos].clone()),
-            None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name, name))),
+            None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))),
         },
         Value::Error(payload) if name == "message" => Ok(Value::str(payload.message.clone())),
         Value::Error(payload) if name == "kind" => Ok(Value::str(payload.kind.clone())),
         Value::EnumType(decl) => match decl.variant(name) {
-            Some(v) if v.fields.is_empty() => Ok(Value::EnumValue(Rc::new(EnumVal {
-                enum_type: decl.clone(),
-                variant: name.to_string(),
-                fields: Vec::new(),
-            }))),
-            Some(_) => Err(err_kind(line, "type", format!("variant {}.{} has fields; construct it with {}.{} {{ ... }}", decl.name, name, decl.name, name))),
-            None => Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name, name))),
+            Some(v) if v.fields().is_empty() => Ok(Value::EnumValue(Rc::new(EnumVal::new(decl.clone(), name, Vec::new())))),
+            Some(_) => Err(err_kind(line, "type", format!("variant {}.{} has fields; construct it with {}.{} {{ ... }}", decl.name(), name, decl.name(), name))),
+            None => Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), name))),
         },
-        Value::EnumValue(ev) => Err(enum_cannot_access(name, &ev.enum_type.name, line)),
+        Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
         other => Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
     }
 }
@@ -3435,9 +3431,9 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: &Segment, line: usize) -> IResult<&'
                 let pos = map_position(pairs, &key).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
                 Ok(&mut pairs[pos].1)
             }
-            Value::EnumValue(ev) => Err(enum_cannot_access(name, &ev.enum_type.name, line)),
+            Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
             Value::Record(_) => {
-                let typ_name = match &*cur { Value::Record(rec) => rec.typ.name.clone(), _ => unreachable!() };
+                let typ_name = match &*cur { Value::Record(rec) => rec.typ.name().to_string(), _ => unreachable!() };
                 let pos = match cur.record_field_position(name) {
                     Some(pos) => pos,
                     None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
@@ -3485,9 +3481,9 @@ fn set_final(parent: &mut Value, seg: &Segment, value: Value, line: usize) -> IR
                 map_insert(pairs, Value::str(name.clone()), value);
                 Ok(())
             }
-            Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type.name))),
+            Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type().name()))),
             Value::Record(_) => {
-                let typ_name = match &*parent { Value::Record(rec) => rec.typ.name.clone(), _ => unreachable!() };
+                let typ_name = match &*parent { Value::Record(rec) => rec.typ.name().to_string(), _ => unreachable!() };
                 let pos = match parent.record_field_position(name) {
                     Some(pos) => pos,
                     None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),

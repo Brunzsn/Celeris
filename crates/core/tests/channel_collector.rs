@@ -32,26 +32,17 @@ fn chan_value(shared: &Arc<ChannelShared>) -> Value {
 
 fn record_value(fields: Vec<Value>) -> Value {
     Value::Record(Rc::new(RecordVal {
-        typ: Rc::new(RecordTypeVal {
-            name: "Holder".to_string(),
-            fields: fields.iter().map(|_| "v".to_string()).collect(),
-        }),
+        typ: Rc::new(RecordTypeVal::new("Holder", fields.iter().map(|_| "v".to_string()).collect())),
         fields,
     }))
 }
 
 fn enum_value(field: Value) -> Value {
-    Value::EnumValue(Rc::new(EnumVal {
-        enum_type: Rc::new(EnumTypeVal {
-            name: "Wrap".to_string(),
-            variants: vec![EnumVariantVal {
-                name: "One".to_string(),
-                fields: vec!["v".to_string()],
-            }],
-        }),
-        variant: "One".to_string(),
-        fields: vec![("v".to_string(), field)],
-    }))
+    Value::EnumValue(Rc::new(EnumVal::new(
+        Rc::new(EnumTypeVal::new("Wrap", vec![EnumVariantVal::new("One", vec!["v".to_string()])])),
+        "One",
+        vec![("v".to_string(), field)],
+    )))
 }
 
 fn closure_value(capture: Value) -> Value {
