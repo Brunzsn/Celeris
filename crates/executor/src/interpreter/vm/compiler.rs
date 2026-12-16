@@ -616,6 +616,12 @@ struct FnCompiler<'a> {
     code: Vec<u32>,
     raw_lines: Vec<u32>,
     labels: Vec<Option<u32>>,
+    /// Placed-label positions by multiplicity: position -> number of
+    /// labels in `labels` currently placed there. Mirrors the `Some`
+    /// entries of `labels` exactly (updated in `place_label`, the only
+    /// writer of placed entries) so `emit` can test for a label at the
+    /// code end in O(1) instead of scanning every label.
+    placed_label_positions: HashMap<u32, u32>,
     fixups: Vec<JumpFixup>,
     constants: Vec<Value>,
     /// Hash index into `constants` by canonical key (see `ConstKey`).
@@ -725,6 +731,7 @@ fn compile_proto(
         code: Vec::with_capacity(capacity.min(2048)),
         raw_lines: Vec::with_capacity(capacity.min(2048)),
         labels: Vec::with_capacity((node_est / 16).max(2)),
+        placed_label_positions: HashMap::with_capacity((node_est / 16).max(2)),
         fixups: Vec::with_capacity((node_est / 16).max(2)),
         constants: Vec::with_capacity((node_est / 8).max(4)),
         const_index: HashMap::with_capacity((node_est / 8).max(4)),
@@ -784,7 +791,22 @@ impl<'a> FnCompiler<'a> {
 
     #[inline]
     fn place_label(&mut self, label: usize) {
-        self.labels[label] = Some(self.code.len() as u32);
+        let pos = self.code.len() as u32;
+        if let Some(old) = self.labels[label].replace(pos) {
+            // Re-placing replaces the old entry in `labels`; drop that
+            // position unless another label is placed there too.
+            let stale = match self.placed_label_positions.get_mut(&old) {
+                Some(count) => {
+                    *count -= 1;
+                    *count == 0
+                }
+                None => false,
+            };
+            if stale {
+                self.placed_label_positions.remove(&old);
+            }
+        }
+        *self.placed_label_positions.entry(pos).or_insert(0) += 1;
     }
 
     #[inline]
@@ -802,7 +824,7 @@ impl<'a> FnCompiler<'a> {
                 let last = self.code[len - 1];
                 let last_op = (last & 0xFF) as u8;
                 let last_is_wide_clear = len >= 2 && (self.code[len - 2] & 0xFF) as u8 == OP_WIDE;
-                let label_at_end = self.labels.iter().any(|l| *l == Some(len as u32));
+                let label_at_end = self.placed_label_positions.contains_key(&(len as u32));
                 if last_op == OP_CLEAR_TEMPS && !last_is_wide_clear && !label_at_end {
                     let last_base = (last >> 8) & 0xFF;
                     let merged = last_base.min(a);
@@ -3319,6 +3341,68 @@ mod tests {
         compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap()
     }
 
+    // Bare FnCompiler for emit-level tests: only code/labels state is
+    // exercised, so every other field is empty/default.
+    fn bare_compiler<'a>(
+        graph: &'a ScopeGraph,
+        module: &'a ModuleContext,
+        protos: &'a mut Vec<Option<Proto>>,
+    ) -> FnCompiler<'a> {
+        FnCompiler {
+            graph,
+            scope_id: 0,
+            direct_call_locals: Vec::new(),
+            safe_locals_ready: false,
+            module,
+            base_proto_id: 0,
+            protos,
+            is_function: false,
+            is_async: false,
+            flow_line_zero: false,
+            has_repl_result: false,
+            code: Vec::new(),
+            raw_lines: Vec::new(),
+            labels: Vec::new(),
+            placed_label_positions: HashMap::new(),
+            fixups: Vec::new(),
+            constants: Vec::new(),
+            const_index: HashMap::new(),
+            names: Vec::new(),
+            name_index: HashMap::new(),
+            cmp_branches: Vec::new(),
+            pattern_branches: Vec::new(),
+            compound_globals: Vec::new(),
+            bind_locals: Vec::new(),
+            calls: Vec::new(),
+            methods: Vec::new(),
+            assigns: Vec::new(),
+            constructs: Vec::new(),
+            prepares: Vec::new(),
+            slices: Vec::new(),
+            formats: Vec::new(),
+            attr_paths: Vec::new(),
+            index_computed: Vec::new(),
+            binary_srcs: Vec::new(),
+            raises: Vec::new(),
+            patterns: Vec::new(),
+            variant_heads: Vec::new(),
+            for_metas: Vec::new(),
+            finally_metas: Vec::new(),
+            handlers: Vec::new(),
+            children: Vec::new(),
+            try_count: 0,
+            next_reg: 0,
+            max_regs: 1,
+            stmt_used_temp: false,
+            long_jumps: false,
+            root_flow_line: 0,
+            loops: Vec::new(),
+            trailing_clear: None,
+            finally_stack: Vec::new(),
+            finally_body_loop_depths: Vec::new(),
+        }
+    }
+
     #[test]
     fn constant_pool_distinguishes_int_float_and_signed_zero() {
         // First-encounter order: 2 repeats its index, 2.0 is a distinct
@@ -3642,5 +3726,186 @@ mod tests {
             scope.local_slot(&format!("local_{PAD}{:05}", LOCALS - 1)),
             Some((PARAMS + LOCALS) as u16)
         );
+    }
+
+    #[test]
+    fn clear_temps_emit_merges_only_without_label_at_end() {
+        let graph = ScopeGraph::new();
+        let module = ModuleContext::default();
+        let mut protos: Vec<Option<Proto>> = Vec::new();
+        let clear = |base: u32| compact_word(OP_CLEAR_TEMPS, base, 0, 0);
+
+        // No label at the code end (an unplaced label never blocks): the
+        // second clear folds into the first with the smaller base.
+        {
+            let mut c = bare_compiler(&graph, &module, &mut protos);
+            let _unplaced = c.add_label();
+            c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
+            c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
+            assert_eq!(c.code, vec![clear(3)]);
+            assert_eq!(c.trailing_clear, Some((0, 3)));
+        }
+
+        // A label placed at the code end blocks the fold.
+        {
+            let mut c = bare_compiler(&graph, &module, &mut protos);
+            c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
+            let at_end = c.add_label();
+            c.place_label(at_end);
+            c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
+            assert_eq!(c.code, vec![clear(5), clear(3)]);
+        }
+
+        // Two labels sharing the placed position block it too, still
+        // counted by multiplicity.
+        {
+            let mut c = bare_compiler(&graph, &module, &mut protos);
+            c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
+            let first = c.add_label();
+            c.place_label(first);
+            let second = c.add_label();
+            c.place_label(second);
+            assert_eq!(c.placed_label_positions, HashMap::from([(1, 2)]));
+            c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
+            assert_eq!(c.code, vec![clear(5), clear(3)]);
+        }
+
+        // A label placed elsewhere does not block the fold.
+        {
+            let mut c = bare_compiler(&graph, &module, &mut protos);
+            let elsewhere = c.add_label();
+            c.place_label(elsewhere);
+            c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
+            c.emit(OP_CLEAR_TEMPS, 9, 0, 0, 1);
+            assert_eq!(c.code, vec![clear(5)]);
+        }
+
+        // Re-placing a label moves its position; the old position no
+        // longer blocks (it is no longer an entry in labels).
+        {
+            let mut c = bare_compiler(&graph, &module, &mut protos);
+            c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
+            let moved = c.add_label();
+            c.place_label(moved);
+            c.emit(OP_LOAD_NONE, 0, 0, 0, 1);
+            c.place_label(moved);
+            assert_eq!(c.placed_label_positions, HashMap::from([(2, 1)]));
+            c.code.pop();
+            c.raw_lines.pop();
+            c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
+            assert_eq!(c.code, vec![clear(3)]);
+        }
+
+        // Popping the trailing clear (for-loop fusion) does not move
+        // labels: a label at the popped end still blocks the next fold.
+        {
+            let mut c = bare_compiler(&graph, &module, &mut protos);
+            c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
+            let at_end = c.add_label();
+            c.place_label(at_end);
+            assert_eq!(c.take_trailing_clear(), Some(5));
+            assert!(c.code.is_empty());
+            c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
+            c.emit(OP_CLEAR_TEMPS, 7, 0, 0, 1);
+            assert_eq!(c.code, vec![clear(3), clear(7)]);
+        }
+
+        // A WIDE-prefixed clear never folds (pre-existing check, kept).
+        {
+            let mut c = bare_compiler(&graph, &module, &mut protos);
+            c.push_word(wide_prefix(0), 1);
+            c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
+            c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
+            assert_eq!(c.code, vec![wide_prefix(0), clear(5), clear(3)]);
+        }
+    }
+
+    #[test]
+    fn clear_temps_do_not_merge_across_placed_labels() {
+        fn clear_positions(proto: &Proto) -> Vec<usize> {
+            proto
+                .code
+                .iter()
+                .enumerate()
+                .filter_map(|(i, w)| ((*w & 0xFF) as u8 == OP_CLEAR_TEMPS).then_some(i))
+                .collect()
+        }
+        // An if places its else/end labels at the merge point, so the
+        // if-statement's own clear must not fold into the then-branch
+        // clear: the false branch jumps straight to the second clear.
+        let protos = compile_source("x = 1\nif x + 1 {\n y = x + 2\n}\nz = 3\n");
+        assert_eq!(protos[0].code.len(), 13);
+        assert_eq!(clear_positions(&protos[0]), vec![2, 7, 8, 11]);
+
+        // Nested ifs stack three unmerged clears at the inner merge.
+        let protos =
+            compile_source("x = 1\nif x + 1 {\n if x + 2 {\n  y = x + 3\n }\n}\nz = 3\n");
+        assert_eq!(protos[0].code.len(), 16);
+        assert_eq!(clear_positions(&protos[0]), vec![2, 9, 10, 11, 14]);
+    }
+
+    #[test]
+    fn clear_temps_label_check_scales_linearly() {
+        use std::time::{Duration, Instant};
+        const COUNT: usize = 20_000;
+        // Each iteration emits three CLEAR_TEMPS (assign, then-branch,
+        // if-statement) and two labels (else/end), so the old per-emit
+        // scan of every label was O(S*L) in the iteration count.
+        let mut source = String::from("acc = 0\n");
+        for i in 0..COUNT {
+            source.push_str(&format!(
+                "acc = acc + {i}\nif acc + {i} {{\n acc = acc + {i}\n}}\n"
+            ));
+        }
+        let stmts = levitas_syntax::parse_source(&source).unwrap();
+        let mut global_names: Vec<String> =
+            levitas_analysis::bindings::collect_bindings(&stmts).into_iter().collect();
+        global_names.sort();
+        let globals: HashMap<String, u16> = global_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as u16))
+            .collect();
+        let ctx = ModuleContext { globals, imports: HashSet::new(), dynamic: false };
+        let started = Instant::now();
+        let protos = compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "compile must stay linear in statements*labels, took {elapsed:?}"
+        );
+        // Structural pin, counted over decoded instructions (raw word
+        // filtering would miscount WIDE value words at this scale): 3
+        // initial instructions (acc = 0) + 9 per iteration (3 assign incl.
+        // its clear, 6 if incl. two clears) + RETURN_NONE, exactly
+        // 1 + 3*COUNT clears, and one unmerged consecutive clear pair
+        // (then-branch + if-statement) per iteration.
+        let code = &protos[0].code;
+        let mut insns = 0usize;
+        let mut clears = 0usize;
+        let mut consecutive = 0usize;
+        let mut prev_clear = false;
+        let mut ip = 0usize;
+        while ip < code.len() {
+            let (op, _a, _b, _c, next_ip, _word) =
+                super::super::runtime::decode_instruction(code, ip).expect("valid bytecode");
+            insns += 1;
+            let is_clear = op == OP_CLEAR_TEMPS;
+            if is_clear {
+                clears += 1;
+                if prev_clear {
+                    consecutive += 1;
+                }
+            }
+            prev_clear = is_clear;
+            ip = if matches!(op, OP_JUMP_IF_FALSE_ABS | OP_JUMP_IF_BOUND_ABS) {
+                next_ip + 1
+            } else {
+                next_ip
+            };
+        }
+        assert_eq!(insns, 4 + 9 * COUNT);
+        assert_eq!(clears, 1 + 3 * COUNT);
+        assert_eq!(consecutive, COUNT);
     }
 }
