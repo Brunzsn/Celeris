@@ -133,6 +133,13 @@ pub const OP_RETURN_CONST: u8 = 105;    // a=const_idx (return a constant litera
 pub const OP_BIND_LOCALS: u8 = 106;     // a=bind_locals_meta_idx (assign evaluated destructure leaves to local slots)
 pub const OP_GET_INDEX_COMPUTED: u8 = 107; // a=dest b=obj c=index_computed_meta_idx
 pub const OP_BINARY_SRC: u8 = 108;      // a=dest b=binary_src_meta_idx (generic operand-source binary op)
+pub const OP_INDEX_BINARY_CONST: u8 = 109; // a=dest b=index_binary_const_meta_idx (fused lhs op obj[const])
+pub const OP_JUMP_IF_RANGE_CHAIN: u8 = 110; // a=range_branch_meta_idx (fused x<0 or x>=n OR chains)
+pub const OP_GET_INDEX2: u8 = 111;     // a=dest b=index2_meta_idx (fused obj[i][j])
+pub const OP_JUMP_IF_INDEX2: u8 = 112; // a=index2_branch_meta_idx (truthiness branch on obj[i][j])
+pub const OP_JUMP_IF_CMP_INDEX2: u8 = 113; // a=index2_cmp_meta_idx (comparison branch on obj[i][j] op const)
+pub const OP_INDEX_PAIR_RANGE: u8 = 114; // a=index_pair_range_meta_idx (two fused index-adds + range branch)
+pub const OP_JUMP_IF_LENGTH_GT_ZERO: u8 = 115; // a=length_branch_meta_idx (fused length(arg) > 0 branch)
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -246,6 +253,13 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_BIND_LOCALS => "BIND_LOCALS",
         OP_GET_INDEX_COMPUTED => "GET_INDEX_COMPUTED",
         OP_BINARY_SRC => "BINARY_SRC",
+        OP_INDEX_BINARY_CONST => "INDEX_BINARY_CONST",
+        OP_JUMP_IF_RANGE_CHAIN => "JUMP_IF_RANGE_CHAIN",
+        OP_GET_INDEX2 => "GET_INDEX2",
+        OP_JUMP_IF_INDEX2 => "JUMP_IF_INDEX2",
+        OP_JUMP_IF_CMP_INDEX2 => "JUMP_IF_CMP_INDEX2",
+        OP_INDEX_PAIR_RANGE => "INDEX_PAIR_RANGE",
+        OP_JUMP_IF_LENGTH_GT_ZERO => "JUMP_IF_LENGTH_GT_ZERO",
         _ => "UNKNOWN",
     }
 }
@@ -275,6 +289,10 @@ pub enum RootRef {
 #[derive(Debug, Clone)]
 pub enum SegmentDesc {
     Index(u16),
+    /// Index operand lowered to a direct value source (#179): avoids
+    /// a temp register + LOAD/clear around simple local/const/capture
+    /// index expressions.
+    IndexArg(ArgSource),
     Key(String),
 }
 
@@ -482,6 +500,79 @@ pub struct IndexComputedMeta {
     pub inner_line: u32,
 }
 
+/// Fused `lhs op obj[const]` (#177 follow-up): evaluates the constant
+/// index first (same error line as GET_INDEX_CONST) then applies the
+/// binary op to lhs and the indexed value, without a temp register or
+/// trailing CLEAR_TEMPS.
+#[derive(Debug, Clone)]
+pub struct IndexBinaryConstMeta {
+    pub op: BinaryOp,
+    pub lhs: u16,
+    pub obj: u16,
+    pub k: u32,
+    pub inner_line: u32,
+}
+
+/// One `reg < 0 or reg >= bound` range test (two local slots plus
+/// the original comparison lines for exact fallback errors).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeCheck {
+    pub reg: u16,
+    pub bound: u16,
+    pub low_line: u32,
+    pub high_line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RangeBranchMeta {
+    pub checks: Vec<RangeCheck>,
+    pub jump_if_true: bool,
+    pub target_ip: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Index2Meta {
+    pub obj: u16,
+    pub outer: u16,
+    pub inner: u16,
+    pub inner_line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Index2BranchMeta {
+    pub index: Index2Meta,
+    pub jump_if_true: bool,
+    pub target_ip: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Index2CmpMeta {
+    pub index: Index2Meta,
+    pub op: BinaryOp,
+    pub rhs_const: u32,
+    pub jump_if_true: bool,
+    pub target_ip: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexPairRangeMeta {
+    pub first_dest: u16,
+    pub second_dest: u16,
+    pub first: IndexBinaryConstMeta,
+    pub second: IndexBinaryConstMeta,
+    pub checks: Vec<RangeCheck>,
+    pub jump_if_true: bool,
+    pub target_ip: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LengthBranchMeta {
+    pub arg: ArgSource,
+    pub call_line: u32,
+    pub jump_if_true: bool,
+    pub target_ip: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct BindLocalsMeta {
     pub targets: Vec<(u16, ArgSource)>,
@@ -489,7 +580,9 @@ pub struct BindLocalsMeta {
 
 #[derive(Debug, Clone)]
 pub struct AssignMeta {
-    pub rhs_reg: u16,
+    /// RHS operand source (#179): simple constants/locals/captures are
+    /// carried directly in metadata instead of a temp register.
+    pub rhs: ArgSource,
     pub place: PlaceDesc,
     pub op: Option<BinaryOp>,
 }
@@ -674,6 +767,12 @@ pub struct Proto {
     pub try_count: u16,
     pub exception_table: Vec<ExceptionHandler>,
     pub cmp_branches: Vec<CmpBranchMeta>,
+    pub range_branches: Vec<RangeBranchMeta>,
+    pub index2s: Vec<Index2Meta>,
+    pub index2_branches: Vec<Index2BranchMeta>,
+    pub index2_cmps: Vec<Index2CmpMeta>,
+    pub index_pair_ranges: Vec<IndexPairRangeMeta>,
+    pub length_branches: Vec<LengthBranchMeta>,
     pub pattern_branches: Vec<PatternBranchMeta>,
     pub compound_globals: Vec<CompoundGlobalMeta>,
     pub bind_locals: Vec<BindLocalsMeta>,
@@ -689,6 +788,7 @@ pub struct Proto {
     pub formats: Vec<FormatMeta>,
     pub attr_paths: Vec<AttrPathMeta>,
     pub index_computed: Vec<IndexComputedMeta>,
+    pub index_binary_const: Vec<IndexBinaryConstMeta>,
     pub binary_srcs: Vec<BinarySrcMeta>,
     pub raises: Vec<RaiseMeta>,
     pub patterns: Vec<PatternDesc>,
@@ -851,6 +951,12 @@ pub struct SharedProto {
     pub try_count: u16,
     pub exception_table: Vec<ExceptionHandler>,
     pub cmp_branches: Vec<CmpBranchMeta>,
+    pub range_branches: Vec<RangeBranchMeta>,
+    pub index2s: Vec<Index2Meta>,
+    pub index2_branches: Vec<Index2BranchMeta>,
+    pub index2_cmps: Vec<Index2CmpMeta>,
+    pub index_pair_ranges: Vec<IndexPairRangeMeta>,
+    pub length_branches: Vec<LengthBranchMeta>,
     pub pattern_branches: Vec<PatternBranchMeta>,
     pub compound_globals: Vec<CompoundGlobalMeta>,
     pub bind_locals: Vec<BindLocalsMeta>,
@@ -863,6 +969,7 @@ pub struct SharedProto {
     pub formats: Vec<FormatMeta>,
     pub attr_paths: Vec<AttrPathMeta>,
     pub index_computed: Vec<IndexComputedMeta>,
+    pub index_binary_const: Vec<IndexBinaryConstMeta>,
     pub binary_srcs: Vec<BinarySrcMeta>,
     pub raises: Vec<RaiseMeta>,
     pub patterns: Vec<SharedPatternDesc>,
@@ -896,6 +1003,12 @@ impl Proto {
             try_count: self.try_count,
             exception_table: self.exception_table.clone(),
             cmp_branches: self.cmp_branches.clone(),
+            range_branches: self.range_branches.clone(),
+            index2s: self.index2s.clone(),
+            index2_branches: self.index2_branches.clone(),
+            index2_cmps: self.index2_cmps.clone(),
+            index_pair_ranges: self.index_pair_ranges.clone(),
+            length_branches: self.length_branches.clone(),
             pattern_branches: self.pattern_branches.clone(),
             compound_globals: self.compound_globals.clone(),
             bind_locals: self.bind_locals.clone(),
@@ -908,6 +1021,7 @@ impl Proto {
             formats: self.formats.clone(),
             attr_paths: self.attr_paths.clone(),
             index_computed: self.index_computed.clone(),
+            index_binary_const: self.index_binary_const.clone(),
             binary_srcs: self.binary_srcs.clone(),
             raises: self.raises.clone(),
             patterns: self.patterns.iter().map(SharedPatternDesc::from_pattern).collect(),
@@ -948,6 +1062,12 @@ impl SharedProto {
             try_count: self.try_count,
             exception_table: self.exception_table,
             cmp_branches: self.cmp_branches,
+            range_branches: self.range_branches,
+            index2s: self.index2s,
+            index2_branches: self.index2_branches,
+            index2_cmps: self.index2_cmps,
+            index_pair_ranges: self.index_pair_ranges,
+            length_branches: self.length_branches,
             pattern_branches: self.pattern_branches,
             compound_globals: self.compound_globals,
             bind_locals: self.bind_locals,
@@ -960,6 +1080,7 @@ impl SharedProto {
             formats: self.formats,
             attr_paths: self.attr_paths,
             index_computed: self.index_computed,
+            index_binary_const: self.index_binary_const,
             binary_srcs: self.binary_srcs,
             raises: self.raises,
             patterns: self.patterns.into_iter().map(SharedPatternDesc::to_pattern).collect(),

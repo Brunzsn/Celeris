@@ -3,7 +3,7 @@
 use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::error::{err_kind, IResult};
 use levitas_core::ops::{apply_binary, apply_unary};
-use levitas_core::value::{validate_map_key, EnumTypeVal, EnumVariantVal, RecordTypeVal, StrVal, Value};
+use levitas_core::value::{validate_map_key, EnumTypeVal, EnumVariantVal, Number, RecordTypeVal, StrVal, Value};
 use levitas_stdlib::builtin_static;
 use levitas_syntax::ast::*;
 use std::cell::{Cell, RefCell};
@@ -541,6 +541,50 @@ struct CForMeta {
     clear_end: u16,
 }
 
+struct CRangeCheck {
+    reg: u16,
+    bound: u16,
+    low_line: u32,
+    high_line: u32,
+}
+
+struct CRangeBranch {
+    checks: Vec<CRangeCheck>,
+    jump_if_true: bool,
+    target_label: usize,
+}
+
+struct CIndex2Branch {
+    index: Index2Meta,
+    jump_if_true: bool,
+    target_label: usize,
+}
+
+struct CIndex2Cmp {
+    index: Index2Meta,
+    op: BinaryOp,
+    rhs_const: u32,
+    jump_if_true: bool,
+    target_label: usize,
+}
+
+struct CIndexPairRange {
+    first_dest: u16,
+    second_dest: u16,
+    first: IndexBinaryConstMeta,
+    second: IndexBinaryConstMeta,
+    checks: Vec<RangeCheck>,
+    jump_if_true: bool,
+    target_label: usize,
+}
+
+struct CLengthBranch {
+    arg: ArgSource,
+    call_line: u32,
+    jump_if_true: bool,
+    target_label: usize,
+}
+
 struct CCmpBranch {
     op: BinaryOp,
     lhs: CmpLhs,
@@ -646,6 +690,12 @@ struct FnCompiler<'a> {
     /// Hash index into `names`; the vector stays in first-encounter order.
     name_index: HashMap<String, u32>,
     cmp_branches: Vec<CCmpBranch>,
+    range_branches: Vec<CRangeBranch>,
+    index2s: Vec<Index2Meta>,
+    index2_branches: Vec<CIndex2Branch>,
+    index2_cmps: Vec<CIndex2Cmp>,
+    index_pair_ranges: Vec<CIndexPairRange>,
+    length_branches: Vec<CLengthBranch>,
     pattern_branches: Vec<CPatternBranch>,
     compound_globals: Vec<CompoundGlobalMeta>,
     bind_locals: Vec<BindLocalsMeta>,
@@ -658,6 +708,7 @@ struct FnCompiler<'a> {
     formats: Vec<FormatMeta>,
     attr_paths: Vec<AttrPathMeta>,
     index_computed: Vec<IndexComputedMeta>,
+    index_binary_const: Vec<IndexBinaryConstMeta>,
     binary_srcs: Vec<BinarySrcMeta>,
     raises: Vec<RaiseMeta>,
     patterns: Vec<PatternDesc>,
@@ -779,6 +830,12 @@ fn compile_proto(
         names: Vec::with_capacity((node_est / 32).max(1)),
         name_index: HashMap::with_capacity((node_est / 32).max(1)),
         cmp_branches: Vec::new(),
+        range_branches: Vec::new(),
+        index2s: Vec::new(),
+        index2_branches: Vec::new(),
+        index2_cmps: Vec::new(),
+        index_pair_ranges: Vec::new(),
+        length_branches: Vec::new(),
         pattern_branches: Vec::new(),
         compound_globals: Vec::new(),
         bind_locals: Vec::new(),
@@ -791,6 +848,7 @@ fn compile_proto(
         formats: Vec::with_capacity((node_est / 16).max(1)),
         attr_paths: Vec::new(),
         index_computed: Vec::new(),
+        index_binary_const: Vec::new(),
         binary_srcs: Vec::new(),
         raises: Vec::new(),
         patterns: Vec::with_capacity((node_est / 16).max(1)),
@@ -971,6 +1029,12 @@ impl<'a> FnCompiler<'a> {
             }
             return Ok(());
         }
+        if self.try_compile_range_chain(shared, expr, target, line, false)? {
+            return Ok(());
+        }
+        if self.try_compile_index2_jump(shared, expr, target, false)? {
+            return Ok(());
+        }
         match &expr.kind {
             ExprKind::Paren(inner) => return self.compile_jump_if_false(shared, inner, target, line),
             ExprKind::Binary(BinaryOp::And, left, right) => {
@@ -1012,6 +1076,12 @@ impl<'a> FnCompiler<'a> {
             }
             return Ok(());
         }
+        if self.try_compile_range_chain(shared, expr, target, line, true)? {
+            return Ok(());
+        }
+        if self.try_compile_index2_jump(shared, expr, target, true)? {
+            return Ok(());
+        }
         match &expr.kind {
             ExprKind::Paren(inner) => return self.compile_jump_if_true(shared, inner, target, line),
             ExprKind::Binary(BinaryOp::And, left, right) => {
@@ -1043,6 +1113,220 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    fn try_compile_index2_jump(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        expr: &Expr,
+        target: usize,
+        jump_if_true: bool,
+    ) -> IResult<bool> {
+        let Some((base, idx1, inner, inner_line)) = self.nested_index_info(shared, expr) else {
+            return Ok(false);
+        };
+        let mark = self.next_reg;
+        let obj = self.compile_operand(shared, base)?;
+        let outer = self.compile_operand(shared, idx1)?;
+        let idx = self.index2_branches.len();
+        self.index2_branches.push(CIndex2Branch {
+            index: Index2Meta { obj, outer, inner, inner_line },
+            jump_if_true,
+            target_label: target,
+        });
+        self.emit(OP_JUMP_IF_INDEX2, idx as u32, 0, 0, expr.line);
+        self.release_to(mark);
+        Ok(true)
+    }
+
+    fn try_compile_index2_cmp_branch(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        target: usize,
+        jump_if_true: bool,
+        line: usize,
+    ) -> IResult<bool> {
+        let Some((base, idx1, inner, inner_line)) = self.nested_index_info(shared, left) else {
+            return Ok(false);
+        };
+        let Some(rhs_val) = try_const_eval(right) else {
+            return Ok(false);
+        };
+        let mark = self.next_reg;
+        let obj = self.compile_operand(shared, base)?;
+        let outer = self.compile_operand(shared, idx1)?;
+        let rhs_const = self.add_const(rhs_val);
+        let idx = self.index2_cmps.len();
+        self.index2_cmps.push(CIndex2Cmp {
+            index: Index2Meta { obj, outer, inner, inner_line },
+            op,
+            rhs_const,
+            jump_if_true,
+            target_label: target,
+        });
+        self.emit(OP_JUMP_IF_CMP_INDEX2, idx as u32, 0, 0, line);
+        self.release_to(mark);
+        Ok(true)
+    }
+
+    /// Fuse an OR-chain of `x < 0` / `x >= bound` local comparisons
+    /// (e.g. grid_bfs's bounds check) into one range-chain branch.
+    /// Only pure local/constant operands are accepted; anything else
+    /// falls back to the generic short-circuit lowering unchanged.
+    fn try_compile_range_chain(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        expr: &Expr,
+        target: usize,
+        line: usize,
+        jump_if_true: bool,
+    ) -> IResult<bool> {
+        if !matches!(&expr.kind, ExprKind::Binary(BinaryOp::Or, _, _)) {
+            return Ok(false);
+        }
+        fn collect_or<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            let mut e = e;
+            while let ExprKind::Paren(inner) = &e.kind {
+                e = inner;
+            }
+            match &e.kind {
+                ExprKind::Binary(BinaryOp::Or, left, right) => {
+                    collect_or(left, out);
+                    collect_or(right, out);
+                }
+                _ => out.push(e),
+            }
+        }
+        let mut terms = Vec::new();
+        collect_or(expr, &mut terms);
+        // (var_slot, low_line, high(bound_slot, high_line))
+        let mut groups: Vec<(u16, Option<u32>, Option<(u16, u32)>)> = Vec::new();
+        for term in terms {
+            let mut t = term;
+            while let ExprKind::Paren(inner) = &t.kind {
+                t = inner;
+            }
+            let ExprKind::Binary(op, left, right) = &t.kind else {
+                return Ok(false);
+            };
+            let mut l = left.as_ref();
+            while let ExprKind::Paren(inner) = &l.kind {
+                l = inner;
+            }
+            let ExprKind::Var(name) = &l.kind else {
+                return Ok(false);
+            };
+            let Some(slot) = shared.scope.local_slot(name) else {
+                return Ok(false);
+            };
+            let mut r = right.as_ref();
+            while let ExprKind::Paren(inner) = &r.kind {
+                r = inner;
+            }
+            let gpos = match groups.iter().position(|g| g.0 == slot) {
+                Some(i) => i,
+                None => {
+                    groups.push((slot, None, None));
+                    groups.len() - 1
+                }
+            };
+            match op {
+                BinaryOp::Lt => {
+                    let Some(Value::Number(Number::Int(0))) = try_const_eval(r) else {
+                        return Ok(false);
+                    };
+                    if groups[gpos].1.is_some() {
+                        return Ok(false);
+                    }
+                    groups[gpos].1 = Some(t.line as u32);
+                }
+                BinaryOp::GtEq => {
+                    let ExprKind::Var(bname) = &r.kind else {
+                        return Ok(false);
+                    };
+                    let Some(bound) = shared.scope.local_slot(bname) else {
+                        return Ok(false);
+                    };
+                    if groups[gpos].2.is_some() {
+                        return Ok(false);
+                    }
+                    groups[gpos].2 = Some((bound, t.line as u32));
+                }
+                _ => return Ok(false),
+            }
+        }
+        let mut checks = Vec::with_capacity(groups.len());
+        for (reg, low, high) in groups {
+            let (Some(low_line), Some((bound, high_line))) = (low, high) else {
+                return Ok(false);
+            };
+            checks.push(CRangeCheck { reg, bound, low_line, high_line });
+        }
+        // Peephole: two immediately preceding INDEX_BINARY_CONST
+        // assignments feeding this two-variable range check (e.g.
+        // grid_bfs's next_row/next_col + bounds guard) fuse into one
+        // INDEX_PAIR_RANGE instruction. Only rewrite when the second
+        // word and current end carry no placed labels, so all existing
+        // jumps/backedges stay valid.
+        if checks.len() == 2 {
+            let n = self.code.len();
+            if n >= 2 {
+                let w1 = self.code[n - 2];
+                let w2 = self.code[n - 1];
+                let op1 = (w1 & 0xFF) as u8;
+                let op2 = (w2 & 0xFF) as u8;
+                if op1 == OP_INDEX_BINARY_CONST && op2 == OP_INDEX_BINARY_CONST {
+                    let d1 = ((w1 >> 8) & 0xFF) as u16;
+                    let m1 = ((w1 >> 16) & 0xFF) as u32;
+                    let d2 = ((w2 >> 8) & 0xFF) as u16;
+                    let m2 = ((w2 >> 16) & 0xFF) as u32;
+                    if checks[0].reg == d1 && checks[1].reg == d2 {
+                        let f1 = self.index_binary_const.get(m1 as usize).cloned();
+                        let f2 = self.index_binary_const.get(m2 as usize).cloned();
+                        if let (Some(f1), Some(f2)) = (f1, f2) {
+                            let no_labels = !self.placed_label_positions.contains_key(&((n - 1) as u32))
+                                && !self.placed_label_positions.contains_key(&(n as u32));
+                            let meta_idx = self.index_pair_ranges.len();
+                            if no_labels && meta_idx <= 0xFF {
+                                let rc_checks = checks
+                                    .iter()
+                                    .map(|c| RangeCheck {
+                                        reg: c.reg,
+                                        bound: c.bound,
+                                        low_line: c.low_line,
+                                        high_line: c.high_line,
+                                    })
+                                    .collect();
+                                self.code.pop();
+                                self.raw_lines.pop();
+                                self.code[n - 2] =
+                                    compact_word(OP_INDEX_PAIR_RANGE, meta_idx as u32, 0, 0);
+                                self.raw_lines[n - 2] = expr.line as u32;
+                                self.trailing_clear = None;
+                                self.index_pair_ranges.push(CIndexPairRange {
+                                    first_dest: d1,
+                                    second_dest: d2,
+                                    first: f1,
+                                    second: f2,
+                                    checks: rc_checks,
+                                    jump_if_true,
+                                    target_label: target,
+                                });
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let idx = self.range_branches.len();
+        self.range_branches.push(CRangeBranch { checks, jump_if_true, target_label: target });
+        self.emit(OP_JUMP_IF_RANGE_CHAIN, idx as u32, 0, 0, expr.line);
+        let _ = line;
+        Ok(true)
+    }
+
     /// Lower a comparison directly to a conditional branch, avoiding a
     /// boolean destination register plus a separate JUMP_IF_FALSE/TRUE.
     fn compile_cmp_branch(
@@ -1055,6 +1339,32 @@ impl<'a> FnCompiler<'a> {
         jump_if_true: bool,
         line: usize,
     ) -> IResult<()> {
+        if op == BinaryOp::Gt {
+            if let Some((arg_expr, call_line)) = self.builtin_length_arg(shared, left) {
+                if let Some(Value::Number(Number::Int(0))) = try_const_eval(right) {
+                    let mark = self.next_reg;
+                    let arg = if let Some(src) = self.simple_assign_source(shared, arg_expr) {
+                        src
+                    } else {
+                        let r = self.compile_operand(shared, arg_expr)?;
+                        ArgSource::Reg(r)
+                    };
+                    let idx = self.length_branches.len();
+                    self.length_branches.push(CLengthBranch {
+                        arg,
+                        call_line,
+                        jump_if_true,
+                        target_label: target,
+                    });
+                    self.emit(OP_JUMP_IF_LENGTH_GT_ZERO, idx as u32, 0, 0, line);
+                    self.release_to(mark);
+                    return Ok(());
+                }
+            }
+        }
+        if self.try_compile_index2_cmp_branch(shared, op, left, right, target, jump_if_true, line)? {
+            return Ok(());
+        }
         let mark = self.next_reg;
         let mut left_e = left;
         while let ExprKind::Paren(inner) = &left_e.kind {
@@ -1245,6 +1555,55 @@ impl<'a> FnCompiler<'a> {
     /// Classify a pure operand expression into a value source without
     /// emitting instructions. Only literals/constants, locals, captures,
     /// imports, and globals qualify; anything else returns None.
+    /// Classify a simple place-assignment operand into an ArgSource
+    /// (#179): constants, locals, and captures carry their source line
+    /// so runtime resolution preserves exact error line/precedence.
+    fn simple_assign_source(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> Option<ArgSource> {
+        if let Some(value) = try_const_eval(expr) {
+            return Some(ArgSource::Const(self.add_const(value)));
+        }
+        let mut e = expr;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        if let ExprKind::Var(name) = &e.kind {
+            if let Some(slot) = shared.scope.local_slot(name) {
+                return Some(ArgSource::Local { slot, line: expr.line as u32 });
+            }
+            if let Some(idx) = shared.scope.capture_map.get(name) {
+                return Some(ArgSource::Capture { idx: *idx, line: expr.line as u32 });
+            }
+        }
+        None
+    }
+
+    /// Recognize a nested index `obj[i][j]` where the outer index `j`
+    /// is a plain local variable (no instruction/error emitted by
+    /// compile_operand), returning the base/index operands and slots.
+    fn nested_index_info<'b>(
+        &self,
+        shared: &SharedCtx<'_>,
+        expr: &'b Expr,
+    ) -> Option<(&'b Expr, &'b Expr, u16, u32)> {
+        let mut e = expr;
+        while let ExprKind::Paren(p) = &e.kind {
+            e = p;
+        }
+        let ExprKind::Index(obj, idx2) = &e.kind else { return None };
+        let mut inner = obj.as_ref();
+        while let ExprKind::Paren(p) = &inner.kind {
+            inner = p;
+        }
+        let ExprKind::Index(base, idx1) = &inner.kind else { return None };
+        let mut i2 = idx2.as_ref();
+        while let ExprKind::Paren(p) = &i2.kind {
+            i2 = p;
+        }
+        let ExprKind::Var(name) = &i2.kind else { return None };
+        let inner_slot = shared.scope.local_slot(name)?;
+        Some((base.as_ref(), idx1.as_ref(), inner_slot, inner.line as u32))
+    }
+
     fn simple_value_source(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> Option<ValueSource> {
         if let Some(value) = try_const_eval(expr) {
             return Some(ValueSource::Const(self.add_const(value)));
@@ -1930,6 +2289,44 @@ impl<'a> FnCompiler<'a> {
         Some((args.as_slice(), expr.line))
     }
 
+    /// Recognize an unshadowed builtin `length(arg)` call with one
+    /// positional argument; returns the argument expression and call line.
+    fn builtin_length_arg<'b>(
+        &self,
+        shared: &SharedCtx<'_>,
+        expr: &'b Expr,
+    ) -> Option<(&'b Expr, u32)> {
+        let mut e = expr;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        let ExprKind::Call(callee, args) = &e.kind else {
+            return None;
+        };
+        let mut callee_expr = callee.as_ref();
+        while let ExprKind::Paren(inner) = &callee_expr.kind {
+            callee_expr = inner;
+        }
+        let ExprKind::Var(name) = &callee_expr.kind else {
+            return None;
+        };
+        if name != "length" || shared.module.dynamic {
+            return None;
+        }
+        if shared.scope.local_slot("length").is_some()
+            || shared.scope.capture_map.contains_key("length")
+            || shared.module.imports.contains("length")
+            || shared.module.globals.contains_key("length")
+            || builtin_static("length") != Some("length")
+        {
+            return None;
+        }
+        if args.len() != 1 || args[0].keyword.is_some() {
+            return None;
+        }
+        Some((&args[0].expr, e.line as u32))
+    }
+
     fn flatten_list_bind<'b>(
         &self,
         shared: &SharedCtx<'_>,
@@ -2176,8 +2573,15 @@ impl<'a> FnCompiler<'a> {
             return Ok(());
         }
         // Place target: RHS first, then index subexpressions left-to-right.
-        let rhs = self.alloc_temp();
-        self.compile_expr(shared, value, rhs)?;
+        // Simple operands lower to metadata sources (#179) so no temp
+        // register, LOAD_*, or trailing CLEAR_TEMPS is emitted for them.
+        let rhs = if let Some(src) = self.simple_assign_source(shared, value) {
+            src
+        } else {
+            let r = self.alloc_temp();
+            self.compile_expr(shared, value, r)?;
+            ArgSource::Reg(r)
+        };
         let Some((root, raw_segments)) = decompose_place_target(target) else {
             let idx = self.raises.len() as u32;
             self.raises.push(RaiseMeta { kind: "value".to_string(), message: "invalid assignment target".to_string() });
@@ -2190,15 +2594,19 @@ impl<'a> FnCompiler<'a> {
             match seg {
                 RawSeg::Key(k) => segments.push(SegmentDesc::Key(k.to_string())),
                 RawSeg::Index(e) => {
-                    let r = self.alloc_temp();
-                    self.compile_expr(shared, e, r)?;
-                    segments.push(SegmentDesc::Index(r));
+                    if let Some(src) = self.simple_assign_source(shared, e) {
+                        segments.push(SegmentDesc::IndexArg(src));
+                    } else {
+                        let r = self.alloc_temp();
+                        self.compile_expr(shared, e, r)?;
+                        segments.push(SegmentDesc::Index(r));
+                    }
                 }
             }
         }
         let place = PlaceDesc { root: self.emit_root_ref(shared, &root), segments };
         let meta_idx = self.assigns.len() as u32;
-        self.assigns.push(AssignMeta { rhs_reg: rhs, place, op: op.binary() });
+        self.assigns.push(AssignMeta { rhs, place, op: op.binary() });
         self.emit(OP_ASSIGN_PLACE, meta_idx, 0, 0, line);
         self.release_to(mark);
         Ok(())
@@ -2514,6 +2922,31 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Binary(op, left, right) => {
                 let mark = self.next_reg;
+                // Fused `local op container[const]` (e.g. grid_bfs's
+                // row + direction[0]): avoid a temp register, its
+                // GET_INDEX_CONST, and the statement CLEAR_TEMPS.
+                if let ExprKind::Index(obj, idx) = &right.kind {
+                    if let Some(idx_val) = try_const_eval(idx) {
+                        let lhs_src = self.simple_value_source(shared, left);
+                        let obj_src = self.simple_value_source(shared, obj);
+                        if let (Some(ValueSource::Reg(lhs_reg)), Some(ValueSource::Reg(obj_reg))) =
+                            (lhs_src, obj_src)
+                        {
+                            let k = self.add_const(idx_val);
+                            let meta_idx = self.index_binary_const.len() as u32;
+                            self.index_binary_const.push(IndexBinaryConstMeta {
+                                op: *op,
+                                lhs: lhs_reg,
+                                obj: obj_reg,
+                                k,
+                                inner_line: right.line as u32,
+                            });
+                            self.emit(OP_INDEX_BINARY_CONST, dest as u32, meta_idx, 0, line);
+                            self.release_to(mark);
+                            return Ok(());
+                        }
+                    }
+                }
                 let right_src = self.simple_value_source(shared, right);
                 let left_src = if right_src.is_some() {
                     self.simple_value_source(shared, left)
@@ -2575,6 +3008,16 @@ impl<'a> FnCompiler<'a> {
                 self.release_to(mark);
             }
             ExprKind::Index(obj, idx) => {
+                if let Some((base, idx1, inner, inner_line)) = self.nested_index_info(shared, expr) {
+                    let mark = self.next_reg;
+                    let o = self.compile_operand(shared, base)?;
+                    let k1 = self.compile_operand(shared, idx1)?;
+                    let meta_idx = self.index2s.len() as u32;
+                    self.index2s.push(Index2Meta { obj: o, outer: k1, inner, inner_line });
+                    self.emit(OP_GET_INDEX2, dest as u32, meta_idx, 0, line);
+                    self.release_to(mark);
+                    return Ok(());
+                }
                 let mark = self.next_reg;
                 let o = self.compile_operand(shared, obj)?;
                 if let Some(value) = try_const_eval(idx) {
@@ -3289,6 +3732,58 @@ impl<'a> FnCompiler<'a> {
                 target_ip: label_pos(&self.labels, m.target_label)?,
             });
         }
+        let mut range_branches = Vec::with_capacity(self.range_branches.len());
+        for m in &self.range_branches {
+            range_branches.push(RangeBranchMeta {
+                checks: m.checks.iter().map(|c| RangeCheck {
+                    reg: c.reg,
+                    bound: c.bound,
+                    low_line: c.low_line,
+                    high_line: c.high_line,
+                }).collect(),
+                jump_if_true: m.jump_if_true,
+                target_ip: label_pos(&self.labels, m.target_label)?,
+            });
+        }
+        let mut index2_branches = Vec::with_capacity(self.index2_branches.len());
+        for m in &self.index2_branches {
+            index2_branches.push(Index2BranchMeta {
+                index: m.index,
+                jump_if_true: m.jump_if_true,
+                target_ip: label_pos(&self.labels, m.target_label)?,
+            });
+        }
+        let mut index2_cmps = Vec::with_capacity(self.index2_cmps.len());
+        for m in &self.index2_cmps {
+            index2_cmps.push(Index2CmpMeta {
+                index: m.index,
+                op: m.op,
+                rhs_const: m.rhs_const,
+                jump_if_true: m.jump_if_true,
+                target_ip: label_pos(&self.labels, m.target_label)?,
+            });
+        }
+        let mut index_pair_ranges = Vec::with_capacity(self.index_pair_ranges.len());
+        for m in &self.index_pair_ranges {
+            index_pair_ranges.push(IndexPairRangeMeta {
+                first_dest: m.first_dest,
+                second_dest: m.second_dest,
+                first: m.first.clone(),
+                second: m.second.clone(),
+                checks: m.checks.clone(),
+                jump_if_true: m.jump_if_true,
+                target_ip: label_pos(&self.labels, m.target_label)?,
+            });
+        }
+        let mut length_branches = Vec::with_capacity(self.length_branches.len());
+        for m in &self.length_branches {
+            length_branches.push(LengthBranchMeta {
+                arg: m.arg,
+                call_line: m.call_line,
+                jump_if_true: m.jump_if_true,
+                target_ip: label_pos(&self.labels, m.target_label)?,
+            });
+        }
         let mut pattern_branches = Vec::with_capacity(self.pattern_branches.len());
         for m in &self.pattern_branches {
             pattern_branches.push(PatternBranchMeta {
@@ -3336,6 +3831,12 @@ impl<'a> FnCompiler<'a> {
             try_count: self.try_count,
             exception_table,
             cmp_branches,
+            range_branches,
+            index2s: self.index2s,
+            index2_branches,
+            index2_cmps,
+            index_pair_ranges,
+            length_branches,
             pattern_branches,
             compound_globals: self.compound_globals,
             bind_locals: self.bind_locals,
@@ -3348,6 +3849,7 @@ impl<'a> FnCompiler<'a> {
             formats: self.formats,
             attr_paths: self.attr_paths,
             index_computed: self.index_computed,
+            index_binary_const: self.index_binary_const,
             binary_srcs: self.binary_srcs,
             raises: self.raises,
             patterns: self.patterns,
