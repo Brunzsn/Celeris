@@ -686,6 +686,17 @@ struct FnCompiler<'a> {
     /// statement nested inside another statement inherits the
     /// enclosing statement's header writes as its clear floor.
     stmt_nesting: u32,
+    /// Allocator peak reached by parameter-default expressions in
+    /// `compile_function`, evaluated outside any `compile_stmt` (#152
+    /// F1). Those internal temps are real writes above `local_count`
+    /// that no statement boundary inside the defaults clears, so the
+    /// first body statement(s) floor their clears at this peak —
+    /// exactly the slots the legacy clear-to-frame-end dropped at the
+    /// first falling boundary. Consumed when a root-level statement's
+    /// own wrapper clear emits (the only boundary guaranteed on every
+    /// fallthrough path); `None` when defaults wrote no temp (all
+    /// defaults const or bound-skipped at compile time).
+    pre_body_clear_floor: Option<u32>,
     long_jumps: bool,
     root_flow_line: usize,
     loops: Vec<LoopCtx>,
@@ -794,6 +805,7 @@ fn compile_proto(
         stmt_used_temp: false,
         stmt_temp_high: local_count as u32,
         stmt_nesting: 0,
+        pre_body_clear_floor: None,
         long_jumps: node_est > 2000,
         root_flow_line: 0,
         loops: Vec::new(),
@@ -1386,6 +1398,11 @@ impl<'a> FnCompiler<'a> {
             module,
             base_proto_id: self.base_proto_id,
         };
+        // Temp base for the defaults prologue (== local_count):
+        // default-internal temps live at/above here and are tracked
+        // in `stmt_temp_high` by the allocators, even though no
+        // `compile_stmt` wraps this loop (#152 F1).
+        let temp_base = self.next_reg;
         for (idx, param) in params.iter().enumerate() {
             if let Some(default) = &param.default {
                 if let Some(value) = try_const_eval(default) {
@@ -1399,6 +1416,14 @@ impl<'a> FnCompiler<'a> {
                 self.compile_expr(&shared, default, slot)?;
                 self.place_label(skip);
             }
+        }
+        // Defaults evaluated above wrote temps up to `stmt_temp_high`
+        // that no boundary has cleared yet. Floor the body's first
+        // emitted root-level clear at that peak (legacy dropped those
+        // slots at the first falling statement boundary); const-only
+        // defaults never raise the peak, so no floor is recorded.
+        if self.stmt_temp_high > temp_base {
+            self.pre_body_clear_floor = Some(self.stmt_temp_high);
         }
         self.safe_locals_ready = true;
         let falls = self.compile_block(&shared, body)?;
@@ -1436,11 +1461,22 @@ impl<'a> FnCompiler<'a> {
         // slots above it were clean at the enclosing statement's
         // entry (inductively: frame init, then each emitted boundary
         // clear). Root/function-body statements have no enclosing
-        // header, so their floor is just their own base.
-        let floor = if self.stmt_nesting > 0 { outer_high } else { base };
+        // header, so their floor is just their own base — except the
+        // pre-body floor left by parameter defaults (#152 F1), which
+        // applies until a root-level wrapper clear actually emits.
+        let at_root = self.stmt_nesting == 0;
+        let floor = if self.stmt_nesting > 0 {
+            outer_high
+        } else {
+            self.pre_body_clear_floor.unwrap_or(base)
+        };
         self.stmt_nesting += 1;
         self.stmt_used_temp = false;
-        self.stmt_temp_high = base;
+        // Fold the floor into this statement's peak so nested
+        // statements inherit it through their own `outer_high` (a
+        // compound body's inner boundaries then also cover header /
+        // default temps, as the legacy clear-to-end did).
+        self.stmt_temp_high = base.max(floor);
         let falls = self.compile_stmt_inner(shared, stmt)?;
         self.stmt_nesting -= 1;
         let used = self.stmt_used_temp;
@@ -1462,6 +1498,14 @@ impl<'a> FnCompiler<'a> {
             let end = high.max(floor);
             debug_assert!(end > base, "used temp but no allocator peak recorded");
             self.emit(OP_CLEAR_TEMPS, base, end, 0, stmt.line);
+            if at_root {
+                // This statement's own boundary runs on every
+                // fallthrough path and its range covers the pre-body
+                // floor, so the floor is discharged. (A descendant-
+                // only clear would leave other paths uncovered, so it
+                // deliberately does not discharge the floor.)
+                self.pre_body_clear_floor = None;
+            }
         }
         Ok(falls)
     }
@@ -3599,6 +3643,7 @@ mod tests {
             stmt_used_temp: false,
             stmt_temp_high: 0,
             stmt_nesting: 0,
+            pre_body_clear_floor: None,
             long_jumps: false,
             root_flow_line: 0,
             loops: Vec::new(),

@@ -297,3 +297,60 @@ fn temps_live_across_await_suspension_drop_after_resume() {
         "ok:[2, 4]",
     );
 }
+
+#[test]
+fn param_default_temps_drop_at_first_falling_boundary() {
+    let _guard = serial_lock();
+    // #152 F1: a non-const default (`[db7, db8][1]`) writes the list
+    // and its element temps above local_count during the prologue,
+    // outside any statement. The bound param keeps db8 alive; db7
+    // lives only in those temps. Legacy timing: db7 is still counted
+    // live *during* the first body statements and drops at the first
+    // falling boundary that emits a clear — not at frame teardown
+    // (broken narrowed clear) and not before the body starts. The
+    // `0` statement allocates only the base temp slot, below the
+    // default list/element temps, so its own narrowed range cannot
+    // drop db7 without the pre-body floor; reads around it pin the
+    // timing (a following call reads drop_count with only the base
+    // slot overwritten, so this cannot be masked).
+    DROPS.store(0, Ordering::SeqCst);
+    check(
+        "default_temps_first_boundary",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction f(a = [make_dropbox(7), make_dropbox(8)][1]) {\n n0 = drop_count()\n 0\n n = drop_count()\n return [n0, n, a]\n}\nf()",
+        "ok:[0, 1, <dropbox 8>]",
+    );
+    // If the first body statement emits no clear (direct local
+    // assignment, no temp), the floor must persist to the next
+    // falling boundary instead of being discarded with that
+    // statement: the `0` statement's boundary (own peak below the
+    // default peak) is what drops db7, and `u` reads it afterwards.
+    DROPS.store(0, Ordering::SeqCst);
+    check(
+        "default_floor_survives_templess_first_stmt",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction f(a = [make_dropbox(7), make_dropbox(8)][1]) {\n s = 1\n 0\n u = drop_count()\n return [u, a]\n}\nf()",
+        "ok:[1, <dropbox 8>]",
+    );
+    // An explicitly bound argument skips the default entirely: no
+    // default temps exist, nothing drops, the argument is intact.
+    DROPS.store(0, Ordering::SeqCst);
+    check(
+        "default_skipped_when_bound",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction f(a = [make_dropbox(7), make_dropbox(8)][1]) {\n n = drop_count()\n return [n, a]\n}\nf(make_dropbox(9))",
+        "ok:[0, <dropbox 9>]",
+    );
+    // Same chokepoint for nested functions: an inner function's
+    // default temps floor its own first boundary.
+    DROPS.store(0, Ordering::SeqCst);
+    check(
+        "nested_function_default",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction outer() {\n function inner(a = [make_dropbox(7), make_dropbox(8)][1]) {\n  n0 = drop_count()\n  0\n  n = drop_count()\n  return [n0, n, a]\n }\n return inner()\n}\nouter()",
+        "ok:[0, 1, <dropbox 8>]",
+    );
+    // Const defaults write no temps (OP_DEFAULT_CONST): no floor is
+    // recorded and the values bind normally.
+    check(
+        "const_defaults",
+        "function f(a = [1, 2], b = 40 + 2) { return [a, b] }\nf()",
+        "ok:[[1, 2], 42]",
+    );
+}
