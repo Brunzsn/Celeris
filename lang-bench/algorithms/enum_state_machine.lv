@@ -1,0 +1,77 @@
+enum State {
+  Idle,
+  Warm { count },
+  Active { total },
+  Cool { left },
+}
+
+function step(state, event) {
+  return match state {
+    State.Idle => if event == 0 { State.Warm { count: 1 } } else { State.Idle }
+    State.Warm { count } => if event == 1 { State.Active { total: count * 3 } } elif event == 3 { State.Idle } else { State.Warm { count: count + 1 } }
+    State.Active { total } => if event == 2 { State.Cool { left: total % 11 } } else { State.Active { total: total + event + 2 } }
+    State.Cool { left } => if left == 0 { State.Idle } else { State.Cool { left: left - 1 } }
+  }
+}
+
+function state_score(state) {
+  return match state {
+    State.Idle => 1
+    State.Warm { count } => count + 2
+    State.Active { total } => total % 97 + 3
+    State.Cool { left } => left + 4
+  }
+}
+
+function run_once() {
+  state = State.Idle
+  seed = 1357
+  checksum = 0
+  for step_idx in range(40000) {
+    seed = (seed * 48271) % 1000003
+    event = seed % 4
+    state = step(state, event)
+    if step_idx % 7 == 0 {
+      checksum = (checksum * 31 + state_score(state)) % 1000000007
+    }
+  }
+  return f"{state_score(state)} {checksum}"
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}

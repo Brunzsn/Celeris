@@ -1,0 +1,86 @@
+function run_once() {
+  n = 6000
+  values = []
+  seed = 12345
+  for i in range(n) {
+    seed = (seed * 48271) % 1000003
+    values.append(seed % 100000)
+  }
+  stack = [[0, n - 1]]
+  while length(stack) > 0 {
+    top = stack.pop()
+    lo = top[0]
+    hi = top[1]
+    if lo >= hi {
+      continue
+    }
+    mid = (lo + hi) >> 1
+    pivot = values[mid]
+    i = lo
+    j = hi
+    while i <= j {
+      while values[i] < pivot {
+        i += 1
+      }
+      while values[j] > pivot {
+        j -= 1
+      }
+      if i <= j {
+        tmp = values[i]
+        values[i] = values[j]
+        values[j] = tmp
+        i += 1
+        j -= 1
+      }
+    }
+    if lo < j {
+      stack.append([lo, j])
+    }
+    if i < hi {
+      stack.append([i, hi])
+    }
+  }
+  checksum = 0
+  for [idx, value] in enumerate(values) {
+    checksum = (checksum + value * (idx + 1)) % 1000000007
+  }
+  return f"{length(values)} {values[0]} {values[n - 1]} {checksum}"
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}

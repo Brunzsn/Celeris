@@ -1,0 +1,73 @@
+function run_once() {
+  width = 100
+  height = 75
+  max_iter = 100
+  count = 0
+  checksum = 0
+  for py in range(height) {
+    cy = -1.2 + 2.4 * py / (height - 1)
+    for px in range(width) {
+      cx = -2.0 + 3.0 * px / (width - 1)
+      x = 0.0
+      y = 0.0
+      steps = 0
+      escaped = false
+      while steps < max_iter {
+        x2 = x * x
+        y2 = y * y
+        if x2 + y2 > 4.0 {
+          escaped = true
+          break
+        }
+        y = 2.0 * x * y + cy
+        x = x2 - y2 + cx
+        steps += 1
+      }
+      if escaped {
+        count += 1
+        checksum += steps * ((px + py * 3) % 17 + 1)
+      } else {
+        checksum += max_iter
+      }
+    }
+  }
+  return f"{count} {checksum}"
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}

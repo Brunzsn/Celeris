@@ -1,0 +1,74 @@
+function run_once() {
+  n = 2500
+  adj = []
+  for i in range(n) {
+    adj.append([])
+  }
+  for u in range(n) {
+    for k in range(3) {
+      v = (u * 17 + k * 37 + 5) % n
+      adj[u].append(v)
+      adj[v].append(u)
+    }
+  }
+  visited = [false] * n
+  components = 0
+  checksum = 0
+  for start in range(n) {
+    if visited[start] {
+      continue
+    }
+    components += 1
+    stack = [start]
+    visited[start] = true
+    while length(stack) > 0 {
+      node = stack.pop()
+      checksum = (checksum * 131 + node + components * 7) % 1000000007
+      for nb in adj[node] {
+        if not visited[nb] {
+          visited[nb] = true
+          stack.append(nb)
+        }
+      }
+    }
+  }
+  return f"{components} {checksum}"
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}

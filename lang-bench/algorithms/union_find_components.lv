@@ -1,0 +1,88 @@
+function run_once() {
+  n = 2000
+  parent = []
+  rank = []
+  for i in range(n) {
+    parent.append(i)
+    rank.append(0)
+  }
+  seed = 909
+  checksum = 0
+  found_roots = 0
+  for step in range(30000) {
+    seed = (seed * 48271) % 1000003
+    a = seed % n
+    seed = (seed * 48271) % 1000003
+    b = seed % n
+    x = a
+    while parent[x] != x {
+      parent[x] = parent[parent[x]]
+      x = parent[x]
+    }
+    ra = x
+    x = b
+    while parent[x] != x {
+      parent[x] = parent[parent[x]]
+      x = parent[x]
+    }
+    rb = x
+    if ra != rb {
+      if rank[ra] < rank[rb] {
+        parent[ra] = rb
+      } elif rank[ra] > rank[rb] {
+        parent[rb] = ra
+      } else {
+        parent[rb] = ra
+        rank[ra] += 1
+      }
+    } else {
+      found_roots += 1
+    }
+    checksum = (checksum + ra + rb * 3 + (step % 7)) % 1000000007
+  }
+  components = 0
+  for i in range(n) {
+    if parent[i] == i {
+      components += 1
+    }
+  }
+  return f"{components} {found_roots} {checksum}"
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}

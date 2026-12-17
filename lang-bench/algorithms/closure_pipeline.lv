@@ -1,0 +1,89 @@
+function make_adder(k) {
+  return function(x) { return x + k }
+}
+
+function make_multiplier(k) {
+  return function(x) { return x * k }
+}
+
+function map_values(values, f) {
+  out = []
+  for v in values {
+    out.append(f(v))
+  }
+  return out
+}
+
+function filter_values(values, pred) {
+  out = []
+  for v in values {
+    if pred(v) {
+      out.append(v)
+    }
+  }
+  return out
+}
+
+function fold_values(values, f, init) {
+  acc = init
+  for v in values {
+    acc = f(acc, v)
+  }
+  return acc
+}
+
+function run_once() {
+  n = 12000
+  values = []
+  seed = 2468
+  for i in range(n) {
+    seed = (seed * 48271) % 1000003
+    values.append(seed % 10000)
+  }
+  add7 = make_adder(7)
+  mul3 = make_multiplier(3)
+  mapped = map_values(values, function(x) { return add7(x) })
+  filtered = filter_values(mapped, function(x) { return x % 5 != 0 })
+  doubled = map_values(filtered, function(x) { return mul3(x) })
+  total = fold_values(doubled, function(acc, x) { return (acc + x) % 1000000007 }, 0)
+  checksum = fold_values(doubled, function(acc, x) { return (acc * 31 + x) % 1000000007 }, 0)
+  return f"{length(values)} {length(doubled)} {total} {checksum}"
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}

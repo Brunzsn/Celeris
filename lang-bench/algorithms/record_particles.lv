@@ -1,0 +1,91 @@
+record Particle {
+  x,
+  y,
+  vx,
+  vy,
+}
+
+function run_once() {
+  n = 500
+  steps = 120
+  particles = []
+  seed = 4242
+  for i in range(n) {
+    seed = (seed * 48271) % 1000003
+    x = seed % 1000
+    seed = (seed * 48271) % 1000003
+    y = seed % 1000
+    seed = (seed * 48271) % 1000003
+    vx = seed % 17 + 1
+    seed = (seed * 48271) % 1000003
+    vy = seed % 13 + 1
+    particles.append(Particle { x: x, y: y, vx: vx, vy: vy })
+  }
+  checksum = 0
+  for step in range(steps) {
+    for i in range(n) {
+      p = particles[i]
+      x = p.x + p.vx
+      y = p.y + p.vy
+      vx = p.vx
+      vy = p.vy
+      if x > 1000 {
+        x -= 1000
+        vx = 0 - vx
+      }
+      if x < 0 {
+        x += 1000
+        vx = 0 - vx
+      }
+      if y > 1000 {
+        y -= 1000
+        vy = 0 - vy
+      }
+      if y < 0 {
+        y += 1000
+        vy = 0 - vy
+      }
+      particles[i] = Particle { x: x, y: y, vx: vx, vy: vy }
+      checksum = (checksum + x + y * 3) % 1000000007
+    }
+  }
+  return f"{length(particles)} {particles[0].x} {particles[n - 1].y} {checksum}"
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}

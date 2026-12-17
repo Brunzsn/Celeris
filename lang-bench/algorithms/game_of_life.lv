@@ -1,0 +1,108 @@
+function run_once() {
+  size = 42
+  grid = []
+  for r in range(size) {
+    row = []
+    for c in range(size) {
+      row.append(false)
+    }
+    grid.append(row)
+  }
+  for r in range(1, size - 1) {
+    for c in range(1, size - 1) {
+      grid[r][c] = (r * 17 + c * 31) % 7 == 0
+    }
+  }
+  generations = 40
+  total_live = 0
+  live = 0
+  for gen in range(generations) {
+    next_grid = []
+    for r in range(size) {
+      row = []
+      for c in range(size) {
+        row.append(false)
+      }
+      next_grid.append(row)
+    }
+    live = 0
+    for r in range(1, size - 1) {
+      for c in range(1, size - 1) {
+        neighbors = 0
+        if grid[r - 1][c - 1] {
+          neighbors += 1
+        }
+        if grid[r - 1][c] {
+          neighbors += 1
+        }
+        if grid[r - 1][c + 1] {
+          neighbors += 1
+        }
+        if grid[r][c - 1] {
+          neighbors += 1
+        }
+        if grid[r][c + 1] {
+          neighbors += 1
+        }
+        if grid[r + 1][c - 1] {
+          neighbors += 1
+        }
+        if grid[r + 1][c] {
+          neighbors += 1
+        }
+        if grid[r + 1][c + 1] {
+          neighbors += 1
+        }
+        alive = grid[r][c]
+        if alive and (neighbors == 2 or neighbors == 3) {
+          next_grid[r][c] = true
+          live += 1
+        } elif not alive and neighbors == 3 {
+          next_grid[r][c] = true
+          live += 1
+        }
+      }
+    }
+    total_live += live
+    grid = next_grid
+  }
+  return f"{total_live} {live} {size}"
+}
+
+function bench(run_once) {
+  run_once()
+  run_once()
+  run_once()
+  times = []
+  started = now()
+  count = 0
+  result = none
+  while true {
+    t0 = now()
+    result = run_once()
+    times.append(now() - t0)
+    count += 1
+    if count >= 30 and now() - started >= 300 {
+      break
+    }
+    if count >= 1000 or now() - started >= 3000 {
+      break
+    }
+  }
+  times.sort()
+  mid = integer(length(times) / 2)
+  median = if length(times) % 2 == 1 {
+    times[mid]
+  } else {
+    (times[mid - 1] + times[mid]) / 2
+  }
+  return [result, median]
+}
+
+if "--warm" in args() {
+  [result, warm_ms] = bench(run_once)
+  print(result)
+  print(f"warm_ms {warm_ms}")
+} else {
+  print(run_once())
+}
