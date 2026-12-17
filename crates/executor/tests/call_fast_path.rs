@@ -332,10 +332,11 @@ fn argument_side_effect_order_is_preserved() {
 
 #[test]
 fn range_prepare_small_arg_slices() {
-    // OP_FOR_RANGE_PREPARE (#153 audit site): one, two, and three
-    // supplied registers reach range_spec as exactly that slice.
+    // OP_FOR_RANGE_PREPARE (#153 audit site): one- and three-register
+    // prepares reach range_spec as exactly that slice (the two-register
+    // prepare is covered by vm_regression's range(3, 1) case).
     check(
-        "range_prepare_1_2_3_args",
+        "range_prepare_1_and_3_args",
         "a = []\nfor i in range(3) { a.append(i) }\nb = []\nfor i in range(1, 6, 2) { b.append(i) }\nc = []\nfor i in range(5, 0, -2) { c.append(i) }\n[a, b, c]",
         "ok:[[0, 1, 2], [1, 3, 5], [5, 3, 1]]",
     );
