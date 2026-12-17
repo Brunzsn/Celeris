@@ -255,7 +255,7 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
         "length" => {
             arity("length()", args, &[1], line)?;
             let n = match &args[0] {
-                Value::Str(s) => s.chars().count(),
+                Value::Str(s) => s.char_len(),
                 Value::Bytes(data) => data.len(),
                 Value::List(items) => items.len(),
                 Value::Map(pairs) => pairs.len(),
@@ -615,6 +615,17 @@ mod tests {
         let err = call_builtin("type", &[], 7, &[]).unwrap_err();
         assert_eq!(err.kind, "arity");
         assert_eq!(err.line, 7);
+    }
+
+    #[test]
+    fn length_builtin_uses_cached_scalar_counts() {
+        // #147: builtin length() reads the payload's cached scalar
+        // count (byte length for ASCII), exact for Unicode scalars.
+        assert_eq!(call_builtin("length", &[Value::str("")], 1, &[]).unwrap(), Value::int(0));
+        assert_eq!(call_builtin("length", &[Value::str("héllo")], 1, &[]).unwrap(), Value::int(5));
+        assert_eq!(call_builtin("length", &[Value::str_owned("a".repeat(100))], 1, &[]).unwrap(), Value::int(100));
+        assert_eq!(call_builtin("length", &[Value::str_owned("é".repeat(100))], 1, &[]).unwrap(), Value::int(100));
+        assert_eq!(call_builtin("length", &[Value::str("e\u{301}x")], 1, &[]).unwrap(), Value::int(3));
     }
 
     #[test]

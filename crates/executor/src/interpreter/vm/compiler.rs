@@ -3,7 +3,7 @@
 use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::error::{err_kind, IResult};
 use levitas_core::ops::{apply_binary, apply_unary};
-use levitas_core::value::{validate_map_key, EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
+use levitas_core::value::{validate_map_key, EnumTypeVal, EnumVariantVal, RecordTypeVal, StrVal, Value};
 use levitas_stdlib::builtin_static;
 use levitas_syntax::ast::*;
 use std::cell::RefCell;
@@ -3132,7 +3132,7 @@ enum ConstKey {
     /// Top-level floats by bit pattern: NaN payloads and -0.0 stay distinct,
     /// exactly as `same_constant` compares them.
     Float(u64),
-    Str(Rc<str>),
+    Str(Rc<StrVal>),
     Bytes(Rc<Vec<u8>>),
     /// `Builtin` and `BuiltinRef` compare equal by name, so they share a key.
     Builtin(Rc<str>),
@@ -3559,7 +3559,7 @@ mod tests {
             .constants
             .iter()
             .filter_map(|v| match v {
-                Value::Str(s) => Some(&**s),
+                Value::Str(s) => Some(s.as_str()),
                 _ => None,
             })
             .collect();

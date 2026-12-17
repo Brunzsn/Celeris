@@ -251,12 +251,14 @@ fn json_parser_allocation_counts() {
     let (v, _) = measure("short escaped string", r#""a\nbé""#, 2);
     assert_eq!(v, Value::str("a\nbé"));
 
-    // Long no-escape string (512 chars): one exact-size Rc<str>
-    // copy = 1, zero growth reallocs (the former char-by-char
-    // String grew).
+    // Long no-escape string (512 chars): heap String copy + box = 2
+    // under Rc<StrVal> (#147: borrowed strings over the 16-byte
+    // inline capacity need the heap buffer plus the payload box;
+    // short strings above stay at 1), zero growth reallocs (the
+    // former char-by-char String grew).
     let plain = "a".repeat(512);
     let long_plain = format!("\"{plain}\"");
-    let (v, _) = measure("long plain string", &long_plain, 1);
+    let (v, _) = measure("long plain string", &long_plain, 2);
     assert_eq!(v, Value::str(plain.as_str()));
     let Value::Str(s) = &v else { panic!("expected string") };
     assert_eq!(s.len(), 512);
