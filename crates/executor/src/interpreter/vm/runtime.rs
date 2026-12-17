@@ -17,7 +17,7 @@ use levitas_core::transfer::TransferSnapshot;
 use levitas_core::value::{
     validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
 };
-use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spec};
+use levitas_stdlib::{builtin_static, call_method_on_value, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -240,13 +240,20 @@ impl SegView<'_> {
     }
 }
 
-/// Resolved place segments for one Place access (#98): up to eight
-/// segments live in a stack array; longer paths fall back to a heap
-/// Vec (still with borrowed keys). Index registers are read in
-/// `SegmentDesc` order while building, exactly as the former
-/// `vm_place_segments` materialization did, before any root read or
-/// segment traversal runs user/host code.
+/// Resolved place segments for one Place access (#98, #145): the
+/// dominant empty/one/two-segment shapes (a bare receiver such as
+/// `xs.append`, a single index/key step such as `s[0] = …` or
+/// `m.k = …`) carry only the views they use, so no 8-slot stack
+/// array is initialized for them. Three to eight segments live in a
+/// stack array; longer paths fall back to a heap Vec (still with
+/// borrowed keys). Index registers are read in `SegmentDesc` order
+/// while building, exactly as the former `vm_place_segments`
+/// materialization did, before any root read or segment traversal
+/// runs user/host code.
 enum SegViews<'a> {
+    Empty,
+    One(SegView<'a>),
+    Two(SegView<'a>, SegView<'a>),
     Stack { buf: [Option<SegView<'a>>; 8], len: usize },
     Heap(Vec<SegView<'a>>),
 }
@@ -254,6 +261,9 @@ enum SegViews<'a> {
 impl<'a> SegViews<'a> {
     fn len(&self) -> usize {
         match self {
+            SegViews::Empty => 0,
+            SegViews::One(_) => 1,
+            SegViews::Two(..) => 2,
             SegViews::Stack { len, .. } => *len,
             SegViews::Heap(v) => v.len(),
         }
@@ -265,6 +275,16 @@ impl<'a> SegViews<'a> {
 
     fn get(&self, i: usize) -> &SegView<'a> {
         match self {
+            SegViews::Empty => panic!("segview slot"),
+            SegViews::One(seg) => {
+                assert_eq!(i, 0, "segview slot");
+                seg
+            }
+            SegViews::Two(first, second) => match i {
+                0 => first,
+                1 => second,
+                _ => panic!("segview slot"),
+            },
             SegViews::Stack { buf, .. } => buf[i].as_ref().expect("segview slot"),
             SegViews::Heap(v) => &v[i],
         }
@@ -4353,8 +4373,20 @@ impl Interpreter {
                 let name: &'a str = name.as_str();
                 let module_id = self.vm_frames[fi].module_id;
                 let env = &self.modules[module_id];
-                if let Some(v) = env.global_get(name) {
-                    let slot = *env.global_index.get(name).unwrap();
+                // One `global_index` lookup for the global case (#145):
+                // the former code looked the name up again to recover
+                // the slot of the value `global_get` had just found.
+                // A declared slot that is still `None` falls through
+                // to imports/builtin/undefined exactly as before.
+                let global_slot = env.global_index.get(name).copied().filter(|&slot| {
+                    env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
+                });
+                if let Some(slot) = global_slot {
+                    let v = env
+                        .global_slots
+                        .get(slot)
+                        .and_then(|v| v.as_ref())
+                        .expect("assigned global slot");
                     RootInfo {
                         name,
                         kind: RootKind::Global,
@@ -4387,61 +4419,111 @@ impl Interpreter {
         }
     }
 
-    fn vm_read_root(info: &RootInfo<'_>, line: usize) -> IResult<Value> {
-        match info.kind {
-            RootKind::Local | RootKind::Captured | RootKind::Global | RootKind::Imported | RootKind::BuiltinOnly => {
-                info.value.clone().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", info.name)))
-            }
-            RootKind::LocalUninitialized | RootKind::CapturedUninitialized => Err(uninitialized_error(line, &info.name)),
-            RootKind::Undefined => Err(err_kind(line, "undefined", format!("undefined variable '{}'", info.name))),
+    /// Assigned module-global slot for `name` in this frame's module
+    /// (#145): one `global_index` lookup, `Some` only when the slot
+    /// currently holds a value — exactly the condition under which
+    /// `vm_root_info` resolves a name as `RootKind::Global` (a
+    /// declared but unassigned slot still falls through to
+    /// imported/builtin/undefined resolution in the generic paths).
+    fn vm_global_assigned_slot(&self, fi: usize, name: &str) -> Option<usize> {
+        let module_id = self.vm_frames[fi].module_id;
+        let env = &self.modules[module_id];
+        env.global_index.get(name).copied().filter(|&slot| {
+            env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
+        })
+    }
+
+    /// One step of a place read from an already-resolved base value:
+    /// index segments use `index_value`, key segments use
+    /// module-export lookup on modules and `get_attribute_ctx`
+    /// elsewhere — exactly the per-segment behavior of the former
+    /// `vm_read_place` loop.
+    fn vm_step_segment(&mut self, base: &Value, seg: &SegView<'_>, line: usize) -> IResult<Value> {
+        match seg {
+            SegView::Index(v) => index_value(base, v, line),
+            SegView::Key(k) => match base {
+                Value::Module(mv) => {
+                    let mv = mv.clone();
+                    self.module_export_value(&mv, k, line)
+                }
+                _ => self.get_attribute_ctx(base, k, line),
+            },
         }
     }
 
-    fn vm_read_segments_local(
+    /// Walk resolved segments starting from a borrowed base (#145):
+    /// the base itself is cloned only for an empty segment list;
+    /// otherwise each step produces the owned next value directly, so
+    /// a segmented read no longer clones the whole root first.
+    fn vm_walk_segments_ref(
         &mut self,
-        fi: usize,
         root: &Value,
-        segments: &[SegmentDesc],
+        segments: &SegViews<'_>,
         line: usize,
     ) -> IResult<Value> {
-        let mut cur = root.clone();
-        for seg in segments {
-            cur = match seg {
-                SegmentDesc::Index(r) => {
-                    let key = self.reg_get(fi, *r as u32)?;
-                    index_value(&cur, &key, line)?
-                }
-                SegmentDesc::Key(k) => match &cur {
-                    Value::Module(mv) => {
-                        let mv = mv.clone();
-                        self.module_export_value(&mv, k, line)?
-                    }
-                    _ => self.get_attribute_ctx(&cur, k, line)?,
-                },
-            };
+        if segments.is_empty() {
+            return Ok(root.clone());
+        }
+        let mut cur = self.vm_step_segment(root, segments.get(0), line)?;
+        for i in 1..segments.len() {
+            cur = self.vm_step_segment(&cur, segments.get(i), line)?;
         }
         Ok(cur)
     }
 
+    /// Walk resolved segments starting from an already-cloned base
+    /// (#145, module-global compound assignment): the owned base is
+    /// returned as-is for an empty segment list instead of cloned again.
+    fn vm_walk_segments_owned(
+        &mut self,
+        mut cur: Value,
+        segments: &SegViews<'_>,
+        line: usize,
+    ) -> IResult<Value> {
+        for i in 0..segments.len() {
+            cur = self.vm_step_segment(&cur, segments.get(i), line)?;
+        }
+        Ok(cur)
+    }
+
+    fn vm_place_seg_view<'a>(&self, fi: usize, seg: &'a SegmentDesc) -> IResult<SegView<'a>> {
+        Ok(match seg {
+            SegmentDesc::Key(k) => SegView::Key(k.as_str()),
+            SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
+        })
+    }
+
     fn vm_place_seg_views<'a>(&self, fi: usize, desc: &'a PlaceDesc) -> IResult<SegViews<'a>> {
-        if desc.segments.len() <= 8 {
-            let mut buf: [Option<SegView<'_>>; 8] = std::array::from_fn(|_| None);
-            for (i, seg) in desc.segments.iter().enumerate() {
-                buf[i] = Some(match seg {
-                    SegmentDesc::Key(k) => SegView::Key(k.as_str()),
-                    SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
-                });
+        // Empty/one/two-segment places (#145) carry only the views
+        // they use — no 8-slot stack array is initialized for the
+        // dominant `xs.method()`, `s[0] = …`, and `m.k = …` shapes.
+        // Three to eight segments keep the reused stack buffer;
+        // longer paths heap-allocate. Index registers are read in
+        // `SegmentDesc` order in every arm, before any root read or
+        // mutation.
+        match desc.segments.len() {
+            0 => Ok(SegViews::Empty),
+            1 => Ok(SegViews::One(self.vm_place_seg_view(fi, &desc.segments[0])?)),
+            2 => {
+                let first = self.vm_place_seg_view(fi, &desc.segments[0])?;
+                let second = self.vm_place_seg_view(fi, &desc.segments[1])?;
+                Ok(SegViews::Two(first, second))
             }
-            return Ok(SegViews::Stack { buf, len: desc.segments.len() });
+            len if len <= 8 => {
+                let mut buf: [Option<SegView<'_>>; 8] = std::array::from_fn(|_| None);
+                for (i, seg) in desc.segments.iter().enumerate() {
+                    buf[i] = Some(self.vm_place_seg_view(fi, seg)?);
+                }
+                Ok(SegViews::Stack { buf, len: desc.segments.len() })
+            }
+            _ => {
+                let mut segments = Vec::with_capacity(desc.segments.len());
+                for seg in &desc.segments {
+                    segments.push(self.vm_place_seg_view(fi, seg)?);
+                }
+                Ok(SegViews::Heap(segments))
+            }
         }
-        let mut segments = Vec::with_capacity(desc.segments.len());
-        for seg in &desc.segments {
-            segments.push(match seg {
-                SegmentDesc::Key(k) => SegView::Key(k.as_str()),
-                SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
-            });
-        }
-        Ok(SegViews::Heap(segments))
     }
 
     fn vm_read_place(
@@ -4450,20 +4532,30 @@ impl Interpreter {
         segments: &SegViews<'_>,
         line: usize,
     ) -> IResult<Value> {
-        let mut cur = Self::vm_read_root(info, line)?;
-        for i in 0..segments.len() {
-            cur = match segments.get(i) {
-                SegView::Index(v) => index_value(&cur, v, line)?,
-                SegView::Key(k) => match &cur {
-                    Value::Module(mv) => {
-                        let mv = mv.clone();
-                        self.module_export_value(&mv, k, line)?
-                    }
-                    _ => self.get_attribute_ctx(&cur, k, line)?,
-                },
-            };
-        }
-        Ok(cur)
+        // Root-kind errors are the former `vm_read_root` ones, but a
+        // valid root is borrowed for the walk (#145) instead of
+        // cloned first: segmented reads clone only the values the
+        // steps produce.
+        let root = match info.kind {
+            RootKind::Local
+            | RootKind::Captured
+            | RootKind::Global
+            | RootKind::Imported
+            | RootKind::BuiltinOnly => info.value.as_ref().ok_or_else(|| {
+                err_kind(line, "undefined", format!("undefined variable '{}'", info.name))
+            })?,
+            RootKind::LocalUninitialized | RootKind::CapturedUninitialized => {
+                return Err(uninitialized_error(line, info.name))
+            }
+            RootKind::Undefined => {
+                return Err(err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", info.name),
+                ))
+            }
+        };
+        self.vm_walk_segments_ref(root, segments, line)
     }
 
     /// Take the mutable root value for a place mutation (#98). The
@@ -4519,23 +4611,6 @@ impl Interpreter {
         }
     }
 
-    fn vm_root_is_builtin_only<'a>(&self, fi: usize, root: &'a RootRef) -> Option<&'a str> {
-        match root {
-            RootRef::Local(_) | RootRef::Capture(_) => None,
-            RootRef::Name(name) => {
-                let module_id = self.vm_frames[fi].module_id;
-                let env = &self.modules[module_id];
-                if env.global_get(name).is_some() || env.imports.contains_key(name) {
-                    None
-                } else if is_builtin(name) {
-                    Some(name.as_str())
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
     fn vm_put_root(&mut self, fi: usize, storage: &RootStorage, value: Value) {
         match storage {
             RootStorage::Local(slot) => {
@@ -4585,12 +4660,32 @@ impl Interpreter {
                 }
             };
             let result = (|| -> IResult<()> {
-                let computed = if let Some(bop) = meta.op {
-                    let old = self.vm_read_segments_local(fi, &root, &meta.place.segments, line)?;
-                    apply_binary(bop, &old, &rhs, line)?
-                } else {
-                    rhs
-                };
+                // Compound updates (#145): resolve the segment views
+                // once — index registers in order, after the
+                // uninitialized-local check above — walk the old value
+                // from the borrowed root, apply, then descend/set
+                // reusing the same views instead of re-reading the
+                // index registers a second time. `old` is scoped to
+                // the computed block so no alias survives into the
+                // mutation. Plain updates keep the former flow below
+                // (index registers read during descend, once).
+                if let Some(bop) = meta.op {
+                    let segments = self.vm_place_seg_views(fi, &meta.place)?;
+                    let computed = {
+                        let old = self.vm_walk_segments_ref(&root, &segments, line)?;
+                        apply_binary(bop, &old, &rhs, line)?
+                    };
+                    if segments.is_empty() {
+                        return Err(err_kind(line, "value", "invalid assignment target"));
+                    }
+                    let last = segments.len() - 1;
+                    let mut parent: &mut Value = &mut root;
+                    for i in 0..last {
+                        parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
+                    }
+                    return set_final(parent, segments.get(last).seg_ref(), computed, line);
+                }
+                let computed = rhs;
                 if meta.place.segments.is_empty() {
                     return Err(err_kind(line, "value", "invalid assignment target"));
                 }
@@ -4620,6 +4715,101 @@ impl Interpreter {
             self.vm_frames[fi].registers[slot] = Some(root);
             return result;
         }
+        // Fast path for module-global-rooted place updates (#145):
+        // `name` resolves to an assigned global slot (one lookup via
+        // `vm_global_assigned_slot`; an unassigned/missing/imported/
+        // builtin name falls through to the generic path below with
+        // its exact errors). Segment views are built first (index
+        // registers in order), mirroring the generic path. Compound
+        // updates read the old value from a single clone of the
+        // current slot, apply, then take the current slot value and
+        // mutate it — the same take-after-read flow as
+        // `vm_mutate_root`, so a value reassigned by a host getter
+        // during the read is the one mutated. Plain updates take the
+        // slot directly. Empty segments keep the generic
+        // invalid-target errors (after the compound read/apply,
+        // before any mutation).
+        if let RootRef::Name(global_name) = &meta.place.root {
+            if let Some(slot) = self.vm_global_assigned_slot(fi, global_name) {
+                let module_id = self.vm_frames[fi].module_id;
+                let segments = self.vm_place_seg_views(fi, &meta.place)?;
+                if let Some(bop) = meta.op {
+                    let computed = {
+                        let base = self.modules[module_id]
+                            .global_slots
+                            .get(slot)
+                            .and_then(|v| v.clone())
+                            .ok_or_else(|| {
+                                err_kind(
+                                    line,
+                                    "undefined",
+                                    format!("undefined variable '{}'", global_name),
+                                )
+                            })?;
+                        let old = self.vm_walk_segments_owned(base, &segments, line)?;
+                        apply_binary(bop, &old, &rhs, line)?
+                    };
+                    if segments.is_empty() {
+                        return Err(err_kind(line, "value", "invalid assignment target"));
+                    }
+                    let mut root = match self.modules[module_id]
+                        .global_slots
+                        .get_mut(slot)
+                        .and_then(|v| v.take())
+                    {
+                        Some(v) => v,
+                        None => {
+                            return Err(err_kind(
+                                line,
+                                "undefined",
+                                format!("undefined variable '{}'", global_name),
+                            ))
+                        }
+                    };
+                    let result = (|| -> IResult<()> {
+                        let last = segments.len() - 1;
+                        let mut parent: &mut Value = &mut root;
+                        for i in 0..last {
+                            parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
+                        }
+                        set_final(parent, segments.get(last).seg_ref(), computed, line)
+                    })();
+                    if slot < self.modules[module_id].global_slots.len() {
+                        self.modules[module_id].global_slots[slot] = Some(root);
+                    }
+                    return result;
+                }
+                if segments.is_empty() {
+                    return Err(err_kind(line, "value", "invalid assignment target"));
+                }
+                let mut root = match self.modules[module_id]
+                    .global_slots
+                    .get_mut(slot)
+                    .and_then(|v| v.take())
+                {
+                    Some(v) => v,
+                    None => {
+                        return Err(err_kind(
+                            line,
+                            "undefined",
+                            format!("undefined variable '{}'", global_name),
+                        ))
+                    }
+                };
+                let result = (|| -> IResult<()> {
+                    let last = segments.len() - 1;
+                    let mut parent: &mut Value = &mut root;
+                    for i in 0..last {
+                        parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
+                    }
+                    set_final(parent, segments.get(last).seg_ref(), rhs, line)
+                })();
+                if slot < self.modules[module_id].global_slots.len() {
+                    self.modules[module_id].global_slots[slot] = Some(root);
+                }
+                return result;
+            }
+        }
         // Resolve the root once (#98): `info` serves the compound read,
         // its borrowed name/kind/storage (`meta_root`) serve the
         // mutation, and the cloned root value is dropped before mutating
@@ -4629,8 +4819,12 @@ impl Interpreter {
         let info = self.vm_root_info(fi, proto, &meta.place.root);
         let segments = self.vm_place_seg_views(fi, &meta.place)?;
         if let Some(bop) = meta.op {
-            if let Some(name) = self.vm_root_is_builtin_only(fi, &meta.place.root) {
-                return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
+            // `info.kind` already encodes the builtin-only case from
+            // the single root resolution above (`is_builtin` is
+            // exactly `builtin_static(name).is_some()`), so the
+            // former second global/imports lookup is unnecessary (#145).
+            if info.kind == RootKind::BuiltinOnly {
+                return Err(err_kind(line, "undefined", format!("undefined variable '{}'", info.name)));
             }
             let old = self.vm_read_place(&info, &segments, line)?;
             let computed = apply_binary(bop, &old, &rhs, line)?;
@@ -5101,6 +5295,142 @@ impl Interpreter {
                         self.vm_store_dest(fi, dest, out);
                         return Ok(());
                     }
+                    // Fast path for a bare module-global binding (#145):
+                    // the exact analogue of the local path above for
+                    // top-level receivers such as `xs.append(i)` at
+                    // module scope. The assigned-slot check is a
+                    // read-only name lookup done before argument
+                    // evaluation (arguments may reassign the global,
+                    // and the post-argument recheck below then reads
+                    // the current value, exactly as the generic path
+                    // resolves the root after evaluating arguments).
+                    // Unassigned/missing/imported/builtin names never
+                    // enter: no argument has been evaluated yet, so
+                    // they fall through to the generic dispatch with
+                    // unchanged evaluation order and errors.
+                    if let RootRef::Name(global_name) = &place.root {
+                        let module_id = self.vm_frames[fi].module_id;
+                        if let Some(slot) = self.vm_global_assigned_slot(fi, global_name) {
+                            let argc = meta.args.len();
+                            let mut stack = [Value::None, Value::None, Value::None, Value::None];
+                            let args_vec;
+                            let args_slice: &[Value] = if argc <= 4 {
+                                for i in 0..argc {
+                                    stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
+                                }
+                                &stack[..argc]
+                            } else {
+                                let mut v = Vec::with_capacity(argc);
+                                for arg in &meta.args {
+                                    v.push(self.vm_arg_value(fi, proto, arg, line)?);
+                                }
+                                args_vec = v;
+                                &args_vec
+                            };
+                            // Arguments evaluated: the slot mapping is
+                            // stable, but if the value vanished (module
+                            // reset during a nested call), hand the
+                            // already-evaluated arguments to the generic
+                            // path instead of re-evaluating them.
+                            let still_global = self.modules[module_id]
+                                .global_index
+                                .get(global_name.as_str())
+                                .copied()
+                                == Some(slot)
+                                && self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref())
+                                    .is_some();
+                            if !still_global {
+                                return self.vm_method_call_inner(
+                                    fi,
+                                    proto,
+                                    meta,
+                                    dest,
+                                    line,
+                                    args_slice,
+                                    &[],
+                                );
+                            }
+                            // Classification reads the slot by reference
+                            // (no clone); each dispatch branch mirrors
+                            // the local fast path exactly: module/host/
+                            // channel values are cloned once for the
+                            // `&mut self` dispatch, mutating methods
+                            // borrow the slot mutably in place, and all
+                            // other methods run on one owned clone.
+                            let slot_kind_is_module = matches!(
+                                self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref()),
+                                Some(Value::Module(_))
+                            );
+                            if slot_kind_is_module && method != "copy" {
+                                let probe = self.modules[module_id].global_slots[slot]
+                                    .clone()
+                                    .expect("checked global slot");
+                                let out =
+                                    self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
+                                self.vm_store_dest(fi, dest, out);
+                                return Ok(());
+                            }
+                            let slot_is_host = matches!(
+                                self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref()),
+                                Some(Value::Host(_))
+                            );
+                            if slot_is_host && method != "copy" {
+                                let probe = self.modules[module_id].global_slots[slot]
+                                    .clone()
+                                    .expect("checked global slot");
+                                let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
+                                self.vm_store_dest(fi, dest, out);
+                                return Ok(());
+                            }
+                            let slot_is_channel = matches!(
+                                self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref()),
+                                Some(Value::Channel(_))
+                            );
+                            if slot_is_channel && method != "copy" {
+                                let probe = self.modules[module_id].global_slots[slot]
+                                    .clone()
+                                    .expect("checked global slot");
+                                let out = self.vm_channel_method(&probe, method, args_slice, line)?;
+                                self.vm_store_dest(fi, dest, out);
+                                return Ok(());
+                            }
+                            let slot_is_mutating = {
+                                let value = self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref())
+                                    .expect("checked global slot");
+                                Self::is_mutating_method(value, method)
+                            };
+                            if slot_is_mutating {
+                                let target = self.modules[module_id].global_slots[slot]
+                                    .as_mut()
+                                    .expect("checked global slot");
+                                let out = call_method_on_value(target, method, args_slice, line)?;
+                                self.vm_store_dest(fi, dest, out);
+                                return Ok(());
+                            }
+                            let mut owned = self.modules[module_id].global_slots[slot]
+                                .clone()
+                                .expect("checked global slot");
+                            self.register_cell_value(&owned);
+                            let out = call_method_on_value(&mut owned, method, args_slice, line)?;
+                            self.vm_store_dest(fi, dest, out);
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
@@ -5220,15 +5550,17 @@ impl Interpreter {
                     return Ok(());
                 }
                 // Mutating COW methods on a place.
-                if let Ok(rv) = Self::vm_read_root(&info, line) {
-                    if let Value::Module(mv) = rv {
-                        if let Some(SegView::Key(k)) = segments.first() {
-                            return Err(err_kind(
-                                line,
-                                "immutable",
-                                format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
-                            ));
-                        }
+                // `info.value` is the root itself (the receiver read
+                // above already succeeded, so it is present): borrow it
+                // for the module check instead of cloning the root a
+                // third time (#145).
+                if let Some(Value::Module(mv)) = &info.value {
+                    if let Some(SegView::Key(k)) = segments.first() {
+                        return Err(err_kind(
+                            line,
+                            "immutable",
+                            format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
+                        ));
                     }
                 }
                 // Drop both root-value clones before mutating so no alias
@@ -5349,15 +5681,17 @@ impl Interpreter {
                         ));
                     }
                 };
-                if let Ok(rv) = Self::vm_read_root(&info, line) {
-                    if let Value::Module(mv) = rv {
-                        if let Some(SegView::Key(k)) = segments.first() {
-                            return Err(err_kind(
-                                line,
-                                "immutable",
-                                format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
-                            ));
-                        }
+                // `info.value` is the root itself (the receiver read
+                // above already succeeded, so it is present): borrow it
+                // for the module check instead of cloning the root a
+                // third time (#145).
+                if let Some(Value::Module(mv)) = &info.value {
+                    if let Some(SegView::Key(k)) = segments.first() {
+                        return Err(err_kind(
+                            line,
+                            "immutable",
+                            format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
+                        ));
                     }
                 }
                 if info.kind == RootKind::Imported {
