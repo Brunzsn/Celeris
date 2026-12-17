@@ -3,7 +3,7 @@
 
 use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
-use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, OwnedChildren, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
+use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, LoopIterKind, LoopState, ModuleInitProgress, OwnedChildren, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
 use super::super::{
     call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, SegRef,
@@ -446,6 +446,12 @@ fn vm_frame_pool_retained_bytes(frame: &Frame) -> usize {
         .registers
         .capacity()
         .saturating_mul(std::mem::size_of::<Option<Value>>())
+        .saturating_add(
+            frame
+                .loop_states
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Option<LoopState>>()),
+        )
         .saturating_add(frame.bound_params.capacity())
         .saturating_add(
             frame
@@ -503,6 +509,12 @@ impl Interpreter {
     fn vm_recycle_frame(&mut self, mut frame: Frame) {
         for slot in &mut frame.registers {
             *slot = None;
+        }
+        // Raw loop state (#143) holds no Values, so clearing is just
+        // dropping the stale counters/kinds: a pooled frame must never
+        // resurrect a previous activation's loop state.
+        for state in &mut frame.loop_states {
+            *state = None;
         }
         frame.captures = self.empty_captures.clone();
         frame.bound_params.clear();
@@ -564,6 +576,7 @@ impl Interpreter {
                 ip: 0,
                 last_ip: 0,
                 registers: Vec::new(),
+                loop_states: Vec::new(),
                 captures: self.empty_captures.clone(),
                 bound_params: Vec::new(),
                 try_states: Vec::new(),
@@ -583,6 +596,12 @@ impl Interpreter {
         // vector, so one resize establishes the clean register window.
         frame.registers.resize(reg_size, None);
         frame.registers.truncate(reg_size);
+        // Pooled frames arrive cleared by vm_recycle_frame; clear again
+        // so no loop state can outlive the activation that created it
+        // even if a frame reaches the pool by another path (#143).
+        for state in &mut frame.loop_states {
+            *state = None;
+        }
         frame.captures = captures;
         frame.bound_params.clear();
         frame.bound_params.resize(bound_len, false);
@@ -3951,19 +3970,26 @@ impl Interpreter {
             OP_FOR_PREPARE => {
                 let base = a as usize;
                 let iter_val = self.reg_get(fi, base as u32)?;
-                let is_iter_host = matches!(&iter_val, Value::Host(h) if h.descriptor().is_iterator());
-                if !is_iter_host
-                    && !matches!(
-                        &iter_val,
-                        Value::List(_) | Value::Map(_) | Value::Str(_) | Value::Bytes(_)
-                    )
-                {
-                    return Err(err_kind(line, "type", format!("cannot iterate over {}", iter_val.type_name())));
-                }
+                // Cache the iterator kind once at prepare (#143): the
+                // step op must not re-check the host descriptor or
+                // re-match the container variant every iteration.
+                let kind = match &iter_val {
+                    Value::Host(h) if h.descriptor().is_iterator() => LoopIterKind::Host,
+                    Value::List(_) => LoopIterKind::List,
+                    Value::Map(_) => LoopIterKind::Map,
+                    Value::Bytes(_) => LoopIterKind::Bytes,
+                    Value::Str(_) => LoopIterKind::Str,
+                    _ => {
+                        return Err(err_kind(line, "type", format!("cannot iterate over {}", iter_val.type_name())));
+                    }
+                };
                 let frame = &mut self.vm_frames[fi];
-                if is_iter_host {
+                if kind == LoopIterKind::Host {
+                    // The host iterator stays in registers[base] (its
+                    // collector root); the result register clears and
+                    // no Value counter is written (#143).
                     frame.registers[base + 1] = Some(Value::None);
-                    frame.registers[base + 2] = Some(Value::int(0));
+                    frame.registers[base + 2] = Some(Value::None);
                     frame.registers[base + 3] = Some(Value::None);
                 } else {
                     // Snapshot containers by cloning their COW handle:
@@ -3974,9 +4000,13 @@ impl Interpreter {
                     // without pre-expanding strings/bytes/map keys).
                     frame.registers[base] = Some(Value::None);
                     frame.registers[base + 1] = Some(iter_val);
-                    frame.registers[base + 2] = Some(Value::int(0));
+                    frame.registers[base + 2] = Some(Value::None);
                     frame.registers[base + 3] = Some(Value::None);
                 }
+                if base >= frame.loop_states.len() {
+                    frame.loop_states.resize(base + 1, None);
+                }
+                frame.loop_states[base] = Some(LoopState::Iter { kind, idx: 0 });
             }
             OP_FOR_RANGE_PREPARE => {
                 let base = a as usize;
@@ -3988,10 +4018,20 @@ impl Interpreter {
                 }
                 let spec = range_spec(&vals[..argc.min(3)], line)?;
                 let frame = &mut self.vm_frames[fi];
-                frame.registers[base] = Some(Value::int(spec.start));
-                frame.registers[base + 1] = Some(Value::int(spec.step));
-                frame.registers[base + 2] = Some(Value::int(spec.count as i64));
+                // Working counters live only in the raw loop state
+                // (#143); no Value counters are written to the block.
+                frame.registers[base] = Some(Value::None);
+                frame.registers[base + 1] = Some(Value::None);
+                frame.registers[base + 2] = Some(Value::None);
                 frame.registers[base + 3] = Some(Value::None);
+                if base >= frame.loop_states.len() {
+                    frame.loop_states.resize(base + 1, None);
+                }
+                frame.loop_states[base] = Some(LoopState::Range {
+                    cur: spec.start,
+                    step: spec.step,
+                    remaining: spec.count,
+                });
             }
             OP_FOR_RANGE_NEXT => {
                 let base = a as usize;
@@ -4004,29 +4044,41 @@ impl Interpreter {
                     // (equivalent to the old body-end LOOP_JUMP).
                     self.vm_check_safepoint(line)?;
                 }
-                let (remaining, cur, step) = {
-                    let frame = &self.vm_frames[fi];
-                    let num = |slot: usize| -> i64 {
-                        match frame.registers.get(slot).and_then(|v| v.as_ref()) {
-                            Some(Value::Number(n)) => n.to_i64().unwrap_or(0),
-                            _ => 0,
-                        }
-                    };
-                    (num(base + 2), num(base), num(base + 1))
+                // Raw counters (#143): no Value decode and no i128.
+                // Prepare always precedes every next of its loop
+                // (compiler invariant), so a missing state means the
+                // loop is exhausted, matching the old register-default
+                // remaining of zero. The advance happens only when a
+                // next value remains; that value lies strictly between
+                // the validated i64 start/stop bounds (count is capped
+                // at prepare), so it cannot overflow, and wrapping_add
+                // matches the old i128 truncation bit-for-bit anyway.
+                let state = match self.vm_frames[fi].loop_states.get(base).copied().flatten() {
+                    Some(LoopState::Range { cur, step, remaining }) => Some((cur, step, remaining)),
+                    _ => None,
                 };
-                if remaining <= 0 {
-                    *ip = meta.done_ip as usize;
-                } else {
-                    let next_remaining = remaining - 1;
-                    self.vm_write_loop_target(fi, meta, base, Value::int(cur), line)?;
-                    let frame = &mut self.vm_frames[fi];
-                    frame.registers[base + 2] = Some(Value::int(next_remaining));
-                    if next_remaining > 0 {
-                        frame.registers[base] =
-                            Some(Value::int(((cur as i128) + (step as i128)) as i64));
+                match state {
+                    Some((cur, step, remaining)) if remaining > 0 => {
+                        self.vm_write_loop_target(fi, meta, base, Value::int(cur), line)?;
+                        let next_remaining = remaining - 1;
+                        let frame = &mut self.vm_frames[fi];
+                        if let Some(slot) = frame.loop_states.get_mut(base) {
+                            *slot = Some(LoopState::Range {
+                                cur: if next_remaining > 0 {
+                                    cur.wrapping_add(step)
+                                } else {
+                                    cur
+                                },
+                                step,
+                                remaining: next_remaining,
+                            });
+                        }
+                        if let Some(loop_ip) = meta.loop_ip {
+                            *ip = loop_ip as usize;
+                        }
                     }
-                    if let Some(loop_ip) = meta.loop_ip {
-                        *ip = loop_ip as usize;
+                    _ => {
+                        *ip = meta.done_ip as usize;
                     }
                 }
             }
@@ -4039,62 +4091,82 @@ impl Interpreter {
                 if meta.backedge_safepoint {
                     self.vm_check_safepoint(line)?;
                 }
-                let is_host = matches!(
-                    self.vm_frames[fi].registers.get(base).and_then(|v| v.as_ref()),
-                    Some(Value::Host(h)) if h.descriptor().is_iterator()
-                );
-                if is_host {
-                    let iter_val = self.reg_get(fi, base as u32)?;
-                    match self.host_iterator_step(&iter_val, line)? {
-                        Some(item) => {
+                // Cached kind + plain usize index (#143): no host
+                // descriptor re-check and no Value counter decode per
+                // iteration. Prepare always precedes every next of
+                // its loop, so a missing state is exhaustion. The
+                // snapshot/host Value stays in its register (the
+                // collector root), exactly as before.
+                let iter_state = match self.vm_frames[fi].loop_states.get(base).copied().flatten() {
+                    Some(LoopState::Iter { kind, idx }) => Some((kind, idx)),
+                    _ => None,
+                };
+                match iter_state {
+                    Some((LoopIterKind::Host, _)) => {
+                        let host_val = self.vm_frames[fi].registers.get(base).and_then(|v| v.clone());
+                        match host_val {
+                            Some(iter_val @ Value::Host(_)) => {
+                                match self.host_iterator_step(&iter_val, line)? {
+                                    Some(item) => {
+                                        self.vm_write_loop_target(fi, meta, base, item, line)?;
+                                        if let Some(loop_ip) = meta.loop_ip {
+                                            *ip = loop_ip as usize;
+                                        }
+                                    }
+                                    None => *ip = meta.done_ip as usize,
+                                }
+                            }
+                            _ => *ip = meta.done_ip as usize,
+                        }
+                    }
+                    Some((kind, idx)) => {
+                        let mut next: Option<(Value, usize)> = None;
+                        {
+                            let frame = &self.vm_frames[fi];
+                            match (kind, frame.registers.get(base + 1).and_then(|v| v.as_ref())) {
+                                (LoopIterKind::List, Some(Value::List(items))) => {
+                                    if let Some(item) = items.get(idx).cloned() {
+                                        next = Some((item, idx + 1));
+                                    }
+                                }
+                                (LoopIterKind::Map, Some(Value::Map(pairs))) => {
+                                    if let Some((key, _)) = pairs.get(idx) {
+                                        next = Some((key.clone(), idx + 1));
+                                    }
+                                }
+                                (LoopIterKind::Bytes, Some(Value::Bytes(data))) => {
+                                    if let Some(byte) = data.get(idx) {
+                                        next = Some((Value::int(i64::from(*byte)), idx + 1));
+                                    }
+                                }
+                                (LoopIterKind::Str, Some(Value::Str(s))) => {
+                                    // idx is a byte offset on a char
+                                    // boundary by construction (starts
+                                    // at 0, advances by len_utf8). The
+                                    // per-char allocation is #146 and
+                                    // is unchanged here.
+                                    if let Some(ch) = s.get(idx..).and_then(|rest| rest.chars().next()) {
+                                        let mut buf = [0u8; 4];
+                                        next = Some((Value::str(ch.encode_utf8(&mut buf)), idx + ch.len_utf8()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some((item, next_idx)) = next {
                             self.vm_write_loop_target(fi, meta, base, item, line)?;
+                            let frame = &mut self.vm_frames[fi];
+                            if let Some(slot) = frame.loop_states.get_mut(base) {
+                                *slot = Some(LoopState::Iter { kind, idx: next_idx });
+                            }
                             if let Some(loop_ip) = meta.loop_ip {
                                 *ip = loop_ip as usize;
                             }
-                        }
-                        None => *ip = meta.done_ip as usize,
-                    }
-                } else {
-                    let mut next: Option<(Value, u64)> = None;
-                    {
-                        let frame = &self.vm_frames[fi];
-                        let idx = match frame.registers.get(base + 2).and_then(|v| v.as_ref()) {
-                            Some(Value::Number(n)) => n.to_i64().unwrap_or(0) as usize,
-                            _ => 0,
-                        };
-                        match frame.registers.get(base + 1).and_then(|v| v.as_ref()) {
-                            Some(Value::List(items)) => {
-                                if let Some(item) = items.get(idx).cloned() {
-                                    next = Some((item, (idx + 1) as u64));
-                                }
-                            }
-                            Some(Value::Map(pairs)) => {
-                                if let Some((key, _)) = pairs.get(idx) {
-                                    next = Some((key.clone(), (idx + 1) as u64));
-                                }
-                            }
-                            Some(Value::Bytes(data)) => {
-                                if let Some(byte) = data.get(idx) {
-                                    next = Some((Value::int(i64::from(*byte)), (idx + 1) as u64));
-                                }
-                            }
-                            Some(Value::Str(s)) => {
-                                if let Some(ch) = s.get(idx..).and_then(|rest| rest.chars().next()) {
-                                    let mut buf = [0u8; 4];
-                                    next = Some((Value::str(ch.encode_utf8(&mut buf)), (idx + ch.len_utf8()) as u64));
-                                }
-                            }
-                            _ => {}
+                        } else {
+                            *ip = meta.done_ip as usize;
                         }
                     }
-                    if let Some((item, next_state)) = next {
-                        self.vm_write_loop_target(fi, meta, base, item, line)?;
-                        let frame = &mut self.vm_frames[fi];
-                        frame.registers[base + 2] = Some(Value::int(next_state as i64));
-                        if let Some(loop_ip) = meta.loop_ip {
-                            *ip = loop_ip as usize;
-                        }
-                    } else {
+                    None => {
                         *ip = meta.done_ip as usize;
                     }
                 }
@@ -5466,6 +5538,7 @@ mod tests {
             ip: 0,
             last_ip: 0,
             registers,
+            loop_states: Vec::new(),
             captures: Captures::Empty,
             bound_params,
             try_states,
@@ -5579,6 +5652,18 @@ mod tests {
         let mut interp = Interpreter::new();
         let mut frame = pooled_frame(4, 2, 1);
         frame.registers[0] = Some(Value::Bool(true));
+        frame.loop_states = vec![
+            None,
+            Some(LoopState::Range {
+                cur: 3,
+                step: -1,
+                remaining: 2,
+            }),
+            Some(LoopState::Iter {
+                kind: LoopIterKind::List,
+                idx: 1,
+            }),
+        ];
         frame.bound_params[0] = true;
         frame.caught_error = Some(Value::Bool(true));
         frame.captures = Captures::One(Some(Value::Bool(true)));
@@ -5586,6 +5671,10 @@ mod tests {
 
         let pooled = interp.vm_frame_pool.last().expect("frame pooled");
         assert!(pooled.registers.iter().all(Option::is_none));
+        assert!(
+            pooled.loop_states.iter().all(Option::is_none),
+            "raw loop state must not survive into the pool (#143)"
+        );
         assert!(pooled.bound_params.is_empty());
         assert!(pooled.try_states.is_empty());
         assert!(pooled.captures.is_empty());
@@ -5607,6 +5696,7 @@ mod tests {
         );
         assert_eq!(frame.registers.len(), 2);
         assert!(frame.registers.iter().all(Option::is_none));
+        assert!(frame.loop_states.iter().all(Option::is_none));
         assert_eq!(frame.bound_params, vec![false, false]);
         assert_eq!(frame.try_states.len(), 1);
     }
