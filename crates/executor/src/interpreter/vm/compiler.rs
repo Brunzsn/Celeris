@@ -6,7 +6,7 @@ use levitas_core::ops::{apply_binary, apply_unary};
 use levitas_core::value::{validate_map_key, EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
 use levitas_stdlib::builtin_static;
 use levitas_syntax::ast::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -131,6 +131,11 @@ struct ScopeInfo {
     /// Slots into local_names, sorted by name for binary-search lookup.
     locals_sorted: Vec<u16>,
     self_slot: Option<u16>,
+    /// Set during analysis when a reference resolves to the self
+    /// slot (#142), including a nested scope resolving it as a
+    /// capture source; `finish` publishes it as `Proto::reads_self`
+    /// so call setup can skip materializing an unread self value.
+    self_used: Cell<bool>,
     captures: Vec<String>,
     capture_map: HashMap<String, u16>,
     capture_sources: Vec<CaptureSource>,
@@ -161,6 +166,7 @@ impl ScopeGraph {
             local_names: RefCell::new(Vec::new()),
             locals_sorted: Vec::new(),
             self_slot: None,
+            self_used: Cell::new(false),
             captures: Vec::new(),
             capture_map: HashMap::new(),
             capture_sources: Vec::new(),
@@ -216,6 +222,7 @@ impl ScopeGraph {
             local_names: RefCell::new(local_names),
             locals_sorted,
             self_slot,
+            self_used: Cell::new(false),
             captures: Vec::new(),
             capture_map: HashMap::new(),
             capture_sources: Vec::new(),
@@ -229,6 +236,12 @@ impl ScopeGraph {
 
     fn resolve_name(&mut self, scope_id: usize, name: &str) -> Option<RefTarget> {
         if let Some(slot) = self.scopes[scope_id].local_slot(name) {
+            // A direct read (or a nested scope's capture of this
+            // slot, which recurses back here) proves the self value
+            // must be materialized on every call (#142).
+            if self.scopes[scope_id].self_slot == Some(slot) {
+                self.scopes[scope_id].self_used.set(true);
+            }
             return Some(RefTarget::Local(slot));
         }
         if !self.scopes[scope_id].is_function {
@@ -3050,6 +3063,12 @@ impl<'a> FnCompiler<'a> {
             }
         }
         let lines = std::mem::take(&mut self.raw_lines);
+        let (has_defaults, required_count, required_until) = Proto::call_metadata(&params);
+        // Conservative: a parameter occupying the self slot makes
+        // the slot's initial value unprovable at finish time, so
+        // keep materializing self there (#142).
+        let reads_self = scope.self_used.get()
+            || params.iter().any(|p| Some(p.slot) == scope.self_slot);
         Ok(Proto {
             name: name.map(Rc::from),
             is_function: self.is_function,
@@ -3066,6 +3085,11 @@ impl<'a> FnCompiler<'a> {
             capture_sources: scope.capture_sources.clone(),
             params,
             self_slot: scope.self_slot,
+            has_defaults,
+            required_count,
+            required_until,
+            needs_bound_params: has_defaults,
+            reads_self,
             local_count,
             max_registers: self.max_regs as u16,
             try_count: self.try_count,
@@ -3663,6 +3687,46 @@ mod tests {
         let slots: Vec<(&str, u16)> =
             proto.params.iter().map(|p| (p.name.as_str(), p.slot)).collect();
         assert_eq!(slots, [("b", 1), ("a", 2), ("dup", 0)]);
+    }
+
+    #[test]
+    fn call_metadata_and_reads_self_are_precomputed() {
+        // No defaults and no self reference: call setup may skip
+        // bound storage, the missing scan, and self materialization.
+        let protos = compile_source("function plain(a, b) { return a + b }\n");
+        let proto = protos.iter().find(|p| p.name.as_deref() == Some("plain")).expect("plain proto");
+        assert!(!proto.has_defaults);
+        assert!(!proto.needs_bound_params);
+        assert_eq!(proto.required_count, 2);
+        assert_eq!(proto.required_until, 2);
+        assert!(!proto.reads_self);
+
+        // Recursive reference reads the self slot.
+        let protos = compile_source("function rec(n) { if n == 0 { return 0 } return rec(n - 1) }\n");
+        let proto = protos.iter().find(|p| p.name.as_deref() == Some("rec")).expect("rec proto");
+        assert!(proto.reads_self);
+
+        // A nested closure capturing the enclosing name reads the
+        // enclosing self slot through its capture source.
+        let protos = compile_source("function outer(n) { inner = (m) => outer(m); return inner }\n");
+        let proto = protos.iter().find(|p| p.name.as_deref() == Some("outer")).expect("outer proto");
+        assert!(proto.reads_self);
+
+        // Defaults: bound storage is required and nothing is required.
+        let protos = compile_source("function d(a=1, b=2) { return a + b }\n");
+        let proto = protos.iter().find(|p| p.name.as_deref() == Some("d")).expect("d proto");
+        assert!(proto.has_defaults);
+        assert!(proto.needs_bound_params);
+        assert_eq!(proto.required_count, 0);
+        assert_eq!(proto.required_until, 0);
+        assert!(!proto.reads_self);
+
+        // A parameter occupying the self slot stays conservative:
+        // self materialization is kept (it is overwritten by the
+        // parameter binding, exactly as before).
+        let protos = compile_source("function dup(dup) { return dup }\n");
+        let proto = protos.iter().find(|p| p.name.as_deref() == Some("dup")).expect("dup proto");
+        assert!(proto.reads_self);
     }
 
     #[test]

@@ -577,6 +577,25 @@ pub struct Proto {
     pub capture_sources: Vec<CaptureSource>,
     pub params: Vec<ParamMeta>,
     pub self_slot: Option<u16>,
+    /// Precomputed call metadata (#142), derived from `params` at
+    /// compile/share time so the call path never rescans `params`
+    /// to decide bound-parameter bookkeeping. `required_until` is
+    /// one past the last required parameter: with no keywords, a
+    /// positional count at least this large proves nothing required
+    /// is missing.
+    pub has_defaults: bool,
+    pub required_count: u16,
+    pub required_until: u16,
+    /// True only when the default prologue can consult
+    /// `Frame::bound_params` (`OP_JUMP_IF_BOUND` / `OP_DEFAULT_CONST`
+    /// are emitted only for parameters with defaults); otherwise
+    /// call setup may skip bound-parameter storage entirely when
+    /// no keywords need duplicate tracking.
+    pub needs_bound_params: bool,
+    /// True when compilation proved this proto's own body (or a
+    /// nested closure capturing it) reads the self slot; the call
+    /// path skips materializing the self value otherwise (#142).
+    pub reads_self: bool,
     pub local_count: u16,
     pub max_registers: u16,
     pub try_count: u16,
@@ -612,6 +631,20 @@ impl Proto {
     #[inline]
     pub fn line_for(&self, ip: usize) -> usize {
         self.lines.get(ip).copied().unwrap_or(0) as usize
+    }
+
+    /// `(has_defaults, required_count, required_until)` for a
+    /// parameter list (#142): computed once when a proto is built
+    /// (compiler finish / share rebuild) and read on every call.
+    pub fn call_metadata(params: &[ParamMeta]) -> (bool, u16, u16) {
+        let has_defaults = params.iter().any(|p| p.has_default);
+        let required_count = params.iter().filter(|p| !p.has_default).count();
+        let required_until = params.iter().rposition(|p| !p.has_default).map(|i| i + 1).unwrap_or(0);
+        (
+            has_defaults,
+            required_count.min(u16::MAX as usize) as u16,
+            required_until.min(u16::MAX as usize) as u16,
+        )
     }
 }
 
@@ -737,6 +770,9 @@ pub struct SharedProto {
     pub capture_sources: Vec<CaptureSource>,
     pub params: Vec<ParamMeta>,
     pub self_slot: Option<u16>,
+    /// Call-path metadata input (#142): the remaining precomputed
+    /// call metadata is rederived from `params` in `into_proto`.
+    pub reads_self: bool,
     pub local_count: u16,
     pub max_registers: u16,
     pub try_count: u16,
@@ -781,6 +817,7 @@ impl Proto {
             capture_sources: self.capture_sources.clone(),
             params: self.params.clone(),
             self_slot: self.self_slot,
+            reads_self: self.reads_self,
             local_count: self.local_count,
             max_registers: self.max_registers,
             try_count: self.try_count,
@@ -811,6 +848,7 @@ impl Proto {
 
 impl SharedProto {
     pub fn into_proto(self) -> Proto {
+        let (has_defaults, required_count, required_until) = Proto::call_metadata(&self.params);
         Proto {
             name: self.name.map(|name| Rc::from(name.as_str())),
             is_function: self.is_function,
@@ -827,6 +865,11 @@ impl SharedProto {
             capture_sources: self.capture_sources,
             params: self.params,
             self_slot: self.self_slot,
+            has_defaults: has_defaults,
+            required_count: required_count,
+            required_until: required_until,
+            needs_bound_params: has_defaults,
+            reads_self: self.reads_self,
             local_count: self.local_count,
             max_registers: self.max_registers,
             try_count: self.try_count,
