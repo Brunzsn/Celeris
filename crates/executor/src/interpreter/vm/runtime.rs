@@ -878,7 +878,7 @@ fn try_fast_step(
             // wrapping_add exactly as the slow arm.
             let Some(meta) = proto.for_metas.get(b) else { return false };
             // A fused clear delegates (it also runs the cycle-collector
-            // safepoint in vm_clear_temps_at). A back-edge safepoint
+            // safepoint in vm_clear_temps_range). A back-edge safepoint
             // delegates only while cancellation could deliver: when
             // safepoint_inactive holds, vm_check_safepoint is a proven
             // no-op (the same condition the OP_LOOP_JUMP arm uses), so
@@ -1444,7 +1444,9 @@ impl Interpreter {
         // callee frame executes. Async calls above are lazy creation,
         // not a boundary. (`OP_CALL` checks the same boundary inline
         // for its fast path.)
-        self.vm_check_safepoint(line)?;
+        if self.safepoint_checks_active {
+            self.vm_check_safepoint(line)?;
+        }
         let frame = self.vm_build_callee_frame(&f, positional, keywords, line, None, true)?;
         if self.current_task.is_none() && !self.driving {
             // External synchronous entry (embedding call_function or a
@@ -1815,8 +1817,9 @@ impl Interpreter {
             let start_ip = d.ip;
             if d.depth > 0 && self.vm_frames.len() == d.depth {
                 let fi = d.depth - 1;
-                let safepoint_inactive =
-                    self.external_cancel.is_none() && !self.cancel_safepoints_active;
+                // Single gate bool (#152): inactive iff no parent signal
+                // is installed and no sticky request was recorded.
+                let safepoint_inactive = !self.safepoint_checks_active;
                 let handled = match d.proto.code.get(start_ip) {
                     Some(&word) if (word & 0xFF) as u8 != OP_WIDE => {
                         let module_id = self.vm_frames[fi].module_id;
@@ -2073,6 +2076,9 @@ impl Interpreter {
         self.tasks.insert(key, Rc::new(RefCell::new(runtime)));
         if !internal {
             self.task_creations_since_sweep += 1;
+            if self.task_creations_since_sweep >= 16 {
+                self.scoped_sweep_armed = true;
+            }
             self.creations_since_full_sweep += 1;
             self.nursery_tasks.insert(key);
             // #85: the sole user-task registration chokepoint (every
@@ -2169,12 +2175,14 @@ impl Interpreter {
     /// ready queue. Called at loop back-edges (plain `OP_LOOP_JUMP`,
     /// direct `continue`, and the final finally-dispatch `continue`
     /// resume) and synchronous VM-function call boundaries.
+    #[inline]
     fn vm_check_safepoint(&mut self, line: usize) -> IResult<()> {
-        // Fast path: no sticky cancellation request exists anywhere in
-        // this isolate and there is no parent-isolate signal, so no
-        // safepoint can deliver an error. Once active, keep the exact
-        // existing task-map check (still cheap relative to no loop).
-        if self.external_cancel.is_none() && !self.cancel_safepoints_active {
+        // Fast path (#152): the single `safepoint_checks_active` bool is
+        // true iff a parent signal is installed or any sticky request
+        // was recorded, so while it is false no safepoint can deliver
+        // and the task map is never touched. Once active, keep the
+        // exact existing delivery check below.
+        if !self.safepoint_checks_active {
             return Ok(());
         }
         self.apply_external_cancel();
@@ -2388,7 +2396,7 @@ impl Interpreter {
                 }
                 let unstarted = matches!(t.state, TaskState::Unstarted);
                 t.pending_cancelled = true;
-                self.cancel_safepoints_active = true;
+                self.safepoint_checks_active = true;
                 if t.body_outcome.is_some()
                     && t.close_started
                     && !t.shielded
@@ -2472,7 +2480,7 @@ impl Interpreter {
             }
             if owner_pending {
                 t.pending_cancelled = true;
-                self.cancel_safepoints_active = true;
+                self.safepoint_checks_active = true;
                 if !t.shielded {
                     t.cancel_at_start = true;
                 }
@@ -3952,7 +3960,8 @@ impl Interpreter {
                 return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
             }
             OP_CLEAR_TEMPS => {
-                self.vm_clear_temps_at(fi, a as usize);
+                // a=base, b=exclusive end (0 = frame end, legacy).
+                self.vm_clear_temps_range(fi, a as usize, b as usize);
             }
             OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
                 let uop = match op {
@@ -4107,9 +4116,10 @@ impl Interpreter {
                 }
             }
             OP_JUMP | OP_LOOP_JUMP => {
-                if op == OP_LOOP_JUMP {
+                if op == OP_LOOP_JUMP && self.safepoint_checks_active {
                     // Loop back-edge cancellation safepoint (SPEC 6.7):
-                    // delivery only, before the jump is applied.
+                    // delivery only, before the jump is applied. Skipped
+                    // entirely while the single gate bool is false (#152).
                     self.vm_check_safepoint(line)?;
                 }
                 let delta = sign_extend24(word >> 8);
@@ -4418,7 +4428,7 @@ impl Interpreter {
                         // is a detached local, so builders may take
                         // `&mut self` while `f` lives.
                         let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
-                        if !is_async {
+                        if !is_async && self.safepoint_checks_active {
                             // Synchronous VM-function call boundary is a
                             // cancellation safepoint (SPEC 6.7): check
                             // before interpreter/arity validation, as the
@@ -4789,7 +4799,7 @@ impl Interpreter {
                             // pending cancellation and skip the check;
                             // break resumes exit the loop and are not
                             // back-edges, so they never safepoint here.
-                            if !is_break && !from_finally {
+                            if !is_break && !from_finally && self.safepoint_checks_active {
                                 self.vm_check_safepoint(state_line)?;
                             }
                             *ip = t as usize;
@@ -4945,9 +4955,9 @@ impl Interpreter {
                 let base = a as usize;
                 let meta = &proto.for_metas[b as usize];
                 if let Some(clear_base) = meta.clear_base {
-                    self.vm_clear_temps_at(fi, clear_base as usize);
+                    self.vm_clear_temps_range(fi, clear_base as usize, meta.clear_end as usize);
                 }
-                if meta.backedge_safepoint {
+                if meta.backedge_safepoint && self.safepoint_checks_active {
                     // Bottom-of-loop next is the back-edge safepoint
                     // (equivalent to the old body-end LOOP_JUMP).
                     self.vm_check_safepoint(line)?;
@@ -4994,9 +5004,9 @@ impl Interpreter {
                 let base = a as usize;
                 let meta = &proto.for_metas[b as usize];
                 if let Some(clear_base) = meta.clear_base {
-                    self.vm_clear_temps_at(fi, clear_base as usize);
+                    self.vm_clear_temps_range(fi, clear_base as usize, meta.clear_end as usize);
                 }
-                if meta.backedge_safepoint {
+                if meta.backedge_safepoint && self.safepoint_checks_active {
                     self.vm_check_safepoint(line)?;
                 }
                 // Cached kind + plain usize index (#143): no host
@@ -5112,21 +5122,38 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Clear temporaries from `base` upward and run the statement-boundary
-    /// cycle collector safepoint (shared by CLEAR_TEMPS and fused loop
-    /// bottoms).
-    fn vm_clear_temps_at(&mut self, fi: usize, base: usize) {
+    /// Clear temporaries in `base..end` and run the statement-boundary
+    /// cycle collector safepoint when due (shared by CLEAR_TEMPS and
+    /// fused loop bottoms, #152). `end == 0` is the legacy unbounded
+    /// range (frame end); compiler-emitted clears always carry the
+    /// precise exclusive end: the highest temp slot the emitting
+    /// statement/loop body could have written plus one, so slots above
+    /// it (which this statement cannot have dirtied — earlier
+    /// boundaries and the exception-handler waterline clear own
+    /// those) are never touched. Empty slots are not rewritten
+    /// (matching frame recycling, #142). The collector safepoint is
+    /// attempted at every boundary exactly as before, but the call is
+    /// skipped unless `scoped_sweep_armed` proves a sweep is due:
+    /// below the per-kind threshold of 16 the old three-counter check
+    /// returned without work, and the armed bool is set at precisely
+    /// the creations that would have crossed it.
+    fn vm_clear_temps_range(&mut self, fi: usize, base: usize, end: usize) {
         let registers = &mut self.vm_frames[fi].registers;
-        if base < registers.len() {
-            for slot in &mut registers[base..] {
-                *slot = None;
+        let end = if end == 0 {
+            registers.len()
+        } else {
+            end.min(registers.len())
+        };
+        if base < end {
+            for slot in &mut registers[base..end] {
+                if slot.is_some() {
+                    *slot = None;
+                }
             }
         }
-        // Statement-boundary safepoint (SPEC 10.7): scoped
-        // cell/task cycle collection plus channel-wrapper
-        // pruning and guarded channel-graph collection when
-        // due; a no-op for shared-handle-free scripts.
-        self.scoped_cycle_safepoint();
+        if self.scoped_sweep_armed {
+            self.scoped_cycle_safepoint();
+        }
     }
 
     /// Resolve a fused global-arithmetic rhs (#155) by reusing the

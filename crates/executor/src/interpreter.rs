@@ -397,6 +397,15 @@ pub struct Interpreter {
     channels_ever_existed: bool,
     channel_creation_epoch_seen: u64,
     channel_creations_since_sweep: usize,
+    // Single-bool collector gate (#152): set at the three creation
+    // chokepoints (cell/task/channel registration) the moment any one
+    // per-kind counter reaches the legacy threshold of 16, and cleared
+    // when the sweep resets those counters. The per-kind counters are
+    // retained so the trigger semantics are bit-for-bit the old
+    // `any counter >= 16` (a mixed 15+15+15 heap does not arm); the hot
+    // safepoint path now costs one bool load instead of three counter
+    // loads/compares on every statement/loop boundary.
+    scoped_sweep_armed: bool,
     // Generational nursery (#51): handles created since the last
     // FULL sweep. Nursery sweeps seed discovery only from these
     // handles, so retained handles appended to a list cost O(young)
@@ -486,11 +495,17 @@ pub struct Interpreter {
     current_task: Option<usize>,
     active_slice_base: Option<usize>,
     driving: bool,
-    /// Fast safepoint gate: true once any task has recorded a sticky
-    /// cancellation request or this isolate has an external cancellation
-    /// signal. While false, `vm_check_safepoint` can return without
-    /// touching the task map (the common no-cancellation path).
-    cancel_safepoints_active: bool,
+    /// Fast cancellation safepoint gate (#152, the single combined
+    /// flag): true iff this isolate has an external cancellation
+    /// signal installed (child isolates set it at install time) or any
+    /// task has recorded a sticky cancellation request (every site
+    /// that flips `pending_cancelled` on a registered task sets this).
+    /// While false, no safepoint can deliver: `vm_check_safepoint` and
+    /// its loop/call callers skip the task-map check entirely (the
+    /// common no-cancellation path). Monotonic once true, exactly as
+    /// the former `cancel_safepoints_active` + `external_cancel`
+    /// discriminant pair it replaces.
+    safepoint_checks_active: bool,
     next_task_id: u64,
     /// Deterministic VM work counters; only compiled in with `vm-counters`.
     #[cfg(feature = "vm-counters")]
@@ -570,6 +585,7 @@ impl Interpreter {
             channels_ever_existed: false,
             channel_creation_epoch_seen: 0,
             channel_creations_since_sweep: 0,
+            scoped_sweep_armed: false,
             nursery_cells: HashSet::new(),
             nursery_tasks: HashSet::new(),
             nursery_channels: HashSet::new(),
@@ -601,7 +617,7 @@ impl Interpreter {
             current_task: None,
             active_slice_base: None,
             driving: false,
-            cancel_safepoints_active: false,
+            safepoint_checks_active: false,
             next_task_id: 1,
             #[cfg(feature = "vm-counters")]
             exec_counters: vm::ExecCounters::default(),
@@ -722,6 +738,9 @@ impl Interpreter {
             self.live_cells.insert(ptr, Rc::downgrade(cell));
             self.cells_ever_existed = true;
             self.cell_creations_since_sweep += 1;
+            if self.cell_creations_since_sweep >= 16 {
+                self.scoped_sweep_armed = true;
+            }
             self.creations_since_full_sweep += 1;
             self.nursery_cells.insert(ptr);
         }
@@ -842,6 +861,9 @@ impl Interpreter {
         tracked.wrappers.insert(wrap_key, Rc::downgrade(rc));
         self.channels_ever_existed = true;
         self.channel_creations_since_sweep += 1;
+        if self.channel_creations_since_sweep >= 16 {
+            self.scoped_sweep_armed = true;
+        }
         self.creations_since_full_sweep += 1;
         self.nursery_channels.insert((shared_key, wrap_key));
         if charge {
@@ -1577,7 +1599,12 @@ impl Interpreter {
 
     #[inline]
     fn maybe_collect_scoped_cycles(&mut self) {
-        if self.cell_creations_since_sweep < 16 && self.task_creations_since_sweep < 16 && self.channel_creations_since_sweep < 16 {
+        // Fast path (#152): one bool. `scoped_sweep_armed` is set only
+        // when a single per-kind creation counter reaches 16 (see the
+        // three registration chokepoints) and cleared with the counters
+        // at sweep entry, so this is exactly the former
+        // `cell < 16 && task < 16 && channel < 16` early return.
+        if !self.scoped_sweep_armed {
             return;
         }
         // Two-tier pacing (#51): small heaps keep the exact legacy
@@ -1692,6 +1719,7 @@ impl Interpreter {
         self.cell_creations_since_sweep = 0;
         self.task_creations_since_sweep = 0;
         self.channel_creations_since_sweep = 0;
+        self.scoped_sweep_armed = false;
         // Plainly-dead channel wrappers exit here (SPEC 10.7): their
         // counted external references are released exactly once;
         // a channel reaching zero is graph-swept below/after. Nursery
@@ -6208,6 +6236,64 @@ p
         interp.register_cell_value(&known);
         interp.register_cell_value(&known);
         assert_eq!(interp.cell_creations_since_sweep, creations);
+    }
+
+    #[test]
+    fn scoped_sweep_armed_preserves_per_kind_thresholds() {
+        // #152: the single armed bool must reproduce the former
+        // `any single per-kind counter >= 16` trigger exactly. Mixed
+        // creations summing past 16 do NOT arm; the 16th creation of
+        // one kind does, for each kind independently.
+        let mut interp = Interpreter::new();
+        let mut cells = Vec::new();
+        for _ in 0..15 {
+            let c = Value::cell(Value::None);
+            interp.register_cell_value(&c);
+            cells.push(c);
+        }
+        let mut tasks = Vec::new();
+        for _ in 0..15 {
+            tasks.push(interp.vm_make_task(vm::TaskKind::ModuleInit, false));
+        }
+        assert_eq!(interp.cell_creations_since_sweep, 15);
+        assert_eq!(interp.task_creations_since_sweep, 15);
+        assert!(!interp.scoped_sweep_armed, "15 cells + 15 tasks must not arm");
+        interp.maybe_collect_scoped_cycles();
+        assert_eq!(interp.cell_sweep_count(), 0);
+        assert_eq!(interp.nursery_sweep_count(), 0);
+        assert!(!interp.scoped_sweep_armed);
+        // The 16th cell arms; the safepoint sweep disarms and resets
+        // every per-kind counter together.
+        let c = Value::cell(Value::None);
+        interp.register_cell_value(&c);
+        cells.push(c);
+        assert!(interp.scoped_sweep_armed);
+        interp.scoped_cycle_safepoint();
+        assert!(!interp.scoped_sweep_armed);
+        assert_eq!(interp.cell_creations_since_sweep, 0);
+        assert_eq!(interp.task_creations_since_sweep, 0);
+        assert_eq!(interp.channel_creations_since_sweep, 0);
+        // Tasks arm independently on their own 16th registration
+        // (already-registered handles from before the reset do not
+        // recount).
+        for n in 1..=16 {
+            tasks.push(interp.vm_make_task(vm::TaskKind::ModuleInit, false));
+            assert_eq!(interp.scoped_sweep_armed, n == 16, "after {n} new tasks");
+        }
+        drop(cells);
+        drop(tasks);
+
+        // Channels arm independently on their 16th adoption.
+        let mut interp2 = Interpreter::new();
+        let mut channels = Vec::new();
+        for id in 0..16u64 {
+            let ch = Value::channel_with_capacity(987_000 + id, 1);
+            interp2.note_channel_value(&ch);
+            channels.push(ch);
+            assert_eq!(interp2.scoped_sweep_armed, id == 15, "after {} channels", id + 1);
+        }
+        assert_eq!(interp2.channel_creations_since_sweep, 16);
+        drop(channels);
     }
 
     #[test]

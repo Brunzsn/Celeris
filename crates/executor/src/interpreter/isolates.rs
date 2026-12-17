@@ -449,7 +449,7 @@ impl Interpreter {
         // child root task is created).
         let Some(root_key) = self.external_root_key else { return };
         self.external_cancel_applied = true;
-        self.cancel_safepoints_active = true;
+        self.safepoint_checks_active = true;
         let shielded_unstarted = self
             .tasks
             .get(&root_key)
@@ -822,7 +822,10 @@ fn run_child_isolate_inner(
         .collect();
     child.external_queue = child_queue;
     child.external_cancel = Some(signal);
-    child.cancel_safepoints_active = true;
+    // Installing the parent signal arms the single safepoint gate
+    // (#152): every loop/call boundary must poll apply_external_cancel
+    // until the request is consumed.
+    child.safepoint_checks_active = true;
     let prepared_result = prepared.materialize_into(&mut child);
     let transfer = match prepared_result {
         Ok(transfer) => transfer,
@@ -856,7 +859,7 @@ fn run_child_isolate_inner(
             t.shielded = initial_shielded;
             t.pending_cancelled = initial_masked_pending;
             if initial_masked_pending {
-                child.cancel_safepoints_active = true;
+                child.safepoint_checks_active = true;
             }
         }
     }
