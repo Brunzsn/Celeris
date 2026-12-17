@@ -1,52 +1,41 @@
-function shortest_path(grid, sr, sc, tr, tc) {
+function shortest_path(grid, start, target) {
   rows = length(grid)
   cols = length(grid[0])
-  wall = bytes("#")[0]
-  visited = bytes([0]) * (rows * cols)
-  visited[sr * cols + sc] = 1
-  q_rows = [sr]
-  q_cols = [sc]
-  q_steps = [0]
-  qlen = 1
-  head = 0
-  while head < qlen {
-    row = q_rows[head]
-    col = q_cols[head]
-    steps = q_steps[head]
-    head += 1
-    if row == tr and col == tc {
+
+  visited = []
+  for r in range(rows) {
+    visited_row = []
+    for c in range(cols) {
+      visited_row.append(false)
+    }
+    visited.append(visited_row)
+  }
+  queue = [[start[0], start[1], 0]]
+  visited[start[0]][start[1]] = true
+  directions = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+
+  while length(queue) > 0 {
+    current = queue.pop(0)
+    row = current[0]
+    col = current[1]
+    steps = current[2]
+    if row == target[0] and col == target[1] {
       return steps
     }
-    base = row * cols
-    nr = row + 1
-    if nr < rows and visited[base + cols + col] == 0 and grid[nr][col] != wall {
-      visited[base + cols + col] = 1
-      q_rows.append(nr)
-      q_cols.append(col)
-      q_steps.append(steps + 1)
-      qlen += 1
-    }
-    if row > 0 and visited[base - cols + col] == 0 and grid[row - 1][col] != wall {
-      visited[base - cols + col] = 1
-      q_rows.append(row - 1)
-      q_cols.append(col)
-      q_steps.append(steps + 1)
-      qlen += 1
-    }
-    nc = col + 1
-    if nc < cols and visited[base + nc] == 0 and grid[row][nc] != wall {
-      visited[base + nc] = 1
-      q_rows.append(row)
-      q_cols.append(nc)
-      q_steps.append(steps + 1)
-      qlen += 1
-    }
-    if col > 0 and visited[base + col - 1] == 0 and grid[row][col - 1] != wall {
-      visited[base + col - 1] = 1
-      q_rows.append(row)
-      q_cols.append(col - 1)
-      q_steps.append(steps + 1)
-      qlen += 1
+    for direction in directions {
+      next_row = row + direction[0]
+      next_col = col + direction[1]
+      if next_row < 0 or next_row >= rows or next_col < 0 or next_col >= cols {
+        continue
+      }
+      if visited[next_row][next_col] {
+        continue
+      }
+      if grid[next_row][next_col] == "#" {
+        continue
+      }
+      visited[next_row][next_col] = true
+      queue.append([next_row, next_col, steps + 1])
     }
   }
   return -1
@@ -56,16 +45,20 @@ function run_once() {
   size = 36
   grid = []
   for r in range(size) {
-    row = b""
+    row = ""
     for c in range(size) {
-      blocked = (r * 7 + c * 11) % 17 == 0 and not (r == 0 and c == 0) and not (r == size - 1 and c == size - 1)
-      row += if blocked { b"#" } else { b"." }
+      if (r * 7 + c * 11) % 17 == 0 and not (r == 0 and c == 0) and not (r == size - 1 and c == size - 1) {
+        row += "#"
+      } else {
+        row += "."
+      }
     }
     grid.append(row)
   }
+
   total = 0
   for attempt in range(60) {
-    result = shortest_path(grid, 0, 0, size - 1, size - 1)
+    result = shortest_path(grid, [0, 0], [size - 1, size - 1])
     if result >= 0 {
       total += result
     }

@@ -5,31 +5,25 @@ function merge_sort(values) {
   mid = length(values) >> 1
   left = merge_sort(values[:mid])
   right = merge_sort(values[mid:])
-  ln = length(left)
-  rn = length(right)
-  merged = [0] * (ln + rn)
-  pos = 0
+  merged = []
   i = 0
   j = 0
-  while i < ln and j < rn {
+  while i < length(left) and j < length(right) {
     if left[i] <= right[j] {
-      merged[pos] = left[i]
+      merged.append(left[i])
       i += 1
     } else {
-      merged[pos] = right[j]
+      merged.append(right[j])
       j += 1
     }
-    pos += 1
   }
-  while i < ln {
-    merged[pos] = left[i]
+  while i < length(left) {
+    merged.append(left[i])
     i += 1
-    pos += 1
   }
-  while j < rn {
-    merged[pos] = right[j]
+  while j < length(right) {
+    merged.append(right[j])
     j += 1
-    pos += 1
   }
   return merged
 }

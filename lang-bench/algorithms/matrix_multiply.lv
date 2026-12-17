@@ -14,21 +14,21 @@ function run_once() {
   }
   c = []
   for i in range(size) {
-    c.append([0] * size)
+    row = []
+    for j in range(size) {
+      row.append(0)
+    }
+    c.append(row)
   }
   for i in range(size) {
-    a_row = a[i]
-    c_row = c[i]
     for k in range(size) {
-      aik = a_row[k]
+      aik = a[i][k]
       if aik != 0 {
-        b_row = b[k]
         for j in range(size) {
-          c_row[j] += aik * b_row[j]
+          c[i][j] += aik * b[k][j]
         }
       }
     }
-    c[i] = c_row
   }
   checksum = 0
   for row in c {

@@ -1,15 +1,15 @@
 function run_once() {
   limit = 300000
-  is_prime = bytes([1]) * (limit + 1)
-  is_prime[0] = 0
-  is_prime[1] = 0
+  is_prime = [true] * (limit + 1)
+  is_prime[0] = false
+  is_prime[1] = false
 
   p = 2
   while p * p <= limit {
-    if is_prime[p] == 1 {
+    if is_prime[p] {
       multiple = p * p
       while multiple <= limit {
-        is_prime[multiple] = 0
+        is_prime[multiple] = false
         multiple += p
       }
     }
@@ -18,7 +18,7 @@ function run_once() {
 
   count = 0
   for flag in is_prime {
-    if flag == 1 {
+    if flag {
       count += 1
     }
   }
