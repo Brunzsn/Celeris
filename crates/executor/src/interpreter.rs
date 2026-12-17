@@ -3883,6 +3883,38 @@ mod tests {
     }
 
     #[test]
+    fn record_field_lookup_small_large_and_nested_149() {
+        // Small record (linear lookup): reads, writes, compound.
+        assert_eq!(repr_of("record Point { x, y }\np = Point { x: 1, y: 2 }\np.x = 10\np.y += 5\n[p.x, p.y]"), "[10, 7]");
+        // Just above the linear limit (cheap-hash lookup):
+        // first, middle, and last fields read and written.
+        assert_eq!(repr_of("record Five { a, b, c, d, e }\nf = Five { a: 1, b: 2, c: 3, d: 4, e: 5 }\nf.a = 100\nf.e += 1\n[f.a, f.e, f.c]"), "[100, 6, 3]");
+        // 8-field record nested in a small outer record: writes
+        // through the nested path copy-on-write, so the aliased
+        // flat record keeps its original values.
+        let wide = "record Wide { f0, f1, f2, f3, f4, f5, f6, f7 }\n";
+        let wide_vals = "Wide { f0: 0, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7 }";
+        assert_eq!(repr_of(&format!("{wide}record Outer {{ inner }}\nw = {wide_vals}\no = Outer {{ inner: w }}\no.inner.f0 = 100\no.inner.f7 += 1\n[w.f0, o.inner.f0, o.inner.f7]")), "[0, 100, 8]");
+        // Missing fields: exact message on read, write, and
+        // compound-assign, for linear and hashed sizes alike.
+        err_contains("record Point { x, y }\np = Point { x: 1, y: 2 }\np.z", "record Point has no field 'z'");
+        err_contains("record Point { x, y }\np = Point { x: 1, y: 2 }\np.z = 3", "record Point has no field 'z'");
+        err_contains("record Point { x, y }\np = Point { x: 1, y: 2 }\np.z += 3", "record Point has no field 'z'");
+        err_contains(&format!("{wide}w = {wide_vals}\nw.f8"), "record Wide has no field 'f8'");
+        err_contains(&format!("{wide}w = {wide_vals}\nw.f8 = 1"), "record Wide has no field 'f8'");
+        err_contains(&format!("{wide}w = {wide_vals}\nw.f8 += 1"), "record Wide has no field 'f8'");
+        // Nested missing fields keep the inner type name.
+        err_contains(&format!("{wide}record Outer {{ inner }}\no = Outer {{ inner: {wide_vals} }}\no.inner.nope = 1"), "record Wide has no field 'nope'");
+        err_contains(&format!("{wide}record Outer {{ inner }}\no = Outer {{ inner: {wide_vals} }}\nx = o.inner.nope"), "record Wide has no field 'nope'");
+        // Kind, message, and line are exact for a hashed-path
+        // write (line 3) and a linear-path read (line 3).
+        let e = run_source(&format!("{wide}w = {wide_vals}\nw.f8 = 1")).unwrap_err();
+        assert_eq!((e.kind(), e.msg(), e.line()), ("key", "record Wide has no field 'f8'", 3));
+        let e = run_source("record Point { x, y }\np = Point { x: 1, y: 2 }\np.z").unwrap_err();
+        assert_eq!((e.kind(), e.msg(), e.line()), ("key", "record Point has no field 'z'", 3));
+    }
+
+    #[test]
     fn record_method_restrictions_and_callable_field() {
         let src = "record R { cb, val }\nfunction inc(x) { return x + 1 }\nr = R { cb: inc, val: 41 }\n";
         assert_eq!(repr_of(&format!("{src}result = (r.cb)(r.val)\nresult")), "42");
