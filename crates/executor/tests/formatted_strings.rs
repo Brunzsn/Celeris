@@ -10,7 +10,7 @@ fn run(source: &str) -> Result<Option<Value>, String> {
     let tokens = lex(source).map_err(|e| e.to_string())?;
     let stmts = parser::parse(tokens).map_err(|e| e.to_string())?;
     let mut interp = Interpreter::new();
-    interp.run_repl(&stmts).map_err(|e| e.msg)
+    interp.run_repl(&stmts).map_err(|e| e.into_parts().1)
 }
 
 fn run_value(source: &str) -> Value {

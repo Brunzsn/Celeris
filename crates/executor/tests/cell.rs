@@ -240,7 +240,7 @@ fn entry_err(name: &str, files: &[(&str, &str)]) -> String {
     }
     let mut interp = Interpreter::new();
     interp.register_bundled_modules().expect("register bundled modules");
-    interp.run_entry_file(&project.entry()).expect_err("entry should fail").msg
+    interp.run_entry_file(&project.entry()).expect_err("entry should fail").into_parts().1
 }
 
 #[test]
@@ -364,12 +364,12 @@ fn method_error_messages_and_kinds_are_exact() {
     ];
     for (i, (src, msg, kind)) in cases.iter().enumerate() {
         let e = err_of(&format!("methoderr{}", i), src);
-        assert_eq!(e.msg, *msg, "case {} src={:?}", i, src);
-        assert_eq!(e.kind, *kind, "case {} src={:?}", i, src);
+        assert_eq!(e.msg(), *msg, "case {} src={:?}", i, src);
+        assert_eq!(e.kind(), *kind, "case {} src={:?}", i, src);
     }
     let e = err_of("ctorkw", "from std.cell import cell\nc = cell(initial=1)");
-    assert_eq!(e.msg, "native function std.cell.cell() does not accept keyword arguments");
-    assert_eq!(e.kind, "arity");
+    assert_eq!(e.msg(), "native function std.cell.cell() does not accept keyword arguments");
+    assert_eq!(e.kind(), "arity");
 }
 
 #[test]
@@ -384,13 +384,13 @@ c = 99
     assert_eq!(v.repr(), "[\"number\", 99]");
 
     let e = err_of("cellindex", "from std.cell import cell\nc = cell(1)\nc[0] = 2");
-    assert!(e.msg.contains("cannot assign index on <cell> (type cell)"), "{}", e.msg);
+    assert!(e.msg().contains("cannot assign index on <cell> (type cell)"), "{}", e.msg());
     let e = err_of("cellkey", "from std.cell import cell\nc = cell(1)\nc.x = 2");
-    assert!(e.msg.contains("cannot assign '.x' on cell"), "{}", e.msg);
+    assert!(e.msg().contains("cannot assign '.x' on cell"), "{}", e.msg());
     let e = err_of("celliter", "from std.cell import cell\nc = cell(1)\nfor x in c { }");
-    assert!(e.msg.contains("cannot iterate over cell"), "{}", e.msg);
+    assert!(e.msg().contains("cannot iterate over cell"), "{}", e.msg());
     let e = err_of("cellcmp", "from std.cell import cell\nc = cell(1)\nx = c < c");
-    assert!(e.msg.contains("cannot compare cell and cell"), "{}", e.msg);
+    assert!(e.msg().contains("cannot compare cell and cell"), "{}", e.msg());
 }
 
 #[test]
@@ -454,7 +454,7 @@ import std.cell as right
     assert_eq!(run_value(&mut interp, "type(left.cell)"), Value::str("function"));
 
     let e = err_of("nsfreeze", "import std.cell as sc\nsc.cell = 1");
-    assert!(e.msg.contains("module 'std.cell' is read-only: cannot assign '.cell'"), "{}", e.msg);
+    assert!(e.msg().contains("module 'std.cell' is read-only: cannot assign '.cell'"), "{}", e.msg());
 }
 
 #[test]
@@ -767,9 +767,9 @@ fn unimported_std_cell_costs_nothing_and_other_std_modules_stay_missing() {
     assert_eq!(run_value(&mut interp, "type(print)"), Value::str("function"));
     assert_eq!(interp.cell_sweep_count(), 0);
     let e = run_err(&mut interp, "import std.math");
-    assert!(e.msg.contains("module 'std.math' not found"), "{}", e.msg);
+    assert!(e.msg().contains("module 'std.math' not found"), "{}", e.msg());
     let e = run_err(&mut interp, "import std.cell");
-    assert!(e.msg.contains("module 'std.cell' not found"), "{}", e.msg);
+    assert!(e.msg().contains("module 'std.cell' not found"), "{}", e.msg());
     assert!(interp
         .register_native_module(NativeModule::new("std.cell"))
         .unwrap_err()

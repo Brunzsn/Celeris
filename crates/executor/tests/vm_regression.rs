@@ -7,7 +7,7 @@ fn run_vm(src: &str) -> String {
     let fmt = |res: Result<Option<Value>, levitas_core::RuntimeError>| match res {
         Ok(Some(v)) => format!("ok:{}", v.repr()),
         Ok(None) => "ok:none".to_string(),
-        Err(e) => format!("err:{}:{}:{}", e.kind, e.msg, e.line),
+        Err(e) => format!("err:{}:{}:{}", e.kind(), e.msg(), e.line()),
     };
     let mut vm = Interpreter::new();
     fmt(vm.run_repl(&stmts))
@@ -269,15 +269,38 @@ fn dispatch_fast_path_regressions_141() {
     // values, identical error kind/message/line (errors delegate to
     // vm_step, which owns line_for), across control flow, exceptions
     // and finally, wide operands, and async suspension.
+    // Runtime (non-constant-foldable) operands via parameters, so
+    // every case below executes the dispatch-loop fast path (or its
+    // documented delegation) instead of compile-time folding.
     check(
-        "int_arith_and_cmp",
-        "[7 + 8, 7 - 8, 6 * 7, 7 / 2, 7 % 3, 2 ** 10, 12 & 10, 12 | 10, 12 ^ 10, 1 << 5, 256 >> 4, 1 < 2, 2 <= 2, 3 > 4, 3 >= 3, 1 == 1.0, 1 != 2]",
-        "ok:[15, -1, 42, 3.5, 1, 1024, 8, 14, 6, 32, 16, true, true, false, true, true, true]",
+        "int_runtime_ops",
+        "function f(a, b) { return [a + b, a - b, a * b, a / b, a % b, a ** b, a & b, a | b, a ^ b, a << b, a >> b, a < b, a <= b, a > b, a >= b, a == b, a != b] } [f(12, 5), f(7, 2)]",
+        "ok:[[17, 7, 60, 2.4, 2, 248832, 4, 13, 9, 384, 0, false, false, true, true, false, true], [9, 5, 14, 3.5, 1, 49, 2, 7, 5, 28, 1, false, false, true, true, false, true]]",
     );
     check(
-        "mixed_float_and_unary",
-        "[1 + 2.5, 3 * 1.5, 7.0 / 2, 7 % 2.0, 10 - 0.5, -5, -1.5, not true, not 0]",
-        "ok:[3.5, 4.5, 3.5, 1, 9.5, -5, -1.5, false, false]",
+        "float_mixed_runtime_ops",
+        "function g(x, y) { return [x + y, x - y, x * y, x / y, x % y, x < y, x == y, x != y] } [g(7.5, 2.0), g(1, 0.5)]",
+        "ok:[[9.5, 5.5, 15, 3.75, 1.5, false, false, true], [1.5, 0.5, 0.5, 2, 0, false, false, true]]",
+    );
+    check(
+        "mixed_and_string_eq_via_vars",
+        "function h(a, b) { return [a == b, a != b] } [h(1, 1.0), h(1, 2.0), h(\"x\", \"x\"), h(\"x\", \"y\")]",
+        "ok:[[true, false], [false, true], [true, false], [false, true]]",
+    );
+    check(
+        "unary_runtime_ops",
+        "function u(a, b, c) { return [-a, not b, ~c] } [u(5, true, 5), u(2.5, none, 5.0)]",
+        "ok:[[-5, false, -6], [-2.5, true, -6]]",
+    );
+    check(
+        "bitnot_nonintegral_delegates",
+        "function u(c) { return ~c }\ntry { r = u(2.5) } catch e { r = [e.kind, e.message] }\nr",
+        "ok:[\"value\", \"bitwise operand must be an integer\"]",
+    );
+    check(
+        "load_capture_runtime",
+        "function make(v) { return () => v + 1 }\nfunction make2(v) { return () => v * 2 }\n[make(41)(), make2(21)()]",
+        "ok:[42, 42]",
     );
     check(
         "int_overflow_line",

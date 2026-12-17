@@ -397,8 +397,8 @@ fn std_json_is_not_available_without_bundled_registration() {
     let e = interp
         .run_repl(&parse("import std.json\n"))
         .expect_err("std.json must not resolve unregistered");
-    assert_eq!(e.kind, "io");
-    assert!(e.msg.contains("module 'std.json' not found"), "{}", e.msg);
+    assert_eq!(e.kind(), "io");
+    assert!(e.msg().contains("module 'std.json' not found"), "{}", e.msg());
     // Embedder registration of std.* stays rejected; bundled registration
     // is the privileged path and duplicates are rejected.
     assert!(
@@ -449,6 +449,6 @@ fn uncaught_parse_error_propagates_as_parse_kind() {
         "uncaught",
         "from std.json import parse\nresult = parse(\"{bad\")\n",
     );
-    assert_eq!(e.kind, "parse");
-    assert!(e.msg.contains("line 1, column "), "{}", e.msg);
+    assert_eq!(e.kind(), "parse");
+    assert!(e.msg().contains("line 1, column "), "{}", e.msg());
 }

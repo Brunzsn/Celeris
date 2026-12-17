@@ -766,5 +766,5 @@ await ch.send(f)
     let error = interp
         .run_repl(&parse(&src))
         .expect_err("local host handle must not transfer");
-    assert!(error.msg.contains("host") || error.msg.contains("transfer"), "{}", error.msg);
+    assert!(error.msg().contains("host") || error.msg().contains("transfer"), "{}", error.msg());
 }

@@ -3,7 +3,7 @@
 
 use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
-use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, ModuleInitProgress, OwnedChildren, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
+use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, LoopIterKind, LoopState, ModuleInitProgress, OwnedChildren, PendingAwait, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState, TaskWaiters, TryState};
 use super::super::{
     call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, SegRef,
@@ -18,7 +18,7 @@ use levitas_core::value::{
     validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, Number, RecordTypeVal, RecordVal, Value,
     VmFunctionVal,
 };
-use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spec};
+use levitas_stdlib::{builtin_static, call_method_on_value, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -133,6 +133,13 @@ struct VmDispatch {
     depth: usize,
     proto_id: usize,
     proto: Rc<Proto>,
+    /// Previous frame transition's proto (#142): call/return and
+    /// mutual-recursion ping-pong revisit the last two protos, so
+    /// swapping this cache back in avoids an `Rc<Proto>` clone and
+    /// drop on every transition. Protos are immutable and ids are
+    /// append-only, so a cached pair stays valid for the dispatch.
+    prev_proto_id: usize,
+    prev_proto: Option<Rc<Proto>>,
     ip: usize,
 }
 
@@ -146,7 +153,7 @@ impl VmDispatch {
         let proto_id = interp.vm_frames[fi].proto_id;
         let proto = interp.vm_protos.get(proto_id)?.clone();
         let ip = interp.vm_frames[fi].ip;
-        Some(Self { depth, proto_id, proto, ip })
+        Some(Self { depth, proto_id, proto, prev_proto_id: usize::MAX, prev_proto: None, ip })
     }
 
     /// Refresh after a frame push/pop/error-handler transition: the
@@ -160,8 +167,15 @@ impl VmDispatch {
         let fi = depth - 1;
         let proto_id = interp.vm_frames[fi].proto_id;
         if proto_id != self.proto_id {
-            self.proto_id = proto_id;
-            self.proto = interp.vm_protos[proto_id].clone();
+            if self.prev_proto_id == proto_id && self.prev_proto.is_some() {
+                std::mem::swap(&mut self.proto, self.prev_proto.as_mut().expect("checked above"));
+                std::mem::swap(&mut self.proto_id, &mut self.prev_proto_id);
+            } else {
+                let old_proto = std::mem::replace(&mut self.proto, interp.vm_protos[proto_id].clone());
+                self.prev_proto = Some(old_proto);
+                self.prev_proto_id = self.proto_id;
+                self.proto_id = proto_id;
+            }
         }
         self.ip = interp.vm_frames[fi].ip;
     }
@@ -251,13 +265,20 @@ impl SegView<'_> {
     }
 }
 
-/// Resolved place segments for one Place access (#98): up to eight
-/// segments live in a stack array; longer paths fall back to a heap
-/// Vec (still with borrowed keys). Index registers are read in
-/// `SegmentDesc` order while building, exactly as the former
-/// `vm_place_segments` materialization did, before any root read or
-/// segment traversal runs user/host code.
+/// Resolved place segments for one Place access (#98, #145): the
+/// dominant empty/one/two-segment shapes (a bare receiver such as
+/// `xs.append`, a single index/key step such as `s[0] = …` or
+/// `m.k = …`) carry only the views they use, so no 8-slot stack
+/// array is initialized for them. Three to eight segments live in a
+/// stack array; longer paths fall back to a heap Vec (still with
+/// borrowed keys). Index registers are read in `SegmentDesc` order
+/// while building, exactly as the former `vm_place_segments`
+/// materialization did, before any root read or segment traversal
+/// runs user/host code.
 enum SegViews<'a> {
+    Empty,
+    One(SegView<'a>),
+    Two(SegView<'a>, SegView<'a>),
     Stack { buf: [Option<SegView<'a>>; 8], len: usize },
     Heap(Vec<SegView<'a>>),
 }
@@ -265,6 +286,9 @@ enum SegViews<'a> {
 impl<'a> SegViews<'a> {
     fn len(&self) -> usize {
         match self {
+            SegViews::Empty => 0,
+            SegViews::One(_) => 1,
+            SegViews::Two(..) => 2,
             SegViews::Stack { len, .. } => *len,
             SegViews::Heap(v) => v.len(),
         }
@@ -276,6 +300,16 @@ impl<'a> SegViews<'a> {
 
     fn get(&self, i: usize) -> &SegView<'a> {
         match self {
+            SegViews::Empty => panic!("segview slot"),
+            SegViews::One(seg) => {
+                assert_eq!(i, 0, "segview slot");
+                seg
+            }
+            SegViews::Two(first, second) => match i {
+                0 => first,
+                1 => second,
+                _ => panic!("segview slot"),
+            },
             SegViews::Stack { buf, .. } => buf[i].as_ref().expect("segview slot"),
             SegViews::Heap(v) => &v[i],
         }
@@ -469,8 +503,8 @@ fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
     }
 }
 
-/// Try to execute one non-wide instruction directly on the cached
-/// register slice (#141). Returns true only when the instruction
+/// Try to execute one non-wide instruction directly on the current
+/// frame's register slice (#141). Returns true only when the instruction
 /// completed exactly as the corresponding vm_step arm would, with
 /// ip advanced; on false nothing was mutated (registers and ip
 /// are unchanged) and the caller runs the slow vm_step arm.
@@ -482,6 +516,7 @@ fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
 fn try_fast_step(
     regs: &mut [Option<Value>],
     captures: &Captures,
+    loop_states: &mut [Option<LoopState>],
     proto: &Proto,
     word: u32,
     start_ip: usize,
@@ -634,34 +669,41 @@ fn try_fast_step(
             true
         }
         OP_FOR_RANGE_NEXT => {
+            // Mirrors the vm_step arm on the #143 raw loop state:
+            // counters live in loop_states[base] (prepare always
+            // precedes next; a missing/non-Range/exhausted state is
+            // loop exhaustion), the produced value goes through the
+            // same local target write, and the advance uses
+            // wrapping_add exactly as the slow arm.
             let Some(meta) = proto.for_metas.get(b) else { return false };
             if meta.clear_base.is_some() || meta.backedge_safepoint || meta.target_global.is_some() {
                 return false;
             }
             let base = a;
-            let (remaining, cur, step) = {
-                let num = |slot: usize| -> i64 {
-                    match regs.get(slot).and_then(|s| s.as_ref()) {
-                        Some(Value::Number(n)) => n.to_i64().unwrap_or(0),
-                        _ => 0,
+            let (cur, step, remaining) =
+                match loop_states.get(base).copied().flatten() {
+                    Some(LoopState::Range { cur, step, remaining }) => (cur, step, remaining),
+                    _ => {
+                        *ip = meta.done_ip as usize;
+                        return true;
                     }
                 };
-                (num(base + 2), num(base), num(base + 1))
-            };
-            if remaining <= 0 {
+            if remaining == 0 {
                 *ip = meta.done_ip as usize;
                 return true;
             }
             let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
-            if target >= regs.len() || base + 2 >= regs.len() || base >= regs.len() {
+            if target >= regs.len() {
                 return false;
             }
-            let next_remaining = remaining - 1;
+            let Some(state_slot) = loop_states.get_mut(base) else { return false };
             regs[target] = Some(Value::int(cur));
-            regs[base + 2] = Some(Value::int(next_remaining));
-            if next_remaining > 0 {
-                regs[base] = Some(Value::int(((cur as i128) + (step as i128)) as i64));
-            }
+            let next_remaining = remaining - 1;
+            *state_slot = Some(LoopState::Range {
+                cur: if next_remaining > 0 { cur.wrapping_add(step) } else { cur },
+                step,
+                remaining: next_remaining,
+            });
             *ip = match meta.loop_ip {
                 Some(loop_ip) => loop_ip as usize,
                 None => next,
@@ -759,6 +801,12 @@ fn vm_frame_pool_retained_bytes(frame: &Frame) -> usize {
         .registers
         .capacity()
         .saturating_mul(std::mem::size_of::<Option<Value>>())
+        .saturating_add(
+            frame
+                .loop_states
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Option<LoopState>>()),
+        )
         .saturating_add(frame.bound_params.capacity())
         .saturating_add(
             frame
@@ -814,8 +862,33 @@ impl Interpreter {
     }
 
     fn vm_recycle_frame(&mut self, mut frame: Frame) {
+        // Admission first (#142): Vec capacities (hence both pooled
+        // budgets) are identical before and after clearing, so a
+        // frame that will be dropped pays no register-clear writes.
+        if self.vm_frame_pool.len() >= VM_FRAME_POOL_MAX_FRAMES {
+            return;
+        }
+        let register_slots = frame.registers.capacity();
+        let retained_bytes = vm_frame_pool_retained_bytes(&frame);
+        if self.vm_frame_pool_register_slots + register_slots > VM_FRAME_POOL_MAX_REGISTER_SLOTS
+            || self.vm_frame_pool_retained_bytes + retained_bytes > VM_FRAME_POOL_MAX_RETAINED_BYTES
+        {
+            return;
+        }
+        self.vm_frame_pool_register_slots += register_slots;
+        self.vm_frame_pool_retained_bytes += retained_bytes;
+        // Clear only slots holding a value; already-empty slots
+        // need no 24-byte `None` rewrite (#142).
         for slot in &mut frame.registers {
-            *slot = None;
+            if slot.is_some() {
+                *slot = None;
+            }
+        }
+        // Raw loop state (#143) holds no Values, so clearing is just
+        // dropping the stale counters/kinds: a pooled frame must never
+        // resurrect a previous activation's loop state.
+        for state in &mut frame.loop_states {
+            *state = None;
         }
         frame.captures = self.empty_captures.clone();
         frame.bound_params.clear();
@@ -828,25 +901,93 @@ impl Interpreter {
         frame.ip = 0;
         frame.last_ip = 0;
         // Retain the cleared frame for reuse only within the pooled
-        // budgets (#97): register slots and retained bytes account for
-        // the Vec capacities that stay allocated in the pool, and the
-        // frame-count ceiling bounds the pooled Frame structs. A frame
-        // that alone exceeds a budget (e.g. a huge register window) is
-        // dropped here; its buffers are freed, exactly as frames beyond
-        // the old 16-frame cap were.
-        if self.vm_frame_pool.len() < VM_FRAME_POOL_MAX_FRAMES {
-            let register_slots = frame.registers.capacity();
-            let retained_bytes = vm_frame_pool_retained_bytes(&frame);
-            if self.vm_frame_pool_register_slots + register_slots
-                <= VM_FRAME_POOL_MAX_REGISTER_SLOTS
-                && self.vm_frame_pool_retained_bytes + retained_bytes
-                    <= VM_FRAME_POOL_MAX_RETAINED_BYTES
-            {
-                self.vm_frame_pool_register_slots += register_slots;
-                self.vm_frame_pool_retained_bytes += retained_bytes;
-                self.vm_frame_pool.push(frame);
+        // budgets (#97) checked above: register slots and retained
+        // bytes account for the Vec capacities that stay allocated
+        // in the pool, and the frame-count ceiling bounds the pooled
+        // Frame structs. A frame that alone exceeds a budget (e.g. a
+        // huge register window) was dropped by the early returns; its
+        // buffers are freed, exactly as frames beyond the old
+        // 16-frame cap were.
+        self.vm_frame_pool.push(frame);
+    }
+
+    /// Take a frame out of the pool (or build a fresh one), settling
+    /// the pool budget counters for the popped buffers so retained
+    /// accounting only ever covers frames actually in the pool
+    /// (#97/#142).
+    fn vm_take_pooled_frame(&mut self) -> Frame {
+        match self.vm_frame_pool.pop() {
+            Some(f) => {
+                // The frame leaves the pool; its retained buffers are
+                // now the active frame's working storage, so they no
+                // longer count against the retention budgets (#97).
+                self.vm_frame_pool_register_slots -= f.registers.capacity();
+                self.vm_frame_pool_retained_bytes -= vm_frame_pool_retained_bytes(&f);
+                f
             }
+            None => Frame {
+                proto_id: 0,
+                module_id: 0,
+                ip: 0,
+                last_ip: 0,
+                registers: Vec::new(),
+                loop_states: Vec::new(),
+                captures: self.empty_captures.clone(),
+                bound_params: Vec::new(),
+                try_states: Vec::new(),
+                caught_error: None,
+                return_reg: None,
+                call_line: 0,
+                is_external_root: false,
+                exit_line: 0,
+            },
         }
+    }
+
+    /// Initialize a taken frame in place for its next activation
+    /// (#142): shared by the by-value and already-pushed allocation
+    /// paths so both establish identical clean windows.
+    fn vm_prepare_frame(
+        frame: &mut Frame,
+        proto_id: usize,
+        module_id: usize,
+        reg_size: usize,
+        bound_len: usize,
+        bound_fill: bool,
+        try_count: usize,
+        captures: Captures,
+        return_reg: Option<u16>,
+        call_line: usize,
+        external: bool,
+        exit_line: usize,
+    ) {
+        frame.proto_id = proto_id;
+        frame.module_id = module_id;
+        frame.ip = 0;
+        frame.last_ip = 0;
+        // Pooled frames arrive from vm_recycle_frame with every slot
+        // already cleared; fresh frames start with an empty register
+        // vector, so one resize establishes the clean register window.
+        frame.registers.resize(reg_size, None);
+        frame.registers.truncate(reg_size);
+        // Pooled frames arrive cleared by vm_recycle_frame; clear again
+        // so no loop state can outlive the activation that created it
+        // even if a frame reaches the pool by another path (#143). In
+        // the shared prepare path this covers both the by-value and
+        // already-pushed (#142) allocations.
+        for state in &mut frame.loop_states {
+            *state = None;
+        }
+        frame.captures = captures;
+        frame.bound_params.clear();
+        frame.bound_params.resize(bound_len, bound_fill);
+        frame.try_states.clear();
+        frame.try_states.resize_with(try_count, TryState::default);
+        frame.caught_error = None;
+        frame.return_reg = return_reg;
+        frame.call_line = call_line;
+        frame.is_external_root = external;
+        frame.exit_line = exit_line;
     }
 
     fn vm_alloc_frame(
@@ -862,62 +1003,53 @@ impl Interpreter {
         external: bool,
         exit_line: usize,
     ) -> Frame {
-        let mut frame = match self.vm_frame_pool.pop() {
-            Some(f) => {
-                // The frame leaves the pool; its retained buffers are
-                // now the active frame's working storage, so they no
-                // longer count against the retention budgets (#97).
-                self.vm_frame_pool_register_slots -= f.registers.capacity();
-                self.vm_frame_pool_retained_bytes -= vm_frame_pool_retained_bytes(&f);
-                f
-            }
-            None => Frame {
-                proto_id,
-                module_id,
-                ip: 0,
-                last_ip: 0,
-                registers: Vec::new(),
-                captures: self.empty_captures.clone(),
-                bound_params: Vec::new(),
-                try_states: Vec::new(),
-                caught_error: None,
-                return_reg: None,
-                call_line: 0,
-                is_external_root: false,
-                exit_line: 0,
-            },
-        };
-        frame.proto_id = proto_id;
-        frame.module_id = module_id;
-        frame.ip = 0;
-        frame.last_ip = 0;
-        // Pooled frames arrive from vm_recycle_frame with every slot
-        // already cleared; fresh frames start with an empty register
-        // vector, so one resize establishes the clean register window.
-        frame.registers.resize(reg_size, None);
-        frame.registers.truncate(reg_size);
-        frame.captures = captures;
-        frame.bound_params.clear();
-        frame.bound_params.resize(bound_len, false);
-        frame.try_states.clear();
-        frame.try_states.resize_with(try_count, TryState::default);
-        frame.caught_error = None;
-        frame.return_reg = return_reg;
-        frame.call_line = call_line;
-        frame.is_external_root = external;
-        frame.exit_line = exit_line;
+        let mut frame = self.vm_take_pooled_frame();
+        Self::vm_prepare_frame(
+            &mut frame, proto_id, module_id, reg_size, bound_len, false, try_count, captures,
+            return_reg, call_line, external, exit_line,
+        );
         frame
     }
 
+    /// Allocate a frame directly in its `vm_frames` slot (#142):
+    /// initialization and caller fill then write the pushed slot in
+    /// place instead of filling a local that is pushed afterwards.
+    fn vm_alloc_frame_pushed(
+        &mut self,
+        proto_id: usize,
+        module_id: usize,
+        reg_size: usize,
+        bound_len: usize,
+        bound_fill: bool,
+        try_count: usize,
+        captures: Captures,
+        return_reg: Option<u16>,
+        call_line: usize,
+        external: bool,
+        exit_line: usize,
+    ) {
+        let mut frame = self.vm_take_pooled_frame();
+        Self::vm_prepare_frame(
+            &mut frame, proto_id, module_id, reg_size, bound_len, bound_fill, try_count, captures,
+            return_reg, call_line, external, exit_line,
+        );
+        self.vm_frames.push(frame);
+    }
+
     fn vm_root_frame(&mut self, proto_id: usize, module_id: usize) -> Frame {
-        let proto = self.vm_protos[proto_id].clone();
-        let size = (proto.max_registers.max(proto.local_count).max(1)) as usize;
+        let (size, try_count) = {
+            let proto = &self.vm_protos[proto_id];
+            (
+                (proto.max_registers.max(proto.local_count).max(1)) as usize,
+                proto.try_count as usize,
+            )
+        };
         self.vm_alloc_frame(
             proto_id,
             module_id,
             size,
             0,
-            proto.try_count as usize,
+            try_count,
             self.empty_captures.clone(),
             None,
             0,
@@ -1048,35 +1180,45 @@ impl Interpreter {
         return_reg: Option<u16>,
         external: bool,
     ) -> IResult<Frame> {
-        let proto = self
-            .vm_protos
-            .get(f.proto_id)
-            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?
-            .clone();
-        let display_name = || f.name.as_deref().unwrap_or("<function>");
-        if positional.len() > proto.params.len() {
-            return Err(err_kind(
-                line,
-                "arity",
-                format!(
-                    "function '{}' expects at most {} argument(s), got {}",
-                    display_name(),
-                    proto.params.len(),
-                    positional.len()
-                ),
-            ));
-        }
-        let (reg_size, param_count, try_count, self_slot) = (
-            (proto.max_registers.max(proto.local_count).max(1)) as usize,
-            proto.params.len(),
-            proto.try_count as usize,
-            proto.self_slot,
-        );
+        // Phase A (#142): copy the small call scalars under a short
+        // proto borrow so neither the arity precheck nor allocation
+        // needs an `Rc<Proto>` clone; the fill re-borrows below.
+        let (reg_size, param_count, try_count, self_slot, reads_self, needs_bound, required_until) = {
+            let proto = self
+                .vm_protos
+                .get(f.proto_id)
+                .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
+            if positional.len() > proto.params.len() {
+                return Err(err_kind(
+                    line,
+                    "arity",
+                    format!(
+                        "function '{}' expects at most {} argument(s), got {}",
+                        f.name.as_deref().unwrap_or("<function>"),
+                        proto.params.len(),
+                        positional.len()
+                    ),
+                ));
+            }
+            (
+                (proto.max_registers.max(proto.local_count).max(1)) as usize,
+                proto.params.len(),
+                proto.try_count as usize,
+                proto.self_slot,
+                proto.reads_self,
+                proto.needs_bound_params,
+                proto.required_until,
+            )
+        };
+        // Bound storage exists only when the default prologue can
+        // read it or keywords need duplicate tracking (#142).
+        let bound_sized = needs_bound || !keywords.is_empty();
+        let bound_len = if bound_sized { param_count } else { 0 };
         let mut frame = self.vm_alloc_frame(
             f.proto_id,
             f.module_id,
             reg_size,
-            param_count,
+            bound_len,
             try_count,
             f.captures.clone(),
             return_reg,
@@ -1084,13 +1226,52 @@ impl Interpreter {
             external,
             line,
         );
-        if let Some(slot) = self_slot {
-            frame.registers[slot as usize] = Some(Value::VmFunction(f.clone()));
+        match self.vm_fill_external_frame(
+            &mut frame, f, positional, keywords, line, self_slot, reads_self, bound_sized, required_until,
+        ) {
+            Ok(()) => Ok(frame),
+            // Recycle instead of dropping so a rejected call keeps
+            // its buffers pooled for the next activation (#142).
+            Err(e) => {
+                self.vm_recycle_frame(frame);
+                Err(e)
+            }
+        }
+    }
+
+    /// Fill a freshly allocated external-entry frame (#142). Error
+    /// kinds/messages/lines and check order match the former
+    /// inline body exactly; the all-supplied fast path skips the
+    /// bound-parameter writes and the missing-parameter scan using
+    /// precomputed proto metadata.
+    fn vm_fill_external_frame(
+        &self,
+        frame: &mut Frame,
+        f: &Rc<VmFunctionVal>,
+        positional: &[Value],
+        keywords: &[(String, Value)],
+        line: usize,
+        self_slot: Option<u16>,
+        reads_self: bool,
+        bound_sized: bool,
+        required_until: u16,
+    ) -> IResult<()> {
+        let proto = self
+            .vm_protos
+            .get(f.proto_id)
+            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
+        let display_name = || f.name.as_deref().unwrap_or("<function>");
+        if reads_self {
+            if let Some(slot) = self_slot {
+                frame.registers[slot as usize] = Some(Value::VmFunction(f.clone()));
+            }
         }
         for (i, arg) in positional.iter().enumerate() {
             let pm = &proto.params[i];
             frame.registers[pm.slot as usize] = Some(arg.clone());
-            frame.bound_params[i] = true;
+            if bound_sized {
+                frame.bound_params[i] = true;
+            }
         }
         let param_index = vm_kw_param_index(&proto.params, keywords.len());
         for (keyword, value) in keywords {
@@ -1111,27 +1292,36 @@ impl Interpreter {
             frame.registers[proto.params[idx].slot as usize] = Some(value.clone());
             frame.bound_params[idx] = true;
         }
-        let missing: Vec<String> = proto
-            .params
-            .iter()
-            .enumerate()
-            .filter(|(i, p)| !p.has_default && !frame.bound_params[*i])
-            .map(|(_, p)| format!("'{}'", p.name))
-            .collect();
-        if !missing.is_empty() {
-            return Err(err_kind(
-                line,
-                "arity",
-                format!(
-                    "function '{}' missing required argument(s): {}",
-                    display_name(),
-                    missing.join(", ")
-                ),
-            ));
+        let supplied = positional.len() + keywords.len();
+        let covered = supplied == proto.params.len()
+            || (keywords.is_empty() && positional.len() >= required_until as usize);
+        if !covered {
+            let mut missing: Vec<String> = Vec::new();
+            for (i, p) in proto.params.iter().enumerate() {
+                let bound = if bound_sized { frame.bound_params[i] } else { i < positional.len() };
+                if !p.has_default && !bound {
+                    missing.push(format!("'{}'", p.name));
+                }
+            }
+            if !missing.is_empty() {
+                return Err(err_kind(
+                    line,
+                    "arity",
+                    format!(
+                        "function '{}' missing required argument(s): {}",
+                        display_name(),
+                        missing.join(", ")
+                    ),
+                ));
+            }
         }
-        Ok(frame)
+        Ok(())
     }
 
+    /// Build a callee frame from call-site metadata and return it
+    /// by value (async lazy calls and other task-bound entries).
+    /// The synchronous `OP_CALL` path uses the pushed variant
+    /// directly so the frame is filled in its `vm_frames` slot.
     fn vm_build_callee_frame_from_meta(
         &mut self,
         f: &Rc<VmFunctionVal>,
@@ -1142,36 +1332,69 @@ impl Interpreter {
         return_reg: Option<u16>,
         external: bool,
     ) -> IResult<Frame> {
-        let proto = self
-            .vm_protos
-            .get(f.proto_id)
-            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?
-            .clone();
-        let display_name = || f.name.as_deref().unwrap_or("<function>");
+        self.vm_push_callee_frame_from_meta(f, caller_fi, caller_proto, meta, line, return_reg, external)?;
+        Ok(self.vm_frames.pop().expect("just-pushed callee frame"))
+    }
+
+    /// Push and fill a callee frame in place (#142). On any fill
+    /// error the partially built frame is popped and recycled, so
+    /// the caller's stack is exactly as before the call and the
+    /// error (kind/message/line and check order) is unchanged.
+    fn vm_push_callee_frame_from_meta(
+        &mut self,
+        f: &Rc<VmFunctionVal>,
+        caller_fi: usize,
+        caller_proto: &Proto,
+        meta: &CallMeta,
+        line: usize,
+        return_reg: Option<u16>,
+        external: bool,
+    ) -> IResult<()> {
         let positional_count = meta.positional_count as usize;
-        if positional_count > proto.params.len() {
-            return Err(err_kind(
-                line,
-                "arity",
-                format!(
-                    "function '{}' expects at most {} argument(s), got {}",
-                    display_name(),
-                    proto.params.len(),
-                    positional_count
-                ),
-            ));
-        }
-        let (reg_size, param_count, try_count, self_slot) = (
-            (proto.max_registers.max(proto.local_count).max(1)) as usize,
-            proto.params.len(),
-            proto.try_count as usize,
-            proto.self_slot,
-        );
-        let mut frame = self.vm_alloc_frame(
+        // Phase A (#142): arity precheck and small-scalar copy under
+        // a short proto borrow -- no `Rc<Proto>` clone per call.
+        let (reg_size, param_count, try_count, self_slot, reads_self, needs_bound, required_until) = {
+            let proto = self
+                .vm_protos
+                .get(f.proto_id)
+                .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
+            if positional_count > proto.params.len() {
+                return Err(err_kind(
+                    line,
+                    "arity",
+                    format!(
+                        "function '{}' expects at most {} argument(s), got {}",
+                        f.name.as_deref().unwrap_or("<function>"),
+                        proto.params.len(),
+                        positional_count
+                    ),
+                ));
+            }
+            (
+                (proto.max_registers.max(proto.local_count).max(1)) as usize,
+                proto.params.len(),
+                proto.try_count as usize,
+                proto.self_slot,
+                proto.reads_self,
+                proto.needs_bound_params,
+                proto.required_until,
+            )
+        };
+        // Bound storage exists only when the default prologue can
+        // read it or keywords need duplicate tracking (#142). When
+        // every parameter is supplied positionally the default
+        // prologue still needs all-true entries, established with
+        // one fill at allocation instead of per-argument writes.
+        let bound_sized = needs_bound || !meta.keywords.is_empty();
+        let bound_len = if bound_sized { param_count } else { 0 };
+        let bound_fill = needs_bound && meta.keywords.is_empty() && positional_count == param_count;
+        let frame_i = self.vm_frames.len();
+        self.vm_alloc_frame_pushed(
             f.proto_id,
             f.module_id,
             reg_size,
-            param_count,
+            bound_len,
+            bound_fill,
             try_count,
             f.captures.clone(),
             return_reg,
@@ -1179,14 +1402,60 @@ impl Interpreter {
             external,
             line,
         );
-        if let Some(slot) = self_slot {
-            frame.registers[slot as usize] = Some(Value::VmFunction(f.clone()));
+        match self.vm_fill_pushed_frame_from_meta(
+            f, frame_i, caller_fi, caller_proto, meta, line, self_slot, reads_self, bound_sized,
+            bound_fill, required_until,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let frame = self.vm_frames.pop().expect("just-pushed callee frame");
+                debug_assert_eq!(self.vm_frames.len(), frame_i);
+                self.vm_recycle_frame(frame);
+                Err(e)
+            }
+        }
+    }
+
+    /// Fill the just-pushed frame at `frame_i` from caller argument
+    /// sources (#142). The callee proto is borrowed from the
+    /// disjoint `vm_protos` field while caller registers are read
+    /// and the pushed frame is written through `vm_frames`
+    /// indexing; check order and errors match the former inline
+    /// body exactly (per keyword: argument read, unexpected-name,
+    /// then multiple-values).
+    #[allow(clippy::too_many_arguments)]
+    fn vm_fill_pushed_frame_from_meta(
+        &mut self,
+        f: &Rc<VmFunctionVal>,
+        frame_i: usize,
+        caller_fi: usize,
+        caller_proto: &Proto,
+        meta: &CallMeta,
+        line: usize,
+        self_slot: Option<u16>,
+        reads_self: bool,
+        bound_sized: bool,
+        bound_fill: bool,
+        required_until: u16,
+    ) -> IResult<()> {
+        let proto = self
+            .vm_protos
+            .get(f.proto_id)
+            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
+        let display_name = || f.name.as_deref().unwrap_or("<function>");
+        let positional_count = meta.positional_count as usize;
+        if reads_self {
+            if let Some(slot) = self_slot {
+                self.vm_frames[frame_i].registers[slot as usize] = Some(Value::VmFunction(f.clone()));
+            }
         }
         for i in 0..positional_count {
             let arg = self.vm_arg_value(caller_fi, caller_proto, &meta.args[i], line)?;
-            let pm = &proto.params[i];
-            frame.registers[pm.slot as usize] = Some(arg);
-            frame.bound_params[i] = true;
+            let slot = proto.params[i].slot as usize;
+            self.vm_frames[frame_i].registers[slot] = Some(arg);
+            if bound_sized && !bound_fill {
+                self.vm_frames[frame_i].bound_params[i] = true;
+            }
         }
         let param_index = vm_kw_param_index(&proto.params, meta.keywords.len());
         for (pos, keyword) in &meta.keywords {
@@ -1198,40 +1467,51 @@ impl Interpreter {
                     format!("function '{}' got an unexpected keyword argument '{}'", display_name(), keyword),
                 ));
             };
-            if frame.bound_params[idx] {
+            if self.vm_frames[frame_i].bound_params[idx] {
                 return Err(err_kind(
                     line,
                     "arity",
                     format!("function '{}' got multiple values for argument '{}'", display_name(), keyword),
                 ));
             }
-            frame.registers[proto.params[idx].slot as usize] = Some(value);
-            frame.bound_params[idx] = true;
+            let slot = proto.params[idx].slot as usize;
+            self.vm_frames[frame_i].registers[slot] = Some(value);
+            self.vm_frames[frame_i].bound_params[idx] = true;
         }
-        let mut missing: Vec<&str> = Vec::new();
-        for (i, p) in proto.params.iter().enumerate() {
-            if !p.has_default && !frame.bound_params[i] {
-                missing.push(&p.name);
+        let supplied = positional_count + meta.keywords.len();
+        let covered = supplied == proto.params.len()
+            || (meta.keywords.is_empty() && positional_count >= required_until as usize);
+        if !covered {
+            let mut missing: Vec<String> = Vec::new();
+            for (i, p) in proto.params.iter().enumerate() {
+                let bound = if bound_sized {
+                    self.vm_frames[frame_i].bound_params[i]
+                } else {
+                    i < positional_count
+                };
+                if !p.has_default && !bound {
+                    missing.push(format!("'{}'", p.name));
+                }
+            }
+            if !missing.is_empty() {
+                return Err(err_kind(
+                    line,
+                    "arity",
+                    format!("function '{}' missing required argument(s): {}", display_name(), missing.join(", ")),
+                ));
             }
         }
-        if !missing.is_empty() {
-            let names: Vec<String> = missing.iter().map(|n| format!("'{}'", n)).collect();
-            return Err(err_kind(
-                line,
-                "arity",
-                format!("function '{}' missing required argument(s): {}", display_name(), names.join(", ")),
-            ));
-        }
-        Ok(frame)
+        Ok(())
     }
 
     // ---- main loop ---------------------------------------------------------
 
     /// The single tight dispatch loop (#141): one envelope serving
     /// both the synchronous runner and the task-slice runner. Common
-    /// pure instructions complete inline on the cached register slice
-    /// (no IResult<Step> round-trip, no line_for lookup, no repeated
-    /// frame indexing); everything else delegates to vm_step, whose
+    /// pure instructions complete inline on the current frame's
+    /// register slice (no IResult<Step> round-trip, no line_for
+    /// lookup; the frame is still re-indexed once per instruction to
+    /// borrow that slice); everything else delegates to vm_step, whose
     /// result drives the frame-transition / error-handler refresh
     /// exactly as the former duplicated loops did. The frame ip and
     /// last_ip are synchronized on suspension and error so handler
@@ -1253,6 +1533,7 @@ impl Interpreter {
                         try_fast_step(
                             &mut frame.registers,
                             &frame.captures,
+                            &mut frame.loop_states,
                             &d.proto,
                             word,
                             start_ip,
@@ -1356,7 +1637,7 @@ impl Interpreter {
                         let state = &mut self.vm_frames[fi].try_states[tid as usize];
                         state.completion = Completion::Error;
                         state.value = None;
-                        state.line = err.line;
+                        state.line = err.line();
                         state.error = Some(err);
                         state.from_finally = false;
                         self.vm_frames[fi].ip = h.target as usize;
@@ -2011,7 +2292,7 @@ impl Interpreter {
                 // order) until the owner's own await observes it
                 // or the owner's scope closes.
                 match &outcome {
-                    Err(err) if err.kind != "cancelled" => {
+                    Err(err) if err.kind() != "cancelled" => {
                         o.children.complete_child(key, Some(err.clone()));
                     }
                     _ => {
@@ -3824,7 +4105,10 @@ impl Interpreter {
                 }
                 match &callee {
                     Value::VmFunction(f) => {
-                        let f = f.clone();
+                        // Borrow the callee instead of cloning its
+                        // `Rc<VmFunctionVal>` again (#142): `callee`
+                        // is a detached local, so builders may take
+                        // `&mut self` while `f` lives.
                         let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
                         if !is_async {
                             // Synchronous VM-function call boundary is a
@@ -3841,18 +4125,21 @@ impl Interpreter {
                             // binding steps 1-3 against the caller's
                             // registers now; the frame itself (defaults
                             // prologue included) runs only at task start.
-                            let frame = self.vm_build_callee_frame_from_meta(&f, fi, proto, meta, line, None, false)?;
+                            let frame = self.vm_build_callee_frame_from_meta(f, fi, proto, meta, line, None, false)?;
                             let task = self.vm_make_task(TaskKind::VmFrame(frame), false);
                             self.reg_set(fi, dest as u32, task);
                         } else {
-                            let frame = self.vm_build_callee_frame_from_meta(&f, fi, proto, meta, line, Some(dest), false)?;
+                            // Fill the callee directly in its
+                            // `vm_frames` slot (#142); fill errors
+                            // pop and recycle it, leaving the caller
+                            // frame untouched.
+                            self.vm_push_callee_frame_from_meta(f, fi, proto, meta, line, Some(dest), false)?;
                             // Returning into the caller resumes at the
                             // instruction after the call; if the callee
                             // fails unhandled, handler lookup in the
                             // caller uses the call instruction's ip.
                             self.vm_frames[fi].last_ip = start_ip;
                             self.vm_frames[fi].ip = next_ip;
-                            self.vm_frames.push(frame);
                         }
                     }
                     Value::BuiltinRef(_) | Value::Builtin(_) if meta.keywords.is_empty() => {
@@ -4275,19 +4562,26 @@ impl Interpreter {
             OP_FOR_PREPARE => {
                 let base = a as usize;
                 let iter_val = self.reg_get(fi, base as u32)?;
-                let is_iter_host = matches!(&iter_val, Value::Host(h) if h.descriptor().is_iterator());
-                if !is_iter_host
-                    && !matches!(
-                        &iter_val,
-                        Value::List(_) | Value::Map(_) | Value::Str(_) | Value::Bytes(_)
-                    )
-                {
-                    return Err(err_kind(line, "type", format!("cannot iterate over {}", iter_val.type_name())));
-                }
+                // Cache the iterator kind once at prepare (#143): the
+                // step op must not re-check the host descriptor or
+                // re-match the container variant every iteration.
+                let kind = match &iter_val {
+                    Value::Host(h) if h.descriptor().is_iterator() => LoopIterKind::Host,
+                    Value::List(_) => LoopIterKind::List,
+                    Value::Map(_) => LoopIterKind::Map,
+                    Value::Bytes(_) => LoopIterKind::Bytes,
+                    Value::Str(_) => LoopIterKind::Str,
+                    _ => {
+                        return Err(err_kind(line, "type", format!("cannot iterate over {}", iter_val.type_name())));
+                    }
+                };
                 let frame = &mut self.vm_frames[fi];
-                if is_iter_host {
+                if kind == LoopIterKind::Host {
+                    // The host iterator stays in registers[base] (its
+                    // collector root); the result register clears and
+                    // no Value counter is written (#143).
                     frame.registers[base + 1] = Some(Value::None);
-                    frame.registers[base + 2] = Some(Value::int(0));
+                    frame.registers[base + 2] = Some(Value::None);
                     frame.registers[base + 3] = Some(Value::None);
                 } else {
                     // Snapshot containers by cloning their COW handle:
@@ -4298,9 +4592,13 @@ impl Interpreter {
                     // without pre-expanding strings/bytes/map keys).
                     frame.registers[base] = Some(Value::None);
                     frame.registers[base + 1] = Some(iter_val);
-                    frame.registers[base + 2] = Some(Value::int(0));
+                    frame.registers[base + 2] = Some(Value::None);
                     frame.registers[base + 3] = Some(Value::None);
                 }
+                if base >= frame.loop_states.len() {
+                    frame.loop_states.resize(base + 1, None);
+                }
+                frame.loop_states[base] = Some(LoopState::Iter { kind, idx: 0 });
             }
             OP_FOR_RANGE_PREPARE => {
                 let base = a as usize;
@@ -4312,10 +4610,20 @@ impl Interpreter {
                 }
                 let spec = range_spec(&vals[..argc.min(3)], line)?;
                 let frame = &mut self.vm_frames[fi];
-                frame.registers[base] = Some(Value::int(spec.start));
-                frame.registers[base + 1] = Some(Value::int(spec.step));
-                frame.registers[base + 2] = Some(Value::int(spec.count as i64));
+                // Working counters live only in the raw loop state
+                // (#143); no Value counters are written to the block.
+                frame.registers[base] = Some(Value::None);
+                frame.registers[base + 1] = Some(Value::None);
+                frame.registers[base + 2] = Some(Value::None);
                 frame.registers[base + 3] = Some(Value::None);
+                if base >= frame.loop_states.len() {
+                    frame.loop_states.resize(base + 1, None);
+                }
+                frame.loop_states[base] = Some(LoopState::Range {
+                    cur: spec.start,
+                    step: spec.step,
+                    remaining: spec.count,
+                });
             }
             OP_FOR_RANGE_NEXT => {
                 let base = a as usize;
@@ -4328,29 +4636,41 @@ impl Interpreter {
                     // (equivalent to the old body-end LOOP_JUMP).
                     self.vm_check_safepoint(line)?;
                 }
-                let (remaining, cur, step) = {
-                    let frame = &self.vm_frames[fi];
-                    let num = |slot: usize| -> i64 {
-                        match frame.registers.get(slot).and_then(|v| v.as_ref()) {
-                            Some(Value::Number(n)) => n.to_i64().unwrap_or(0),
-                            _ => 0,
-                        }
-                    };
-                    (num(base + 2), num(base), num(base + 1))
+                // Raw counters (#143): no Value decode and no i128.
+                // Prepare always precedes every next of its loop
+                // (compiler invariant), so a missing state means the
+                // loop is exhausted, matching the old register-default
+                // remaining of zero. The advance happens only when a
+                // next value remains; that value lies strictly between
+                // the validated i64 start/stop bounds (count is capped
+                // at prepare), so it cannot overflow, and wrapping_add
+                // matches the old i128 truncation bit-for-bit anyway.
+                let state = match self.vm_frames[fi].loop_states.get(base).copied().flatten() {
+                    Some(LoopState::Range { cur, step, remaining }) => Some((cur, step, remaining)),
+                    _ => None,
                 };
-                if remaining <= 0 {
-                    *ip = meta.done_ip as usize;
-                } else {
-                    let next_remaining = remaining - 1;
-                    self.vm_write_loop_target(fi, meta, base, Value::int(cur), line)?;
-                    let frame = &mut self.vm_frames[fi];
-                    frame.registers[base + 2] = Some(Value::int(next_remaining));
-                    if next_remaining > 0 {
-                        frame.registers[base] =
-                            Some(Value::int(((cur as i128) + (step as i128)) as i64));
+                match state {
+                    Some((cur, step, remaining)) if remaining > 0 => {
+                        self.vm_write_loop_target(fi, meta, base, Value::int(cur), line)?;
+                        let next_remaining = remaining - 1;
+                        let frame = &mut self.vm_frames[fi];
+                        if let Some(slot) = frame.loop_states.get_mut(base) {
+                            *slot = Some(LoopState::Range {
+                                cur: if next_remaining > 0 {
+                                    cur.wrapping_add(step)
+                                } else {
+                                    cur
+                                },
+                                step,
+                                remaining: next_remaining,
+                            });
+                        }
+                        if let Some(loop_ip) = meta.loop_ip {
+                            *ip = loop_ip as usize;
+                        }
                     }
-                    if let Some(loop_ip) = meta.loop_ip {
-                        *ip = loop_ip as usize;
+                    _ => {
+                        *ip = meta.done_ip as usize;
                     }
                 }
             }
@@ -4363,62 +4683,82 @@ impl Interpreter {
                 if meta.backedge_safepoint {
                     self.vm_check_safepoint(line)?;
                 }
-                let is_host = matches!(
-                    self.vm_frames[fi].registers.get(base).and_then(|v| v.as_ref()),
-                    Some(Value::Host(h)) if h.descriptor().is_iterator()
-                );
-                if is_host {
-                    let iter_val = self.reg_get(fi, base as u32)?;
-                    match self.host_iterator_step(&iter_val, line)? {
-                        Some(item) => {
+                // Cached kind + plain usize index (#143): no host
+                // descriptor re-check and no Value counter decode per
+                // iteration. Prepare always precedes every next of
+                // its loop, so a missing state is exhaustion. The
+                // snapshot/host Value stays in its register (the
+                // collector root), exactly as before.
+                let iter_state = match self.vm_frames[fi].loop_states.get(base).copied().flatten() {
+                    Some(LoopState::Iter { kind, idx }) => Some((kind, idx)),
+                    _ => None,
+                };
+                match iter_state {
+                    Some((LoopIterKind::Host, _)) => {
+                        let host_val = self.vm_frames[fi].registers.get(base).and_then(|v| v.clone());
+                        match host_val {
+                            Some(iter_val @ Value::Host(_)) => {
+                                match self.host_iterator_step(&iter_val, line)? {
+                                    Some(item) => {
+                                        self.vm_write_loop_target(fi, meta, base, item, line)?;
+                                        if let Some(loop_ip) = meta.loop_ip {
+                                            *ip = loop_ip as usize;
+                                        }
+                                    }
+                                    None => *ip = meta.done_ip as usize,
+                                }
+                            }
+                            _ => *ip = meta.done_ip as usize,
+                        }
+                    }
+                    Some((kind, idx)) => {
+                        let mut next: Option<(Value, usize)> = None;
+                        {
+                            let frame = &self.vm_frames[fi];
+                            match (kind, frame.registers.get(base + 1).and_then(|v| v.as_ref())) {
+                                (LoopIterKind::List, Some(Value::List(items))) => {
+                                    if let Some(item) = items.get(idx).cloned() {
+                                        next = Some((item, idx + 1));
+                                    }
+                                }
+                                (LoopIterKind::Map, Some(Value::Map(pairs))) => {
+                                    if let Some((key, _)) = pairs.get(idx) {
+                                        next = Some((key.clone(), idx + 1));
+                                    }
+                                }
+                                (LoopIterKind::Bytes, Some(Value::Bytes(data))) => {
+                                    if let Some(byte) = data.get(idx) {
+                                        next = Some((Value::int(i64::from(*byte)), idx + 1));
+                                    }
+                                }
+                                (LoopIterKind::Str, Some(Value::Str(s))) => {
+                                    // idx is a byte offset on a char
+                                    // boundary by construction (starts
+                                    // at 0, advances by len_utf8). The
+                                    // per-char allocation is #146 and
+                                    // is unchanged here.
+                                    if let Some(ch) = s.get(idx..).and_then(|rest| rest.chars().next()) {
+                                        let mut buf = [0u8; 4];
+                                        next = Some((Value::str(ch.encode_utf8(&mut buf)), idx + ch.len_utf8()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some((item, next_idx)) = next {
                             self.vm_write_loop_target(fi, meta, base, item, line)?;
+                            let frame = &mut self.vm_frames[fi];
+                            if let Some(slot) = frame.loop_states.get_mut(base) {
+                                *slot = Some(LoopState::Iter { kind, idx: next_idx });
+                            }
                             if let Some(loop_ip) = meta.loop_ip {
                                 *ip = loop_ip as usize;
                             }
-                        }
-                        None => *ip = meta.done_ip as usize,
-                    }
-                } else {
-                    let mut next: Option<(Value, u64)> = None;
-                    {
-                        let frame = &self.vm_frames[fi];
-                        let idx = match frame.registers.get(base + 2).and_then(|v| v.as_ref()) {
-                            Some(Value::Number(n)) => n.to_i64().unwrap_or(0) as usize,
-                            _ => 0,
-                        };
-                        match frame.registers.get(base + 1).and_then(|v| v.as_ref()) {
-                            Some(Value::List(items)) => {
-                                if let Some(item) = items.get(idx).cloned() {
-                                    next = Some((item, (idx + 1) as u64));
-                                }
-                            }
-                            Some(Value::Map(pairs)) => {
-                                if let Some((key, _)) = pairs.get(idx) {
-                                    next = Some((key.clone(), (idx + 1) as u64));
-                                }
-                            }
-                            Some(Value::Bytes(data)) => {
-                                if let Some(byte) = data.get(idx) {
-                                    next = Some((Value::int(i64::from(*byte)), (idx + 1) as u64));
-                                }
-                            }
-                            Some(Value::Str(s)) => {
-                                if let Some(ch) = s.get(idx..).and_then(|rest| rest.chars().next()) {
-                                    let mut buf = [0u8; 4];
-                                    next = Some((Value::str(ch.encode_utf8(&mut buf)), (idx + ch.len_utf8()) as u64));
-                                }
-                            }
-                            _ => {}
+                        } else {
+                            *ip = meta.done_ip as usize;
                         }
                     }
-                    if let Some((item, next_state)) = next {
-                        self.vm_write_loop_target(fi, meta, base, item, line)?;
-                        let frame = &mut self.vm_frames[fi];
-                        frame.registers[base + 2] = Some(Value::int(next_state as i64));
-                        if let Some(loop_ip) = meta.loop_ip {
-                            *ip = loop_ip as usize;
-                        }
-                    } else {
+                    None => {
                         *ip = meta.done_ip as usize;
                     }
                 }
@@ -4677,8 +5017,20 @@ impl Interpreter {
                 let name: &'a str = name.as_str();
                 let module_id = self.vm_frames[fi].module_id;
                 let env = &self.modules[module_id];
-                if let Some(v) = env.global_get(name) {
-                    let slot = *env.global_index.get(name).unwrap();
+                // One `global_index` lookup for the global case (#145):
+                // the former code looked the name up again to recover
+                // the slot of the value `global_get` had just found.
+                // A declared slot that is still `None` falls through
+                // to imports/builtin/undefined exactly as before.
+                let global_slot = env.global_index.get(name).copied().filter(|&slot| {
+                    env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
+                });
+                if let Some(slot) = global_slot {
+                    let v = env
+                        .global_slots
+                        .get(slot)
+                        .and_then(|v| v.as_ref())
+                        .expect("assigned global slot");
                     RootInfo {
                         name,
                         kind: RootKind::Global,
@@ -4711,61 +5063,111 @@ impl Interpreter {
         }
     }
 
-    fn vm_read_root(info: &RootInfo<'_>, line: usize) -> IResult<Value> {
-        match info.kind {
-            RootKind::Local | RootKind::Captured | RootKind::Global | RootKind::Imported | RootKind::BuiltinOnly => {
-                info.value.clone().ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", info.name)))
-            }
-            RootKind::LocalUninitialized | RootKind::CapturedUninitialized => Err(uninitialized_error(line, &info.name)),
-            RootKind::Undefined => Err(err_kind(line, "undefined", format!("undefined variable '{}'", info.name))),
+    /// Assigned module-global slot for `name` in this frame's module
+    /// (#145): one `global_index` lookup, `Some` only when the slot
+    /// currently holds a value — exactly the condition under which
+    /// `vm_root_info` resolves a name as `RootKind::Global` (a
+    /// declared but unassigned slot still falls through to
+    /// imported/builtin/undefined resolution in the generic paths).
+    fn vm_global_assigned_slot(&self, fi: usize, name: &str) -> Option<usize> {
+        let module_id = self.vm_frames[fi].module_id;
+        let env = &self.modules[module_id];
+        env.global_index.get(name).copied().filter(|&slot| {
+            env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
+        })
+    }
+
+    /// One step of a place read from an already-resolved base value:
+    /// index segments use `index_value`, key segments use
+    /// module-export lookup on modules and `get_attribute_ctx`
+    /// elsewhere — exactly the per-segment behavior of the former
+    /// `vm_read_place` loop.
+    fn vm_step_segment(&mut self, base: &Value, seg: &SegView<'_>, line: usize) -> IResult<Value> {
+        match seg {
+            SegView::Index(v) => index_value(base, v, line),
+            SegView::Key(k) => match base {
+                Value::Module(mv) => {
+                    let mv = mv.clone();
+                    self.module_export_value(&mv, k, line)
+                }
+                _ => self.get_attribute_ctx(base, k, line),
+            },
         }
     }
 
-    fn vm_read_segments_local(
+    /// Walk resolved segments starting from a borrowed base (#145):
+    /// the base itself is cloned only for an empty segment list;
+    /// otherwise each step produces the owned next value directly, so
+    /// a segmented read no longer clones the whole root first.
+    fn vm_walk_segments_ref(
         &mut self,
-        fi: usize,
         root: &Value,
-        segments: &[SegmentDesc],
+        segments: &SegViews<'_>,
         line: usize,
     ) -> IResult<Value> {
-        let mut cur = root.clone();
-        for seg in segments {
-            cur = match seg {
-                SegmentDesc::Index(r) => {
-                    let key = self.reg_get(fi, *r as u32)?;
-                    index_value(&cur, &key, line)?
-                }
-                SegmentDesc::Key(k) => match &cur {
-                    Value::Module(mv) => {
-                        let mv = mv.clone();
-                        self.module_export_value(&mv, k, line)?
-                    }
-                    _ => self.get_attribute_ctx(&cur, k, line)?,
-                },
-            };
+        if segments.is_empty() {
+            return Ok(root.clone());
+        }
+        let mut cur = self.vm_step_segment(root, segments.get(0), line)?;
+        for i in 1..segments.len() {
+            cur = self.vm_step_segment(&cur, segments.get(i), line)?;
         }
         Ok(cur)
     }
 
+    /// Walk resolved segments starting from an already-cloned base
+    /// (#145, module-global compound assignment): the owned base is
+    /// returned as-is for an empty segment list instead of cloned again.
+    fn vm_walk_segments_owned(
+        &mut self,
+        mut cur: Value,
+        segments: &SegViews<'_>,
+        line: usize,
+    ) -> IResult<Value> {
+        for i in 0..segments.len() {
+            cur = self.vm_step_segment(&cur, segments.get(i), line)?;
+        }
+        Ok(cur)
+    }
+
+    fn vm_place_seg_view<'a>(&self, fi: usize, seg: &'a SegmentDesc) -> IResult<SegView<'a>> {
+        Ok(match seg {
+            SegmentDesc::Key(k) => SegView::Key(k.as_str()),
+            SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
+        })
+    }
+
     fn vm_place_seg_views<'a>(&self, fi: usize, desc: &'a PlaceDesc) -> IResult<SegViews<'a>> {
-        if desc.segments.len() <= 8 {
-            let mut buf: [Option<SegView<'_>>; 8] = std::array::from_fn(|_| None);
-            for (i, seg) in desc.segments.iter().enumerate() {
-                buf[i] = Some(match seg {
-                    SegmentDesc::Key(k) => SegView::Key(k.as_str()),
-                    SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
-                });
+        // Empty/one/two-segment places (#145) carry only the views
+        // they use — no 8-slot stack array is initialized for the
+        // dominant `xs.method()`, `s[0] = …`, and `m.k = …` shapes.
+        // Three to eight segments keep the reused stack buffer;
+        // longer paths heap-allocate. Index registers are read in
+        // `SegmentDesc` order in every arm, before any root read or
+        // mutation.
+        match desc.segments.len() {
+            0 => Ok(SegViews::Empty),
+            1 => Ok(SegViews::One(self.vm_place_seg_view(fi, &desc.segments[0])?)),
+            2 => {
+                let first = self.vm_place_seg_view(fi, &desc.segments[0])?;
+                let second = self.vm_place_seg_view(fi, &desc.segments[1])?;
+                Ok(SegViews::Two(first, second))
             }
-            return Ok(SegViews::Stack { buf, len: desc.segments.len() });
+            len if len <= 8 => {
+                let mut buf: [Option<SegView<'_>>; 8] = std::array::from_fn(|_| None);
+                for (i, seg) in desc.segments.iter().enumerate() {
+                    buf[i] = Some(self.vm_place_seg_view(fi, seg)?);
+                }
+                Ok(SegViews::Stack { buf, len: desc.segments.len() })
+            }
+            _ => {
+                let mut segments = Vec::with_capacity(desc.segments.len());
+                for seg in &desc.segments {
+                    segments.push(self.vm_place_seg_view(fi, seg)?);
+                }
+                Ok(SegViews::Heap(segments))
+            }
         }
-        let mut segments = Vec::with_capacity(desc.segments.len());
-        for seg in &desc.segments {
-            segments.push(match seg {
-                SegmentDesc::Key(k) => SegView::Key(k.as_str()),
-                SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
-            });
-        }
-        Ok(SegViews::Heap(segments))
     }
 
     fn vm_read_place(
@@ -4774,20 +5176,30 @@ impl Interpreter {
         segments: &SegViews<'_>,
         line: usize,
     ) -> IResult<Value> {
-        let mut cur = Self::vm_read_root(info, line)?;
-        for i in 0..segments.len() {
-            cur = match segments.get(i) {
-                SegView::Index(v) => index_value(&cur, v, line)?,
-                SegView::Key(k) => match &cur {
-                    Value::Module(mv) => {
-                        let mv = mv.clone();
-                        self.module_export_value(&mv, k, line)?
-                    }
-                    _ => self.get_attribute_ctx(&cur, k, line)?,
-                },
-            };
-        }
-        Ok(cur)
+        // Root-kind errors are the former `vm_read_root` ones, but a
+        // valid root is borrowed for the walk (#145) instead of
+        // cloned first: segmented reads clone only the values the
+        // steps produce.
+        let root = match info.kind {
+            RootKind::Local
+            | RootKind::Captured
+            | RootKind::Global
+            | RootKind::Imported
+            | RootKind::BuiltinOnly => info.value.as_ref().ok_or_else(|| {
+                err_kind(line, "undefined", format!("undefined variable '{}'", info.name))
+            })?,
+            RootKind::LocalUninitialized | RootKind::CapturedUninitialized => {
+                return Err(uninitialized_error(line, info.name))
+            }
+            RootKind::Undefined => {
+                return Err(err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", info.name),
+                ))
+            }
+        };
+        self.vm_walk_segments_ref(root, segments, line)
     }
 
     /// Take the mutable root value for a place mutation (#98). The
@@ -4843,23 +5255,6 @@ impl Interpreter {
         }
     }
 
-    fn vm_root_is_builtin_only<'a>(&self, fi: usize, root: &'a RootRef) -> Option<&'a str> {
-        match root {
-            RootRef::Local(_) | RootRef::Capture(_) => None,
-            RootRef::Name(name) => {
-                let module_id = self.vm_frames[fi].module_id;
-                let env = &self.modules[module_id];
-                if env.global_get(name).is_some() || env.imports.contains_key(name) {
-                    None
-                } else if is_builtin(name) {
-                    Some(name.as_str())
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
     fn vm_put_root(&mut self, fi: usize, storage: &RootStorage, value: Value) {
         match storage {
             RootStorage::Local(slot) => {
@@ -4909,12 +5304,32 @@ impl Interpreter {
                 }
             };
             let result = (|| -> IResult<()> {
-                let computed = if let Some(bop) = meta.op {
-                    let old = self.vm_read_segments_local(fi, &root, &meta.place.segments, line)?;
-                    apply_binary(bop, &old, &rhs, line)?
-                } else {
-                    rhs
-                };
+                // Compound updates (#145): resolve the segment views
+                // once — index registers in order, after the
+                // uninitialized-local check above — walk the old value
+                // from the borrowed root, apply, then descend/set
+                // reusing the same views instead of re-reading the
+                // index registers a second time. `old` is scoped to
+                // the computed block so no alias survives into the
+                // mutation. Plain updates keep the former flow below
+                // (index registers read during descend, once).
+                if let Some(bop) = meta.op {
+                    let segments = self.vm_place_seg_views(fi, &meta.place)?;
+                    let computed = {
+                        let old = self.vm_walk_segments_ref(&root, &segments, line)?;
+                        apply_binary(bop, &old, &rhs, line)?
+                    };
+                    if segments.is_empty() {
+                        return Err(err_kind(line, "value", "invalid assignment target"));
+                    }
+                    let last = segments.len() - 1;
+                    let mut parent: &mut Value = &mut root;
+                    for i in 0..last {
+                        parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
+                    }
+                    return set_final(parent, segments.get(last).seg_ref(), computed, line);
+                }
+                let computed = rhs;
                 if meta.place.segments.is_empty() {
                     return Err(err_kind(line, "value", "invalid assignment target"));
                 }
@@ -4944,6 +5359,101 @@ impl Interpreter {
             self.vm_frames[fi].registers[slot] = Some(root);
             return result;
         }
+        // Fast path for module-global-rooted place updates (#145):
+        // `name` resolves to an assigned global slot (one lookup via
+        // `vm_global_assigned_slot`; an unassigned/missing/imported/
+        // builtin name falls through to the generic path below with
+        // its exact errors). Segment views are built first (index
+        // registers in order), mirroring the generic path. Compound
+        // updates read the old value from a single clone of the
+        // current slot, apply, then take the current slot value and
+        // mutate it — the same take-after-read flow as
+        // `vm_mutate_root`, so a value reassigned by a host getter
+        // during the read is the one mutated. Plain updates take the
+        // slot directly. Empty segments keep the generic
+        // invalid-target errors (after the compound read/apply,
+        // before any mutation).
+        if let RootRef::Name(global_name) = &meta.place.root {
+            if let Some(slot) = self.vm_global_assigned_slot(fi, global_name) {
+                let module_id = self.vm_frames[fi].module_id;
+                let segments = self.vm_place_seg_views(fi, &meta.place)?;
+                if let Some(bop) = meta.op {
+                    let computed = {
+                        let base = self.modules[module_id]
+                            .global_slots
+                            .get(slot)
+                            .and_then(|v| v.clone())
+                            .ok_or_else(|| {
+                                err_kind(
+                                    line,
+                                    "undefined",
+                                    format!("undefined variable '{}'", global_name),
+                                )
+                            })?;
+                        let old = self.vm_walk_segments_owned(base, &segments, line)?;
+                        apply_binary(bop, &old, &rhs, line)?
+                    };
+                    if segments.is_empty() {
+                        return Err(err_kind(line, "value", "invalid assignment target"));
+                    }
+                    let mut root = match self.modules[module_id]
+                        .global_slots
+                        .get_mut(slot)
+                        .and_then(|v| v.take())
+                    {
+                        Some(v) => v,
+                        None => {
+                            return Err(err_kind(
+                                line,
+                                "undefined",
+                                format!("undefined variable '{}'", global_name),
+                            ))
+                        }
+                    };
+                    let result = (|| -> IResult<()> {
+                        let last = segments.len() - 1;
+                        let mut parent: &mut Value = &mut root;
+                        for i in 0..last {
+                            parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
+                        }
+                        set_final(parent, segments.get(last).seg_ref(), computed, line)
+                    })();
+                    if slot < self.modules[module_id].global_slots.len() {
+                        self.modules[module_id].global_slots[slot] = Some(root);
+                    }
+                    return result;
+                }
+                if segments.is_empty() {
+                    return Err(err_kind(line, "value", "invalid assignment target"));
+                }
+                let mut root = match self.modules[module_id]
+                    .global_slots
+                    .get_mut(slot)
+                    .and_then(|v| v.take())
+                {
+                    Some(v) => v,
+                    None => {
+                        return Err(err_kind(
+                            line,
+                            "undefined",
+                            format!("undefined variable '{}'", global_name),
+                        ))
+                    }
+                };
+                let result = (|| -> IResult<()> {
+                    let last = segments.len() - 1;
+                    let mut parent: &mut Value = &mut root;
+                    for i in 0..last {
+                        parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
+                    }
+                    set_final(parent, segments.get(last).seg_ref(), rhs, line)
+                })();
+                if slot < self.modules[module_id].global_slots.len() {
+                    self.modules[module_id].global_slots[slot] = Some(root);
+                }
+                return result;
+            }
+        }
         // Resolve the root once (#98): `info` serves the compound read,
         // its borrowed name/kind/storage (`meta_root`) serve the
         // mutation, and the cloned root value is dropped before mutating
@@ -4953,8 +5463,12 @@ impl Interpreter {
         let info = self.vm_root_info(fi, proto, &meta.place.root);
         let segments = self.vm_place_seg_views(fi, &meta.place)?;
         if let Some(bop) = meta.op {
-            if let Some(name) = self.vm_root_is_builtin_only(fi, &meta.place.root) {
-                return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
+            // `info.kind` already encodes the builtin-only case from
+            // the single root resolution above (`is_builtin` is
+            // exactly `builtin_static(name).is_some()`), so the
+            // former second global/imports lookup is unnecessary (#145).
+            if info.kind == RootKind::BuiltinOnly {
+                return Err(err_kind(line, "undefined", format!("undefined variable '{}'", info.name)));
             }
             let old = self.vm_read_place(&info, &segments, line)?;
             let computed = apply_binary(bop, &old, &rhs, line)?;
@@ -5425,6 +5939,142 @@ impl Interpreter {
                         self.vm_store_dest(fi, dest, out);
                         return Ok(());
                     }
+                    // Fast path for a bare module-global binding (#145):
+                    // the exact analogue of the local path above for
+                    // top-level receivers such as `xs.append(i)` at
+                    // module scope. The assigned-slot check is a
+                    // read-only name lookup done before argument
+                    // evaluation (arguments may reassign the global,
+                    // and the post-argument recheck below then reads
+                    // the current value, exactly as the generic path
+                    // resolves the root after evaluating arguments).
+                    // Unassigned/missing/imported/builtin names never
+                    // enter: no argument has been evaluated yet, so
+                    // they fall through to the generic dispatch with
+                    // unchanged evaluation order and errors.
+                    if let RootRef::Name(global_name) = &place.root {
+                        let module_id = self.vm_frames[fi].module_id;
+                        if let Some(slot) = self.vm_global_assigned_slot(fi, global_name) {
+                            let argc = meta.args.len();
+                            let mut stack = [Value::None, Value::None, Value::None, Value::None];
+                            let args_vec;
+                            let args_slice: &[Value] = if argc <= 4 {
+                                for i in 0..argc {
+                                    stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
+                                }
+                                &stack[..argc]
+                            } else {
+                                let mut v = Vec::with_capacity(argc);
+                                for arg in &meta.args {
+                                    v.push(self.vm_arg_value(fi, proto, arg, line)?);
+                                }
+                                args_vec = v;
+                                &args_vec
+                            };
+                            // Arguments evaluated: the slot mapping is
+                            // stable, but if the value vanished (module
+                            // reset during a nested call), hand the
+                            // already-evaluated arguments to the generic
+                            // path instead of re-evaluating them.
+                            let still_global = self.modules[module_id]
+                                .global_index
+                                .get(global_name.as_str())
+                                .copied()
+                                == Some(slot)
+                                && self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref())
+                                    .is_some();
+                            if !still_global {
+                                return self.vm_method_call_inner(
+                                    fi,
+                                    proto,
+                                    meta,
+                                    dest,
+                                    line,
+                                    args_slice,
+                                    &[],
+                                );
+                            }
+                            // Classification reads the slot by reference
+                            // (no clone); each dispatch branch mirrors
+                            // the local fast path exactly: module/host/
+                            // channel values are cloned once for the
+                            // `&mut self` dispatch, mutating methods
+                            // borrow the slot mutably in place, and all
+                            // other methods run on one owned clone.
+                            let slot_kind_is_module = matches!(
+                                self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref()),
+                                Some(Value::Module(_))
+                            );
+                            if slot_kind_is_module && method != "copy" {
+                                let probe = self.modules[module_id].global_slots[slot]
+                                    .clone()
+                                    .expect("checked global slot");
+                                let out =
+                                    self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
+                                self.vm_store_dest(fi, dest, out);
+                                return Ok(());
+                            }
+                            let slot_is_host = matches!(
+                                self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref()),
+                                Some(Value::Host(_))
+                            );
+                            if slot_is_host && method != "copy" {
+                                let probe = self.modules[module_id].global_slots[slot]
+                                    .clone()
+                                    .expect("checked global slot");
+                                let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
+                                self.vm_store_dest(fi, dest, out);
+                                return Ok(());
+                            }
+                            let slot_is_channel = matches!(
+                                self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref()),
+                                Some(Value::Channel(_))
+                            );
+                            if slot_is_channel && method != "copy" {
+                                let probe = self.modules[module_id].global_slots[slot]
+                                    .clone()
+                                    .expect("checked global slot");
+                                let out = self.vm_channel_method(&probe, method, args_slice, line)?;
+                                self.vm_store_dest(fi, dest, out);
+                                return Ok(());
+                            }
+                            let slot_is_mutating = {
+                                let value = self.modules[module_id]
+                                    .global_slots
+                                    .get(slot)
+                                    .and_then(|v| v.as_ref())
+                                    .expect("checked global slot");
+                                Self::is_mutating_method(value, method)
+                            };
+                            if slot_is_mutating {
+                                let target = self.modules[module_id].global_slots[slot]
+                                    .as_mut()
+                                    .expect("checked global slot");
+                                let out = call_method_on_value(target, method, args_slice, line)?;
+                                self.vm_store_dest(fi, dest, out);
+                                return Ok(());
+                            }
+                            let mut owned = self.modules[module_id].global_slots[slot]
+                                .clone()
+                                .expect("checked global slot");
+                            self.register_cell_value(&owned);
+                            let out = call_method_on_value(&mut owned, method, args_slice, line)?;
+                            self.vm_store_dest(fi, dest, out);
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
@@ -5544,15 +6194,17 @@ impl Interpreter {
                     return Ok(());
                 }
                 // Mutating COW methods on a place.
-                if let Ok(rv) = Self::vm_read_root(&info, line) {
-                    if let Value::Module(mv) = rv {
-                        if let Some(SegView::Key(k)) = segments.first() {
-                            return Err(err_kind(
-                                line,
-                                "immutable",
-                                format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
-                            ));
-                        }
+                // `info.value` is the root itself (the receiver read
+                // above already succeeded, so it is present): borrow it
+                // for the module check instead of cloning the root a
+                // third time (#145).
+                if let Some(Value::Module(mv)) = &info.value {
+                    if let Some(SegView::Key(k)) = segments.first() {
+                        return Err(err_kind(
+                            line,
+                            "immutable",
+                            format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
+                        ));
                     }
                 }
                 // Drop both root-value clones before mutating so no alias
@@ -5673,15 +6325,17 @@ impl Interpreter {
                         ));
                     }
                 };
-                if let Ok(rv) = Self::vm_read_root(&info, line) {
-                    if let Value::Module(mv) = rv {
-                        if let Some(SegView::Key(k)) = segments.first() {
-                            return Err(err_kind(
-                                line,
-                                "immutable",
-                                format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
-                            ));
-                        }
+                // `info.value` is the root itself (the receiver read
+                // above already succeeded, so it is present): borrow it
+                // for the module check instead of cloning the root a
+                // third time (#145).
+                if let Some(Value::Module(mv)) = &info.value {
+                    if let Some(SegView::Key(k)) = segments.first() {
+                        return Err(err_kind(
+                            line,
+                            "immutable",
+                            format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, k),
+                        ));
                     }
                 }
                 if info.kind == RootKind::Imported {
@@ -5790,6 +6444,7 @@ mod tests {
             ip: 0,
             last_ip: 0,
             registers,
+            loop_states: Vec::new(),
             captures: Captures::Empty,
             bound_params,
             try_states,
@@ -5903,6 +6558,18 @@ mod tests {
         let mut interp = Interpreter::new();
         let mut frame = pooled_frame(4, 2, 1);
         frame.registers[0] = Some(Value::Bool(true));
+        frame.loop_states = vec![
+            None,
+            Some(LoopState::Range {
+                cur: 3,
+                step: -1,
+                remaining: 2,
+            }),
+            Some(LoopState::Iter {
+                kind: LoopIterKind::List,
+                idx: 1,
+            }),
+        ];
         frame.bound_params[0] = true;
         frame.caught_error = Some(Value::Bool(true));
         frame.captures = Captures::One(Some(Value::Bool(true)));
@@ -5910,6 +6577,10 @@ mod tests {
 
         let pooled = interp.vm_frame_pool.last().expect("frame pooled");
         assert!(pooled.registers.iter().all(Option::is_none));
+        assert!(
+            pooled.loop_states.iter().all(Option::is_none),
+            "raw loop state must not survive into the pool (#143)"
+        );
         assert!(pooled.bound_params.is_empty());
         assert!(pooled.try_states.is_empty());
         assert!(pooled.captures.is_empty());
@@ -5931,6 +6602,7 @@ mod tests {
         );
         assert_eq!(frame.registers.len(), 2);
         assert!(frame.registers.iter().all(Option::is_none));
+        assert!(frame.loop_states.iter().all(Option::is_none));
         assert_eq!(frame.bound_params, vec![false, false]);
         assert_eq!(frame.try_states.len(), 1);
     }

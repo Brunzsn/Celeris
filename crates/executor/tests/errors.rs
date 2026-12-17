@@ -453,17 +453,17 @@ fn throw_other_values_is_a_type_error() {
 #[test]
 fn uncaught_throw_carries_user_kind_and_throw_line() {
     let error = failure("throw \"boom\"");
-    assert_eq!(error.kind, "user");
-    assert_eq!(error.msg, "boom");
-    assert_eq!(error.line, 1);
+    assert_eq!(error.kind(), "user");
+    assert_eq!(error.msg(), "boom");
+    assert_eq!(error.line(), 1);
 }
 
 #[test]
 fn runtime_error_carries_line_kind_and_message() {
     let error = failure("x = 1\ny = 1 / 0");
-    assert_eq!(error.kind, "zero_division");
-    assert_eq!(error.msg, "division by zero");
-    assert_eq!(error.line, 2);
+    assert_eq!(error.kind(), "zero_division");
+    assert_eq!(error.msg(), "division by zero");
+    assert_eq!(error.line(), 2);
     assert_eq!(format!("{}", error), "line 2: division by zero");
 }
 
@@ -489,16 +489,16 @@ fn catch_binding_at_top_level_persists() {
 fn try_requires_catch_or_finally() {
     let error = failure("try { print(1) }");
     assert!(
-        error.msg.contains("expected 'catch' or 'finally' after try block"),
+        error.msg().contains("expected 'catch' or 'finally' after try block"),
         "msg: {}",
-        error.msg
+        error.msg()
     );
 }
 
 #[test]
 fn catch_requires_a_block() {
     let error = failure("try { print(1) } catch");
-    assert!(error.msg.contains("expected '{'"), "msg: {}", error.msg);
+    assert!(error.msg().contains("expected '{'"), "msg: {}", error.msg());
 }
 
 #[test]
@@ -514,5 +514,5 @@ fn parse_errors_are_not_catchable_at_the_interpreter_level() {
     // so the surrounding try never executes.
     let source = "try { x = } catch e { print(\"caught\") }";
     let error = failure(source);
-    assert!(error.msg.contains("expected expression"), "msg: {}", error.msg);
+    assert!(error.msg().contains("expected expression"), "msg: {}", error.msg());
 }

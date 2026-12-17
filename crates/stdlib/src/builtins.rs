@@ -255,7 +255,7 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
         "length" => {
             arity("length()", args, &[1], line)?;
             let n = match &args[0] {
-                Value::Str(s) => s.chars().count(),
+                Value::Str(s) => s.char_len(),
                 Value::Bytes(data) => data.len(),
                 Value::List(items) => items.len(),
                 Value::Map(pairs) => pairs.len(),
@@ -613,8 +613,19 @@ mod tests {
         }
         // Arity error path is unchanged.
         let err = call_builtin("type", &[], 7, &[]).unwrap_err();
-        assert_eq!(err.kind, "arity");
-        assert_eq!(err.line, 7);
+        assert_eq!(err.kind(), "arity");
+        assert_eq!(err.line(), 7);
+    }
+
+    #[test]
+    fn length_builtin_uses_cached_scalar_counts() {
+        // #147: builtin length() reads the payload's cached scalar
+        // count (byte length for ASCII), exact for Unicode scalars.
+        assert_eq!(call_builtin("length", &[Value::str("")], 1, &[]).unwrap(), Value::int(0));
+        assert_eq!(call_builtin("length", &[Value::str("héllo")], 1, &[]).unwrap(), Value::int(5));
+        assert_eq!(call_builtin("length", &[Value::str_owned("a".repeat(100))], 1, &[]).unwrap(), Value::int(100));
+        assert_eq!(call_builtin("length", &[Value::str_owned("é".repeat(100))], 1, &[]).unwrap(), Value::int(100));
+        assert_eq!(call_builtin("length", &[Value::str("e\u{301}x")], 1, &[]).unwrap(), Value::int(3));
     }
 
     #[test]
@@ -626,23 +637,23 @@ mod tests {
         assert_eq!(call_builtin("boolean", &[task()], 1, &[]).unwrap(), Value::Bool(true));
         assert_eq!(call_builtin("boolean", &[channel()], 1, &[]).unwrap(), Value::Bool(true));
         let e = call_builtin("length", &[task()], 1, &[]).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("type", "length() of <task> (type task)"));
+        assert_eq!((e.kind(), e.msg()), ("type", "length() of <task> (type task)"));
         let e = call_builtin("length", &[channel()], 1, &[]).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("type", "length() of <channel> (type channel)"));
+        assert_eq!((e.kind(), e.msg()), ("type", "length() of <channel> (type channel)"));
         let e = call_builtin("integer", &[task()], 1, &[]).unwrap_err();
-        assert_eq!(e.msg, "cannot convert task to integer");
+        assert_eq!(e.msg(), "cannot convert task to integer");
         let e = call_builtin("float", &[channel()], 1, &[]).unwrap_err();
-        assert_eq!(e.msg, "cannot convert channel to float");
+        assert_eq!(e.msg(), "cannot convert channel to float");
         let e = call_builtin("bytes", &[task()], 1, &[]).unwrap_err();
-        assert_eq!(e.msg, "cannot convert task to bytes");
+        assert_eq!(e.msg(), "cannot convert task to bytes");
         let e = call_builtin("abs", &[channel()], 1, &[]).unwrap_err();
-        assert_eq!(e.msg, "abs() argument must be a number, got channel");
+        assert_eq!(e.msg(), "abs() argument must be a number, got channel");
         let e = call_builtin("enumerate", &[task()], 1, &[]).unwrap_err();
-        assert_eq!(e.msg, "enumerate() expects a list, string, map or bytes, got task");
+        assert_eq!(e.msg(), "enumerate() expects a list, string, map or bytes, got task");
         let e = call_builtin("min", &[task(), Value::int(1)], 1, &[]).unwrap_err();
-        assert_eq!(e.msg, "cannot compare number and task");
+        assert_eq!(e.msg(), "cannot compare number and task");
         let e = call_builtin("max", &[Value::int(1), channel()], 1, &[]).unwrap_err();
-        assert_eq!(e.msg, "cannot compare channel and number");
+        assert_eq!(e.msg(), "cannot compare channel and number");
     }
 
     #[test]
@@ -718,7 +729,7 @@ mod tests {
         // reaches the flush.
         stdio.fail_write = true;
         let e = call_builtin_with_stdio("print", &[Value::int(1)], 7, &[], &mut stdio).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("io", "print() failed: boom"));
+        assert_eq!((e.kind(), e.msg()), ("io", "print() failed: boom"));
         assert_eq!(stdio.flushes, 2);
     }
 
@@ -800,7 +811,7 @@ mod tests {
     fn range_errors_exact() {
         let err = |args: &[Value]| {
             let e = call_builtin("range", args, 7, &[]).unwrap_err();
-            (e.kind, e.msg, e.line)
+            e.into_parts()
         };
         assert_eq!(
             err(&[]),

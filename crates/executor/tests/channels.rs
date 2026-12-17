@@ -814,8 +814,8 @@ fn root_uncaught_channel_error_keeps_kind_and_message() {
     let err: RuntimeError = interp
         .run_repl(&stmts)
         .expect_err("script should fail");
-    assert_eq!(err.kind, "channel");
-    assert_eq!(err.msg, "send on closed channel");
+    assert_eq!(err.kind(), "channel");
+    assert_eq!(err.msg(), "send on closed channel");
 }
 
 // ---- failing-restore Transfer host (B2) ---------------------------------------
@@ -998,8 +998,8 @@ fn waiting_on_empty_open_channel_deadlocks_without_spinning() {
     let err: RuntimeError = interp
         .run_repl(&stmts)
         .expect_err("script should fail");
-    assert_eq!(err.kind, "task");
-    assert_eq!(err.msg, "deadlock: no ready tasks");
+    assert_eq!(err.kind(), "task");
+    assert_eq!(err.msg(), "deadlock: no ready tasks");
 }
 
 #[test]
@@ -1030,8 +1030,8 @@ await tasks[0]
     let err: RuntimeError = interp
         .run_repl(&stmts)
         .expect_err("script should fail");
-    assert_eq!(err.kind, "task");
-    assert_eq!(err.msg, "deadlock: no ready tasks");
+    assert_eq!(err.kind(), "task");
+    assert_eq!(err.msg(), "deadlock: no ready tasks");
 }
 
 #[test]

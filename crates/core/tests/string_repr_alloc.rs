@@ -1,26 +1,29 @@
-//! Allocation-counting evidence for the Rc<str> string representation
-//! (#91), in its own test binary so the counting global allocator
-//! below only measures this file's calls. This binary contains a
-//! single test, so no sibling test can allocate between snapshots.
+//! Allocation-counting evidence for the Rc<StrVal> string
+//! representation (#91, #147), in its own test binary so the counting
+//! global allocator below only measures this file's calls. This
+//! binary contains a single test, so no sibling test can allocate
+//! between snapshots.
 //!
-//! Expected counts under Rc<str>:
-//! - Value::str(&str) from a borrowed slice: 1 allocation (the Rc<str>
-//!   box with its bytes inline), including the empty string.
+//! Expected counts under Rc<StrVal> (inline <= 16 bytes / heap form):
+//! - Value::str(&str) from a borrowed slice: 1 allocation (the
+//!   Rc<StrVal> box with its bytes inline) at inline size, including
+//!   the empty string; 2 allocations (heap bytes copy + box) for
+//!   long borrowed slices -- the measured #147 trade-off for cached
+//!   is_ascii/char-count metadata in the payload.
 //! - Value::str_owned(String): 2 allocations (the caller's buffer,
-//!   built inside the measured window, plus the Rc<str> box copied
-//!   from its slice) -- the same count as the former String buffer +
-//!   Rc<String> box, with no extra shrink copy.
+//!   built inside the measured window, plus the Rc<StrVal> box) at
+//!   any size -- short buffers are copied inline then freed, long
+//!   buffers move with no copy/shrink; a pre-built buffer costs
+//!   only the box (1), as under Rc<str>.
 //! - String indexing (ASCII fast path, scalar walk, and from-end):
-//!   1 allocation per indexed char (the char's byte range is copied
-//!   straight from the source slice; formerly char.to_string() plus
-//!   the box was 2).
-//! - Step-1 string slices: 1 allocation (source slice -> Rc<str> box).
-//! - Warmed static type_name_value(): 0 allocations (interned Rc<str>
-//!   clone is a refcount bump).
-//! - size_of::<Value>() is 24 bytes on 64-bit targets both before and
-//!   after #91 (measured): the fat Rc<str> payload (16 bytes) still
-//!   fits the enum's existing 24-byte payload slot, so the
-//  representation change costs no Value-size growth.
+//!   1 allocation per indexed char (inline in the box).
+//! - Step-1 string slices: 1 allocation at inline size.
+//! - Warmed static type_name_value(): 0 allocations (interned
+//!   Rc<StrVal> clone is a refcount bump).
+//! - Cached char_len: 0 allocations on every call after creation.
+//! - size_of::<Value>() is 24 bytes on 64-bit targets before and
+//!   after (#91/#147, measured and asserted below): the thin
+//!   Rc<StrVal> payload fits the enum's existing slot.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -121,7 +124,14 @@ fn rc_str_representation_allocation_counts() {
     assert_eq!(
         std::mem::size_of::<Value>(),
         24,
-        "Value size must stay 24 bytes under Rc<str> (no size regression)"
+        "Value size must stay 24 bytes under Rc<StrVal> (no size regression)"
+    );
+    println!("size_of::<StrVal>()={}", std::mem::size_of::<levitas_core::value::StrVal>());
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        std::mem::size_of::<levitas_core::value::StrVal>(),
+        40,
+        "StrVal payload size measured for #147 (text storage + packed metadata)"
     );
 
     let text = Value::str("aé€\u{1f600}b");
@@ -136,8 +146,8 @@ fn rc_str_representation_allocation_counts() {
     black_box(Value::int(1).type_name_value());
     black_box(Value::str("warm").type_name_value());
 
-    // Sanity: the counter really counts -- Value::str(&str) is the
-    // single Rc<str> allocation (1 alloc, 0 reallocs).
+    // Sanity: the counter really counts -- Value::str(&str) at
+    // inline size is the single Rc<StrVal> allocation (1 alloc).
     let (s, _) = measure(|| Value::str("probe"));
     check("probe Value::str(&str)", &s, 1);
 
@@ -159,6 +169,36 @@ fn rc_str_representation_allocation_counts() {
     check("Value::str_owned(String)", &s, 2);
     assert_eq!(r, Value::str_owned(owned_source));
     drop(r);
+
+    // Long borrowed slice (heap form, #147): heap copy + box = 2.
+    // This is the one measured allocation-count increase versus
+    // Rc<str> (1 at every size); common short creation stays at 1.
+    let long = "a".repeat(512);
+    let (s, r) = measure(|| Value::str(long.as_str()));
+    check("Value::str(long borrowed)", &s, 2);
+    assert_eq!(r.as_str().unwrap(), long.as_str());
+    drop(r);
+
+    // Pre-built owned buffer, long form: the buffer moves into the
+    // payload, so only the box allocates (1) -- same count as the
+    // Rc<str> copy under #91.
+    let owned_long = long.clone();
+    let (s, r) = measure(|| Value::str_owned(owned_long));
+    check("Value::str_owned(long prebuilt)", &s, 1);
+    drop(r);
+
+    // Cached scalar count (#147): repeated char_len on a long
+    // non-ASCII payload allocates nothing (counted once, cached).
+    let uni = Value::str_owned("é".repeat(64));
+    let (s, n) = measure(|| {
+        let mut total = 0usize;
+        for _ in 0..1000 {
+            total += match &uni { Value::Str(v) => v.char_len(), other => panic!("expected string, got {other:?}") };
+        }
+        total
+    });
+    check("char_len x1000 cached", &s, 0);
+    assert_eq!(n, 64_000);
 
     // String indexing: 1 allocation per char on every path.
     let (s, r) = measure(|| index_value(&text, &Value::int(0), 1).unwrap());

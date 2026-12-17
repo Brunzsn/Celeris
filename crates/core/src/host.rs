@@ -93,7 +93,8 @@ impl std::error::Error for HostError {}
 
 impl From<crate::error::RuntimeError> for HostError {
     fn from(e: crate::error::RuntimeError) -> Self {
-        HostError::new(e.kind, e.msg)
+        let (kind, msg, _line) = e.into_parts();
+        HostError::new(kind, msg)
     }
 }
 
@@ -928,7 +929,7 @@ impl Value {
     }
     pub fn as_str(&self) -> Result<&str, HostError> {
         match self {
-            Value::Str(s) => Ok(&**s),
+            Value::Str(s) => Ok(s.as_str()),
             other => Err(expected_err("string", other)),
         }
     }

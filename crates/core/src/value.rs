@@ -762,12 +762,183 @@ impl fmt::Debug for ChannelVal {
     }
 }
 
+/// Inline byte capacity of a short `StrVal` (#147): strings up to
+/// this many bytes live inside the `Rc<StrVal>` allocation itself,
+/// so constructing them (the common case: literals, identifiers,
+/// map keys, single indexed chars, split pieces, short slices)
+/// stays exactly one allocation, as it was under `Rc<str>` (#91).
+/// Longer strings keep their bytes in one heap `String` buffer.
+const STR_INLINE_CAP: usize = 16;
+
+/// Text storage of a `StrVal` (#147): inline bytes for short strings,
+/// one heap `String` for longer ones. The heap buffer is moved, never
+/// copied or shrunk, when an owned `String` becomes a string value,
+/// so `Value::str_owned` construction counts do not regress.
+enum StrText {
+    Inline { buf: [u8; STR_INLINE_CAP], len: u8 },
+    Heap(String),
+}
+
+/// Packed-metadata flag (#147): the top bit of `StrVal::meta` is set
+/// iff the text is ASCII. Byte and scalar lengths can never reach
+/// the top bit (each scalar is at least one byte of a real
+/// allocation), so the remaining bits safely hold a cached scalar
+/// count for non-ASCII text.
+const STR_ASCII_BIT: usize = 1 << (usize::BITS - 1);
+
+/// String payload with cached metadata (#147): `is_ascii` is computed
+/// once at construction and the Unicode scalar count is cached
+/// lazily on first use, so ASCII indexing is O(1) per access,
+/// `length` is O(1) for ASCII strings and amortized O(1) (one
+/// counting pass, then cached in the shared payload) for non-ASCII
+/// strings, and ASCII slicing/`find` never rescan a prefix to
+/// convert byte offsets to scalar offsets. The payload is immutable
+/// text plus this interior cache; every clone shares one cache.
+///
+/// `Deref<Target = str>` keeps the former `Rc<str>` access patterns
+/// (`&**s`, `s.len()` = byte length, `s.as_bytes()`, ...) working
+/// unchanged at call sites. For #146 (per-char caching): a cached
+/// character is a cloned `Rc<StrVal>` built once via
+/// `StrVal::from_borrowed` -- `Value::Str(cached.clone())` then
+/// allocates nothing per indexed char.
+pub struct StrVal {
+    text: StrText,
+    meta: StdCell<usize>,
+}
+
+impl StrVal {
+    /// String payload from a borrowed slice: one allocation when the
+    /// slice fits inline (<= 16 bytes), otherwise a heap copy plus
+    /// the payload box (2 allocations; see `Value::str`).
+    pub fn from_borrowed(s: &str) -> StrVal {
+        let meta = if s.is_ascii() { STR_ASCII_BIT } else { 0 };
+        let text = if s.len() <= STR_INLINE_CAP {
+            let mut buf = [0u8; STR_INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            StrText::Inline { buf, len: s.len() as u8 }
+        } else {
+            StrText::Heap(String::from(s))
+        };
+        StrVal { text, meta: StdCell::new(meta) }
+    }
+
+    /// String payload from an owned `String`: no copy and no shrink
+    /// realloc -- short buffers are copied inline (<= 16 bytes) and
+    /// dropped, long buffers move into the heap variant as-is.
+    pub fn from_owned(s: String) -> StrVal {
+        let meta = if s.is_ascii() { STR_ASCII_BIT } else { 0 };
+        let text = if s.len() <= STR_INLINE_CAP {
+            let mut buf = [0u8; STR_INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            StrText::Inline { buf, len: s.len() as u8 }
+        } else {
+            StrText::Heap(s)
+        };
+        StrVal { text, meta: StdCell::new(meta) }
+    }
+
+    /// The full text.
+    pub fn as_str(&self) -> &str {
+        match &self.text {
+            StrText::Inline { buf, len } => std::str::from_utf8(&buf[..*len as usize])
+                .expect("inline StrVal bytes are valid UTF-8 by construction"),
+            StrText::Heap(s) => s.as_str(),
+        }
+    }
+
+    /// Byte length of the text.
+    pub fn byte_len(&self) -> usize {
+        match &self.text {
+            StrText::Inline { len, .. } => *len as usize,
+            StrText::Heap(s) => s.len(),
+        }
+    }
+
+    /// Whether every byte is ASCII, cached at construction (#147).
+    pub fn is_ascii(&self) -> bool {
+        self.meta.get() & STR_ASCII_BIT != 0
+    }
+
+    /// Unicode scalar count: the byte length for ASCII text (O(1)),
+    /// otherwise counted once and cached in this shared payload.
+    pub fn char_len(&self) -> usize {
+        let meta = self.meta.get();
+        if meta & STR_ASCII_BIT != 0 {
+            return self.byte_len();
+        }
+        if meta != 0 {
+            return meta;
+        }
+        let count = self.as_str().chars().count();
+        // Non-ASCII text is non-empty, so count >= 1 and the packed
+        // slot (top bit clear) can hold it; 0 would read back as
+        // "unknown", so never store it.
+        if count != 0 {
+            self.meta.set(count);
+        }
+        count
+    }
+}
+
+impl std::ops::Deref for StrVal {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for StrVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+impl fmt::Display for StrVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for StrVal {
+    fn eq(&self, other: &StrVal) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+/// Lets the former `Rc<str>` comparison patterns (`&**s == "x"`,
+/// `&**s == key`) keep compiling against the new payload type.
+impl PartialEq<str> for StrVal {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl Eq for StrVal {}
+
+impl PartialOrd for StrVal {
+    fn partial_cmp(&self, other: &StrVal) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StrVal {
+    fn cmp(&self, other: &StrVal) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for StrVal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
     Bool(bool),
     Number(Number),
-    Str(Rc<str>),
+    Str(Rc<StrVal>),
     Bytes(Rc<Vec<u8>>),
     List(Rc<Vec<Value>>),
     /// Insertion-ordered map: pairs stay in first-insertion order, and that
@@ -814,25 +985,25 @@ thread_local! {
     // only with TypeName::Static payloads (the fifteen literals in
     // type_name_parts), so dynamic record/enum names are never
     // inserted and the map holds at most fifteen entries per thread.
-    // Thread-local because the cached Rc<str> payloads are not
+    // Thread-local because the cached Rc<StrVal> payloads are not
     // Send and Value itself is Rc-based (not Send/Sync): a cached
     // clone is only ever produced and consumed on the thread that
     // built it, each thread lazily builds (and at thread exit drops)
     // its own copies, and thread_local! gives that lazy per-thread
     // initialization with no unsafe and no Sync bound.
-    static STATIC_TYPE_NAME_STRINGS: RefCell<HashMap<&'static str, Rc<str>>> =
+    static STATIC_TYPE_NAME_STRINGS: RefCell<HashMap<&'static str, Rc<StrVal>>> =
         RefCell::new(HashMap::new());
 }
 
 /// The interned Value::Str for a static type label: the first call for
-/// a label builds its Rc<str> payload, later calls clone that Rc
+/// a label builds its Rc<StrVal> payload, later calls clone that Rc
 /// (a refcount bump, no allocation).
 fn interned_static_type_name(label: &'static str) -> Value {
     let payload = STATIC_TYPE_NAME_STRINGS.with(|cache| {
         cache
             .borrow_mut()
             .entry(label)
-            .or_insert_with(|| Rc::from(label))
+            .or_insert_with(|| Rc::new(StrVal::from_borrowed(label)))
             .clone()
     });
     Value::Str(payload)
@@ -902,16 +1073,22 @@ impl Value {
     pub fn number(n: Number) -> Value { Value::Number(n) }
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
     pub fn float(n: f64) -> Value { Value::Number(Number::Float(n)) }
-    /// String value from a borrowed slice (#91): exactly one allocation
-    /// (the `Rc<str>` box with its bytes inline); no separate `String`
-    /// buffer is built.
-    pub fn str(s: &str) -> Value { Value::Str(Rc::from(s)) }
-    /// String value from an already-owned `String` (#91): the caller's
-    /// buffer (already built, e.g. `format!`/`to_lowercase`) plus the
-    /// `Rc<str>` box copied from its slice, after which the buffer is
-    /// freed -- two allocations in total, the same count as the former
-    /// buffer + `Rc<String>` box, with no extra shrink copy.
-    pub fn str_owned(s: String) -> Value { Value::Str(Rc::from(s.as_str())) }
+    /// String value from a borrowed slice (#91, #147): short slices
+    /// (<= 16 bytes, the common case) cost exactly one allocation
+    /// (the `Rc<StrVal>` box with its bytes inline, as under
+    /// `Rc<str>`); longer slices cost two (a heap `String` copy plus
+    /// the box) -- the measured trade-off for carrying cached
+    /// `is_ascii`/char-count metadata in the payload. `is_ascii` is
+    /// computed once here so later indexing/length are O(1).
+    pub fn str(s: &str) -> Value { Value::Str(Rc::new(StrVal::from_borrowed(s))) }
+    /// String value from an already-owned `String` (#91, #147): the
+    /// caller's buffer (already built, e.g. `format!`/`to_lowercase`)
+    /// plus the `Rc<StrVal>` box -- two allocations in total when the
+    /// buffer is built in the measured window, exactly as under
+    /// `Rc<str>`, with no extra copy for long strings (the buffer
+    /// moves into the payload) and no shrink realloc. Short buffers
+    /// are copied inline into the box and then freed.
+    pub fn str_owned(s: String) -> Value { Value::Str(Rc::new(StrVal::from_owned(s))) }
     pub fn bytes(data: Vec<u8>) -> Value { Value::Bytes(Rc::new(data)) }
     pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
         Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
@@ -1852,7 +2029,7 @@ pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
 pub fn map_get_str<'a>(pairs: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
     pairs
         .iter()
-        .find(|(k, _)| matches!(k, Value::Str(s) if &**s == key))
+        .find(|(k, _)| matches!(k, Value::Str(s) if s.as_str() == key))
         .map(|(_, v)| v)
 }
 
@@ -1860,7 +2037,7 @@ pub fn map_get_str<'a>(pairs: &'a [(Value, Value)], key: &str) -> Option<&'a Val
 pub fn map_position_str(pairs: &[(Value, Value)], key: &str) -> Option<usize> {
     pairs
         .iter()
-        .position(|(k, _)| matches!(k, Value::Str(s) if &**s == key))
+        .position(|(k, _)| matches!(k, Value::Str(s) if s.as_str() == key))
 }
 
 /// Insert or replace by borrowed string key (#88): the `&str` analogue
@@ -2528,9 +2705,9 @@ mod tests {
     #[test]
     fn validate_map_key_error_message_and_line() {
         let err = validate_map_key(&Value::list(vec![nan()]), 7).unwrap_err();
-        assert_eq!(err.msg, "cannot use NaN as a map key");
-        assert_eq!(err.kind, "value");
-        assert_eq!(err.line, 7);
+        assert_eq!(err.msg(), "cannot use NaN as a map key");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(err.line(), 7);
         assert!(validate_map_key(&Value::str("a"), 7).is_ok());
         assert!(validate_map_key(&raw_map(vec![(Value::str("a"), nan())]), 1).is_err());
     }
@@ -2637,6 +2814,42 @@ mod tests {
         } else {
             panic!("expected channel");
         }
+    }
+
+    #[test]
+    fn strval_metadata_inline_heap_cache_and_equality() {
+        // #147: is_ascii is cached at construction and char_len is
+        // cached on first use, across the inline/heap boundary
+        // (16 bytes) and for both storage forms.
+        let inline_non_ascii = StrVal::from_borrowed("é".repeat(8).as_str()); // 16 bytes
+        assert!(!inline_non_ascii.is_ascii());
+        assert_eq!(inline_non_ascii.byte_len(), 16);
+        assert_eq!(inline_non_ascii.char_len(), 8);
+        assert_eq!(inline_non_ascii.char_len(), 8, "cached scalar count must be stable");
+        let heap_non_ascii = StrVal::from_borrowed("é".repeat(9).as_str()); // 18 bytes
+        assert!(!heap_non_ascii.is_ascii());
+        assert_eq!(heap_non_ascii.char_len(), 9);
+        assert_eq!(heap_non_ascii.char_len(), 9);
+        let heap_ascii = StrVal::from_owned("a".repeat(100));
+        assert!(heap_ascii.is_ascii());
+        assert_eq!(heap_ascii.char_len(), 100);
+        let empty = StrVal::from_borrowed("");
+        assert!(empty.is_ascii());
+        assert_eq!(empty.char_len(), 0);
+        // Inline and heap forms of identical content compare/hash
+        // equal, and Values built either way are equal with equal
+        // value_equality_hash (map-key contract).
+        let text = "héllo wörld, thïs is a longer string";
+        let borrowed = Value::str(text);
+        let owned = Value::str_owned(String::from(text));
+        assert_eq!(borrowed, owned);
+        assert_eq!(value_equality_hash(&borrowed), value_equality_hash(&owned));
+        assert_eq!(StrVal::from_borrowed(text), StrVal::from_owned(String::from(text)));
+        assert_eq!(format!("{}", borrowed), text);
+        assert_eq!(borrowed.repr(), format!("{text:?}"));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<Value>(), 24, "Value size must stay 24 bytes under Rc<StrVal> (#147)");
+        println!("size_of::<Value>()={} size_of::<StrVal>()={}", std::mem::size_of::<Value>(), std::mem::size_of::<StrVal>());
     }
 
     #[test]

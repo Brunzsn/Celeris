@@ -86,7 +86,8 @@ fn err_of(src: &str) -> (String, String) {
     let (_p, mut interp) = repl_interp("err");
     let stmts = parse(&format!("{}{}", PRELUDE, src));
     let e: RuntimeError = interp.run_repl(&stmts).expect_err("script should fail");
-    (e.kind, e.msg)
+    let (kind, msg, _line) = e.into_parts();
+    (kind, msg)
 }
 
 #[test]

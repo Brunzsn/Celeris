@@ -860,12 +860,51 @@ pub(crate) struct TaskRuntime {
     pub external: Option<std::sync::Arc<IsolateShared>>,
 }
 
+/// Iterator container kind cached at FOR_PREPARE (#143): the
+/// FOR_NEXT step matches on this tag instead of re-checking the
+/// host descriptor and re-matching the container Value variant on
+/// every iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopIterKind {
+    List,
+    Map,
+    Bytes,
+    Str,
+    Host,
+}
+
+/// Raw loop state for one active for loop (#143), kept as plain
+/// integers instead of round-tripping through Value::Number
+/// registers every iteration. Indexed by the loop's 4-register block
+/// base in Frame::loop_states: simultaneously active loops (nesting)
+/// hold disjoint register blocks, and re-entering a loop re-prepares
+/// (overwrites) its slot, so the base is a stable key for the loop's
+/// whole activation. The iterated snapshot (or host iterator) itself
+/// stays in its register (base + 1, or base for host iterators),
+/// so collector roots scanned from frame registers are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopState {
+    Range {
+        cur: i64,
+        step: i64,
+        remaining: usize,
+    },
+    Iter {
+        kind: LoopIterKind,
+        idx: usize,
+    },
+}
+
 pub struct Frame {
     pub proto_id: usize,
     pub module_id: usize,
     pub ip: usize,
     pub last_ip: usize,
     pub registers: Vec<Option<Value>>,
+    /// Raw per-loop working state (#143), indexed by loop register
+    /// base; see LoopState. Entries are cleared when the frame is
+    /// recycled into the pool and overwritten by every loop prepare.
+    pub loop_states: Vec<Option<LoopState>>,
     /// Capture slots of the callee closure, inline for zero/one
     /// captures (#99): cloning the closure metadata for a call
     /// never allocates a captures slice per call.
@@ -1053,9 +1092,9 @@ mod tests {
         // 30 completes with an error before 20 does, but 20 was
         // attached first, so 20's error must win once both landed.
         assert!(children.complete_child(30, Some(err38("third"))));
-        assert_eq!(children.first_unobserved_error().expect("error").msg, "third");
+        assert_eq!(children.first_unobserved_error().expect("error").msg(), "third");
         assert!(children.complete_child(20, Some(err38("second"))));
-        assert_eq!(children.first_unobserved_error().expect("error").msg, "second");
+        assert_eq!(children.first_unobserved_error().expect("error").msg(), "second");
         // Success releases the entry immediately (bounded bookkeeping).
         assert!(children.complete_child(10, None));
         assert!(!children.contains(10));
@@ -1065,7 +1104,7 @@ mod tests {
         // next attached unobserved error.
         assert!(children.mark_observed(20));
         assert!(!children.contains(20));
-        assert_eq!(children.first_unobserved_error().expect("error").msg, "third");
+        assert_eq!(children.first_unobserved_error().expect("error").msg(), "third");
         // Observing an incomplete entry is a no-op for the entry.
         assert!(!children.mark_observed(40));
         assert_eq!(children.incomplete_keys(), vec![40]);
@@ -1119,7 +1158,7 @@ mod tests {
         // first-attached error wins despite reverse completion.
         assert_eq!(children.present_count(), 8);
         assert!(!children.has_incomplete());
-        assert_eq!(children.first_unobserved_error().expect("error").msg, "boom");
+        assert_eq!(children.first_unobserved_error().expect("error").msg(), "boom");
         // Prune at a full sweep: retained errors survive even with
         // no live child runtime; everything else present drops.
         let live: HashSet<usize> = HashSet::new();
@@ -1137,6 +1176,6 @@ mod tests {
         let dropped2 = children2.prune_bookkeeping(&live2);
         assert_eq!(dropped2, vec![5]);
         assert_eq!(children2.incomplete_keys(), vec![7]);
-        assert_eq!(children2.first_unobserved_error().expect("error").msg, "kept");
+        assert_eq!(children2.first_unobserved_error().expect("error").msg(), "kept");
     }
 }
