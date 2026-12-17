@@ -3,7 +3,7 @@
 //! channel shared handles, resolver hooks, and atomic rejections.
 
 use levitas_core::value::{
-    map_get, CellVal, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, ModuleVal, Number,
+    map_get, CellVal, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, MapVal, ModuleVal, Number,
     RecordTypeVal, RecordVal, Captures, VmFunctionVal, NAN_MAP_KEY_MESSAGE,
 };
 use levitas_core::{
@@ -901,7 +901,7 @@ fn materialize_failures_are_atomic() {
     assert_eq!(err.message(), "destination native unavailable");
 
     // Destination map validation (NaN key) also aborts materialization.
-    let raw_bad_map = Value::Map(Rc::new(vec![(Value::float(f64::NAN), Value::int(1))]));
+    let raw_bad_map = Value::Map(Rc::new(MapVal::new(vec![(Value::float(f64::NAN), Value::int(1))])));
     let snap = TransferSnapshot::from_value(&raw_bad_map).expect("snapshot of raw map");
     let err = snap.materialize_default().expect_err("NaN key rejected");
     assert_eq!(err.kind(), "value");

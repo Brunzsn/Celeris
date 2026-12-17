@@ -1,6 +1,6 @@
 use levitas_core::error::{err_kind, IResult};
 use levitas_core::ops::{arity, arity_method, bytes_find_arg, resolve_index, to_byte, to_i64, MethodId};
-use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, Value};
+use levitas_core::value::{validate_map_key, CellVal, Value};
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     call_method_on_value_id(receiver, MethodId::from_name(method), method, args, line)
@@ -214,7 +214,7 @@ fn map_readonly_method(receiver: &Value, id: MethodId, method: &str, args: &[Val
         MethodId::Get => {
             arity("get()", args, &[1, 2], line)?;
             validate_map_key(&args[0], line)?;
-            match map_get(receiver.map_pairs().unwrap(), &args[0]) {
+            match receiver.map_get(&args[0]) {
                 Some(v) => Ok(v.clone()),
                 None => Ok(if args.len() == 2 { args[1].clone() } else { Value::None }),
             }
@@ -222,7 +222,7 @@ fn map_readonly_method(receiver: &Value, id: MethodId, method: &str, args: &[Val
         MethodId::Contains | MethodId::Has => {
             arity_method(method, args, &[1], line)?;
             validate_map_key(&args[0], line)?;
-            Ok(Value::Bool(map_get(receiver.map_pairs().unwrap(), &args[0]).is_some()))
+            Ok(Value::Bool(receiver.map_get(&args[0]).is_some()))
         }
         _ => Err(err_kind(line, "type", format!("map has no method '{}'", method))),
     }
@@ -234,9 +234,8 @@ fn map_method(receiver: &mut Value, id: MethodId, method: &str, args: &[Value], 
         MethodId::Pop | MethodId::Remove => {
             arity_method(method, args, &[1, 2], line)?;
             validate_map_key(&args[0], line)?;
-            let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
-            match map_position(pairs, &args[0]) {
-                Some(pos) => Ok(pairs.remove(pos).1),
+            match receiver.map_remove(&args[0]).map_err(|e| err_kind(line, "type", e))? {
+                Some(value) => Ok(value),
                 None if args.len() == 2 => Ok(args[1].clone()),
                 None => Err(err_kind(line, "key", format!("key not found: {}", args[0].repr()))),
             }
@@ -244,11 +243,10 @@ fn map_method(receiver: &mut Value, id: MethodId, method: &str, args: &[Value], 
         MethodId::Set => {
             arity("set()", args, &[2], line)?;
             validate_map_key(&args[0], line)?;
-            let pairs = receiver.make_map_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
-            map_insert(pairs, args[0].clone(), args[1].clone());
+            receiver.map_insert(args[0].clone(), args[1].clone()).map_err(|e| err_kind(line, "type", e))?;
             Ok(Value::None)
         }
-        MethodId::Clear => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
+        MethodId::Clear => { arity("clear()", args, &[0], line)?; receiver.map_clear().map_err(|e| err_kind(line, "type", e))?; Ok(Value::None) }
         _ => Err(err_kind(line, "type", format!("map has no method '{}'", method))),
     }
 }
