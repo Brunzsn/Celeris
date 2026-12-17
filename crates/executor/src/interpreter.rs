@@ -476,7 +476,6 @@ pub struct Interpreter {
     // runtime holds the handle Value, keeping the key address stable.
     tasks: HashMap<usize, Rc<RefCell<vm::TaskRuntime>>>,
     ready_queue: std::collections::VecDeque<usize>,
-    queued_tasks: HashSet<usize>,
     /// Thread-safe wake insertion queue for pending host operations
     /// (SPEC 10.6): wakers fired from any thread push (task key,
     /// generation) here; the scheduler drains it into the FIFO ready
@@ -595,7 +594,6 @@ impl Interpreter {
             vm_frame_pool_retained_bytes: 0,
             tasks: HashMap::new(),
             ready_queue: std::collections::VecDeque::new(),
-            queued_tasks: HashSet::new(),
             host_wakes: vm::HostWakeQueue::new(),
             next_host_op_generation: 1,
             current_task: None,
@@ -1412,11 +1410,15 @@ impl Interpreter {
     fn prune_unreferenced_completed_tasks(&mut self) {
         let mut evict: Vec<usize> = Vec::new();
         for (key, runtime) in &self.tasks {
-            if self.current_task == Some(*key) || self.queued_tasks.contains(key) {
+            if self.current_task == Some(*key) {
                 continue;
             }
             let Ok(t) = runtime.try_borrow() else { continue };
-            if !matches!(t.state, vm::TaskState::Completed) {
+            // Ready-queue membership is the runtime's own flag (#157):
+            // a queued task is never evicted, exactly as the former
+            // parallel queued set guaranteed. (A borrow failure above
+            // likewise skips, as before.)
+            if t.queued || !matches!(t.state, vm::TaskState::Completed) {
                 continue;
             }
             let handle_refs = match &t.handle {
@@ -1492,7 +1494,10 @@ impl Interpreter {
             }
         }
         self.ready_queue = queue;
-        self.queued_tasks.retain(|k| self.tasks.contains_key(k));
+        // No parallel queued set to retain (#157): surviving queue
+        // entries belong to runtimes still in `tasks`, whose `queued`
+        // flag is already true; dropped entries' runtimes are gone
+        // with them, so flag and queue stay in step by construction.
     }
 
     /// Alias naming the unified scoped sweep counter (cells + tasks).
@@ -1536,11 +1541,14 @@ impl Interpreter {
     /// incomplete-child set instead of scanning the children list.
     fn nursery_task_evictable(&mut self, key: usize, runtime: &Rc<RefCell<vm::TaskRuntime>>) -> bool {
         self.nursery_evictable_evaluations += 1;
-        if self.current_task == Some(key) || self.queued_tasks.contains(&key) {
+        if self.current_task == Some(key) {
             return false;
         }
         let Ok(t) = runtime.try_borrow() else { return false };
-        if matches!(t.state, vm::TaskState::Running) {
+        // Queued (ready-queue member, #157 flag) or running tasks are
+        // never nursery-evictable; a borrow failure above also
+        // refuses, exactly as the former queued-set check did.
+        if t.queued || matches!(t.state, vm::TaskState::Running) {
             return false;
         }
         let mut steps = 0;
@@ -1874,10 +1882,15 @@ impl Interpreter {
             let forced_live = if full {
                 forced.contains(ptr)
             } else {
+                // Current, queued (#157 runtime flag), or running:
+                // a task node whose runtime cannot be borrowed right
+                // now is treated as forced live (conservative: it
+                // can only delay collection to a later sweep).
                 self.current_task == Some(*ptr)
-                    || self.queued_tasks.contains(ptr)
-                    || matches!(node, CycleNode::Task { runtime, .. }
-                        if matches!(runtime.try_borrow().map(|t| t.state), Ok(vm::TaskState::Running)))
+                    || matches!(node, CycleNode::Task { runtime, .. } if match runtime.try_borrow() {
+                        Ok(t) => t.queued || matches!(t.state, vm::TaskState::Running),
+                        Err(_) => true,
+                    })
             };
             if external > 0 || forced_live {
                 live.insert(*ptr);
@@ -3171,6 +3184,12 @@ fn clear_task_runtime(
         t.waiters.clear();
         t.children.clear();
         t.external = None;
+        // The runtime is being evicted (or cleared in tests): no
+        // ready-queue entry may claim it afterwards (#157). Any
+        // stale key still sitting in the queue is filtered by the
+        // scheduler's missing-runtime pop and by
+        // prune_task_bookkeeping, exactly as before.
+        t.queued = false;
         t.state = vm::TaskState::Completed;
     }
 }

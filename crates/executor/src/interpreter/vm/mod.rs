@@ -803,6 +803,15 @@ pub(crate) struct TaskRuntime {
     pub handle: Value,
     pub state: TaskState,
     pub kind: TaskKind,
+    /// Ready-queue membership (#157): true exactly while this task's
+    /// key sits in the interpreter's `ready_queue`. Replaces the
+    /// former parallel `HashSet<usize>` so enqueue/pop dedup is one
+    /// flag read on the already-fetched runtime instead of a second
+    /// hash lookup. Cleared when the scheduler pops the key (before
+    /// the slice runs, so a slice may requeue itself); a completed
+    /// task's stale queue entry keeps the flag until that pop, and
+    /// enqueue rejects completed tasks regardless.
+    pub queued: bool,
     pub frames: Vec<Frame>,
     pub owner: Option<usize>,
     pub children: OwnedChildren,

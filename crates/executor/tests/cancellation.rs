@@ -3252,3 +3252,41 @@ await main()
     );
     assert_eq!(v, r##"["cancelled|task cancelled", ["bad-start", "bad-caught:cancelled"]]"##);
 }
+
+/// #157 regression: cancelling a task suspended at an await wakes
+/// it at that await (cached runtime handles in the wake path),
+/// the cancellation error is delivered there, and the target's
+/// own cached outcome is neither consumed nor corrupted by the
+/// cancelled waiter's removal from its waiter list.
+#[test]
+fn scheduler_157_cancel_suspended_awaiter_preserves_target_outcome() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import cancel, spawn, yield_now
+async function gate() {
+    await yield_now()
+    await yield_now()
+    return 7
+}
+async function victim(g) {
+    try { await g } catch e { return "caught:" + e.kind }
+    return "not-caught"
+}
+async function main() {
+    g = gate()
+    spawn(g)
+    v = victim(g)
+    spawn(v)
+    await yield_now()
+    cancel(v)
+    verdict = await v
+    gate_result = await g
+    return [verdict, gate_result]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, r##"["caught:cancelled", 7]"##);
+}
