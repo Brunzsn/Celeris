@@ -853,8 +853,9 @@ fn construct_meta(proto: &Proto, idx: u32) -> String {
 fn slice_meta(proto: &Proto, idx: u32) -> String {
     match proto.slices.get(idx as usize) {
         Some(m) => {
-            let part = |r: Option<u16>| match r {
-                Some(r) => reg(r as u32),
+            let part = |r: Option<SliceBoundMeta>| match r {
+                Some(SliceBoundMeta::Reg(r)) => reg(r as u32),
+                Some(SliceBoundMeta::Const(k)) => konst(proto, k),
                 None => "-".to_string(),
             };
             format!(

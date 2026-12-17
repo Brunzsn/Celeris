@@ -6,7 +6,7 @@ use levitas_core::host::{
     validate_exports, Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
     NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
 };
-use levitas_core::value::{map_get_str, map_insert, map_insert_str, map_position, map_position_str, validate_map_key, write_repr, Captures, CellVal, ChannelShared, ChannelVal, EnumVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
+use levitas_core::value::{validate_map_key, write_repr, Captures, CellVal, ChannelShared, ChannelVal, EnumVal, MapVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
 use levitas_core::transfer::{EnumTypeKey, NativeFunctionIdentity, RecordTypeKey, TransferResolver, TransferSnapshot, VmFunctionIdentity};
 use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
@@ -3002,7 +3002,7 @@ impl HostContext for EngineHostContext<'_> {
 enum CycleNode {
     Cell(Rc<CellVal>),
     List(Rc<Vec<Value>>),
-    Map(Rc<Vec<(Value, Value)>>),
+    Map(Rc<MapVal>),
     Record(Rc<RecordVal>),
     Enum(Rc<EnumVal>),
     VmFunction(Rc<VmFunctionVal>),
@@ -3455,7 +3455,7 @@ fn enum_cannot_access(field: &str, enum_name: &str, line: usize) -> levitas_core
 /// a nullary variant on an enum type value, or an error.
 fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
     match base {
-        Value::Map(pairs) => match map_get_str(pairs, name) {
+        Value::Map(_) => match base.map_get_str(name) {
             Some(v) => Ok(v.clone()),
             None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
         },
@@ -3539,8 +3539,11 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) -> IResult<
             }
             Value::Map(_) => {
                 validate_map_key(key, line)?;
+                // Resolve the position through the side-index before
+                // COW (#148); the clone preserves pair order, so the
+                // position is valid in the uniquely-owned copy.
+                let pos = cur.map_position_for_mutation(key).ok_or_else(|| err_kind(line, "key", format!("key not found: {}", key.repr())))?;
                 let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
-                let pos = map_position(pairs, key).ok_or_else(|| err_kind(line, "key", format!("key not found: {}", key.repr())))?;
                 Ok(&mut pairs[pos].1)
             }
             Value::Str(_) => Err(err_kind(line, "immutable", "cannot mutate through a string index (strings are immutable)")),
@@ -3551,16 +3554,18 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) -> IResult<
         SegRef::Key(name) => match cur {
             Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, name))),
             Value::Map(_) => {
+                let pos = cur.map_position_str_for_mutation(name).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
                 let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
-                let pos = map_position_str(pairs, name).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
                 Ok(&mut pairs[pos].1)
             }
             Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
             Value::Record(_) => {
-                let typ_name = match &*cur { Value::Record(rec) => rec.typ.name().to_string(), _ => unreachable!() };
                 let pos = match cur.record_field_position(name) {
                     Some(pos) => pos,
-                    None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
+                    None => {
+                        let typ_name = match &*cur { Value::Record(rec) => rec.typ.name(), _ => unreachable!() };
+                        return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name)));
+                    }
                 };
                 let rec = cur.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
                 Ok(&mut rec.fields[pos])
@@ -3582,8 +3587,7 @@ fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line: usize) -> 
             }
             Value::Map(_) => {
                 validate_map_key(key, line)?;
-                let pairs = parent.make_map_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
-                map_insert(pairs, key.clone(), value);
+                parent.map_insert(key.clone(), value).map_err(|e| err_kind(line, "type", e))?;
                 Ok(())
             }
             Value::Str(_) => Err(err_kind(line, "immutable", "strings are immutable: cannot assign to a string index")),
@@ -3601,16 +3605,17 @@ fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line: usize) -> 
         SegRef::Key(name) => match parent {
             Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot assign '.{}'", mv.display, name))),
             Value::Map(_) => {
-                let pairs = parent.make_map_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
-                map_insert_str(pairs, name, value);
+                parent.map_insert_str(name, value).map_err(|e| err_kind(line, "type", e))?;
                 Ok(())
             }
             Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type().name()))),
             Value::Record(_) => {
-                let typ_name = match &*parent { Value::Record(rec) => rec.typ.name().to_string(), _ => unreachable!() };
                 let pos = match parent.record_field_position(name) {
                     Some(pos) => pos,
-                    None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
+                    None => {
+                        let typ_name = match &*parent { Value::Record(rec) => rec.typ.name(), _ => unreachable!() };
+                        return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name)));
+                    }
                 };
                 let rec = parent.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
                 rec.fields[pos] = value;
@@ -7640,6 +7645,81 @@ base"),
         assert_eq!(err_msg("m = {}\nm.pop(float(\"NaN\"), 1)"), "cannot use NaN as a map key");
         assert_eq!(err_msg("m = {}\nm.set(float(\"NaN\"), 1)"), "cannot use NaN as a map key");
         assert_eq!(err_msg("m = {}\nm.contains([float(\"NaN\")])"), "cannot use NaN as a map key");
+    }
+
+    #[test]
+    fn large_map_indexed_operations_end_to_end() {
+        // Index get/contains (`in`, contains/has methods) at 256
+        // entries, including the float spelling of an int key.
+        assert_eq!(
+            val("m = {}\nfor i in range(256) { m[i] = i * 2 }\ns = 0\nfor i in range(256) { s += m[i] }\n[s, m[255], m[255.0], 255 in m, 999 in m, m.contains(128), m.has(999)]"),
+            list(vec![
+                num(65280.0),
+                num(510.0),
+                num(510.0),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Bool(false),
+            ])
+        );
+        // Index set (existing keeps position, new appends), pop and
+        // remove return the value, pop default covers a miss, and
+        // survivors keep their order.
+        assert_eq!(
+            val("m = {}\nfor i in range(64) { m[i] = i }\nm[63] = 630\nm[64] = 64\na = m.pop(0)\nb = m.remove(64)\nc = m.pop(999, 7)\n[a, b, c, length(m), m[1], m.keys()[0], m.keys()[62]]"),
+            list(vec![num(0.0), num(64.0), num(7.0), num(63.0), num(1.0), num(1.0), num(63.0)])
+        );
+        // Dot get/set at scale (128 literal string keys): existing
+        // dot-set keeps length, new dot-set appends in order.
+        let mut src = String::from("m = {");
+        for i in 0..128 {
+            if i > 0 {
+                src.push_str(", ");
+            }
+            src.push_str(&format!("\"k{i}\": {i}"));
+        }
+        src.push_str("}\nfirst = [m.k0, m.k127, \"k64\" in m]\nm.k127 = 999\nm.newkey = 5\n[first, m.k127, m.newkey, length(m), m.keys()[128]]");
+        assert_eq!(
+            val(&src),
+            list(vec![
+                list(vec![num(0.0), num(127.0), Value::Bool(true)]),
+                num(999.0),
+                num(5.0),
+                num(129.0),
+                s("newkey"),
+            ])
+        );
+        // Nested place descent through a large inner map resolves
+        // the indexed segment before COW.
+        assert_eq!(
+            val("inner = {}\nfor i in range(64) { inner[i] = i }\nm = {\"inner\": inner}\nm.inner[63] = 630\n[m.inner[63], m.inner[0], length(m.inner)]"),
+            list(vec![num(630.0), num(0.0), num(64.0)])
+        );
+        // COW alias isolation at scale: mutating the alias (set,
+        // append, pop) never disturbs the base.
+        assert_eq!(
+            val("base = {}\nfor i in range(128) { base[i] = i }\nalias = base\nalias[127] = 999\nalias[1000] = 1\nalias.pop(0)\n[base[127], length(base), 1000 in base, base[0], alias[127], length(alias)]"),
+            list(vec![num(127.0), num(128.0), Value::Bool(false), num(0.0), num(999.0), num(128.0)])
+        );
+        // clear() then recreate on the same binding.
+        assert_eq!(
+            val("m = {}\nfor i in range(64) { m[i] = i }\nm.clear()\nm[\"fresh\"] = 1\n[m[\"fresh\"], length(m)]"),
+            list(vec![num(1.0), num(1.0)])
+        );
+        // Exact diagnostics are unchanged at scale.
+        assert_eq!(
+            err_msg("m = {}\nfor i in range(64) { m[i] = i }\nm[float(\"NaN\")]"),
+            "cannot use NaN as a map key"
+        );
+        assert_eq!(
+            err_msg("m = {}\nfor i in range(64) { m[i] = i }\nm.nope"),
+            "key not found: \"nope\""
+        );
+        assert_eq!(
+            err_msg("m = {}\nfor i in range(64) { m[i] = i }\nm.pop(999)"),
+            "key not found: 999"
+        );
     }
 
     #[test]
