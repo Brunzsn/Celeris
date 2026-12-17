@@ -334,7 +334,13 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         OP_STORE_GLOBAL => format!("{}, {}", global_ref(globals, a), reg(b)),
         OP_LOAD_IMPORT | OP_LOAD_NAME => format!("{}, {}", reg(a), name_ref(proto, b)),
         OP_LOAD_UNDEFINED | OP_BIND_CAUGHT_IMPORTED => name_ref(proto, a),
-        OP_CLEAR_TEMPS => format!("from {}", reg(a)),
+        OP_CLEAR_TEMPS => {
+            if b == 0 {
+                format!("from {}", reg(a))
+            } else {
+                format!("{}..{}", reg(a), reg(b))
+            }
+        }
         OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT | OP_AWAIT | OP_TRUTHY => {
             format!("{}, {}", reg(a), reg(b))
         }
@@ -909,6 +915,9 @@ fn for_meta(proto: &Proto, idx: u32) -> String {
             }
             if let Some(clear_base) = m.clear_base {
                 let _ = write!(s, ", clear_from={}", local(proto, clear_base as u32));
+                if m.clear_end != 0 {
+                    let _ = write!(s, "..{}", local(proto, m.clear_end as u32));
+                }
             }
             s.push(')');
             s

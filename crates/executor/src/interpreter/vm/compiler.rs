@@ -538,6 +538,7 @@ struct CForMeta {
     loop_label: Option<usize>,
     backedge_safepoint: bool,
     clear_base: Option<u16>,
+    clear_end: u16,
 }
 
 struct CCmpBranch {
@@ -670,13 +671,29 @@ struct FnCompiler<'a> {
     next_reg: u32,
     max_regs: u32,
     stmt_used_temp: bool,
+    /// Highest temp register (exclusive, i.e. peak `next_reg`) allocated
+    /// since the innermost enclosing `compile_stmt` started (#152).
+    /// Saved/restored around nested statements exactly like
+    /// `stmt_used_temp`, and merged upward on exit, so at a statement
+    /// boundary it is the precise exclusive end of the range that
+    /// statement could have written. Every temp write destination in
+    /// this compiler comes from `alloc_temp`/`alloc_temps` (the only
+    /// places `next_reg` advances), so tracking the allocator peak is
+    /// tracking the written range.
+    stmt_temp_high: u32,
+    /// Number of enclosing `compile_stmt` frames (0 at a function/root
+    /// body). Gates the clear-range floor in `compile_stmt`: only a
+    /// statement nested inside another statement inherits the
+    /// enclosing statement's header writes as its clear floor.
+    stmt_nesting: u32,
     long_jumps: bool,
     root_flow_line: usize,
     loops: Vec<LoopCtx>,
     /// Last emitted instruction if it is a compact single-word
-    /// CLEAR_TEMPS: (word position, temp base). Used to fuse a loop-body
-    /// statement-end clear into the bottom loop-next op.
-    trailing_clear: Option<(usize, u16)>,
+    /// CLEAR_TEMPS: (word position, temp base, exclusive clear end).
+    /// Used to fuse a loop-body statement-end clear into the bottom
+    /// loop-next op.
+    trailing_clear: Option<(usize, u16, u16)>,
     finally_stack: Vec<FinallyCtx>,
     /// Loop-stack depths at entry to each `finally` body currently
     /// being compiled: a `continue` compiled at the recorded depth
@@ -775,6 +792,8 @@ fn compile_proto(
         next_reg: local_count as u32,
         max_regs: (local_count as u32).max(1),
         stmt_used_temp: false,
+        stmt_temp_high: local_count as u32,
+        stmt_nesting: 0,
         long_jumps: node_est > 2000,
         root_flow_line: 0,
         loops: Vec::new(),
@@ -831,24 +850,41 @@ impl<'a> FnCompiler<'a> {
 
     #[inline]
     fn emit(&mut self, op: u8, a: u32, b: u32, c: u32, line: usize) {
-        if op == OP_CLEAR_TEMPS && a <= 0xFF && b == 0 && c == 0 {
+        // CLEAR_TEMPS carries base in `a` and the exclusive clear end
+        // in `b` (0 = frame end, only from hand-built words). The
+        // compact path requires both to fit a byte; wider ranges take
+        // the generic WIDE path below and are never merged/fused.
+        if op == OP_CLEAR_TEMPS && a <= 0xFF && b <= 0xFF && c == 0 {
             let len = self.code.len();
             if len > 0 {
-                let last = self.code[len - 1];
-                let last_op = (last & 0xFF) as u8;
-                let last_is_wide_clear = len >= 2 && (self.code[len - 2] & 0xFF) as u8 == OP_WIDE;
+                // Fold only when the previous instruction is a trailing
+                // compact clear. `trailing_clear` is the exact record
+                // of that (every other push path clears it, and WIDE
+                // clears — possible now that the end can exceed a byte
+                // — never set it), so no word-pattern guessing is
+                // needed to tell a compact clear from the tail of a
+                // WIDE instruction.
                 let label_at_end = self.placed_label_positions.contains_key(&(len as u32));
-                if last_op == OP_CLEAR_TEMPS && !last_is_wide_clear && !label_at_end {
-                    let last_base = (last >> 8) & 0xFF;
-                    let merged = last_base.min(a);
-                    self.code[len - 1] = compact_word(OP_CLEAR_TEMPS, merged, 0, 0);
-                    self.trailing_clear = Some((len - 1, merged as u16));
-                    return;
+                if let Some((pos, last_base, last_end)) = self.trailing_clear {
+                    if pos == len - 1 && !label_at_end {
+                        // Two back-to-back clears with no writes between
+                        // are their union: smallest base, largest end
+                        // (an unbounded 0 end stays unbounded).
+                        let merged_base = (last_base as u32).min(a);
+                        let merged_end = if last_end == 0 || b == 0 {
+                            0
+                        } else {
+                            (last_end as u32).max(b)
+                        };
+                        self.code[len - 1] = compact_word(OP_CLEAR_TEMPS, merged_base, merged_end, 0);
+                        self.trailing_clear = Some((pos, merged_base as u16, merged_end as u16));
+                        return;
+                    }
                 }
             }
-            self.code.push(compact_word(op, a, 0, 0));
+            self.code.push(compact_word(op, a, b, 0));
             self.raw_lines.push(line as u32);
-            self.trailing_clear = Some((self.code.len() - 1, a as u16));
+            self.trailing_clear = Some((self.code.len() - 1, a as u16, b as u16));
             return;
         }
         self.trailing_clear = None;
@@ -869,19 +905,20 @@ impl<'a> FnCompiler<'a> {
         self.push_word(compact_word(op, ca, cb, cc), line);
     }
 
-    /// Remove a trailing compact CLEAR_TEMPS and return its temp base so the
-    /// loop bottom op can perform the same clear + statement-boundary
-    /// safepoint in the same dispatch. Any label pinned to that word now
-    /// targets the replacement instruction (which clears identically).
-    fn take_trailing_clear(&mut self) -> Option<u16> {
-        let (pos, base) = self.trailing_clear?;
+    /// Remove a trailing compact CLEAR_TEMPS and return its
+    /// `(base, exclusive end)` range so the loop bottom op can perform
+    /// the same clear + statement-boundary safepoint in the same
+    /// dispatch. Any label pinned to that word now targets the
+    /// replacement instruction (which clears identically).
+    fn take_trailing_clear(&mut self) -> Option<(u16, u16)> {
+        let (pos, base, end) = self.trailing_clear?;
         if pos + 1 != self.code.len() {
             return None;
         }
         self.code.pop();
         self.raw_lines.pop();
         self.trailing_clear = None;
-        Some(base)
+        Some((base, end))
     }
 
     fn emit_jump(&mut self, label: usize, line: usize) {
@@ -1127,6 +1164,9 @@ impl<'a> FnCompiler<'a> {
         if self.next_reg > self.max_regs {
             self.max_regs = self.next_reg;
         }
+        if self.next_reg > self.stmt_temp_high {
+            self.stmt_temp_high = self.next_reg;
+        }
         r as u16
     }
 
@@ -1139,6 +1179,9 @@ impl<'a> FnCompiler<'a> {
         self.next_reg += n as u32;
         if self.next_reg > self.max_regs {
             self.max_regs = self.next_reg;
+        }
+        if self.next_reg > self.stmt_temp_high {
+            self.stmt_temp_high = self.next_reg;
         }
         base as u16
     }
@@ -1298,14 +1341,18 @@ impl<'a> FnCompiler<'a> {
             if self.has_repl_result && is_expr {
                 let base = self.next_reg;
                 let outer_used = self.stmt_used_temp;
+                let outer_high = self.stmt_temp_high;
                 self.stmt_used_temp = false;
+                self.stmt_temp_high = base;
                 if let StmtKind::Expr(expr) = &stmt.kind {
                     self.compile_expr(&shared, expr, 0)?;
                 }
                 let used = self.stmt_used_temp;
+                let high = self.stmt_temp_high;
                 self.stmt_used_temp = outer_used || used;
+                self.stmt_temp_high = outer_high.max(high);
                 if used {
-                    self.emit(OP_CLEAR_TEMPS, base, 0, 0, line);
+                    self.emit(OP_CLEAR_TEMPS, base, high, 0, line);
                 }
                 debug_assert_eq!(self.next_reg, base);
                 falls = true;
@@ -1380,16 +1427,41 @@ impl<'a> FnCompiler<'a> {
     fn compile_stmt(&mut self, shared: &SharedCtx<'_>, stmt: &Stmt) -> IResult<bool> {
         let base = self.next_reg;
         let outer_used = self.stmt_used_temp;
+        let outer_high = self.stmt_temp_high;
+        // Clear floor (#152): a nested statement must also clear any
+        // temps the enclosing construct wrote before this statement
+        // started (loop-header range args/iterator intermediates,
+        // condition temps, earlier siblings) — the enclosing
+        // statement's peak so far bounds exactly those writes, and
+        // slots above it were clean at the enclosing statement's
+        // entry (inductively: frame init, then each emitted boundary
+        // clear). Root/function-body statements have no enclosing
+        // header, so their floor is just their own base.
+        let floor = if self.stmt_nesting > 0 { outer_high } else { base };
+        self.stmt_nesting += 1;
         self.stmt_used_temp = false;
+        self.stmt_temp_high = base;
         let falls = self.compile_stmt_inner(shared, stmt)?;
+        self.stmt_nesting -= 1;
         let used = self.stmt_used_temp;
+        let high = self.stmt_temp_high;
         // Child statements already cleared their own temporaries (or
         // terminated), so only temporaries allocated directly by this
         // statement remain dirty for the parent's fallthrough path.
+        // The clear range is `base..end` (#152) where `end` is the
+        // allocator peak over the whole statement (nested peaks merge
+        // upward on exit), floored at `floor` above — never the
+        // frame-wide register count. Slots at or above `end` cannot
+        // have been written since the enclosing statement started;
+        // slots below `base` are locals/live temps of enclosing
+        // statements.
         self.stmt_used_temp = outer_used;
+        self.stmt_temp_high = outer_high.max(high);
         debug_assert_eq!(self.next_reg, base, "statement leaked temporaries");
         if falls && used {
-            self.emit(OP_CLEAR_TEMPS, base, 0, 0, stmt.line);
+            let end = high.max(floor);
+            debug_assert!(end > base, "used temp but no allocator peak recorded");
+            self.emit(OP_CLEAR_TEMPS, base, end, 0, stmt.line);
         }
         Ok(falls)
     }
@@ -1500,6 +1572,7 @@ impl<'a> FnCompiler<'a> {
                     loop_label: None,
                     backedge_safepoint: false,
                     clear_base: None,
+                    clear_end: 0,
                 });
                 self.emit(next_op, base as u32, entry_meta as u32, 0, line);
                 self.place_label(bind_label);
@@ -1524,7 +1597,13 @@ impl<'a> FnCompiler<'a> {
                 // Bottom next fuses the body-end clear and back-edge
                 // cancellation safepoint, then advances and jumps back into
                 // the body (or exits at end on exhaustion).
-                let clear_base = self.take_trailing_clear();
+                // No trailing clear => the body's fallthrough path wrote
+                // no temp (empty body, or last statement allocated none),
+                // so the bottom next carries no clear at all (#152).
+                let (clear_base, clear_end) = match self.take_trailing_clear() {
+                    Some((base, end)) => (Some(base), end),
+                    None => (None, 0),
+                };
                 let back_meta = self.for_metas.len();
                 self.for_metas.push(CForMeta {
                     done_label: end,
@@ -1533,6 +1612,7 @@ impl<'a> FnCompiler<'a> {
                     loop_label: Some(bind_label),
                     backedge_safepoint: true,
                     clear_base,
+                    clear_end,
                 });
                 self.place_label(next_back_label);
                 self.emit(next_op, base as u32, back_meta as u32, 0, line);
@@ -1549,6 +1629,7 @@ impl<'a> FnCompiler<'a> {
                     loop_label: Some(bind_label),
                     backedge_safepoint: false,
                     clear_base: None,
+                    clear_end: 0,
                 });
                 self.place_label(next_nosafepoint_label);
                 self.emit(next_op, base as u32, nosafe_meta as u32, 0, line);
@@ -1687,6 +1768,7 @@ impl<'a> FnCompiler<'a> {
                                 loop_label: Some(fc.loop_label),
                                 backedge_safepoint: false,
                                 clear_base: None,
+                                clear_end: 0,
                             });
                             self.emit(fc.next_op, fc.base as u32, meta_idx, 0, flow_line);
                         } else {
@@ -1704,6 +1786,7 @@ impl<'a> FnCompiler<'a> {
                             loop_label: Some(fc.loop_label),
                             backedge_safepoint: true,
                             clear_base: None,
+                            clear_end: 0,
                         });
                         self.emit(fc.next_op, fc.base as u32, meta_idx, 0, flow_line);
                     } else {
@@ -3000,6 +3083,7 @@ impl<'a> FnCompiler<'a> {
                 },
                 backedge_safepoint: m.backedge_safepoint,
                 clear_base: m.clear_base,
+                clear_end: m.clear_end,
             });
         }
         let resolve_outer = |o: &Option<CFinallyOuter>| -> IResult<Option<FinallyOuter>> {
@@ -3417,6 +3501,8 @@ mod tests {
             next_reg: 0,
             max_regs: 1,
             stmt_used_temp: false,
+            stmt_temp_high: 0,
+            stmt_nesting: 0,
             long_jumps: false,
             root_flow_line: 0,
             loops: Vec::new(),
@@ -3793,17 +3879,27 @@ mod tests {
         let graph = ScopeGraph::new();
         let module = ModuleContext::default();
         let mut protos: Vec<Option<Proto>> = Vec::new();
-        let clear = |base: u32| compact_word(OP_CLEAR_TEMPS, base, 0, 0);
+        let clear = |base: u32, end: u32| compact_word(OP_CLEAR_TEMPS, base, end, 0);
 
         // No label at the code end (an unplaced label never blocks): the
-        // second clear folds into the first with the smaller base.
+        // second clear folds into the first as the union range —
+        // smallest base, largest exclusive end (#152).
         {
             let mut c = bare_compiler(&graph, &module, &mut protos);
             let _unplaced = c.add_label();
+            c.emit(OP_CLEAR_TEMPS, 5, 8, 0, 1);
+            c.emit(OP_CLEAR_TEMPS, 3, 6, 0, 1);
+            assert_eq!(c.code, vec![clear(3, 8)]);
+            assert_eq!(c.trailing_clear, Some((0, 3, 8)));
+        }
+
+        // An unbounded (end=0) clear stays unbounded when merged.
+        {
+            let mut c = bare_compiler(&graph, &module, &mut protos);
             c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
-            c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
-            assert_eq!(c.code, vec![clear(3)]);
-            assert_eq!(c.trailing_clear, Some((0, 3)));
+            c.emit(OP_CLEAR_TEMPS, 3, 9, 0, 1);
+            assert_eq!(c.code, vec![clear(3, 0)]);
+            assert_eq!(c.trailing_clear, Some((0, 3, 0)));
         }
 
         // A label placed at the code end blocks the fold.
@@ -3813,7 +3909,7 @@ mod tests {
             let at_end = c.add_label();
             c.place_label(at_end);
             c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
-            assert_eq!(c.code, vec![clear(5), clear(3)]);
+            assert_eq!(c.code, vec![clear(5, 0), clear(3, 0)]);
         }
 
         // Two labels sharing the placed position block it too, still
@@ -3827,7 +3923,7 @@ mod tests {
             c.place_label(second);
             assert_eq!(c.placed_label_positions, HashMap::from([(1, 2)]));
             c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
-            assert_eq!(c.code, vec![clear(5), clear(3)]);
+            assert_eq!(c.code, vec![clear(5, 0), clear(3, 0)]);
         }
 
         // A label placed elsewhere does not block the fold.
@@ -3837,11 +3933,15 @@ mod tests {
             c.place_label(elsewhere);
             c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
             c.emit(OP_CLEAR_TEMPS, 9, 0, 0, 1);
-            assert_eq!(c.code, vec![clear(5)]);
+            assert_eq!(c.code, vec![clear(5, 0)]);
         }
 
         // Re-placing a label moves its position; the old position no
-        // longer blocks (it is no longer an entry in labels).
+        // longer blocks (it is no longer an entry in labels). The
+        // intervening LOAD_NONE also ends trailing-clear tracking, so
+        // a following clear appends instead of folding (the manual
+        // pop below is test-only surgery; production never pops a
+        // non-clear word).
         {
             let mut c = bare_compiler(&graph, &module, &mut protos);
             c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
@@ -3853,7 +3953,7 @@ mod tests {
             c.code.pop();
             c.raw_lines.pop();
             c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
-            assert_eq!(c.code, vec![clear(3)]);
+            assert_eq!(c.code, vec![clear(5, 0), clear(3, 0)]);
         }
 
         // Popping the trailing clear (for-loop fusion) does not move
@@ -3863,20 +3963,25 @@ mod tests {
             c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
             let at_end = c.add_label();
             c.place_label(at_end);
-            assert_eq!(c.take_trailing_clear(), Some(5));
+            assert_eq!(c.take_trailing_clear(), Some((5, 0)));
             assert!(c.code.is_empty());
             c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
             c.emit(OP_CLEAR_TEMPS, 7, 0, 0, 1);
-            assert_eq!(c.code, vec![clear(3), clear(7)]);
+            assert_eq!(c.code, vec![clear(3, 0), clear(7, 0)]);
         }
 
-        // A WIDE-prefixed clear never folds (pre-existing check, kept).
+        // A WIDE clear (exclusive end above a byte, #152) never folds:
+        // it takes the generic path and leaves no trailing compact
+        // clear, so the next compact clear appends verbatim instead
+        // of rewriting the WIDE instruction's tail word.
         {
             let mut c = bare_compiler(&graph, &module, &mut protos);
-            c.push_word(wide_prefix(0), 1);
-            c.emit(OP_CLEAR_TEMPS, 5, 0, 0, 1);
+            c.emit(OP_CLEAR_TEMPS, 5, 300, 0, 1);
             c.emit(OP_CLEAR_TEMPS, 3, 0, 0, 1);
-            assert_eq!(c.code, vec![wide_prefix(0), clear(5), clear(3)]);
+            assert_eq!(
+                c.code,
+                vec![wide_prefix(1), 300, compact_word(OP_CLEAR_TEMPS, 5, 0, 0), clear(3, 0)]
+            );
         }
     }
 
@@ -3902,6 +4007,73 @@ mod tests {
             compile_source("x = 1\nif x + 1 {\n if x + 2 {\n  y = x + 3\n }\n}\nz = 3\n");
         assert_eq!(protos[0].code.len(), 16);
         assert_eq!(clear_positions(&protos[0]), vec![2, 9, 10, 11, 14]);
+    }
+
+    #[test]
+    fn for_bottom_clear_range_is_body_precise_and_skipped_when_temp_free() {
+        // The fused bottom clear covers exactly the slots the loop
+        // body (and header, via the enclosing-statement floor) could
+        // have written — not the frame-wide register count (#152).
+        fn bottom_clear(proto: &Proto) -> (Option<u16>, u16) {
+            let m = proto
+                .for_metas
+                .iter()
+                .find(|m| m.backedge_safepoint && m.loop_ip.is_some())
+                .expect("bottom meta");
+            (m.clear_base, m.clear_end)
+        }
+        let plain = compile_source("xs = []\nfor i in range(3) { xs.append(i) }\n");
+        let (base, end) = bottom_clear(&plain[0]);
+        let base = base.expect("append body writes temps");
+        assert!(end > base, "clear end {end} must pass base {base}");
+
+        // A later statement that raises the frame-wide max with many
+        // element temps (index expressions need real registers,
+        // unlike constant call args) must not widen the earlier
+        // loop's clear.
+        let wide = compile_source(
+            "xs = []\nfor i in range(3) { xs.append(i) }\nbig = [xs[0], xs[0], xs[0], xs[0], xs[0], xs[0], xs[0], xs[0], xs[0], xs[0]]\n",
+        );
+        assert!(
+            wide[0].max_registers > plain[0].max_registers,
+            "wide program max {} must exceed plain max {}",
+            wide[0].max_registers,
+            plain[0].max_registers
+        );
+        assert_eq!(bottom_clear(&wide[0]), (Some(base), end));
+        assert!(end < wide[0].max_registers, "clear end must stay below frame max");
+
+        // Bodies that cannot write any temp carry no fused clear:
+        // an empty body, and a body whose only statement writes a
+        // local directly (no temp allocation anywhere).
+        let empty = compile_source("for i in range(3) {}\n");
+        assert_eq!(bottom_clear(&empty[0]), (None, 0));
+        let direct = compile_source("function f() { s = 0\nfor i in range(3) { s = s + 1 }\nreturn s }\n");
+        let f = direct
+            .iter()
+            .find(|p| p.name.as_deref() == Some("f"))
+            .expect("f proto");
+        assert_eq!(bottom_clear(f), (None, 0));
+
+        // Header floor: range() arguments evaluated through a call
+        // with many arg temps sit above the append body's own peak;
+        // the bottom clear must still cover them (they were written
+        // before the body started and only the loop-exit wrapper
+        // clear would otherwise drop them).
+        let header = compile_source(
+            "function f(g) { xs = [3]\nfor i in range(g(xs[0], xs[0], xs[0], xs[0], xs[0], xs[0], xs[0], xs[0])) { xs.append(i) }\nreturn xs }\n",
+        );
+        let f = header
+            .iter()
+            .find(|p| p.name.as_deref() == Some("f"))
+            .expect("f proto");
+        let (hbase, hend) = bottom_clear(f);
+        let hbase = hbase.expect("append body writes temps");
+        assert!(
+            hend > hbase + 2,
+            "header floor: end {hend} must exceed append-only peak {} (base {hbase})",
+            hbase + 2
+        );
     }
 
     #[test]
