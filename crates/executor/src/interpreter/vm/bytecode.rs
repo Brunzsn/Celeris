@@ -485,11 +485,22 @@ pub struct ConstructMeta {
     pub fields: Vec<(String, u16)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum SliceBoundMeta {
+    /// Bound value held in a register at execution (#156: borrowed,
+    /// never cloned, by OP_SLICE).
+    Reg(u16),
+    /// Bound value from the proto constant pool (#156): literal /
+    /// constant-folded bounds skip the temp-register load entirely
+    /// and are borrowed from `proto.constants` at execution.
+    Const(u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct SliceMeta {
-    pub start: Option<u16>,
-    pub stop: Option<u16>,
-    pub step: Option<u16>,
+    pub start: Option<SliceBoundMeta>,
+    pub stop: Option<SliceBoundMeta>,
+    pub step: Option<SliceBoundMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -501,6 +512,26 @@ pub enum FormatPartMeta {
 #[derive(Debug, Clone)]
 pub struct FormatMeta {
     pub parts: Vec<FormatPartMeta>,
+    /// Output capacity hint precomputed once at compile time (#156):
+    /// literal text lengths plus a 16-byte estimate per register
+    /// part, exactly the fold OP_FORMAT used to recompute on every
+    /// execution. Capacity is only a sizing hint; longer spellings
+    /// grow the buffer amortized and output bytes are unaffected.
+    pub capacity: usize,
+}
+
+impl FormatMeta {
+    /// Build format metadata, computing the capacity hint from the
+    /// parts once (#156) so execution never refolds them.
+    pub fn new(parts: Vec<FormatPartMeta>) -> Self {
+        let capacity = parts.iter().fold(0usize, |acc, part| {
+            acc.saturating_add(match part {
+                FormatPartMeta::Text(t) => t.len(),
+                FormatPartMeta::Reg(_) => 16,
+            })
+        });
+        FormatMeta { parts, capacity }
+    }
 }
 
 #[derive(Debug, Clone)]

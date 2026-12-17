@@ -1670,17 +1670,23 @@ impl Interpreter {
             .ok_or_else(|| unset_reg_error(proto, idx, line))
     }
 
-    fn reg_get_opt_named(
-        &self,
+    /// Checked register borrow for operands consumed by reference
+    /// (#156): identical unset-register error to [`Self::reg_get_named`]
+    /// but hands out `&Value` so callers (OP_SLICE, OP_FORMAT) never
+    /// clone the register value.
+    #[inline]
+    fn reg_ref_named<'a>(
+        &'a self,
         fi: usize,
         proto: &Proto,
-        idx: Option<u16>,
+        idx: u32,
         line: usize,
-    ) -> IResult<Option<Value>> {
-        match idx {
-            None => Ok(None),
-            Some(r) => Ok(Some(self.reg_get_named(fi, proto, r as u32, line)?)),
-        }
+    ) -> IResult<&'a Value> {
+        self.vm_frames[fi]
+            .registers
+            .get(idx as usize)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| unset_reg_error(proto, idx, line))
     }
 
     #[inline(always)]
@@ -4006,32 +4012,65 @@ impl Interpreter {
             }
             OP_SLICE => {
                 let meta = &proto.slices[c as usize];
-                let base = self.reg_get_named(fi, proto, b, line)?;
-                let start = self.reg_get_opt_named(fi, proto, meta.start, line)?;
-                let stop = self.reg_get_opt_named(fi, proto, meta.stop, line)?;
-                let step = self.reg_get_opt_named(fi, proto, meta.step, line)?;
-                let value = index_slice(&base, start.as_ref(), stop.as_ref(), step.as_ref(), line)?;
+                let bounds = (meta.start, meta.stop, meta.step);
+                // Borrow base/start/stop/step directly from the frame
+                // (constants from the proto pool) instead of cloning
+                // up to four register Values (#156); index_slice takes
+                // Option<&Value>. Reads happen in the same
+                // base -> start -> stop -> step order as before, with
+                // the same unset-register errors. The result is an
+                // owned snapshot (list elements cloned, string/bytes
+                // copied by index_slice), so the destination write
+                // after this block is safe even if dest aliases an
+                // operand register.
+                let value = {
+                    let base = self.reg_ref_named(fi, proto, b, line)?;
+                    let start = match bounds.0 {
+                        None => None,
+                        Some(SliceBoundMeta::Reg(r)) => {
+                            Some(self.reg_ref_named(fi, proto, r as u32, line)?)
+                        }
+                        Some(SliceBoundMeta::Const(k)) => Some(&proto.constants[k as usize]),
+                    };
+                    let stop = match bounds.1 {
+                        None => None,
+                        Some(SliceBoundMeta::Reg(r)) => {
+                            Some(self.reg_ref_named(fi, proto, r as u32, line)?)
+                        }
+                        Some(SliceBoundMeta::Const(k)) => Some(&proto.constants[k as usize]),
+                    };
+                    let step = match bounds.2 {
+                        None => None,
+                        Some(SliceBoundMeta::Reg(r)) => {
+                            Some(self.reg_ref_named(fi, proto, r as u32, line)?)
+                        }
+                        Some(SliceBoundMeta::Const(k)) => Some(&proto.constants[k as usize]),
+                    };
+                    index_slice(base, start, stop, step, line)?
+                };
                 self.reg_set(fi, a, value);
             }
             OP_FORMAT => {
                 let meta = &proto.formats[b as usize];
-                // Pre-size from the literal parts plus a per-register
-                // estimate (16 bytes): capacity never affects output, and
-                // longer spellings grow amortized. Writing each register
-                // through Display into `out` allocates no temporary String
-                // per interpolation (#90).
-                let capacity = meta.parts.iter().fold(0usize, |acc, part| {
-                    acc.saturating_add(match part {
-                        FormatPartMeta::Text(t) => t.len(),
-                        FormatPartMeta::Reg(_) => 16,
-                    })
-                });
-                let mut out = String::with_capacity(capacity);
+                // Capacity was precomputed in FormatMeta at compile
+                // time (#156): literal text lengths plus a 16-byte
+                // per-register estimate, exactly the fold that used
+                // to run on every execution. Capacity never affects
+                // output, and longer spellings grow amortized. Writing
+                // each register through Display into `out` allocates
+                // no temporary String per interpolation (#90).
+                let mut out = String::with_capacity(meta.capacity);
                 for part in &meta.parts {
                     match part {
                         FormatPartMeta::Text(t) => out.push_str(t),
                         FormatPartMeta::Reg(r) => {
-                            let v = self.reg_get_named(fi, proto, *r as u32, line)?;
+                            // Borrow the register instead of cloning
+                            // it (#156): Display takes &Value and the
+                            // parts are read in order, so the first
+                            // unset register still reports the same
+                            // unset_reg_error. `out` is fully built
+                            // before the destination write below.
+                            let v = self.reg_ref_named(fi, proto, *r as u32, line)?;
                             let _ = write!(&mut out, "{}", v);
                         }
                     }
