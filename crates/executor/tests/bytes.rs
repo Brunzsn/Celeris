@@ -13,7 +13,7 @@ fn value_of(source: &str) -> Value {
     match run_source(source) {
         Ok(Some(v)) => v,
         Ok(None) => panic!("no trailing value for source {:?}", source),
-        Err(e) => panic!("run failed for source {:?}: {}", source, e.msg),
+        Err(e) => panic!("run failed for source {:?}: {}", source, e.msg()),
     }
 }
 
@@ -28,7 +28,7 @@ fn display_of(source: &str) -> String {
 fn err_of(source: &str) -> String {
     match run_source(source) {
         Ok(v) => panic!("expected error for source {:?}, got {:?}", source, v),
-        Err(e) => e.msg,
+        Err(e) => e.into_parts().1,
     }
 }
 
@@ -476,11 +476,11 @@ fn bytes_errors_carry_upstream_kinds() {
     }
     // Uncaught bytes errors also carry the kind on the RuntimeError itself.
     let err = run_source(r#"b"\xff".decode()"#).unwrap_err();
-    assert_eq!(err.kind, "value");
-    assert_eq!(err.msg, "invalid UTF-8 at byte 0");
+    assert_eq!(err.kind(), "value");
+    assert_eq!(err.msg(), "invalid UTF-8 at byte 0");
     let err = run_source(r#"b"hi"[9]"#).unwrap_err();
-    assert_eq!(err.kind, "index");
-    assert_eq!(err.msg, "index out of bounds: 9 (length 2)");
+    assert_eq!(err.kind(), "index");
+    assert_eq!(err.msg(), "index out of bounds: 9 (length 2)");
 }
 #[test]
 fn bytes_keys_are_valid_alongside_nan_key_rejection() {

@@ -298,22 +298,22 @@ fn missing_from_import_and_unknown_std_module_are_not_found() {
         .run_entry_file(&project.entry())
         .expect_err("missing export must fail");
     assert!(
-        err.msg
+        err.msg()
             .contains("module 'std.math' has no exported name 'nosuch'"),
         "{}",
-        err.msg
+        err.msg()
     );
 
     let (_p2, mut interp2) = bundled_interp("unknownstd");
     let e = run_err(&mut interp2, "import std.nothere\n");
-    assert_eq!(e.kind, "io");
+    assert_eq!(e.kind(), "io");
     assert!(
-        e.msg.contains("module 'std.nothere' not found"),
+        e.msg().contains("module 'std.nothere' not found"),
         "{}",
-        e.msg
+        e.msg()
     );
     let e2 = run_err(&mut interp2, "import std.unknown\n");
-    assert!(e2.msg.contains("module 'std.unknown' not found"), "{}", e2.msg);
+    assert!(e2.msg().contains("module 'std.unknown' not found"), "{}", e2.msg());
 }
 
 #[test]
@@ -323,8 +323,8 @@ fn bare_interpreter_without_bundled_registration_does_not_find_std_math() {
     let mut interp = Interpreter::new();
     interp.set_project_root(project.dir.clone());
     let e = run_err(&mut interp, "import std.math\n");
-    assert_eq!(e.kind, "io");
-    assert!(e.msg.contains("module 'std.math' not found"), "{}", e.msg);
+    assert_eq!(e.kind(), "io");
+    assert!(e.msg().contains("module 'std.math' not found"), "{}", e.msg());
 }
 
 #[test]

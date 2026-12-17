@@ -27,7 +27,7 @@ fn run_vm(src: &str) -> String {
     let fmt = |res: Result<Option<Value>, levitas_core::RuntimeError>| match res {
         Ok(Some(v)) => format!("ok:{}", v.repr()),
         Ok(None) => "ok:none".to_string(),
-        Err(e) => format!("err:{}:{}:{}", e.kind, e.msg, e.line),
+        Err(e) => format!("err:{}:{}:{}", e.kind(), e.msg(), e.line()),
     };
     let mut vm = Interpreter::new();
     vm.register_bundled_modules().expect("bundled modules");

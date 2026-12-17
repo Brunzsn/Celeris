@@ -184,5 +184,5 @@ pub fn run_case(case: &ScriptCase) {
     let mut interp = quiet_interpreter(case.root);
     interp
         .run_parsed_source(&stmts, case.name)
-        .unwrap_or_else(|e| panic!("benchmark '{}' failed: {}\n--- source ---\n{}", case.name, e.msg, case.source));
+        .unwrap_or_else(|e| panic!("benchmark '{}' failed: {}\n--- source ---\n{}", case.name, e.msg(), case.source));
 }

@@ -815,16 +815,16 @@ fn module_errors_carry_upstream_kinds() {
     project.write("main.lv", "import nope.mod\n");
     let mut interp = Interpreter::new();
     let err = interp.run_entry_file(&project.entry()).expect_err("missing module");
-    assert_eq!(err.kind, "io", "{}", err);
-    assert!(err.msg.contains("module 'nope.mod' not found"), "{}", err.msg);
+    assert_eq!(err.kind(), "io", "{}", err);
+    assert!(err.msg().contains("module 'nope.mod' not found"), "{}", err.msg());
 
     let project2 = TempProject::new("kind-dep-parse");
     project2.write("main.lv", "import bad\n");
     project2.write("bad.lv", "x = \n");
     let mut interp2 = Interpreter::new();
     let err2 = interp2.run_entry_file(&project2.entry()).expect_err("dep parse error");
-    assert_eq!(err2.kind, "parse", "{}", err2);
-    assert!(err2.msg.contains("bad.lv"), "{}", err2.msg);
+    assert_eq!(err2.kind(), "parse", "{}", err2);
+    assert!(err2.msg().contains("bad.lv"), "{}", err2.msg());
 
     // Load-time: circular/duplicate bindings are value errors.
     let project3 = TempProject::new("kind-circular");
@@ -832,15 +832,15 @@ fn module_errors_carry_upstream_kinds() {
     project3.write("a.lv", "import main\n");
     let mut interp3 = Interpreter::new();
     let err3 = interp3.run_entry_file(&project3.entry()).expect_err("circular");
-    assert_eq!(err3.kind, "value", "{}", err3);
+    assert_eq!(err3.kind(), "value", "{}", err3);
 
     let project4 = TempProject::new("kind-duplicate");
     project4.write("main.lv", "import a\nimport a\n");
     project4.write("a.lv", "x = 1\n");
     let mut interp4 = Interpreter::new();
     let err4 = interp4.run_entry_file(&project4.entry()).expect_err("duplicate");
-    assert_eq!(err4.kind, "value", "{}", err4);
-    assert!(err4.msg.contains("duplicate import binding 'a'"), "{}", err4.msg);
+    assert_eq!(err4.kind(), "value", "{}", err4);
+    assert!(err4.msg().contains("duplicate import binding 'a'"), "{}", err4.msg());
 
     // Init-time: missing from-import name is a key error.
     let project5 = TempProject::new("kind-from-missing");
@@ -848,7 +848,7 @@ fn module_errors_carry_upstream_kinds() {
     project5.write("main.lv", "from a import nope\n");
     let mut interp5 = Interpreter::new();
     let err5 = interp5.run_entry_file(&project5.entry()).expect_err("from missing");
-    assert_eq!(err5.kind, "key", "{}", err5);
+    assert_eq!(err5.kind(), "key", "{}", err5);
 
     // Runtime namespace errors are catchable with proper kinds.
     let value = entry_result(

@@ -108,15 +108,15 @@ fn enumerate_empty_inputs_all_kinds() {
 #[test]
 fn enumerate_wrong_type_and_arity_errors_are_exact() {
     let e = call_builtin("enumerate", &[Value::int(5)], 7, &[]).unwrap_err();
-    assert_eq!(e.kind, "type");
-    assert_eq!(e.msg, "enumerate() expects a list, string, map or bytes, got number");
-    assert_eq!(e.line, 7);
+    assert_eq!(e.kind(), "type");
+    assert_eq!(e.msg(), "enumerate() expects a list, string, map or bytes, got number");
+    assert_eq!(e.line(), 7);
 
     let e = call_builtin("enumerate", &[Value::Bool(true)], 3, &[]).unwrap_err();
-    assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("type", "enumerate() expects a list, string, map or bytes, got bool", 3));
+    assert_eq!((e.kind(), e.msg(), e.line()), ("type", "enumerate() expects a list, string, map or bytes, got bool", 3));
 
     let e = call_builtin("enumerate", &[], 4, &[]).unwrap_err();
-    assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "enumerate() expects 1 argument(s), got 0", 4));
+    assert_eq!((e.kind(), e.msg(), e.line()), ("arity", "enumerate() expects 1 argument(s), got 0", 4));
 }
 
 #[test]

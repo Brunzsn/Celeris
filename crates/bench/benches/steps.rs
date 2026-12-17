@@ -50,7 +50,7 @@ mod enabled {
         interp.run_parsed_source(stmts, name).unwrap_or_else(|e| {
             panic!(
                 "step benchmark '{}' failed: {}\n--- source ---\n{}",
-                name, e.msg, source
+                name, e.msg(), source
             )
         });
         interp.vm_counters().clone()

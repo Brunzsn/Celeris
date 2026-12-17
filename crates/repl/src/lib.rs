@@ -63,7 +63,7 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
                 match interp.run_repl(&stmts) {
                     Ok(Some(value)) if !matches!(value, Value::None) => println!("{}", value.repr()),
                     Ok(_) => {}
-                    Err(e) => eprintln!("Error: {}", e.msg),
+                    Err(e) => eprintln!("Error: {}", e.msg()),
                 }
             }
             Err((msg, is_eof)) => {

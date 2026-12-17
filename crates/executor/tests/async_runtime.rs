@@ -961,9 +961,9 @@ fn root_uncaught_error_keeps_kind_message_and_line() {
         &mut interp,
         "async function bad() {\n    throw \"boom\"\n}\nawait bad()\n",
     );
-    assert_eq!(err.kind, "user");
-    assert_eq!(err.msg, "boom");
-    assert_eq!(err.line, 2);
+    assert_eq!(err.kind(), "user");
+    assert_eq!(err.msg(), "boom");
+    assert_eq!(err.line(), 2);
 }
 
 #[test]
