@@ -22,6 +22,215 @@ pub fn arity_method(method: &str, args: &[Value], allowed: &[usize], line: usize
     arity(&format!("{}()", method), args, allowed, line)
 }
 
+/// Interned identity of a method name, resolved once at compile time
+/// (#144) so dispatch never repeats string comparisons per call.
+/// Aliases (`append`/`push`, `strip`/`trim`, `contains`/`has`, map
+/// `pop`/`remove`) keep distinct ids: arity and other diagnostics must
+/// name the alias actually written, which callers pass separately.
+/// `Unknown` covers module-export and host method names and any other
+/// name, which dispatch by the preserved original string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MethodId {
+    Unknown,
+    Copy,
+    Sort,
+    Length,
+    Append,
+    Push,
+    Extend,
+    Pop,
+    Insert,
+    Remove,
+    Clear,
+    Set,
+    Reverse,
+    Keys,
+    Values,
+    Items,
+    Get,
+    Contains,
+    Has,
+    Index,
+    Count,
+    Find,
+    Hex,
+    Decode,
+    ToList,
+    Upper,
+    Lower,
+    Strip,
+    Trim,
+    Lstrip,
+    Rstrip,
+    Split,
+    Join,
+    Replace,
+    StartsWith,
+    EndsWith,
+    Send,
+    Receive,
+    Close,
+}
+
+impl MethodId {
+    /// Resolve a method name to its interned id (once, at compile time
+    /// for script calls; once per direct stdlib call otherwise).
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "copy" => MethodId::Copy,
+            "sort" => MethodId::Sort,
+            "length" => MethodId::Length,
+            "append" => MethodId::Append,
+            "push" => MethodId::Push,
+            "extend" => MethodId::Extend,
+            "pop" => MethodId::Pop,
+            "insert" => MethodId::Insert,
+            "remove" => MethodId::Remove,
+            "clear" => MethodId::Clear,
+            "set" => MethodId::Set,
+            "reverse" => MethodId::Reverse,
+            "keys" => MethodId::Keys,
+            "values" => MethodId::Values,
+            "items" => MethodId::Items,
+            "get" => MethodId::Get,
+            "contains" => MethodId::Contains,
+            "has" => MethodId::Has,
+            "index" => MethodId::Index,
+            "count" => MethodId::Count,
+            "find" => MethodId::Find,
+            "hex" => MethodId::Hex,
+            "decode" => MethodId::Decode,
+            "to_list" => MethodId::ToList,
+            "upper" => MethodId::Upper,
+            "lower" => MethodId::Lower,
+            "strip" => MethodId::Strip,
+            "trim" => MethodId::Trim,
+            "lstrip" => MethodId::Lstrip,
+            "rstrip" => MethodId::Rstrip,
+            "split" => MethodId::Split,
+            "join" => MethodId::Join,
+            "replace" => MethodId::Replace,
+            "starts_with" => MethodId::StartsWith,
+            "ends_with" => MethodId::EndsWith,
+            "send" => MethodId::Send,
+            "receive" => MethodId::Receive,
+            "close" => MethodId::Close,
+            _ => MethodId::Unknown,
+        }
+    }
+
+    /// Precomputed dispatch flags for this id (receiver-independent).
+    pub const fn flags(self) -> MethodFlags {
+        match self {
+            MethodId::Copy => MethodFlags::COPY.union(MethodFlags::READ_ONLY),
+            MethodId::Sort => MethodFlags::SORT.union(MethodFlags::MUTATING_NAME),
+            MethodId::Append
+            | MethodId::Push
+            | MethodId::Extend
+            | MethodId::Pop
+            | MethodId::Insert
+            | MethodId::Remove
+            | MethodId::Clear
+            | MethodId::Set
+            | MethodId::Reverse => MethodFlags::MUTATING_NAME,
+            MethodId::Send | MethodId::Receive | MethodId::Close => MethodFlags::CHANNEL,
+            MethodId::Length
+            | MethodId::Keys
+            | MethodId::Values
+            | MethodId::Items
+            | MethodId::Get
+            | MethodId::Contains
+            | MethodId::Has
+            | MethodId::Index
+            | MethodId::Count
+            | MethodId::Find
+            | MethodId::Hex
+            | MethodId::Decode
+            | MethodId::ToList
+            | MethodId::Upper
+            | MethodId::Lower
+            | MethodId::Strip
+            | MethodId::Trim
+            | MethodId::Lstrip
+            | MethodId::Rstrip
+            | MethodId::Split
+            | MethodId::Join
+            | MethodId::Replace
+            | MethodId::StartsWith
+            | MethodId::EndsWith => MethodFlags::READ_ONLY,
+            MethodId::Unknown => MethodFlags::empty(),
+        }
+    }
+
+    /// Whether this method mutates a receiver of this value kind
+    /// (mutating calls require a mutable place). This is
+    /// the single receiver-dependent mutating table shared by the VM
+    /// place dispatch and the stdlib borrowing entry point; cell and
+    /// channel handles mutate through the shared handle, never a
+    /// place, so they are never place-mutating here.
+    pub fn is_receiver_mutating(self, receiver: &Value) -> bool {
+        match receiver {
+            Value::List(_) => matches!(
+                self,
+                MethodId::Append
+                    | MethodId::Push
+                    | MethodId::Extend
+                    | MethodId::Pop
+                    | MethodId::Insert
+                    | MethodId::Remove
+                    | MethodId::Clear
+            ),
+            Value::Map(_) => matches!(
+                self,
+                MethodId::Pop | MethodId::Remove | MethodId::Set | MethodId::Clear
+            ),
+            Value::Bytes(_) => matches!(
+                self,
+                MethodId::Append
+                    | MethodId::Push
+                    | MethodId::Extend
+                    | MethodId::Pop
+                    | MethodId::Clear
+                    | MethodId::Reverse
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// Receiver-independent dispatch flags precomputed from a
+/// [`MethodId`] at compile time and stored in method metadata
+/// (#144), so per-call dispatch reads tags instead of re-matching
+/// the method name string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MethodFlags(u16);
+
+impl MethodFlags {
+    pub const COPY: Self = Self(1 << 0);
+    pub const SORT: Self = Self(1 << 1);
+    /// The name mutates at least one container kind (or is `sort`):
+    /// the former `is_mutating_method_name` set, preserved exactly.
+    pub const MUTATING_NAME: Self = Self(1 << 2);
+    /// Every receiver kind this name is valid on treats it as
+    /// read-only (receiver-specific checks still decide place
+    /// mutation for the remaining names).
+    pub const READ_ONLY: Self = Self(1 << 3);
+    /// A std.channel shared-handle method (`send`/`receive`/`close`).
+    pub const CHANNEL: Self = Self(1 << 4);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
 /// Byte offset of the char_pos-th Unicode scalar in s. CharIndices walks
 /// scalars from the start tracking byte offsets (the same byte-offset
 /// logic OP_ITER_NEXT uses with get(byte_idx..) to iterate a string) and
@@ -651,6 +860,56 @@ mod tests {
         let stop = stop.map(Value::int);
         let step = step.map(Value::int);
         index_slice(&Value::str(s), start.as_ref(), stop.as_ref(), step.as_ref(), 1).expect("string slice")
+    }
+
+    #[test]
+    fn method_id_and_flags_are_interned_at_compile_time() {
+        // #144: aliases keep distinct ids (diagnostics name the alias
+        // written) but share the same dispatch flags; unknown names
+        // (module/host methods) stay `Unknown` with no flags.
+        for (append, push) in [("append", "push")] {
+            assert_eq!(MethodId::from_name(append), MethodId::Append);
+            assert_eq!(MethodId::from_name(push), MethodId::Push);
+            assert_ne!(MethodId::from_name(append), MethodId::from_name(push));
+            assert_eq!(MethodId::Append.flags(), MethodId::Push.flags());
+            assert!(MethodId::Append.flags().contains(MethodFlags::MUTATING_NAME));
+        }
+        assert_ne!(MethodId::from_name("strip"), MethodId::from_name("trim"));
+        assert_eq!(MethodId::Strip.flags(), MethodId::Trim.flags());
+        assert_ne!(MethodId::from_name("contains"), MethodId::from_name("has"));
+        assert_eq!(MethodId::from_name("copy").flags(), MethodFlags::COPY.union(MethodFlags::READ_ONLY));
+        assert!(MethodId::from_name("sort").flags().contains(MethodFlags::SORT));
+        assert!(MethodId::from_name("sort").flags().contains(MethodFlags::MUTATING_NAME));
+        assert!(MethodId::from_name("length").flags().contains(MethodFlags::READ_ONLY));
+        assert!(MethodId::from_name("send").flags().contains(MethodFlags::CHANNEL));
+        assert_eq!(MethodId::from_name("some_export"), MethodId::Unknown);
+        assert_eq!(MethodId::Unknown.flags(), MethodFlags::empty());
+        assert!(MethodFlags::empty().contains(MethodFlags::empty()));
+        assert!(!MethodFlags::empty().contains(MethodFlags::COPY));
+    }
+
+    #[test]
+    fn method_id_receiver_mutating_table() {
+        // The single receiver-dependent table (#144): containers mutate
+        // through a place, shared handles and strings never do.
+        let list = Value::list(vec![]);
+        let map = Value::map(vec![]).unwrap();
+        let bytes = Value::bytes(vec![]);
+        let text = Value::str("x");
+        for id in [MethodId::Append, MethodId::Push, MethodId::Extend, MethodId::Pop, MethodId::Insert, MethodId::Remove, MethodId::Clear] {
+            assert!(id.is_receiver_mutating(&list), "{id:?} on list");
+        }
+        assert!(!MethodId::Set.is_receiver_mutating(&list));
+        assert!(!MethodId::Length.is_receiver_mutating(&list));
+        assert!(MethodId::Set.is_receiver_mutating(&map));
+        assert!(MethodId::Pop.is_receiver_mutating(&map));
+        assert!(!MethodId::Append.is_receiver_mutating(&map));
+        assert!(MethodId::Reverse.is_receiver_mutating(&bytes));
+        assert!(MethodId::Append.is_receiver_mutating(&bytes));
+        assert!(!MethodId::Insert.is_receiver_mutating(&bytes));
+        assert!(!MethodId::Append.is_receiver_mutating(&text));
+        assert!(!MethodId::Set.is_receiver_mutating(&Value::int(1)));
+        assert!(!MethodId::Set.is_receiver_mutating(&Value::task(1)));
     }
 
     #[test]

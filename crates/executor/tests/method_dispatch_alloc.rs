@@ -199,6 +199,26 @@ fn method_dispatch_correctness_and_allocations() {
         "[1, 2]"
     );
 
+    // ---- #144 global empty-segment fast path: borrowed reads, slot
+    // take/put mutation, alias names, and exact errors ------------------
+    assert_eq!(repr_of("xs = [1, 2, 3]\ns = 0\nfor i in range(3) { s += xs.length() }\ns"), "9");
+    assert_eq!(repr_of("xs = [1]\nys = xs\nxs.push(2)\n[ys, xs]"), "[[1], [1, 2]]");
+    assert_eq!(repr_of("xs = [1]\nfunction add(v) { xs.append(v); return xs.length() }\nn = add(2)\n[xs, n]"), "[[1, 2], 2]");
+    assert_eq!(repr_of("m = {}\nm.set(\"a\", 1)\n[m.get(\"a\"), m.has(\"a\"), m]"), "[1, true, {\"a\": 1}]");
+    assert_eq!(repr_of("s = \"hi\"\nt = s.upper()\n[s, t]"), "[\"hi\", \"HI\"]");
+    assert_eq!(repr_of("b = b\"hi\"\nb.append(33)\nb.hex()"), "\"686921\"");
+    assert_eq!(repr_of("xs = [3, 1, 2]\nxs.sort()\nxs"), "[1, 2, 3]");
+    assert_eq!(repr_of("xs = [1]\nys = xs.copy()\nys.append(2)\n[xs, ys]"), "[[1], [1, 2]]");
+    assert_eq!(
+        repr_of("function make() {\n  xs = [1, 2]\n  f = function() { return xs.length() }\n  return f()\n}\nmake()"),
+        "2"
+    );
+    assert_eq!(err_of("xs = []\nxs.push()"), "err:arity:push() expects 1 argument(s), got 0:2");
+    assert_eq!(err_of("xs = []\nxs.push(1, 2)"), "err:arity:push() expects 1 argument(s), got 2:2");
+    assert_eq!(err_of("xs = [1]\nxs.foo()"), "err:type:list has no method 'foo':2");
+    assert_eq!(err_of("xs = []\nxs.push(x = 1)"), "err:arity:push() does not accept keyword arguments:2");
+    assert_eq!(err_of("s = \"  hi  \"\ns.trim(1)"), "err:arity:trim() expects 0 argument(s), got 1:2");
+    assert_eq!(err_of("s = \"x\"\ns.append(1)"), "err:type:string has no method 'append':2");
     // ---- Exact dispatch errors (kind, message, line) ---------------------
     // Uninitialized local receiver.
     assert_eq!(

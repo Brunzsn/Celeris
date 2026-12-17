@@ -1917,17 +1917,107 @@ impl<'a> FnCompiler<'a> {
                 self.release_to(mark);
                 return Ok(());
             }
+            // Plain self-assignment to a module global (#155): the local
+            // path fuses the analogous form into one in-place arithmetic
+            // instruction, so mirror it with the fused compound-global
+            // instruction when the rhs is a pure deferred read
+            // (const/local/capture/global/import). Evaluation order is
+            // encoded in the meta (rhs_first=false): the lhs global is
+            // read before the rhs read, exactly matching the former
+            // BINARY_SRC + STORE_GLOBAL pair for these pure operands,
+            // and apply errors keep the binary expression line via the
+            // emitted instruction line. A complex rhs (call, index,
+            // method, ...) keeps the unfused path below so lhs-before-
+            // rhs side effects are preserved exactly. Imported targets
+            // never reach here (bound_target resolves imports before
+            // globals), and a captured lhs name reads the capture, not
+            // the global slot, so it is excluded.
+            if op.binary().is_none() && !shared.scope.capture_map.contains_key(name) {
+                if let Ok(BindingTarget::Global(slot)) = shared.bound_target(name) {
+                    let mut value_e = value;
+                    while let ExprKind::Paren(inner) = &value_e.kind {
+                        value_e = inner;
+                    }
+                    if let ExprKind::Binary(bop, lhs, rhs) = &value_e.kind {
+                        if !matches!(bop, BinaryOp::And | BinaryOp::Or) {
+                            let mut lhs_e = lhs.as_ref();
+                            while let ExprKind::Paren(inner) = &lhs_e.kind {
+                                lhs_e = inner;
+                            }
+                            if let ExprKind::Var(lhs_name) = &lhs_e.kind {
+                                if lhs_name == name {
+                                    if let Some(rhs_src) = self.simple_value_source(shared, rhs) {
+                                        let rhs_g = match rhs_src {
+                                            ValueSource::Const(k) => GlobalRhs::Const(k),
+                                            ValueSource::Reg(r) => GlobalRhs::DirectReg {
+                                                reg: r,
+                                                line: value_e.line as u32,
+                                            },
+                                            ValueSource::Capture { idx, line } => {
+                                                GlobalRhs::Capture { idx, line }
+                                            }
+                                            ValueSource::Global { slot: g, line } => {
+                                                GlobalRhs::Global { slot: g, line }
+                                            }
+                                            ValueSource::Import { name: n, line } => {
+                                                GlobalRhs::Import { name: n, line }
+                                            }
+                                        };
+                                        let meta_idx = self.compound_globals.len() as u32;
+                                        self.compound_globals.push(CompoundGlobalMeta {
+                                            slot,
+                                            op: *bop,
+                                            rhs: rhs_g,
+                                            lhs_line: lhs_e.line as u32,
+                                            rhs_first: false,
+                                        });
+                                        self.emit(OP_COMPOUND_GLOBAL, meta_idx, 0, 0, value_e.line);
+                                        self.release_to(mark);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(bop) = op.binary() {
                 if let BindingTarget::Global(slot) = shared.bound_target(name)? {
+                    // Pure deferred reads (#155) ride inside the fused
+                    // instruction (rhs_first=true), preserving the
+                    // former temp-load evaluation order and error
+                    // precedence; a direct local read keeps the temp
+                    // path so its LOAD_LOCAL uninitialized error is
+                    // unchanged. Everything else is evaluated into a
+                    // temp first, exactly as before.
                     let rhs = if let Some(rhs_val) = try_const_eval(value) {
                         GlobalRhs::Const(self.add_const(rhs_val))
                     } else {
-                        let r = self.alloc_temp();
-                        self.compile_expr(shared, value, r)?;
-                        GlobalRhs::Reg(r)
+                        match self.simple_value_source(shared, value) {
+                            Some(ValueSource::Global { slot: g, line }) => {
+                                GlobalRhs::Global { slot: g, line }
+                            }
+                            Some(ValueSource::Capture { idx, line }) => {
+                                GlobalRhs::Capture { idx, line }
+                            }
+                            Some(ValueSource::Import { name: n, line }) => {
+                                GlobalRhs::Import { name: n, line }
+                            }
+                            _ => {
+                                let r = self.alloc_temp();
+                                self.compile_expr(shared, value, r)?;
+                                GlobalRhs::Reg(r)
+                            }
+                        }
                     };
                     let meta_idx = self.compound_globals.len() as u32;
-                    self.compound_globals.push(CompoundGlobalMeta { slot, op: bop, rhs });
+                    self.compound_globals.push(CompoundGlobalMeta {
+                        slot,
+                        op: bop,
+                        rhs,
+                        lhs_line: line as u32,
+                        rhs_first: true,
+                    });
                     self.emit(OP_COMPOUND_GLOBAL, meta_idx, 0, 0, line);
                     self.release_to(mark);
                     return Ok(());
@@ -2199,7 +2289,7 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
                 let idx = self.formats.len() as u32;
-                self.formats.push(FormatMeta { parts: metas });
+                self.formats.push(FormatMeta::new(metas));
                 self.emit(OP_FORMAT, dest as u32, idx, 0, line);
                 self.release_to(mark);
             }
@@ -2398,9 +2488,26 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Slice { object, start, stop, step } => {
                 let mark = self.next_reg;
                 let o = self.compile_operand(shared, object)?;
-                let eval = |c: &mut Self, e: &Option<Box<Expr>>| -> IResult<Option<u16>> {
+                let eval = |c: &mut Self, e: &Option<Box<Expr>>| -> IResult<Option<SliceBoundMeta>> {
                     match e {
-                        Some(e) => Ok(Some(c.compile_operand(shared, e)?)),
+                        Some(e) => {
+                            // Constant-foldable bounds (literals and pure
+                            // literal arithmetic, #156) go straight into
+                            // the constant pool: no temp-register load at
+                            // execution and no operand clone. Folding is
+                            // exact: try_const_eval only succeeds for
+                            // expressions whose runtime evaluation is
+                            // pure and cannot fail, so every erroring or
+                            // non-constant bound still compiles to a
+                            // register operand evaluated in the same
+                            // object -> start -> stop -> step order.
+                            if let Some(value) = try_const_eval(e) {
+                                let idx = c.add_const(value);
+                                Ok(Some(SliceBoundMeta::Const(idx)))
+                            } else {
+                                Ok(Some(SliceBoundMeta::Reg(c.compile_operand(shared, e)?)))
+                            }
+                        }
                         None => Ok(None),
                     }
                 };
@@ -2630,8 +2737,14 @@ impl<'a> FnCompiler<'a> {
             MethodReceiver::Value(r)
         };
         let meta_idx = self.methods.len() as u32;
+        // #144: intern the method identity/flags once at compile time;
+        // the original name stays for exact diagnostics and for
+        // un-interned (module-export/host) dispatch.
+        let id = MethodId::from_name(method);
         self.methods.push(MethodMeta {
             method: method.to_string(),
+            id,
+            flags: id.flags(),
             args: arg_sources,
             keywords,
             receiver: receiver_meta,
@@ -3427,6 +3540,34 @@ mod tests {
     }
 
     #[test]
+    fn method_meta_interns_id_and_flags_but_keeps_original_name() {
+        // #144: compile-time tags replace per-call string matching,
+        // while the written name (incl. aliases) is preserved verbatim
+        // for arity / "has no method" diagnostics.
+        let protos = compile_source(
+            "xs.append(1)\nxs.push(2)\nxs.length()\nxs.copy()\nxs.sort()\nxs.foo()\ns.trim()\ns.strip()\n",
+        );
+        let tags: Vec<(&str, MethodId, MethodFlags)> = protos[0]
+            .methods
+            .iter()
+            .map(|m| (m.method.as_str(), m.id, m.flags))
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                ("append", MethodId::Append, MethodFlags::MUTATING_NAME),
+                ("push", MethodId::Push, MethodFlags::MUTATING_NAME),
+                ("length", MethodId::Length, MethodFlags::READ_ONLY),
+                ("copy", MethodId::Copy, MethodFlags::COPY.union(MethodFlags::READ_ONLY)),
+                ("sort", MethodId::Sort, MethodFlags::SORT.union(MethodFlags::MUTATING_NAME)),
+                ("foo", MethodId::Unknown, MethodFlags::empty()),
+                ("trim", MethodId::Trim, MethodFlags::READ_ONLY),
+                ("strip", MethodId::Strip, MethodFlags::READ_ONLY),
+            ]
+        );
+    }
+
+    #[test]
     fn constant_pool_distinguishes_int_float_and_signed_zero() {
         // First-encounter order: 2 repeats its index, 2.0 is a distinct
         // float constant, -0.0 keeps its sign bit, and 0.0 repeats.
@@ -3908,9 +4049,11 @@ mod tests {
     fn clear_temps_label_check_scales_linearly() {
         use std::time::{Duration, Instant};
         const COUNT: usize = 20_000;
-        // Each iteration emits three CLEAR_TEMPS (assign, then-branch,
-        // if-statement) and two labels (else/end), so the old per-emit
-        // scan of every label was O(S*L) in the iteration count.
+        // Each iteration emits one CLEAR_TEMPS (the if condition's
+        // temp load, cleared at the if-statement boundary; the fused
+        // self-assignments of #155 allocate no temps) and two labels
+        // (else/end), so the old per-emit scan of every label was
+        // O(S*L) in the iteration count.
         let mut source = String::from("acc = 0\n");
         for i in 0..COUNT {
             source.push_str(&format!(
@@ -3936,10 +4079,11 @@ mod tests {
         );
         // Structural pin, counted over decoded instructions (raw word
         // filtering would miscount WIDE value words at this scale): 3
-        // initial instructions (acc = 0) + 9 per iteration (3 assign incl.
-        // its clear, 6 if incl. two clears) + RETURN_NONE, exactly
-        // 1 + 3*COUNT clears, and one unmerged consecutive clear pair
-        // (then-branch + if-statement) per iteration.
+        // initial instructions (acc = 0) + 5 per iteration (1 fused
+        // assign; if = temp load + cmp branch + fused assign + its
+        // clear) + RETURN_NONE, exactly 1 + COUNT clears, and no
+        // consecutive clears (fused assigns leave no then-branch
+        // clear to pair with the if-statement clear, #155).
         let code = &protos[0].code;
         let mut insns = 0usize;
         let mut clears = 0usize;
@@ -3964,8 +4108,8 @@ mod tests {
                 next_ip
             };
         }
-        assert_eq!(insns, 4 + 9 * COUNT);
-        assert_eq!(clears, 1 + 3 * COUNT);
-        assert_eq!(consecutive, COUNT);
+        assert_eq!(insns, 4 + 5 * COUNT);
+        assert_eq!(clears, 1 + COUNT);
+        assert_eq!(consecutive, 0);
     }
 }

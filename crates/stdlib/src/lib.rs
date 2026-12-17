@@ -14,7 +14,7 @@ pub use levitas_std_json::{
 pub use levitas_std_math::math_module;
 pub use levitas_std_task::std_task_module;
 pub use levitas_std_time::{LazyTimerDriver, std_time_module};
-pub use methods::call_method_on_value;
+pub use methods::{call_method_on_value, call_method_on_value_id, call_method_on_value_readonly};
 
 use levitas_core::NativeModule;
 

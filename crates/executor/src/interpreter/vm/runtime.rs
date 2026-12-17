@@ -18,7 +18,7 @@ use levitas_core::value::{
     validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, Number, RecordTypeVal, RecordVal, Value,
     VmFunctionVal,
 };
-use levitas_stdlib::{builtin_static, call_method_on_value, range_spec};
+use levitas_stdlib::{builtin_static, call_method_on_value_id, call_method_on_value_readonly, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -516,6 +516,33 @@ fn fast_binary_value(op: u8, l: &Value, r: &Value) -> Option<Value> {
     }
 }
 
+/// Opcode byte for a meta-carried BinaryOp (compound-global and
+/// binary-source metas), for the opcode-keyed fast_binary_value.
+/// And/Or are short-circuit forms and never reach these metas.
+fn binary_opcode_of(op: BinaryOp) -> Option<u8> {
+    Some(match op {
+        BinaryOp::Add => OP_ADD,
+        BinaryOp::Sub => OP_SUB,
+        BinaryOp::Mul => OP_MUL,
+        BinaryOp::Div => OP_DIV,
+        BinaryOp::Rem => OP_REM,
+        BinaryOp::Pow => OP_POW,
+        BinaryOp::BitAnd => OP_BITAND,
+        BinaryOp::BitOr => OP_BITOR,
+        BinaryOp::BitXor => OP_BITXOR,
+        BinaryOp::Shl => OP_SHL,
+        BinaryOp::Shr => OP_SHR,
+        BinaryOp::Eq => OP_EQ,
+        BinaryOp::NotEq => OP_NOT_EQ,
+        BinaryOp::Lt => OP_LT,
+        BinaryOp::LtEq => OP_LT_EQ,
+        BinaryOp::Gt => OP_GT,
+        BinaryOp::GtEq => OP_GT_EQ,
+        BinaryOp::In => OP_IN,
+        BinaryOp::And | BinaryOp::Or => return None,
+    })
+}
+
 /// Direct numeric fast path for the grouped unary opcodes; None
 /// delegates to apply_unary with the original line.
 fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
@@ -539,11 +566,15 @@ fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
 /// completed exactly as the corresponding vm_step arm would, with
 /// ip advanced; on false nothing was mutated (registers and ip
 /// are unchanged) and the caller runs the slow vm_step arm.
-/// Only pure, frame-local operations qualify: calls, returns,
-/// awaits, throws, global/name loads, safepoint-bearing loop
-/// jumps (unless safepoint_inactive, where the safepoint is a
-/// proven no-op), statement-boundary temp clears (cycle-collector
-/// safepoint), and meta-driven ops all delegate to vm_step.
+/// Only pure operations qualify: calls, returns, awaits, throws,
+/// dynamic name loads, safepoint-bearing loop jumps (unless
+/// safepoint_inactive, where the safepoint is a proven no-op),
+/// statement-boundary temp clears (cycle-collector safepoint),
+/// and meta-driven ops without a fast arm delegate to vm_step.
+/// Module-global slots (#155) ride along as a disjoint slice so
+/// global loads/stores, fused global arithmetic, binary sources,
+/// and global loop targets stay on this path without touching the
+/// frame registers of another module.
 fn try_fast_step(
     regs: &mut [Option<Value>],
     captures: &Captures,
@@ -553,6 +584,7 @@ fn try_fast_step(
     start_ip: usize,
     ip: &mut usize,
     safepoint_inactive: bool,
+    global_slots: &mut [Option<Value>],
 ) -> bool {
     let op = (word & 0xFF) as u8;
     let a = ((word >> 8) & 0xFF) as usize;
@@ -596,6 +628,28 @@ fn try_fast_step(
             let Some(value) = captures.get(b).and_then(|s| s.clone()) else { return false };
             let Some(slot) = regs.get_mut(a) else { return false };
             *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_LOAD_GLOBAL => {
+            // Undefined/out-of-range slots delegate: vm_step raises
+            // the undefined-variable error with the stored name/line.
+            let Some(value) = global_slots.get(b).and_then(|s| s.clone()) else { return false };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_STORE_GLOBAL => {
+            // Bounds are prechecked before the take so an out-of-range
+            // slot delegates with the source register intact (vm_step
+            // takes the value, then raises the internal slot error).
+            if a >= global_slots.len() {
+                return false;
+            }
+            let Some(src) = regs.get_mut(b) else { return false };
+            let value = src.take();
+            global_slots[a] = value;
             *ip = next;
             true
         }
@@ -699,6 +753,153 @@ fn try_fast_step(
             }
             true
         }
+        OP_COMPOUND_GLOBAL => {
+            // Fused module-global self-arithmetic (#155): succeeds
+            // only when both operands resolve and the numeric fast
+            // path covers the op; any missing operand or uncovered
+            // op delegates untouched so vm_step raises the first
+            // error in the meta's encoded order (rhs_first for
+            // compound assignments, lhs-first for plain ones).
+            let Some(meta) = proto.compound_globals.get(a) else { return false };
+            let slot = meta.slot as usize;
+            let out = {
+                let Some(old) = global_slots.get(slot).and_then(|s| s.as_ref()) else {
+                    return false;
+                };
+                let rhs = match meta.rhs {
+                    GlobalRhs::Const(idx) => match proto.constants.get(idx as usize) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    GlobalRhs::Reg(r) | GlobalRhs::DirectReg { reg: r, .. } => {
+                        match regs.get(r as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    GlobalRhs::Global { slot: g, .. } => {
+                        match global_slots.get(g as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    GlobalRhs::Import { .. } => return false,
+                    GlobalRhs::Capture { idx, .. } => {
+                        match captures.get(idx as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                };
+                let Some(opc) = binary_opcode_of(meta.op) else { return false };
+                match fast_binary_value(opc, old, rhs) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            let Some(dst) = global_slots.get_mut(slot) else { return false };
+            *dst = Some(out);
+            *ip = next;
+            true
+        }
+        OP_BINARY_SRC => {
+            // Borrowed-operand numeric fast path (#155/#141): both
+            // sources must resolve by reference and the fast path
+            // must cover the op, otherwise delegate untouched so
+            // vm_step resolves sources in rhs_first order and
+            // raises the original first error.
+            let Some(meta) = proto.binary_srcs.get(b) else { return false };
+            let out = {
+                let lhs = match meta.lhs {
+                    ValueSource::Reg(r) => match regs.get(r as usize).and_then(|s| s.as_ref()) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    ValueSource::Const(k) => match proto.constants.get(k as usize) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    ValueSource::Capture { idx, .. } => {
+                        match captures.get(idx as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    ValueSource::Global { slot, .. } => {
+                        match global_slots.get(slot as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    ValueSource::Import { .. } => return false,
+                };
+                let rhs = match meta.rhs {
+                    ValueSource::Reg(r) => match regs.get(r as usize).and_then(|s| s.as_ref()) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    ValueSource::Const(k) => match proto.constants.get(k as usize) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    ValueSource::Capture { idx, .. } => {
+                        match captures.get(idx as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    ValueSource::Global { slot, .. } => {
+                        match global_slots.get(slot as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    ValueSource::Import { .. } => return false,
+                };
+                let Some(opc) = binary_opcode_of(meta.op) else { return false };
+                match fast_binary_value(opc, lhs, rhs) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            let Some(dst) = regs.get_mut(a) else { return false };
+            *dst = Some(out);
+            *ip = next;
+            true
+        }
+        OP_JUMP_IF_CMP => {
+            let Some(meta) = proto.cmp_branches.get(a) else { return false };
+            let out = {
+                let l = match &meta.lhs {
+                    CmpLhs::Reg(r) => match regs.get(*r as usize).and_then(|s| s.as_ref()) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    CmpLhs::BinaryConst { .. } => return false,
+                };
+                let r = match &meta.rhs {
+                    CmpRhs::Reg(r) => match regs.get(*r as usize).and_then(|s| s.as_ref()) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    CmpRhs::Const(k) => match proto.constants.get(*k as usize) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                };
+                let Some(opc) = binary_opcode_of(meta.op) else { return false };
+                match fast_binary_value(opc, l, r) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            if out.truthy() == meta.jump_if_true {
+                *ip = meta.target_ip as usize;
+            } else {
+                *ip = next;
+            }
+            true
+        }
         OP_FOR_RANGE_NEXT => {
             // Mirrors the vm_step arm on the #143 raw loop state:
             // counters live in loop_states[base] (prepare always
@@ -707,7 +908,16 @@ fn try_fast_step(
             // same local target write, and the advance uses
             // wrapping_add exactly as the slow arm.
             let Some(meta) = proto.for_metas.get(b) else { return false };
-            if meta.clear_base.is_some() || meta.backedge_safepoint || meta.target_global.is_some() {
+            // A fused clear delegates (it also runs the cycle-collector
+            // safepoint in vm_clear_temps_at). A back-edge safepoint
+            // delegates only while cancellation could deliver: when
+            // safepoint_inactive holds, vm_check_safepoint is a proven
+            // no-op (the same condition the OP_LOOP_JUMP arm uses), so
+            // the bottom-of-loop step runs inline like the entry step.
+            if meta.clear_base.is_some() {
+                return false;
+            }
+            if meta.backedge_safepoint && !safepoint_inactive {
                 return false;
             }
             let base = a;
@@ -723,18 +933,98 @@ fn try_fast_step(
                 *ip = meta.done_ip as usize;
                 return true;
             }
-            let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
-            if target >= regs.len() {
-                return false;
+            if let Some(gslot) = meta.target_global {
+                if gslot as usize >= global_slots.len() {
+                    return false;
+                }
+            } else {
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                if target >= regs.len() {
+                    return false;
+                }
             }
             let Some(state_slot) = loop_states.get_mut(base) else { return false };
-            regs[target] = Some(Value::int(cur));
+            if let Some(gslot) = meta.target_global {
+                global_slots[gslot as usize] = Some(Value::int(cur));
+            } else {
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                regs[target] = Some(Value::int(cur));
+            }
             let next_remaining = remaining - 1;
             *state_slot = Some(LoopState::Range {
                 cur: if next_remaining > 0 { cur.wrapping_add(step) } else { cur },
                 step,
                 remaining: next_remaining,
             });
+            *ip = match meta.loop_ip {
+                Some(loop_ip) => loop_ip as usize,
+                None => next,
+            };
+            true
+        }
+        OP_FOR_NEXT => {
+            // Snapshot-iteration step (#155/#143): mirrors the
+            // vm_step arm for the prepare-cached non-host kinds.
+            // Host iterators, snapshot mismatches, and exhaustion
+            // delegate untouched; a fused clear delegates (cycle
+            // safepoint), and a back-edge safepoint delegates only
+            // while cancellation could deliver.
+            let Some(meta) = proto.for_metas.get(b) else { return false };
+            if meta.clear_base.is_some() {
+                return false;
+            }
+            if meta.backedge_safepoint && !safepoint_inactive {
+                return false;
+            }
+            let base = a;
+            let (kind, idx) = match loop_states.get(base).copied().flatten() {
+                Some(LoopState::Iter { kind, idx }) => (kind, idx),
+                _ => {
+                    *ip = meta.done_ip as usize;
+                    return true;
+                }
+            };
+            if matches!(kind, LoopIterKind::Host) {
+                return false;
+            }
+            let next_item: Option<(Value, usize)> = {
+                let snapshot = regs.get(base + 1).and_then(|s| s.as_ref());
+                match (kind, snapshot) {
+                    (LoopIterKind::List, Some(Value::List(items))) => {
+                        items.get(idx).cloned().map(|v| (v, idx + 1))
+                    }
+                    (LoopIterKind::Map, Some(Value::Map(pairs))) => {
+                        pairs.get(idx).map(|(k, _)| (k.clone(), idx + 1))
+                    }
+                    (LoopIterKind::Bytes, Some(Value::Bytes(data))) => {
+                        data.get(idx).map(|byte| (Value::int(i64::from(*byte)), idx + 1))
+                    }
+                    (LoopIterKind::Str, Some(Value::Str(s))) => s
+                        .get(idx..)
+                        .and_then(|rest| rest.chars().next())
+                        .map(|ch| (Value::char_str(ch), idx + ch.len_utf8())),
+                    _ => None,
+                }
+            };
+            let Some((item, next_idx)) = next_item else { return false };
+            if let Some(gslot) = meta.target_global {
+                if gslot as usize >= global_slots.len() {
+                    return false;
+                }
+            } else {
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                if target >= regs.len() {
+                    return false;
+                }
+            }
+            let Some(state_slot) = loop_states.get_mut(base) else { return false };
+            if let Some(gslot) = meta.target_global {
+                global_slots[gslot as usize] = Some(item);
+            } else {
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                regs[target] = Some(item);
+            }
+            *state_slot = Some(LoopState::Iter { kind, idx: next_idx });
             *ip = match meta.loop_ip {
                 Some(loop_ip) => loop_ip as usize,
                 None => next,
@@ -1560,7 +1850,18 @@ impl Interpreter {
                     self.external_cancel.is_none() && !self.cancel_safepoints_active;
                 let handled = match d.proto.code.get(start_ip) {
                     Some(&word) if (word & 0xFF) as u8 != OP_WIDE => {
+                        let module_id = self.vm_frames[fi].module_id;
                         let frame = &mut self.vm_frames[fi];
+                        // The frame's module-global slots for the #155
+                        // global fast arms; a missing module (invalid
+                        // frame state the slow arms would reject) gets
+                        // an empty slice so every global arm delegates.
+                        let mut empty_slots: [Option<Value>; 0] = [];
+                        let global_slots: &mut [Option<Value>] =
+                            match self.modules.get_mut(module_id) {
+                                Some(env) => &mut env.global_slots,
+                                None => &mut empty_slots,
+                            };
                         try_fast_step(
                             &mut frame.registers,
                             &frame.captures,
@@ -1570,6 +1871,7 @@ impl Interpreter {
                             start_ip,
                             &mut d.ip,
                             safepoint_inactive,
+                            global_slots,
                         )
                     }
                     _ => false,
@@ -1701,17 +2003,23 @@ impl Interpreter {
             .ok_or_else(|| unset_reg_error(proto, idx, line))
     }
 
-    fn reg_get_opt_named(
-        &self,
+    /// Checked register borrow for operands consumed by reference
+    /// (#156): identical unset-register error to [`Self::reg_get_named`]
+    /// but hands out `&Value` so callers (OP_SLICE, OP_FORMAT) never
+    /// clone the register value.
+    #[inline]
+    fn reg_ref_named<'a>(
+        &'a self,
         fi: usize,
         proto: &Proto,
-        idx: Option<u16>,
+        idx: u32,
         line: usize,
-    ) -> IResult<Option<Value>> {
-        match idx {
-            None => Ok(None),
-            Some(r) => Ok(Some(self.reg_get_named(fi, proto, r as u32, line)?)),
-        }
+    ) -> IResult<&'a Value> {
+        self.vm_frames[fi]
+            .registers
+            .get(idx as usize)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| unset_reg_error(proto, idx, line))
     }
 
     #[inline(always)]
@@ -3436,19 +3744,19 @@ impl Interpreter {
     /// sweep. Arity/keyword rules are the uniform method rules
     /// (keywords were rejected by the caller paths); copy() never
     /// reaches here.
-    fn vm_channel_method(&mut self, receiver: &Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    fn vm_channel_method(&mut self, receiver: &Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
         let shared = receiver.as_channel_shared().expect("channel receiver");
         self.note_channel_value(receiver);
-        match method {
-            "send" => {
+        match id {
+            MethodId::Send => {
                 arity("send()", args, &[1], line)?;
                 Ok(self.vm_make_task(TaskKind::ChannelSend { channel: shared, value: args[0].clone(), line }, false))
             }
-            "receive" => {
+            MethodId::Receive => {
                 arity("receive()", args, &[0], line)?;
                 Ok(self.vm_make_task(TaskKind::ChannelReceive { channel: shared, line }, false))
             }
-            "close" => {
+            MethodId::Close => {
                 arity("close()", args, &[0], line)?;
                 shared.close();
                 self.vm_drain_channel_wakes();
@@ -3777,14 +4085,20 @@ impl Interpreter {
             }
             OP_BINARY_SRC => {
                 let meta = &proto.binary_srcs[b as usize];
-                let out = if meta.rhs_first {
+                let (lhs, rhs) = if meta.rhs_first {
                     let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
                     let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
-                    apply_binary(meta.op, &lhs, &rhs, line)?
+                    (lhs, rhs)
                 } else {
                     let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
                     let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
-                    apply_binary(meta.op, &lhs, &rhs, line)?
+                    (lhs, rhs)
+                };
+                let out = match binary_opcode_of(meta.op)
+                    .and_then(|opc| fast_binary_value(opc, &lhs, &rhs))
+                {
+                    Some(out) => out,
+                    None => apply_binary(meta.op, &lhs, &rhs, line)?,
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(out);
             }
@@ -4037,32 +4351,65 @@ impl Interpreter {
             }
             OP_SLICE => {
                 let meta = &proto.slices[c as usize];
-                let base = self.reg_get_named(fi, proto, b, line)?;
-                let start = self.reg_get_opt_named(fi, proto, meta.start, line)?;
-                let stop = self.reg_get_opt_named(fi, proto, meta.stop, line)?;
-                let step = self.reg_get_opt_named(fi, proto, meta.step, line)?;
-                let value = index_slice(&base, start.as_ref(), stop.as_ref(), step.as_ref(), line)?;
+                let bounds = (meta.start, meta.stop, meta.step);
+                // Borrow base/start/stop/step directly from the frame
+                // (constants from the proto pool) instead of cloning
+                // up to four register Values (#156); index_slice takes
+                // Option<&Value>. Reads happen in the same
+                // base -> start -> stop -> step order as before, with
+                // the same unset-register errors. The result is an
+                // owned snapshot (list elements cloned, string/bytes
+                // copied by index_slice), so the destination write
+                // after this block is safe even if dest aliases an
+                // operand register.
+                let value = {
+                    let base = self.reg_ref_named(fi, proto, b, line)?;
+                    let start = match bounds.0 {
+                        None => None,
+                        Some(SliceBoundMeta::Reg(r)) => {
+                            Some(self.reg_ref_named(fi, proto, r as u32, line)?)
+                        }
+                        Some(SliceBoundMeta::Const(k)) => Some(&proto.constants[k as usize]),
+                    };
+                    let stop = match bounds.1 {
+                        None => None,
+                        Some(SliceBoundMeta::Reg(r)) => {
+                            Some(self.reg_ref_named(fi, proto, r as u32, line)?)
+                        }
+                        Some(SliceBoundMeta::Const(k)) => Some(&proto.constants[k as usize]),
+                    };
+                    let step = match bounds.2 {
+                        None => None,
+                        Some(SliceBoundMeta::Reg(r)) => {
+                            Some(self.reg_ref_named(fi, proto, r as u32, line)?)
+                        }
+                        Some(SliceBoundMeta::Const(k)) => Some(&proto.constants[k as usize]),
+                    };
+                    index_slice(base, start, stop, step, line)?
+                };
                 self.reg_set(fi, a, value);
             }
             OP_FORMAT => {
                 let meta = &proto.formats[b as usize];
-                // Pre-size from the literal parts plus a per-register
-                // estimate (16 bytes): capacity never affects output, and
-                // longer spellings grow amortized. Writing each register
-                // through Display into `out` allocates no temporary String
-                // per interpolation (#90).
-                let capacity = meta.parts.iter().fold(0usize, |acc, part| {
-                    acc.saturating_add(match part {
-                        FormatPartMeta::Text(t) => t.len(),
-                        FormatPartMeta::Reg(_) => 16,
-                    })
-                });
-                let mut out = String::with_capacity(capacity);
+                // Capacity was precomputed in FormatMeta at compile
+                // time (#156): literal text lengths plus a 16-byte
+                // per-register estimate, exactly the fold that used
+                // to run on every execution. Capacity never affects
+                // output, and longer spellings grow amortized. Writing
+                // each register through Display into `out` allocates
+                // no temporary String per interpolation (#90).
+                let mut out = String::with_capacity(meta.capacity);
                 for part in &meta.parts {
                     match part {
                         FormatPartMeta::Text(t) => out.push_str(t),
                         FormatPartMeta::Reg(r) => {
-                            let v = self.reg_get_named(fi, proto, *r as u32, line)?;
+                            // Borrow the register instead of cloning
+                            // it (#156): Display takes &Value and the
+                            // parts are read in order, so the first
+                            // unset register still reports the same
+                            // unset_reg_error. `out` is fully built
+                            // before the destination write below.
+                            let v = self.reg_ref_named(fi, proto, *r as u32, line)?;
                             let _ = write!(&mut out, "{}", v);
                         }
                     }
@@ -4208,22 +4555,30 @@ impl Interpreter {
                 let meta = &proto.compound_globals[a as usize];
                 let module_id = self.vm_frames[fi].module_id;
                 let slot = meta.slot as usize;
-                let old = match self.modules[module_id].global_slots.get(slot).and_then(|v| v.clone()) {
-                    Some(v) => v,
-                    None => {
-                        let name = self.modules[module_id]
-                            .global_names
-                            .get(slot)
-                            .cloned()
-                            .unwrap_or_else(|| "<global>".to_string());
-                        return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
-                    }
+                // Resolve in the meta's encoded order (#155): compound
+                // assignments evaluated the rhs first (former temp
+                // load), plain self-assignments read the lhs first
+                // (former BINARY_SRC). Undefined-old errors use the
+                // meta lhs line; apply errors use the instruction
+                // line (statement line for compound, binary line for
+                // plain), matching the former paths.
+                let (old, rhs) = if meta.rhs_first {
+                    let rhs = self.vm_global_rhs_value(fi, proto, &meta.rhs, line)?;
+                    let old =
+                        self.vm_global_old_value(module_id, slot, meta.lhs_line as usize)?;
+                    (old, rhs)
+                } else {
+                    let old =
+                        self.vm_global_old_value(module_id, slot, meta.lhs_line as usize)?;
+                    let rhs = self.vm_global_rhs_value(fi, proto, &meta.rhs, line)?;
+                    (old, rhs)
                 };
-                let rhs = match meta.rhs {
-                    GlobalRhs::Const(idx) => proto.constants[idx as usize].clone(),
-                    GlobalRhs::Reg(reg) => self.reg_get_named(fi, proto, reg as u32, line)?,
+                let out = match binary_opcode_of(meta.op)
+                    .and_then(|opc| fast_binary_value(opc, &old, &rhs))
+                {
+                    Some(out) => out,
+                    None => apply_binary(meta.op, &old, &rhs, line)?,
                 };
-                let out = apply_binary(meta.op, &old, &rhs, line)?;
                 let slots = &mut self.modules[module_id].global_slots;
                 if slot >= slots.len() {
                     return Err(err_kind(line, "value", "internal error: global slot out of range"));
@@ -4826,6 +5181,62 @@ impl Interpreter {
         // pruning and guarded channel-graph collection when
         // due; a no-op for shared-handle-free scripts.
         self.scoped_cycle_safepoint();
+    }
+
+    /// Resolve a fused global-arithmetic rhs (#155) by reusing the
+    /// value-source reader: a deferred source reads exactly as its
+    /// former temp-load or BINARY_SRC form did (same kind, message,
+    /// and line), with DirectReg carrying its binary-expression
+    /// line and an evaluated Reg temp using the instruction line.
+    fn vm_global_rhs_value(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        rhs: &GlobalRhs,
+        instr_line: usize,
+    ) -> IResult<Value> {
+        let (source, op_line) = match rhs {
+            GlobalRhs::Const(k) => (ValueSource::Const(*k), instr_line),
+            GlobalRhs::Reg(r) => (ValueSource::Reg(*r), instr_line),
+            GlobalRhs::DirectReg { reg, line } => {
+                (ValueSource::Reg(*reg), *line as usize)
+            }
+            GlobalRhs::Global { slot, line } => {
+                (ValueSource::Global { slot: *slot, line: *line }, instr_line)
+            }
+            GlobalRhs::Import { name, line } => {
+                (ValueSource::Import { name: *name, line: *line }, instr_line)
+            }
+            GlobalRhs::Capture { idx, line } => {
+                (ValueSource::Capture { idx: *idx, line: *line }, instr_line)
+            }
+        };
+        self.vm_value_source(fi, proto, &source, op_line)
+    }
+
+    /// Undefined-old reader for fused global arithmetic (#155): the
+    /// former inline slot read, with the error at the meta lhs line.
+    fn vm_global_old_value(
+        &self,
+        module_id: usize,
+        slot: usize,
+        lhs_line: usize,
+    ) -> IResult<Value> {
+        match self.modules[module_id].global_slots.get(slot).and_then(|v| v.clone()) {
+            Some(v) => Ok(v),
+            None => {
+                let name = self.modules[module_id]
+                    .global_names
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_else(|| "<global>".to_string());
+                Err(err_kind(
+                    lhs_line,
+                    "undefined",
+                    format!("undefined variable '{}'", name),
+                ))
+            }
+        }
     }
 
     fn vm_value_source(
@@ -5976,184 +6387,36 @@ impl Interpreter {
         dest: u16,
         line: usize,
     ) -> IResult<()> {
-        let method = &meta.method;
-        // Fast path: a bare local binding with only positional arguments.
-        // This covers the dominant container-method loops without root
-        // probes, metadata plumbing, or COW copies caused by held aliases.
-        if meta.keywords.is_empty() && method != "sort" {
+        let flags = meta.flags;
+        // Fast paths (#144): bare local and module-global bindings
+        // with no place segments and only positional arguments,
+        // dispatched on the compile-time interned id/flags. Receiver
+        // values are borrowed for read-only methods; module/host/
+        // channel headers are cloned only for their own dispatch.
+        if meta.keywords.is_empty() && !flags.contains(MethodFlags::SORT) {
             if let MethodReceiver::Place(place) = &meta.receiver {
                 if place.segments.is_empty() {
                     if let RootRef::Local(slot) = place.root {
-                        let slot = slot as usize;
-                        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
-                        let args_slice = small_args.as_slice();
-                        let Some(probe) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.clone()) else {
-                            let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
-                            return Err(uninitialized_error(line, name));
-                        };
-                        if matches!(probe, Value::Module(_)) && method != "copy" {
-                            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
-                        }
-                        if method != "copy" && matches!(probe, Value::Host(_)) {
-                            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
-                        }
-                        if method != "copy" && matches!(probe, Value::Channel(_)) {
-                            let out = self.vm_channel_method(&probe, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
-                        }
-                        if Self::is_mutating_method(&probe, method) {
-                            drop(probe);
-                            let target = self.vm_frames[fi].registers[slot].as_mut().expect("checked local");
-                            let out = call_method_on_value(target, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
-                        }
-                        let mut owned = probe;
-                        self.register_cell_value(&owned);
-                        let out = call_method_on_value(&mut owned, method, args_slice, line)?;
-                        self.vm_store_dest(fi, dest, out);
-                        return Ok(());
+                        return self.vm_method_call_local(fi, proto, meta, slot, dest, line);
                     }
-                    // Fast path for a bare module-global binding (#145):
-                    // the exact analogue of the local path above for
-                    // top-level receivers such as `xs.append(i)` at
-                    // module scope. The assigned-slot check is a
-                    // read-only name lookup done before argument
-                    // evaluation (arguments may reassign the global,
-                    // and the post-argument recheck below then reads
-                    // the current value, exactly as the generic path
-                    // resolves the root after evaluating arguments).
-                    // Unassigned/missing/imported/builtin names never
-                    // enter: no argument has been evaluated yet, so
-                    // they fall through to the generic dispatch with
-                    // unchanged evaluation order and errors.
-                    if let RootRef::Name(global_name) = &place.root {
-                        let module_id = self.vm_frames[fi].module_id;
-                        if let Some(slot) = self.vm_global_assigned_slot(fi, global_name) {
-                            let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
-                            let args_slice = small_args.as_slice();
-                            // Arguments evaluated: the slot mapping is
-                            // stable, but if the value vanished (module
-                            // reset during a nested call), hand the
-                            // already-evaluated arguments to the generic
-                            // path instead of re-evaluating them.
-                            let still_global = self.modules[module_id]
-                                .global_index
-                                .get(global_name.as_str())
-                                .copied()
-                                == Some(slot)
-                                && self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref())
-                                    .is_some();
-                            if !still_global {
-                                return self.vm_method_call_inner(
-                                    fi,
-                                    proto,
-                                    meta,
-                                    dest,
-                                    line,
-                                    args_slice,
-                                    &[],
-                                );
-                            }
-                            // Classification reads the slot by reference
-                            // (no clone); each dispatch branch mirrors
-                            // the local fast path exactly: module/host/
-                            // channel values are cloned once for the
-                            // `&mut self` dispatch, mutating methods
-                            // borrow the slot mutably in place, and all
-                            // other methods run on one owned clone.
-                            let slot_kind_is_module = matches!(
-                                self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref()),
-                                Some(Value::Module(_))
-                            );
-                            if slot_kind_is_module && method != "copy" {
-                                let probe = self.modules[module_id].global_slots[slot]
-                                    .clone()
-                                    .expect("checked global slot");
-                                let out =
-                                    self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
-                                self.vm_store_dest(fi, dest, out);
-                                return Ok(());
-                            }
-                            let slot_is_host = matches!(
-                                self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref()),
-                                Some(Value::Host(_))
-                            );
-                            if slot_is_host && method != "copy" {
-                                let probe = self.modules[module_id].global_slots[slot]
-                                    .clone()
-                                    .expect("checked global slot");
-                                let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
-                                self.vm_store_dest(fi, dest, out);
-                                return Ok(());
-                            }
-                            let slot_is_channel = matches!(
-                                self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref()),
-                                Some(Value::Channel(_))
-                            );
-                            if slot_is_channel && method != "copy" {
-                                let probe = self.modules[module_id].global_slots[slot]
-                                    .clone()
-                                    .expect("checked global slot");
-                                let out = self.vm_channel_method(&probe, method, args_slice, line)?;
-                                self.vm_store_dest(fi, dest, out);
-                                return Ok(());
-                            }
-                            let slot_is_mutating = {
-                                let value = self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref())
-                                    .expect("checked global slot");
-                                Self::is_mutating_method(value, method)
-                            };
-                            if slot_is_mutating {
-                                let target = self.modules[module_id].global_slots[slot]
-                                    .as_mut()
-                                    .expect("checked global slot");
-                                let out = call_method_on_value(target, method, args_slice, line)?;
-                                self.vm_store_dest(fi, dest, out);
-                                return Ok(());
-                            }
-                            let mut owned = self.modules[module_id].global_slots[slot]
-                                .clone()
-                                .expect("checked global slot");
-                            self.register_cell_value(&owned);
-                            let out = call_method_on_value(&mut owned, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
+                    if let RootRef::Name(name) = &place.root {
+                        if let Some(global_slot) = self.vm_global_assigned_slot(fi, name) {
+                            return self.vm_method_call_global(fi, proto, meta, global_slot, dest, line);
                         }
                     }
                 }
             }
         }
-        if method == "sort" {
+        if flags.contains(MethodFlags::SORT) {
             let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
             return self.vm_sort_call(fi, proto, &meta.receiver, args, dest, line);
         }
-        // Stack-args slow path (#98, #153): keywords-free calls with at
-        // most four arguments (the captured/imported/global/module-receiver
-        // shapes the local fast path above cannot take) evaluate into
-        // sized stack storage — the same pattern as that fast path and
-        // the OP_CALL small-arg paths — and dispatch on the slice, so
-        // no `EvaluatedArgs` Vec materializes. Arguments are still
+        // Stack-args slow path (#98, #153): keywords-free calls with at most
+        // four arguments (the captured/imported/segmented and
+        // value-receiver shapes the fast paths above cannot take) evaluate into
+        // sized stack storage — the same pattern as that fast path and the
+        // OP_CALL small-arg paths — and dispatch on the slice, so no
+        // `EvaluatedArgs` Vec materializes. Arguments are still
         // evaluated, in source order, before the receiver is resolved.
         // Keyword or larger calls keep the pre-sized `vm_collect_args`
         // fallback in `vm_method_call_inner`.
@@ -6163,6 +6426,165 @@ impl Interpreter {
         }
         let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
         self.vm_method_call_inner(fi, proto, meta, dest, line, &args.positional, &args.keywords)
+    }
+
+    /// Bare-local empty-segment fast path (#144): arguments are
+    /// evaluated first (as before), then the receiver register is
+    /// classified by borrowing it -- no receiver clone on the
+    /// read-only path. Module/host/channel headers are cloned only
+    /// for their own dispatch (which can re-enter the interpreter).
+    fn vm_method_call_local(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        slot: u16,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let slot = slot as usize;
+        let method = &meta.method;
+        let id = meta.id;
+        let is_copy = meta.flags.contains(MethodFlags::COPY);
+        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+        let args_slice = small_args.as_slice();
+        let (is_module, is_host, is_channel, is_cell, mutating) = {
+            let Some(receiver) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) else {
+                let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
+                return Err(uninitialized_error(line, name));
+            };
+            (
+                matches!(receiver, Value::Module(_)),
+                matches!(receiver, Value::Host(_)),
+                matches!(receiver, Value::Channel(_)),
+                matches!(receiver, Value::Cell(_)),
+                id.is_receiver_mutating(receiver),
+            )
+        };
+        if !is_copy && is_module {
+            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
+            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if !is_copy && is_host {
+            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
+            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if !is_copy && is_channel {
+            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
+            let out = self.vm_channel_method(&probe, id, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if mutating {
+            let target = self.vm_frames[fi].registers[slot].as_mut().expect("checked local");
+            let out = call_method_on_value_id(target, id, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if is_cell {
+            let cell_handle = match self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) {
+                Some(Value::Cell(cell)) => cell.clone(),
+                _ => unreachable!("checked cell local"),
+            };
+            self.register_cell_value(&Value::Cell(cell_handle));
+        }
+        let receiver = self.vm_frames[fi].registers[slot].as_ref().expect("checked local");
+        let out = call_method_on_value_readonly(receiver, id, method, args_slice, line)?;
+        self.vm_store_dest(fi, dest, out);
+        Ok(())
+    }
+
+    /// Bare module-global empty-segment fast path (#144): takes or
+    /// borrows the global slot directly, without root-info clones,
+    /// segment-view construction, or a place re-read. Arguments are
+    /// evaluated in source order before the receiver is re-read,
+    /// exactly as the slow place path observes them; mutating calls
+    /// take the slot and put it back on error too (mirroring
+    /// vm_mutate_root), so copy-on-write alias isolation is kept.
+    fn vm_method_call_global(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        slot: usize,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let method = &meta.method;
+        let id = meta.id;
+        let is_copy = meta.flags.contains(MethodFlags::COPY);
+        let name = match &meta.receiver {
+            MethodReceiver::Place(place) => match &place.root {
+                RootRef::Name(name) => name.as_str(),
+                _ => unreachable!("global fast path requires a name root"),
+            },
+            _ => unreachable!("global fast path requires a place receiver"),
+        };
+        let module_id = self.vm_frames[fi].module_id;
+        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+        let args_slice = small_args.as_slice();
+        let (is_module, is_host, is_channel, is_cell, mutating) = {
+            // Post-argument recheck (#145 nuance, kept): the slot
+            // mapping is stable, but if the name no longer maps to
+            // this assigned slot (module reset during a nested
+            // call), hand the already-evaluated arguments to the
+            // generic place path instead of re-evaluating them.
+            let still_global = self.modules[module_id].global_index.get(name).copied() == Some(slot)
+                && self.modules[module_id].global_slots.get(slot).and_then(|v| v.as_ref()).is_some();
+            if !still_global {
+                return self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[]);
+            }
+            let receiver = self.modules[module_id].global_slots[slot].as_ref().expect("checked global");
+            (
+                matches!(receiver, Value::Module(_)),
+                matches!(receiver, Value::Host(_)),
+                matches!(receiver, Value::Channel(_)),
+                matches!(receiver, Value::Cell(_)),
+                id.is_receiver_mutating(receiver),
+            )
+        };
+        if !is_copy && is_module {
+            let probe = self.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
+            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if !is_copy && is_host {
+            let probe = self.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
+            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if !is_copy && is_channel {
+            let probe = self.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
+            let out = self.vm_channel_method(&probe, id, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if mutating {
+            let mut value = self.modules[module_id].global_slots[slot].take()
+                .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
+            let out = call_method_on_value_id(&mut value, id, method, args_slice, line);
+            self.modules[module_id].global_slots[slot] = Some(value);
+            let out = out?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if is_cell {
+            let cell_handle = match self.modules[module_id].global_slots.get(slot).and_then(|v| v.as_ref()) {
+                Some(Value::Cell(cell)) => cell.clone(),
+                _ => unreachable!("checked cell global"),
+            };
+            self.register_cell_value(&Value::Cell(cell_handle));
+        }
+        let receiver = self.modules[module_id].global_slots[slot].as_ref().expect("checked global");
+        let out = call_method_on_value_readonly(receiver, id, method, args_slice, line)?;
+        self.vm_store_dest(fi, dest, out);
+        Ok(())
     }
 
     fn vm_method_call_inner(
@@ -6176,29 +6598,62 @@ impl Interpreter {
         keywords: &[(String, Value)],
     ) -> IResult<()> {
         let method = &meta.method;
+        let id = meta.id;
+        let flags = meta.flags;
         match &meta.receiver {
             MethodReceiver::Value(reg) => {
-                let mut owned = self.reg_get(fi, *reg as u32)?;
-                if matches!(owned, Value::Module(_)) && method != "copy" {
+                let reg = *reg;
+                let is_copy = flags.contains(MethodFlags::COPY);
+                // Classify by borrowing the register (#144): only
+                // module/host/channel/mutating dispatches clone the
+                // receiver header (or a throwaway owned copy).
+                let (is_module, is_host, is_channel, is_cell, mutating) = {
+                    let receiver = self.vm_frames[fi].registers.get(reg as usize).and_then(|v| v.as_ref())
+                        .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))?;
+                    (
+                        matches!(receiver, Value::Module(_)),
+                        matches!(receiver, Value::Host(_)),
+                        matches!(receiver, Value::Channel(_)),
+                        matches!(receiver, Value::Cell(_)),
+                        id.is_receiver_mutating(receiver),
+                    )
+                };
+                if !is_copy && is_module {
+                    let owned = self.reg_get(fi, reg as u32)?;
                     let out = self.vm_call_module_export_args(&owned, method, positional, keywords, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                self.register_cell_value(&owned);
+                if is_cell {
+                    let cell_handle = match self.vm_frames[fi].registers.get(reg as usize).and_then(|v| v.as_ref()) {
+                        Some(Value::Cell(cell)) => cell.clone(),
+                        _ => unreachable!("checked cell value receiver"),
+                    };
+                    self.register_cell_value(&Value::Cell(cell_handle));
+                }
                 if !keywords.is_empty() {
                     return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
                 }
-                if method != "copy" && matches!(owned, Value::Host(_)) {
+                if !is_copy && is_host {
+                    let owned = self.reg_get(fi, reg as u32)?;
                     let out = self.dispatch_host_method(&owned, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                if method != "copy" && matches!(owned, Value::Channel(_)) {
-                    let out = self.vm_channel_method(&owned, method, positional, line)?;
+                if !is_copy && is_channel {
+                    let owned = self.reg_get(fi, reg as u32)?;
+                    let out = self.vm_channel_method(&owned, id, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                let out = call_method_on_value(&mut owned, method, positional, line)?;
+                if mutating {
+                    let mut owned = self.reg_get(fi, reg as u32)?;
+                    let out = call_method_on_value_id(&mut owned, id, method, positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                let receiver = self.vm_frames[fi].registers[reg as usize].as_ref().expect("checked value receiver");
+                let out = call_method_on_value_readonly(receiver, id, method, positional, line)?;
                 self.vm_store_dest(fi, dest, out);
                 Ok(())
             }
@@ -6210,24 +6665,28 @@ impl Interpreter {
                 let info = self.vm_root_info(fi, proto, root);
                 let root_name = info.name;
                 let is_enum = matches!(info.value, Some(Value::EnumType(_)) | Some(Value::EnumValue(_)));
-                let by_value = method == "copy" || is_enum;
+                let by_value = flags.contains(MethodFlags::COPY) || is_enum;
                 let segments = self.vm_place_seg_views(fi, place)?;
                 if by_value {
                     let mut owned = self.vm_read_place(&info, &segments, line)?;
-                    self.register_cell_value(&owned);
+                    if matches!(owned, Value::Cell(_)) {
+                        self.register_cell_value(&owned);
+                    }
                     if !keywords.is_empty() {
                         return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
                     }
-                    let out = call_method_on_value(&mut owned, method, positional, line)?;
+                    let out = call_method_on_value_id(&mut owned, id, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
                 let kind = info.kind;
-                if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(method) {
+                if kind == RootKind::BuiltinOnly && flags.contains(MethodFlags::MUTATING_NAME) {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
                 }
-                let mut receiver_value = self.vm_read_place(&info, &segments, line)?;
-                self.register_cell_value(&receiver_value);
+                let receiver_value = self.vm_read_place(&info, &segments, line)?;
+                if matches!(receiver_value, Value::Cell(_)) {
+                    self.register_cell_value(&receiver_value);
+                }
                 if matches!(receiver_value, Value::Module(_)) {
                     let out = self.vm_call_module_export_args(&receiver_value, method, positional, keywords, line)?;
                     self.vm_store_dest(fi, dest, out);
@@ -6246,13 +6705,13 @@ impl Interpreter {
                 // receive are read-only lazy tasks and close() is the
                 // shared-handle mutating exception, including on
                 // captured/imported bindings and temporaries.
-                if method != "copy" && matches!(receiver_value, Value::Channel(_)) {
-                    let out = self.vm_channel_method(&receiver_value, method, positional, line)?;
+                if !flags.contains(MethodFlags::COPY) && matches!(receiver_value, Value::Channel(_)) {
+                    let out = self.vm_channel_method(&receiver_value, id, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                if !Self::is_mutating_method(&receiver_value, method) {
-                    let out = call_method_on_value(&mut receiver_value, method, positional, line)?;
+                if !id.is_receiver_mutating(&receiver_value) {
+                    let out = call_method_on_value_readonly(&receiver_value, id, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
@@ -6292,7 +6751,7 @@ impl Interpreter {
                                 target = descend_mut(target, segments.get(i).seg_ref(), line)?;
                             }
                             let _ = interp;
-                            call_method_on_value(target, method, positional, line)
+                            call_method_on_value_id(target, id, method, positional, line)
                         })?;
                         self.vm_store_dest(fi, dest, out);
                         return Ok(());

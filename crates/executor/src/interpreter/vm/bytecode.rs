@@ -7,6 +7,10 @@
 
 use levitas_syntax::ast::BinaryOp;
 use levitas_core::value::{EnumTypeVal, EnumVariantVal, Number, RecordTypeVal, Value};
+
+/// Method identity/flags interned at compile time (#144), re-exported
+/// so bytecode consumers read them through `MethodMeta`.
+pub use levitas_core::ops::{MethodFlags, MethodId};
 use std::rc::Rc;
 
 // ---- opcodes --------------------------------------------------------------
@@ -122,7 +126,7 @@ pub const OP_JUMP_IF_CMP: u8 = 98;      // a=cmp_branch_idx (fused compare + bra
 pub const OP_CALL_STATIC: u8 = 99;     // a=dest b=call_meta_idx (statically resolved builtin/import callee)
 pub const OP_TEST_PATTERN_JUMP: u8 = 100; // a=pattern_idx b=value_reg c=pattern_branch_idx (branch on mismatch)
 pub const OP_DEFAULT_CONST: u8 = 101;   // a=param_idx b=const_idx (bind constant default only if omitted)
-pub const OP_COMPOUND_GLOBAL: u8 = 102; // a=compound_global_meta_idx (global op= rhs in one dispatch)
+pub const OP_COMPOUND_GLOBAL: u8 = 102; // a=compound_global_meta_idx (fused global self-arithmetic in one dispatch, #155)
 pub const OP_GET_INDEX_CONST: u8 = 103; // a=dest b=obj c=const_idx
 pub const OP_GET_ATTR_PATH: u8 = 104;   // a=dest b=obj c=attr_path_meta_idx
 pub const OP_RETURN_CONST: u8 = 105;    // a=const_idx (return a constant literal value)
@@ -318,7 +322,20 @@ pub enum CmpRhs {
 #[derive(Debug, Clone, Copy)]
 pub enum GlobalRhs {
     Const(u32),
+    /// Already-evaluated temporary register (compound-assignment rhs
+    /// evaluated before this instruction); read errors use the
+    /// instruction line, exactly as the former temp read did.
     Reg(u16),
+    /// Deferred direct local-slot read (plain self-assignment with a
+    /// local rhs, fused #155); line is the binary expression line,
+    /// matching the former BINARY_SRC Reg-source error line.
+    DirectReg { reg: u16, line: u32 },
+    /// Deferred module-global read; line is the rhs variable line.
+    Global { slot: u16, line: u32 },
+    /// Deferred imported-binding read; line is the rhs variable line.
+    Import { name: u32, line: u32 },
+    /// Deferred capture read; line is the rhs variable line.
+    Capture { idx: u16, line: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +343,15 @@ pub struct CompoundGlobalMeta {
     pub slot: u16,
     pub op: BinaryOp,
     pub rhs: GlobalRhs,
+    /// Line for the undefined-old-value error: lhs variable line for
+    /// a plain self-assignment, statement line for a compound
+    /// assignment (identical to the former paths' errors, #155).
+    pub lhs_line: u32,
+    /// Evaluation order encoded at compile time (#155): true for
+    /// compound assignments (rhs evaluated first, as the former
+    /// temp-load path did), false for plain self-assignments
+    /// (lhs read first, as BINARY_SRC did).
+    pub rhs_first: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -415,7 +441,17 @@ pub enum MethodReceiver {
 
 #[derive(Debug, Clone)]
 pub struct MethodMeta {
+    /// The method name exactly as written. Preserved verbatim for
+    /// diagnostics (`<name> has no method '<name>'`, alias arity
+    /// messages such as `push() expects ...`) and for dispatching
+    /// names with no interned id (module exports, host methods).
     pub method: String,
+    /// Interned method identity resolved once at compile time (#144):
+    /// hot dispatch matches this tag, never the name string.
+    pub id: MethodId,
+    /// Receiver-independent dispatch flags derived from `id` at
+    /// compile time (copy/sort/mutating-name/read-only/channel).
+    pub flags: MethodFlags,
     pub args: Vec<ArgSource>,
     pub keywords: Vec<(u16, String)>,
     pub receiver: MethodReceiver,
@@ -471,11 +507,22 @@ pub struct ConstructMeta {
     pub fields: Vec<(String, u16)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum SliceBoundMeta {
+    /// Bound value held in a register at execution (#156: borrowed,
+    /// never cloned, by OP_SLICE).
+    Reg(u16),
+    /// Bound value from the proto constant pool (#156): literal /
+    /// constant-folded bounds skip the temp-register load entirely
+    /// and are borrowed from `proto.constants` at execution.
+    Const(u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct SliceMeta {
-    pub start: Option<u16>,
-    pub stop: Option<u16>,
-    pub step: Option<u16>,
+    pub start: Option<SliceBoundMeta>,
+    pub stop: Option<SliceBoundMeta>,
+    pub step: Option<SliceBoundMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -487,6 +534,26 @@ pub enum FormatPartMeta {
 #[derive(Debug, Clone)]
 pub struct FormatMeta {
     pub parts: Vec<FormatPartMeta>,
+    /// Output capacity hint precomputed once at compile time (#156):
+    /// literal text lengths plus a 16-byte estimate per register
+    /// part, exactly the fold OP_FORMAT used to recompute on every
+    /// execution. Capacity is only a sizing hint; longer spellings
+    /// grow the buffer amortized and output bytes are unaffected.
+    pub capacity: usize,
+}
+
+impl FormatMeta {
+    /// Build format metadata, computing the capacity hint from the
+    /// parts once (#156) so execution never refolds them.
+    pub fn new(parts: Vec<FormatPartMeta>) -> Self {
+        let capacity = parts.iter().fold(0usize, |acc, part| {
+            acc.saturating_add(match part {
+                FormatPartMeta::Text(t) => t.len(),
+                FormatPartMeta::Reg(_) => 16,
+            })
+        });
+        FormatMeta { parts, capacity }
+    }
 }
 
 #[derive(Debug, Clone)]

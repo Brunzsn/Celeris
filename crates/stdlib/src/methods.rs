@@ -1,34 +1,72 @@
 use levitas_core::error::{err_kind, IResult};
-use levitas_core::ops::{arity, arity_method, bytes_find_arg, resolve_index, to_byte, to_i64};
+use levitas_core::ops::{arity, arity_method, bytes_find_arg, resolve_index, to_byte, to_i64, MethodId};
 use levitas_core::value::{map_get, map_insert, map_position, validate_map_key, CellVal, Value};
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
-    if method == "copy" {
+    call_method_on_value_id(receiver, MethodId::from_name(method), method, args, line)
+}
+
+/// Method dispatch on an already-interned [`MethodId`] (#144): the
+/// VM resolves the id once at compile time, so this entry point
+/// matches tags instead of re-matching the name string per receiver
+/// kind. `method` is the name exactly as written and is used only
+/// to build diagnostics (alias arity messages, "has no method").
+pub fn call_method_on_value_id(receiver: &mut Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    if id == MethodId::Copy {
         arity("copy()", args, &[0], line)?;
         return Ok(receiver.clone());
     }
     match receiver {
-        Value::List(_) => list_method(receiver, method, args, line),
-        Value::Map(_) => map_method(receiver, method, args, line),
-        Value::Str(_) => string_method(receiver, method, args, line),
-        Value::Bytes(_) => bytes_method(receiver, method, args, line),
-        Value::Cell(cell) => cell_method(cell, method, args, line),
+        Value::List(_) => list_method(receiver, id, method, args, line),
+        Value::Map(_) => map_method(receiver, id, method, args, line),
+        Value::Str(_) => string_method(receiver, id, method, args, line),
+        Value::Bytes(_) => bytes_method(receiver, id, method, args, line),
+        Value::Cell(cell) => cell_method(cell, id, method, args, line),
         // No task methods beyond the any-value `copy()` above
         // (SPEC 6.7/7.1): std.task operations are bundled functions.
         Value::Task(_) => Err(err_kind(line, "type", format!("task has no method '{}'", method))),
-        Value::Channel(ch) => channel_method(ch, method, args, line),
+        Value::Channel(ch) => channel_method(ch, id, method, args, line),
         other => Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
     }
 }
 
-fn channel_method(ch: &levitas_core::value::ChannelVal, method: &str, args: &[Value], line: usize) -> IResult<Value> {
-    match method {
+/// Borrowing read-only dispatch (#144): the receiver is borrowed, so
+/// the caller needs no `Value` clone (no Rc bump) for read-only
+/// methods. Semantics are identical to [`call_method_on_value_id`]
+/// on a clone: read-only arms never mutate the receiver, cell and
+/// channel shared handles still act through the handle, and a
+/// container-mutating method (which place dispatch never routes
+/// here) falls back to a throwaway clone whose mutation is
+/// discarded, exactly as a value-receiver call on a temporary does.
+pub fn call_method_on_value_readonly(receiver: &Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    if id == MethodId::Copy {
+        arity("copy()", args, &[0], line)?;
+        return Ok(receiver.clone());
+    }
+    if id.is_receiver_mutating(receiver) {
+        let mut owned = receiver.clone();
+        return call_method_on_value_id(&mut owned, id, method, args, line);
+    }
+    match receiver {
+        Value::List(_) => list_readonly_method(receiver, id, method, args, line),
+        Value::Map(_) => map_readonly_method(receiver, id, method, args, line),
+        Value::Str(_) => string_method(receiver, id, method, args, line),
+        Value::Bytes(_) => bytes_readonly_method(receiver, id, method, args, line),
+        Value::Cell(cell) => cell_method(cell, id, method, args, line),
+        Value::Task(_) => Err(err_kind(line, "type", format!("task has no method '{}'", method))),
+        Value::Channel(ch) => channel_method(ch, id, method, args, line),
+        other => Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
+    }
+}
+
+fn channel_method(ch: &levitas_core::value::ChannelVal, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match id {
         // Synchronous mutating shared-handle method (SPEC 7.1/10.7):
         // closes through the shared core, idempotent, never requires a
         // mutable place. The executor intercepts channel methods for
         // its graph sweep hook; this arm covers direct stdlib callers
         // with identical thread-safe semantics.
-        "close" => {
+        MethodId::Close => {
             arity("close()", args, &[0], line)?;
             ch.shared().close();
             Ok(Value::None)
@@ -37,11 +75,11 @@ fn channel_method(ch: &levitas_core::value::ChannelVal, method: &str, args: &[Va
         // intercepts send/receive before reaching this pure stdlib
         // function to build the lazy operation task; a direct caller
         // without the task runtime cannot start them.
-        "send" => {
+        MethodId::Send => {
             arity("send()", args, &[1], line)?;
             Err(err_kind(line, "host", "send() requires the executor task runtime"))
         }
-        "receive" => {
+        MethodId::Receive => {
             arity("receive()", args, &[0], line)?;
             Err(err_kind(line, "host", "receive() requires the executor task runtime"))
         }
@@ -49,16 +87,16 @@ fn channel_method(ch: &levitas_core::value::ChannelVal, method: &str, args: &[Va
     }
 }
 
-fn cell_method(cell: &CellVal, method: &str, args: &[Value], line: usize) -> IResult<Value> {
-    match method {
+fn cell_method(cell: &CellVal, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match id {
         // Read-only: returns the current interior value (SPEC 10.5).
-        "get" => {
+        MethodId::Get => {
             arity("get()", args, &[0], line)?;
             Ok(cell.get())
         }
         // Shared-handle mutating exception (SPEC 7.1): mutates the cell
         // interior through the handle, never a binding/place.
-        "set" => {
+        MethodId::Set => {
             arity("set()", args, &[1], line)?;
             cell.set(args[0].clone());
             Ok(Value::None)
@@ -67,22 +105,48 @@ fn cell_method(cell: &CellVal, method: &str, args: &[Value], line: usize) -> IRe
     }
 }
 
-fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
-    match method {
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.list_items().unwrap().len() as i64)) }
-        "append" | "push" => {
+fn list_readonly_method(receiver: &Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match id {
+        MethodId::Length => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.list_items().unwrap().len() as i64)) }
+        MethodId::Index => {
+            arity("index()", args, &[1], line)?;
+            let items = receiver.list_items().unwrap();
+            match items.iter().position(|v| v == &args[0]) {
+                Some(pos) => Ok(Value::int(pos as i64)),
+                None => Err(err_kind(line, "value", format!("index: value not in list: {}", args[0].repr()))),
+            }
+        }
+        MethodId::Count => {
+            arity("count()", args, &[1], line)?;
+            let items = receiver.list_items().unwrap();
+            Ok(Value::int(items.iter().filter(|v| *v == &args[0]).count() as i64))
+        }
+        MethodId::Get => {
+            arity("get()", args, &[1], line)?;
+            let items = receiver.list_items().unwrap();
+            let pos = resolve_index(&args[0], items.len(), line)?;
+            Ok(items[pos].clone())
+        }
+        _ => Err(err_kind(line, "type", format!("list has no method '{}'", method))),
+    }
+}
+
+fn list_method(receiver: &mut Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match id {
+        MethodId::Length | MethodId::Index | MethodId::Count | MethodId::Get => list_readonly_method(receiver, id, method, args, line),
+        MethodId::Append | MethodId::Push => {
             arity_method(method, args, &[1], line)?;
             receiver.make_list_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?.push(args[0].clone());
             Ok(Value::None)
         }
-        "extend" => {
+        MethodId::Extend => {
             arity("extend()", args, &[1], line)?;
             let extra: &[Value] = match &args[0] { Value::List(items) => items.as_slice(), other => return Err(err_kind(line, "type", format!("extend() expects a list, got {}", other.type_name()))) };
             let extra_len = extra.len();
             receiver.make_list_mut_reserve(extra_len).map_err(|e| err_kind(line, "type", e))?.extend_from_slice(extra);
             Ok(Value::None)
         }
-        "pop" => {
+        MethodId::Pop => {
             arity("pop()", args, &[0, 1], line)?;
             let items = receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
             // With no index, an empty list reports "pop from empty list"
@@ -96,7 +160,7 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
             };
             Ok(items.remove(pos))
         }
-        "insert" => {
+        MethodId::Insert => {
             arity("insert()", args, &[2], line)?;
             let raw = to_i64(&args[0], line, "insert index")?;
             let items = receiver.make_list_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
@@ -104,7 +168,7 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
             items.insert(pos, args[1].clone());
             Ok(Value::None)
         }
-        "remove" => {
+        MethodId::Remove => {
             arity("remove()", args, &[1], line)?;
             let items = receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
             match items.iter().position(|v| v == &args[0]) {
@@ -112,36 +176,17 @@ fn list_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) 
                 None => Err(err_kind(line, "value", format!("remove: value not in list: {}", args[0].repr()))),
             }
         }
-        "clear" => { arity("clear()", args, &[0], line)?; receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
-        "index" => {
-            arity("index()", args, &[1], line)?;
-            let items = receiver.list_items().unwrap();
-            match items.iter().position(|v| v == &args[0]) {
-                Some(pos) => Ok(Value::int(pos as i64)),
-                None => Err(err_kind(line, "value", format!("index: value not in list: {}", args[0].repr()))),
-            }
-        }
-        "count" => {
-            arity("count()", args, &[1], line)?;
-            let items = receiver.list_items().unwrap();
-            Ok(Value::int(items.iter().filter(|v| *v == &args[0]).count() as i64))
-        }
-        "get" => {
-            arity("get()", args, &[1], line)?;
-            let items = receiver.list_items().unwrap();
-            let pos = resolve_index(&args[0], items.len(), line)?;
-            Ok(items[pos].clone())
-        }
+        MethodId::Clear => { arity("clear()", args, &[0], line)?; receiver.make_list_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
         _ => Err(err_kind(line, "type", format!("list has no method '{}'", method))),
     }
 }
 
-fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
-    match method {
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.map_pairs().unwrap().len() as i64)) }
-        "keys" => { arity("keys()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(k, _)| k.clone()).collect())) }
-        "values" => { arity("values()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(_, v)| v.clone()).collect())) }
-        "items" => {
+fn map_readonly_method(receiver: &Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match id {
+        MethodId::Length => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.map_pairs().unwrap().len() as i64)) }
+        MethodId::Keys => { arity("keys()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(k, _)| k.clone()).collect())) }
+        MethodId::Values => { arity("values()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().unwrap().iter().map(|(_, v)| v.clone()).collect())) }
+        MethodId::Items => {
             arity("items()", args, &[0], line)?;
             // #94: presize the outer list to the exact entry count (no
             // growth reallocs) and each pair list to its exact capacity
@@ -166,7 +211,7 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
             }
             Ok(Value::list(outer))
         }
-        "get" => {
+        MethodId::Get => {
             arity("get()", args, &[1, 2], line)?;
             validate_map_key(&args[0], line)?;
             match map_get(receiver.map_pairs().unwrap(), &args[0]) {
@@ -174,7 +219,19 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
                 None => Ok(if args.len() == 2 { args[1].clone() } else { Value::None }),
             }
         }
-        "pop" | "remove" => {
+        MethodId::Contains | MethodId::Has => {
+            arity_method(method, args, &[1], line)?;
+            validate_map_key(&args[0], line)?;
+            Ok(Value::Bool(map_get(receiver.map_pairs().unwrap(), &args[0]).is_some()))
+        }
+        _ => Err(err_kind(line, "type", format!("map has no method '{}'", method))),
+    }
+}
+
+fn map_method(receiver: &mut Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match id {
+        MethodId::Length | MethodId::Keys | MethodId::Values | MethodId::Items | MethodId::Get | MethodId::Contains | MethodId::Has => map_readonly_method(receiver, id, method, args, line),
+        MethodId::Pop | MethodId::Remove => {
             arity_method(method, args, &[1, 2], line)?;
             validate_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
@@ -184,19 +241,14 @@ fn map_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -
                 None => Err(err_kind(line, "key", format!("key not found: {}", args[0].repr()))),
             }
         }
-        "set" => {
+        MethodId::Set => {
             arity("set()", args, &[2], line)?;
             validate_map_key(&args[0], line)?;
             let pairs = receiver.make_map_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?;
             map_insert(pairs, args[0].clone(), args[1].clone());
             Ok(Value::None)
         }
-        "contains" | "has" => {
-            arity_method(method, args, &[1], line)?;
-            validate_map_key(&args[0], line)?;
-            Ok(Value::Bool(map_get(receiver.map_pairs().unwrap(), &args[0]).is_some()))
-        }
-        "clear" => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
+        MethodId::Clear => { arity("clear()", args, &[0], line)?; receiver.make_map_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
         _ => Err(err_kind(line, "type", format!("map has no method '{}'", method))),
     }
 }
@@ -209,28 +261,28 @@ fn bytes_find(data: &[u8], arg: &Value, line: usize, method: &str) -> IResult<Op
     bytes_find_arg(data, arg, line, || format!("{}() argument must be a byte integer or bytes, got {}", method, arg.type_name()))
 }
 
-fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
-    match method {
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.bytes_items().unwrap().len() as i64)) }
-        "get" => {
+fn bytes_readonly_method(receiver: &Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match id {
+        MethodId::Length => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.bytes_items().unwrap().len() as i64)) }
+        MethodId::Get => {
             arity("get()", args, &[1], line)?;
             let data = receiver.bytes_items().unwrap();
             let pos = resolve_index(&args[0], data.len(), line)?;
             Ok(Value::int(i64::from(data[pos])))
         }
-        "contains" => {
+        MethodId::Contains => {
             arity("contains()", args, &[1], line)?;
             let data = receiver.bytes_items().unwrap();
             let found = bytes_find(data, &args[0], line, "contains")?;
             Ok(Value::Bool(found.is_some()))
         }
-        "find" => {
+        MethodId::Find => {
             arity("find()", args, &[1], line)?;
             let data = receiver.bytes_items().unwrap();
             let found = bytes_find(data, &args[0], line, "find")?;
             Ok(Value::int(found.map(|i| i as i64).unwrap_or(-1)))
         }
-        "hex" => {
+        MethodId::Hex => {
             arity("hex()", args, &[0], line)?;
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let data = receiver.bytes_items().unwrap();
@@ -241,7 +293,7 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
             }
             Ok(Value::str_owned(out))
         }
-        "decode" => {
+        MethodId::Decode => {
             arity("decode()", args, &[0], line)?;
             let data = receiver.bytes_items().unwrap();
             match std::str::from_utf8(data) {
@@ -249,24 +301,31 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
                 Err(e) => Err(err_kind(line, "value", format!("invalid UTF-8 at byte {}", e.valid_up_to()))),
             }
         }
-        "to_list" => {
+        MethodId::ToList => {
             arity("to_list()", args, &[0], line)?;
             Ok(Value::list(receiver.bytes_items().unwrap().iter().map(|b| Value::int(i64::from(*b))).collect()))
         }
-        "append" | "push" => {
+        _ => Err(err_kind(line, "type", format!("bytes has no method '{}'", method))),
+    }
+}
+
+fn bytes_method(receiver: &mut Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    match id {
+        MethodId::Length | MethodId::Get | MethodId::Contains | MethodId::Find | MethodId::Hex | MethodId::Decode | MethodId::ToList => bytes_readonly_method(receiver, id, method, args, line),
+        MethodId::Append | MethodId::Push => {
             arity_method(method, args, &[1], line)?;
             let byte = to_byte(&args[0], line)?;
             receiver.make_bytes_mut_reserve(1).map_err(|e| err_kind(line, "type", e))?.push(byte);
             Ok(Value::None)
         }
-        "extend" => {
+        MethodId::Extend => {
             arity("extend()", args, &[1], line)?;
             let extra: &[u8] = match &args[0] { Value::Bytes(data) => data.as_slice(), other => return Err(err_kind(line, "type", format!("extend() expects bytes, got {}", other.type_name()))) };
             let extra_len = extra.len();
             receiver.make_bytes_mut_reserve(extra_len).map_err(|e| err_kind(line, "type", e))?.extend_from_slice(extra);
             Ok(Value::None)
         }
-        "pop" => {
+        MethodId::Pop => {
             arity("pop()", args, &[0, 1], line)?;
             if args.is_empty() {
                 let data = receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?;
@@ -281,8 +340,8 @@ fn bytes_method(receiver: &mut Value, method: &str, args: &[Value], line: usize)
                 Ok(Value::int(i64::from(data.remove(pos))))
             }
         }
-        "clear" => { arity("clear()", args, &[0], line)?; receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
-        "reverse" => { arity("reverse()", args, &[0], line)?; receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.reverse(); Ok(Value::None) }
+        MethodId::Clear => { arity("clear()", args, &[0], line)?; receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.clear(); Ok(Value::None) }
+        MethodId::Reverse => { arity("reverse()", args, &[0], line)?; receiver.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?.reverse(); Ok(Value::None) }
         _ => Err(err_kind(line, "type", format!("bytes has no method '{}'", method))),
     }
 }
@@ -291,21 +350,21 @@ fn need_str<'a>(v: &'a Value, what: &str, line: usize) -> IResult<&'a str> {
     match v { Value::Str(s) => Ok(&**s), other => Err(err_kind(line, "type", format!("{} must be a string, got {}", what, other.type_name()))) }
 }
 
-fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+fn string_method(receiver: &Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     // Borrow the receiver and string arguments: read-only methods
     // (length/contains/find/starts_with/ends_with) must not copy the
     // payload per call. Allocation happens only for the new value a
     // transforming method returns (upper/lower/strip/split/replace/join).
     let payload = match receiver { Value::Str(s) => s, _ => unreachable!() };
     let text: &str = payload.as_str();
-    match method {
-        "upper" => { arity("upper()", args, &[0], line)?; Ok(Value::str_owned(text.to_uppercase())) }
-        "lower" => { arity("lower()", args, &[0], line)?; Ok(Value::str_owned(text.to_lowercase())) }
-        "strip" | "trim" => { arity_method(method, args, &[0], line)?; Ok(Value::str(text.trim())) }
-        "lstrip" => { arity("lstrip()", args, &[0], line)?; Ok(Value::str(text.trim_start())) }
-        "rstrip" => { arity("rstrip()", args, &[0], line)?; Ok(Value::str(text.trim_end())) }
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(payload.char_len() as i64)) }
-        "split" => {
+    match id {
+        MethodId::Upper => { arity("upper()", args, &[0], line)?; Ok(Value::str_owned(text.to_uppercase())) }
+        MethodId::Lower => { arity("lower()", args, &[0], line)?; Ok(Value::str_owned(text.to_lowercase())) }
+        MethodId::Strip | MethodId::Trim => { arity_method(method, args, &[0], line)?; Ok(Value::str(text.trim())) }
+        MethodId::Lstrip => { arity("lstrip()", args, &[0], line)?; Ok(Value::str(text.trim_start())) }
+        MethodId::Rstrip => { arity("rstrip()", args, &[0], line)?; Ok(Value::str(text.trim_end())) }
+        MethodId::Length => { arity("length()", args, &[0], line)?; Ok(Value::int(payload.char_len() as i64)) }
+        MethodId::Split => {
             arity("split()", args, &[0, 1], line)?;
             if args.is_empty() {
                 Ok(Value::list(text.split_whitespace().map(Value::str).collect()))
@@ -315,7 +374,7 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
                 Ok(Value::list(text.split(sep).map(Value::str).collect()))
             }
         }
-        "join" => {
+        MethodId::Join => {
             arity("join()", args, &[1], line)?;
             match &args[0] {
                 Value::List(items) => {
@@ -340,16 +399,16 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
                 other => Err(err_kind(line, "type", format!("join() expects a list, got {}", other.type_name()))),
             }
         }
-        "replace" => {
+        MethodId::Replace => {
             arity("replace()", args, &[2], line)?;
             let from = need_str(&args[0], "replace() first argument", line)?;
             let to = need_str(&args[1], "replace() second argument", line)?;
             Ok(Value::str_owned(text.replace(from, to)))
         }
-        "contains" => { arity("contains()", args, &[1], line)?; Ok(Value::Bool(text.contains(need_str(&args[0], "contains() argument", line)?))) }
-        "starts_with" => { arity("starts_with()", args, &[1], line)?; Ok(Value::Bool(text.starts_with(need_str(&args[0], "starts_with() argument", line)?))) }
-        "ends_with" => { arity("ends_with()", args, &[1], line)?; Ok(Value::Bool(text.ends_with(need_str(&args[0], "ends_with() argument", line)?))) }
-        "find" => {
+        MethodId::Contains => { arity("contains()", args, &[1], line)?; Ok(Value::Bool(text.contains(need_str(&args[0], "contains() argument", line)?))) }
+        MethodId::StartsWith => { arity("starts_with()", args, &[1], line)?; Ok(Value::Bool(text.starts_with(need_str(&args[0], "starts_with() argument", line)?))) }
+        MethodId::EndsWith => { arity("ends_with()", args, &[1], line)?; Ok(Value::Bool(text.ends_with(need_str(&args[0], "ends_with() argument", line)?))) }
+        MethodId::Find => {
             arity("find()", args, &[1], line)?;
             let needle = need_str(&args[0], "find() argument", line)?;
             match text.find(needle) {
@@ -588,6 +647,38 @@ mod tests {
         assert_eq!(own, Value::list(vec![Value::int(1), Value::int(2), Value::int(1), Value::int(2)]));
         let e = call_method_on_value(&mut own, "extend", &[Value::int(5)], 1).unwrap_err();
         assert_eq!(e.msg(), "extend() expects a list, got number");
+    }
+
+    #[test]
+    fn readonly_id_dispatch_borrows_and_keeps_alias_messages() {
+        // #144: the borrowing entry point dispatches on the interned
+        // id; alias arity messages still name the written alias, and
+        // container-mutating ids routed here mutate only a throwaway
+        // clone (the borrowed receiver is unchanged).
+        let list = Value::list(vec![Value::int(10), Value::int(20)]);
+        assert_eq!(call_method_on_value_readonly(&list, MethodId::Length, "length", &[], 3).unwrap(), Value::int(2));
+        assert_eq!(call_method_on_value_readonly(&list, MethodId::Get, "get", &[Value::int(1)], 3).unwrap(), Value::int(20));
+        assert_eq!(call_method_on_value_readonly(&list, MethodId::Index, "index", &[Value::int(20)], 3).unwrap(), Value::int(1));
+        let e = call_method_on_value_readonly(&list, MethodId::Push, "push", &[], 4).unwrap_err();
+        assert_eq!((e.kind(), e.msg(), e.line()), ("arity", "push() expects 1 argument(s), got 0", 4));
+        let e = call_method_on_value_readonly(&list, MethodId::Append, "append", &[], 5).unwrap_err();
+        assert_eq!(e.msg(), "append() expects 1 argument(s), got 0");
+        assert_eq!(call_method_on_value_readonly(&list, MethodId::Push, "push", &[Value::int(30)], 3).unwrap(), Value::None);
+        assert_eq!(list, Value::list(vec![Value::int(10), Value::int(20)]), "readonly-routed mutation is discarded");
+        let e = call_method_on_value_readonly(&list, MethodId::Unknown, "foo", &[], 6).unwrap_err();
+        assert_eq!(e.msg(), "list has no method 'foo'");
+        // String alias arity via id + original name.
+        let text = Value::str("  hi  ");
+        assert_eq!(call_method_on_value_readonly(&text, MethodId::Trim, "trim", &[], 1).unwrap(), Value::str("hi"));
+        let e = call_method_on_value_readonly(&text, MethodId::Trim, "trim", &[Value::int(1)], 31).unwrap_err();
+        assert_eq!(e.msg(), "trim() expects 0 argument(s), got 1");
+        let e = call_method_on_value_readonly(&text, MethodId::Strip, "strip", &[Value::int(1)], 31).unwrap_err();
+        assert_eq!(e.msg(), "strip() expects 0 argument(s), got 1");
+        assert_eq!(text, Value::str("  hi  "));
+        // The &mut id entry point agrees on a shared receiver shape.
+        let mut owned = list.clone();
+        assert_eq!(call_method_on_value_id(&mut owned, MethodId::Push, "push", &[Value::int(30)], 1).unwrap(), Value::None);
+        assert_eq!(owned, Value::list(vec![Value::int(10), Value::int(20), Value::int(30)]));
     }
 
     #[test]
