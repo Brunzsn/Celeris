@@ -16,13 +16,15 @@
 //! - exactly 1 capture (including named functions): 1 allocation,
 //!   the box only (Captures::One inline; no captures allocation).
 //! - 2..=8 captures: 2 allocations, the Rc<[Option<Value>]> Many
-//!   box built in one allocation from a stack array (no temporary
-//!   Vec buffer) plus the function box. Both crates forbid
+//!   box built in one allocation from an exact-size stack array
+//!   (only the used slots initialized, #154; no temporary Vec
+//!   buffer) plus the function box. Both crates forbid
 //!   unsafe_code, so the one-allocation Rc::new_uninit_slice route
 //!   (which needs unsafe slot writes) is unavailable for the Many
-//!   slice; the stack-array route needs no unsafe.
-//! - more than 8 captures: 3 allocations, the documented spill
-//!   fallback (pre-sized Vec buffer + Rc copy + function box).
+//!   slice; the exact-size array route needs no unsafe and never
+//!   zeroes the former collector's 8-slot array.
+//! - more than 8 captures: 3 allocations, the documented fallback
+//!   (pre-sized Vec buffer + Rc copy + function box).
 //! Frame captures hold the same Captures enum, so calling a
 //! one-capture closure clones One (a handle clone, no allocation)
 //! instead of materialising an Rc slice per call.
@@ -132,6 +134,10 @@ const ONE_CAPTURE: &str = "function run() {\n  k = 5\n  s = 0\n  for i in range(
 
 const MULTI_CAPTURE: &str = "function run() {\n  a = 1; b = 2; c = 3\n  s = 0\n  for i in range(NNN) { f = x => x + a + b + c; s += 1 }\n  return s\n}\nrun()";
 
+const TWO_CAPTURE: &str = "function run() {\n  a = 1; b = 2\n  s = 0\n  for i in range(NNN) { f = x => x + a + b; s += 1 }\n  return s\n}\nrun()";
+
+const EIGHT_CAPTURE: &str = "function run() {\n  l1 = 1; l2 = 2; l3 = 3; l4 = 4; l5 = 5; l6 = 6; l7 = 7; l8 = 8\n  s = 0\n  for i in range(NNN) { f = x => x + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8; s += 1 }\n  return s\n}\nrun()";
+
 const NINE_CAPTURES: &str = "function run() {\n  l1 = 1; l2 = 2; l3 = 3; l4 = 4; l5 = 5; l6 = 6; l7 = 7; l8 = 8; l9 = 9\n  s = 0\n  for i in range(NNN) { f = x => x + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8 + l9; s += 1 }\n  return s\n}\nrun()";
 
 const NAMED_ONE_CAPTURE: &str = "function run() {\n  k = 5\n  s = 0\n  for i in range(NNN) { function adder(x) { return x + k }; s += 1 }\n  return s\n}\nrun()";
@@ -154,6 +160,20 @@ fn closure_creation_allocations_and_capture_semantics() {
     assert_eq!(run("function make() { a = 1; b = 2; c = 3; return x => x + a * 100 + b * 10 + c }\nf = make()\nf(0)").repr(), "123");
     // Nine captures (spill path) keep order and values.
     assert_eq!(run("function make() { l1 = 1; l2 = 2; l3 = 3; l4 = 4; l5 = 5; l6 = 6; l7 = 7; l8 = 8; l9 = 9; return x => x + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8 + l9 }\nf = make()\nf(100)").repr(), "145");
+    // Two captures (#154 exact-size arm): order and values.
+    assert_eq!(run("function make() { a = 1; b = 2; return x => [a, b, x] }\nf = make()\nf(9)").repr(), "[1, 2, 9]");
+    // Eight captures (#154 upper exact-size boundary): order and values.
+    assert_eq!(run("function make() { l1 = 1; l2 = 2; l3 = 3; l4 = 4; l5 = 5; l6 = 6; l7 = 7; l8 = 8; return x => [l1, l2, l3, l4, l5, l6, l7, l8] }\nf = make()\nf(0)").repr(), "[1, 2, 3, 4, 5, 6, 7, 8]");
+    // Uninitialized markers keep their positions in a 2-capture
+    // closure: reading either one raises its own name's error.
+    let err = run_err("function outer() { b = 2; function inner() { return a + b } a = 1; return inner() }\nouter()");
+    assert!(err.contains("local variable 'a' is used before assignment"), "first-capture error was: {err}");
+    let err = run_err("function outer() { a = 1; function inner() { return a + b } b = 2; return inner() }\nouter()");
+    assert!(err.contains("local variable 'b' is used before assignment"), "second-capture error was: {err}");
+    // A Cell captured alongside a plain local (#154 small-arm cell
+    // path): the cell handle is shared (mutations persist) while
+    // the plain capture stays snapshot-isolated.
+    assert_eq!(run("from std.cell import cell\nfunction make() { c = cell(10); k = 5; function inc() { c.set(c.get() + 1); return [c.get(), k] } k = 99; return inc }\nf = make()\n[f(), f()]").repr(), "[[11, 5], [12, 5]]");
     // Named function display carries the proto name.
     assert_eq!(run("function adder(x) { return x }\nadder").repr(), "<fn adder>");
     // Arity errors name the function (name resolved from the shared
@@ -171,6 +191,10 @@ fn closure_creation_allocations_and_capture_semantics() {
     assert_eq!(per_1000_delta("capture_free", CAPTURE_FREE, control_delta), 1000, "capture-free closure must allocate only the function box");
     // One capture: inline Captures::One, so only the function box.
     assert_eq!(per_1000_delta("one_capture", ONE_CAPTURE, control_delta), 1000, "one-capture closure must allocate only the function box (inline Captures::One)");
+    // Two captures: exact-size array, Many Rc slice (1) + box (1).
+    assert_eq!(per_1000_delta("two_capture", TWO_CAPTURE, control_delta), 2000, "two-capture closure (exact-size array) must allocate captures slice + function box only");
+    // Eight captures: exact-size upper boundary, same counts.
+    assert_eq!(per_1000_delta("eight_captures", EIGHT_CAPTURE, control_delta), 2000, "eight-capture closure (exact-size boundary) must allocate captures slice + function box only");
     // Three captures: Many Rc slice (1) + function box (1).
     assert_eq!(per_1000_delta("multi_capture", MULTI_CAPTURE, control_delta), 2000, "multi-capture closure (<=8) must allocate captures slice + function box only");
     // Named one-capture: name/module identity are Rc bumps (0 allocs).
