@@ -2,7 +2,7 @@ use crate::channel::ChannelInner;
 use crate::host::{HostError, HostValue, NativeFnVal};
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::fmt;
 use std::ops::Index;
 use std::rc::Rc;
@@ -132,6 +132,104 @@ fn first_positions(names: &[String]) -> HashMap<String, usize> {
     positions
 }
 
+/// Records with at most this many declared fields resolve field
+/// names by a direct linear scan of the fields list instead of a
+/// hash lookup (#149). The bound is the probe crossover on this
+/// host (standalone rustc -O microprobe, median of 7 runs, short
+/// f0.. and common-prefix field_name_0.. names): linear wins on
+/// average at 1/2/4 fields, is already losing on last-field access
+/// at 8 fields with common-prefix names, and loses clearly at
+/// 16/64. Records above the bound use the cheap deterministic
+/// hasher below, which beat SipHash at 8/16/64 in the same probe,
+/// so no record size regresses versus the former SipHash map.
+const RECORD_LINEAR_FIELD_LIMIT: usize = 4;
+
+/// Cheap deterministic hasher for the (large-record) field-name
+/// index: the FxHash-style rotate/xor/multiply mixing used by
+/// rustc-hash, implemented in-crate with safe code only (#149).
+/// Field names come from record declarations (program/host API
+/// surface, not untrusted remote input) and the index is built
+/// once per type; the previous RandomState SipHash cost dominated
+/// every field read/write on tiny records. Keys are strings: the
+/// Hash impl for str feeds the bytes plus a 0xff sentinel, which
+/// write/write_u8 below mix in 8/4/1-byte chunks.
+#[derive(Debug, Default, Clone)]
+struct CheapFieldHasher {
+    hash: u64,
+}
+
+const CHEAP_FIELD_HASH_MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
+
+impl CheapFieldHasher {
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(CHEAP_FIELD_HASH_MULTIPLIER);
+    }
+}
+
+impl Hasher for CheapFieldHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_le_bytes(bytes[..8].try_into().expect("at least 8 bytes"));
+            self.add_word(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_le_bytes(bytes[..4].try_into().expect("at least 4 bytes")) as u64;
+            self.add_word(word);
+            bytes = &bytes[4..];
+        }
+        for &byte in bytes {
+            self.add_word(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.add_word(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
+        self.add_word(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.add_word(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.add_word(n);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add_word(n as u64);
+    }
+}
+
+type CheapFieldPositions = HashMap<String, usize, BuildHasherDefault<CheapFieldHasher>>;
+
+fn first_positions_cheap(names: &[String]) -> CheapFieldPositions {
+    // First declaration of a name wins, matching first_positions.
+    let mut positions = CheapFieldPositions::with_capacity_and_hasher(
+        names.len(),
+        BuildHasherDefault::default(),
+    );
+    for (index, name) in names.iter().enumerate() {
+        positions.entry(name.clone()).or_insert(index);
+    }
+    positions
+}
+
 /// A record declaration: nominal identity is this allocation (Rc identity),
 /// not the name, so two declarations with the same name/fields differ.
 /// Storage is private and descriptors are immutable after construction,
@@ -140,12 +238,18 @@ fn first_positions(names: &[String]) -> HashMap<String, usize> {
 pub struct RecordTypeVal {
     name: String,
     fields: Vec<String>,
-    field_positions: HashMap<String, usize>,
+    // Empty for small records (linear scan in field_position);
+    // populated with the cheap hasher only above the linear limit.
+    field_positions: CheapFieldPositions,
 }
 
 impl RecordTypeVal {
     pub fn new(name: impl Into<String>, fields: Vec<String>) -> Self {
-        let field_positions = first_positions(&fields);
+        let field_positions = if fields.len() <= RECORD_LINEAR_FIELD_LIMIT {
+            CheapFieldPositions::default()
+        } else {
+            first_positions_cheap(&fields)
+        };
         Self { name: name.into(), fields, field_positions }
     }
 
@@ -157,9 +261,16 @@ impl RecordTypeVal {
         &self.fields
     }
 
-    /// Declaration-order index of name, if declared.
+    /// Declaration-order index of name, if declared. Small
+    /// records scan the declared names directly (first match wins,
+    /// preserving repeated-declaration semantics); larger records
+    /// use the cheap-hash index built by new (#149).
     pub fn field_position(&self, name: &str) -> Option<usize> {
-        self.field_positions.get(name).copied()
+        if self.fields.len() <= RECORD_LINEAR_FIELD_LIMIT {
+            self.fields.iter().position(|f| f.as_str() == name)
+        } else {
+            self.field_positions.get(name).copied()
+        }
     }
 }
 
@@ -2959,6 +3070,74 @@ mod tests {
             variant,
             fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
         )))
+    }
+
+    #[test]
+    fn record_field_lookup_linear_and_hashed_paths_149() {
+        // Sizes straddling RECORD_LINEAR_FIELD_LIMIT (4): 0..=4 take
+        // the linear scan, 5+ take the cheap-hash index. Every
+        // declared name resolves to its declaration index and
+        // undeclared names (incl. empty and near-miss) miss.
+        for n in [0usize, 1, 2, 4, 5, 8, 16, 64] {
+            let fields: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
+            let typ = RecordTypeVal::new("T", fields.clone());
+            for (i, f) in fields.iter().enumerate() {
+                assert_eq!(typ.field_position(f), Some(i), "n={n} field={f}");
+            }
+            assert_eq!(typ.field_position("nope"), None, "n={n}");
+            assert_eq!(typ.field_position(""), None, "n={n}");
+            assert_eq!(typ.field_position("f"), None, "n={n}");
+            assert_eq!(typ.field_position("f9999"), None, "n={n}");
+        }
+        // Repeated declarations: first wins on BOTH paths.
+        let dup_small = RecordTypeVal::new("D", vec!["x".into(), "x".into(), "y".into()]);
+        assert_eq!(dup_small.field_position("x"), Some(0));
+        assert_eq!(dup_small.field_position("y"), Some(2));
+        let dup_large = RecordTypeVal::new(
+            "D",
+            vec!["x".into(), "a".into(), "b".into(), "c".into(), "x".into(), "y".into()],
+        );
+        assert_eq!(dup_large.field_position("x"), Some(0));
+        assert_eq!(dup_large.field_position("y"), Some(5));
+        assert_eq!(dup_large.field_position("z"), None);
+        // Unicode and empty declared names resolve on both paths
+        // (script identifiers are ASCII; host-built types may carry
+        // any name, and the hasher mixes raw UTF-8 bytes).
+        let uni_small = RecordTypeVal::new("U", vec!["café".into(), "π".into(), "".into()]);
+        assert_eq!(uni_small.field_position("café"), Some(0));
+        assert_eq!(uni_small.field_position("π"), Some(1));
+        assert_eq!(uni_small.field_position(""), Some(2));
+        let uni_large = RecordTypeVal::new(
+            "U",
+            vec![
+                "a".into(),
+                "café".into(),
+                "naïve_α".into(),
+                "フィールド".into(),
+                "tail".into(),
+                "".into(),
+            ],
+        );
+        assert_eq!(uni_large.field_position("café"), Some(1));
+        assert_eq!(uni_large.field_position("naïve_α"), Some(2));
+        assert_eq!(uni_large.field_position("フィールド"), Some(3));
+        assert_eq!(uni_large.field_position(""), Some(5));
+        assert_eq!(uni_large.field_position("cafe"), None);
+        // Nominal identity: two allocations with the same name and
+        // fields are distinct types whose lookups agree.
+        let a = Rc::new(RecordTypeVal::new("P", vec!["x".into()]));
+        let b = Rc::new(RecordTypeVal::new("P", vec!["x".into()]));
+        assert!(!Rc::ptr_eq(&a, &b));
+        assert_eq!(a.field_position("x"), b.field_position("x"));
+        let rec = Value::Record(Rc::new(RecordVal {
+            typ: Rc::new(RecordTypeVal::new(
+                "W",
+                (0..8).map(|i| format!("f{i}")).collect(),
+            )),
+            fields: (0..8).map(|i| Value::int(i)).collect(),
+        }));
+        assert_eq!(rec.record_field_position("f7"), Some(7));
+        assert_eq!(rec.record_field_position("f8"), None);
     }
 
     #[test]
