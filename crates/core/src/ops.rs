@@ -1,6 +1,6 @@
 use levitas_syntax::ast::{BinaryOp, UnaryOp};
 use crate::error::{err_kind, IResult};
-use crate::value::{map_get, numbers_cmp, validate_map_key, Number, Value};
+use crate::value::{map_get, numbers_cmp, validate_map_key, Number, StrVal, Value};
 use std::cmp::Ordering;
 
 
@@ -116,9 +116,12 @@ fn slice_output_count(lo: i64, hi: i64, step: i64) -> usize {
 /// slice by byte (bytes and scalars coincide); other strings walk scalar
 /// byte offsets forwards (step > 0) or backwards (step < 0), allocating
 /// only the output string. Bounds, clamping and errors match lists/bytes.
-fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, line: usize) -> IResult<Value> {
-    let ascii = s.is_ascii();
-    let len: i64 = if ascii { s.len() as i64 } else { s.chars().count() as i64 };
+fn slice_str(sval: &StrVal, start: Option<&Value>, stop: Option<&Value>, step: i64, line: usize) -> IResult<Value> {
+    let s = sval.as_str();
+    // Cached metadata (#147): ASCII flag and scalar count are O(1)
+    // here instead of a fresh is_ascii/count scan per slice.
+    let ascii = sval.is_ascii();
+    let len: i64 = sval.char_len() as i64;
     let (lo, hi) = slice_bounds(len, start, stop, step, line)?;
     if (step > 0 && lo >= hi) || (step < 0 && lo <= hi) {
         return Ok(Value::str(""));
@@ -154,8 +157,9 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
         // bytes, and all selected scalars lie inside [byte_lo,
         // byte_hi), so output bytes <= min(count * 4, span) and the
         // buffer never grows. Spare capacity (1-byte scalars picked
-        // sparsely) lives only in this builder buffer and is dropped
-        // when the result is copied into its exact-fit Rc<str> (#91).
+        // sparsely) is retained by the heap StrVal buffer for long
+        // results (#147); semantics are unaffected (only len/text
+        // are observable).
         let capacity = slice_output_count(lo, hi, step).saturating_mul(4).min(byte_hi - byte_lo);
         let mut out = String::with_capacity(capacity);
         let mut byte_idx = byte_lo;
@@ -181,8 +185,8 @@ fn slice_str(s: &str, start: Option<&Value>, stop: Option<&Value>, step: i64, li
     let mut end = str_byte_offset(s, (lo + 1) as usize).expect("validated slice bounds");
     // Same capacity bound as the forward walk: selected scalars lie
     // in [range_lo, end) and each is at most 4 bytes, so output bytes
-    // <= min(count * 4, span); spare capacity lives only in this
-    // builder buffer and is dropped in the exact-fit Rc<str> (#91).
+    // <= min(count * 4, span); any spare capacity is retained by the
+    // heap StrVal buffer for long results (#147).
     let range_lo = str_byte_offset(s, (hi + 1) as usize).expect("validated slice bounds");
     let capacity = slice_output_count(lo, hi, step).saturating_mul(4).min(end - range_lo);
     let mut out = String::with_capacity(capacity);
@@ -266,38 +270,41 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
         }
         Value::Str(s) => {
             let i = to_i64(key, line, "index")?;
+            let text = s.as_str();
+            if s.is_ascii() {
+                // ASCII fast path (#147): the cached flag makes byte
+                // and scalar indices coincide for the whole string, so
+                // indexing is O(1) with no prefix scan. resolve_index
+                // (byte length == scalar length here) gives the exact
+                // bounds/error semantics, negatives included.
+                let pos = resolve_index(key, text.len(), line)?;
+                return Ok(Value::str(&text[pos..pos + 1]));
+            }
             if i >= 0 {
-                // ASCII fast path: when the byte at i and every byte before
-                // it are ASCII, byte and scalar indices coincide up to i, so
-                // that byte is the scalar at i even if the rest of the
-                // string is non-ASCII. Any non-ASCII byte at or before i
-                // falls through to the scalar walk below, so strings like
-                // "éa"[2] (byte 2 is ASCII but scalar 2 does not exist)
-                // still report the scalar length.
-                if i < s.len() as i64 {
-                    let want = i as usize;
-                    let bytes = s.as_bytes();
-                    if bytes[want].is_ascii() && bytes[..want].is_ascii() {
-                        return Ok(Value::str(&s[want..want + 1]));
-                    }
-                }
+                // Non-ASCII: walk scalars to the wanted position. The
+                // walk itself is expected without a scalar index, and
+                // it preserves the former semantics for strings like
+                // "éa"[2] (byte 2 is an ASCII 'a', but scalar 2 does
+                // not exist): the walk finds nothing and the cached
+                // scalar length below reports the exact error.
                 if let Ok(pos) = usize::try_from(i) {
-                    if let Some(slice) = str_char_slice_at(s, pos) {
+                    if let Some(slice) = str_char_slice_at(text, pos) {
                         return Ok(Value::str(slice));
                     }
                 }
             } else if let Some(back) = i.checked_neg().and_then(|n| n.checked_sub(1)) {
                 if let Ok(back) = usize::try_from(back) {
-                    if let Some(slice) = str_char_slice_from_end(s, back) {
+                    if let Some(slice) = str_char_slice_from_end(text, back) {
                         return Ok(Value::str(slice));
                     }
                 }
             }
-            // Out of bounds: only now is the scalar length needed, for the
-            // exact resolve_index message. Counting scalars allocates
-            // nothing; no Vec<char> is built for any string index.
-            let pos = resolve_index(key, s.chars().count(), line)?;
-            Ok(Value::str(str_char_slice_at(s, pos).expect("resolve_index validated the position")))
+            // Out of bounds: only now is the scalar length needed, for
+            // the exact resolve_index message. It comes from the
+            // payload cache (#147): counted once per string payload,
+            // never rescanned per failed index.
+            let pos = resolve_index(key, s.char_len(), line)?;
+            Ok(Value::str(str_char_slice_at(text, pos).expect("resolve_index validated the position")))
         }
         Value::Bytes(data) => {
             let pos = resolve_index(key, data.len(), line)?;
@@ -477,7 +484,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
                 Ok(Value::Bool(map_get(pairs, l).is_some()))
             }
             Value::Str(haystack) => match l {
-                Value::Str(needle) => Ok(Value::Bool(haystack.contains(&**needle))),
+                Value::Str(needle) => Ok(Value::Bool(haystack.contains(needle.as_str()))),
                 other => Err(err_kind(line, "type", format!("left side of 'in' for a string must be a string, got {}", other.type_name()))),
             },
             Value::Bytes(haystack) => {
@@ -771,6 +778,30 @@ mod tests {
         let bytes = Value::bytes(vec![1, 2, 3]);
         assert_eq!(index_slice(&bytes, Some(&Value::int(1)), None, None, 1).unwrap(), Value::bytes(vec![2, 3]));
         assert_eq!(index_value(&bytes, &Value::int(0), 1).unwrap(), Value::int(1));
+    }
+
+    #[test]
+    fn string_metadata_paths_long_ascii_and_non_ascii() {
+        // #147: heap-sized (>16 byte) strings take the cached-metadata
+        // paths without changing semantics or error messages.
+        let ascii = Value::str_owned("abcd".repeat(64));
+        assert_eq!(str_index(ascii.as_str().unwrap(), 255), Value::str("d"));
+        assert_eq!(str_index(ascii.as_str().unwrap(), -256), Value::str("a"));
+        assert_eq!(err(index_value(&ascii, &Value::int(256), 1)), ("index".into(), "index out of bounds: 256 (length 256)".into()));
+        assert_eq!(err(index_value(&ascii, &Value::int(-257), 1)), ("index".into(), "index out of bounds: -257 (length 256)".into()));
+        assert_eq!(str_slice(ascii.as_str().unwrap(), Some(-1000), Some(1000), None), ascii);
+        let uni = Value::str_owned(format!("{}a", "é".repeat(20)));
+        assert_eq!(str_index(uni.as_str().unwrap(), 20), Value::str("a"));
+        assert_eq!(str_index(uni.as_str().unwrap(), -1), Value::str("a"));
+        assert_eq!(str_index(uni.as_str().unwrap(), 0), Value::str("é"));
+        // Repeated out-of-bounds reads report the same cached scalar
+        // length (21 scalars, 41 bytes) every time.
+        for _ in 0..2 {
+            assert_eq!(err(index_value(&uni, &Value::int(21), 1)), ("index".into(), "index out of bounds: 21 (length 21)".into()));
+            assert_eq!(err(index_value(&uni, &Value::int(-22), 1)), ("index".into(), "index out of bounds: -22 (length 21)".into()));
+        }
+        assert_eq!(str_slice(uni.as_str().unwrap(), Some(-1000), Some(1000), None), uni);
+        assert_eq!(str_slice(uni.as_str().unwrap(), None, None, Some(-1)), Value::str_owned(format!("a{}", "é".repeat(20))));
     }
 
     #[test]

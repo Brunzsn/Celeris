@@ -805,7 +805,7 @@ impl<'a> Builder<'a> {
             Value::None => Ok(self.alloc(TransferNode::None)),
             Value::Bool(b) => Ok(self.alloc(TransferNode::Bool(*b))),
             Value::Number(n) => Ok(self.alloc(TransferNode::Number(*n))),
-            Value::Str(s) => Ok(self.alloc(TransferNode::Str((**s).to_owned()))),
+            Value::Str(s) => Ok(self.alloc(TransferNode::Str(s.as_str().to_owned()))),
             Value::Bytes(data) => Ok(self.alloc(TransferNode::Bytes((**data).clone()))),
             Value::List(items) => {
                 let ptr = Rc::as_ptr(items) as usize;

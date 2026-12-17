@@ -928,7 +928,7 @@ impl Value {
     }
     pub fn as_str(&self) -> Result<&str, HostError> {
         match self {
-            Value::Str(s) => Ok(&**s),
+            Value::Str(s) => Ok(s.as_str()),
             other => Err(expected_err("string", other)),
         }
     }

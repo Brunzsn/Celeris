@@ -296,14 +296,15 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
     // (length/contains/find/starts_with/ends_with) must not copy the
     // payload per call. Allocation happens only for the new value a
     // transforming method returns (upper/lower/strip/split/replace/join).
-    let text: &str = match receiver { Value::Str(s) => &**s, _ => unreachable!() };
+    let payload = match receiver { Value::Str(s) => s, _ => unreachable!() };
+    let text: &str = payload.as_str();
     match method {
         "upper" => { arity("upper()", args, &[0], line)?; Ok(Value::str_owned(text.to_uppercase())) }
         "lower" => { arity("lower()", args, &[0], line)?; Ok(Value::str_owned(text.to_lowercase())) }
         "strip" | "trim" => { arity_method(method, args, &[0], line)?; Ok(Value::str(text.trim())) }
         "lstrip" => { arity("lstrip()", args, &[0], line)?; Ok(Value::str(text.trim_start())) }
         "rstrip" => { arity("rstrip()", args, &[0], line)?; Ok(Value::str(text.trim_end())) }
-        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(text.chars().count() as i64)) }
+        "length" => { arity("length()", args, &[0], line)?; Ok(Value::int(payload.char_len() as i64)) }
         "split" => {
             arity("split()", args, &[0, 1], line)?;
             if args.is_empty() {
@@ -352,7 +353,11 @@ fn string_method(receiver: &mut Value, method: &str, args: &[Value], line: usize
             arity("find()", args, &[1], line)?;
             let needle = need_str(&args[0], "find() argument", line)?;
             match text.find(needle) {
-                Some(byte) => Ok(Value::int(text[..byte].chars().count() as i64)),
+                // ASCII receiver (#147): byte and scalar offsets
+                // coincide, so the found byte index is the answer
+                // with no prefix scan. Non-ASCII receivers count the
+                // scalars before the match once per successful find.
+                Some(byte) => Ok(Value::int(if payload.is_ascii() { byte as i64 } else { text[..byte].chars().count() as i64 })),
                 None => Ok(Value::int(-1)),
             }
         }
@@ -502,6 +507,26 @@ mod tests {
         assert_eq!(e.msg, "join() expects a list, got string");
         let e = call_method_on_value(&mut receiver, "foo", &[], 1).unwrap_err();
         assert_eq!(e.msg, "string has no method 'foo'");
+    }
+
+    #[test]
+    fn string_length_and_find_use_cached_scalars() {
+        // #147: length() is the cached scalar count and ASCII find
+        // returns the byte index directly; non-ASCII find still
+        // counts scalars before the match. Both stay exact.
+        let mut ascii = Value::str_owned(format!("{}needle", "a".repeat(100)));
+        assert_eq!(call_method_on_value(&mut ascii, "length", &[], 1).unwrap(), Value::int(106));
+        assert_eq!(call_method_on_value(&mut ascii, "find", &[Value::str("needle")], 1).unwrap(), Value::int(100));
+        assert_eq!(call_method_on_value(&mut ascii, "find", &[Value::str("")], 1).unwrap(), Value::int(0));
+        assert_eq!(call_method_on_value(&mut ascii, "find", &[Value::str("absent")], 1).unwrap(), Value::int(-1));
+        let mut uni = Value::str_owned(format!("{}héllo", "é".repeat(10)));
+        assert_eq!(call_method_on_value(&mut uni, "length", &[], 1).unwrap(), Value::int(15));
+        assert_eq!(call_method_on_value(&mut uni, "length", &[], 1).unwrap(), Value::int(15), "cached length must be stable");
+        assert_eq!(call_method_on_value(&mut uni, "find", &[Value::str("héllo")], 1).unwrap(), Value::int(10));
+        assert_eq!(call_method_on_value(&mut uni, "find", &[Value::str("é")], 1).unwrap(), Value::int(0));
+        let mut empty = Value::str("");
+        assert_eq!(call_method_on_value(&mut empty, "length", &[], 1).unwrap(), Value::int(0));
+        assert_eq!(call_method_on_value(&mut empty, "find", &[Value::str("")], 1).unwrap(), Value::int(0));
     }
 
     #[test]
