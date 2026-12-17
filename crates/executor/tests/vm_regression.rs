@@ -263,6 +263,72 @@ fn iteration_snapshots_and_range_loops() {
 }
 
 #[test]
+fn dispatch_fast_path_regressions_141() {
+    // #141: the tight dispatch loop fast path must be indistinguishable
+    // from the former per-instruction vm_step envelope: identical
+    // values, identical error kind/message/line (errors delegate to
+    // vm_step, which owns line_for), across control flow, exceptions
+    // and finally, wide operands, and async suspension.
+    check(
+        "int_arith_and_cmp",
+        "[7 + 8, 7 - 8, 6 * 7, 7 / 2, 7 % 3, 2 ** 10, 12 & 10, 12 | 10, 12 ^ 10, 1 << 5, 256 >> 4, 1 < 2, 2 <= 2, 3 > 4, 3 >= 3, 1 == 1.0, 1 != 2]",
+        "ok:[15, -1, 42, 3.5, 1, 1024, 8, 14, 6, 32, 16, true, true, false, true, true, true]",
+    );
+    check(
+        "mixed_float_and_unary",
+        "[1 + 2.5, 3 * 1.5, 7.0 / 2, 7 % 2.0, 10 - 0.5, -5, -1.5, not true, not 0]",
+        "ok:[3.5, 4.5, 3.5, 1, 9.5, -5, -1.5, false, false]",
+    );
+    check(
+        "int_overflow_line",
+        "x = 9223372036854775807\ny = x + 1\ny",
+        "err:value:integer overflow:2",
+    );
+    check(
+        "div_zero_catch_finally",
+        "log = []\ntry {\n  x = 1 / 0\n} catch e {\n  log.append([e.kind, e.message])\n} finally {\n  log.append(\"fin\")\n}\nlog",
+        "ok:[[\"zero_division\", \"division by zero\"], \"fin\"]",
+    );
+    check(
+        "range_loop_local_break_continue",
+        "function f() {\n  s = 0\n  for i in range(10) {\n    if i == 3 { continue }\n    if i == 8 { break }\n    s += i\n  }\n  return s\n}\nf()",
+        "ok:25",
+    );
+    check(
+        "while_loop_backedge",
+        "function f() {\n  i = 0\n  s = 0\n  while i < 100 {\n    s += i\n    i += 1\n  }\n  return [s, i]\n}\nf()",
+        "ok:[4950, 100]",
+    );
+    check(
+        "uninitialized_local_caught",
+        "function f() {\n  try { return x } catch e { return [e.kind, e.message] }\n  x = 1\n}\nf()",
+        "ok:[\"undefined\", \"local variable 'x' is used before assignment\"]",
+    );
+    check(
+        "shift_and_type_errors_caught",
+        "log = []\ntry { x = 1 << 64 } catch e { log.append([e.kind, e.message]) }\ntry { y = \"a\" - 1 } catch e { log.append([e.kind, e.message]) }\nlog",
+        "ok:[[\"value\", \"shift count out of range\"], [\"type\", \"left operand must be a number, got string\"]]",
+    );
+    check(
+        "finally_error_propagates",
+        "log = []\nfunction f() {\n  try {\n    x = 10 / 0\n  } finally {\n    log.append(1 + 2)\n  }\n}\ntry { f() } catch e { log.append(e.kind) }\nlog",
+        "ok:[3, \"zero_division\"]",
+    );
+    check(
+        "async_range_loop_await",
+        "async function g() { return 1 }\nasync function f() {\n  s = 0\n  for i in range(4) {\n    s += i\n    await g()\n  }\n  return s\n}\nawait f()",
+        "ok:6",
+    );
+    // Wide (>255) local slots delegate through the wide decode path.
+    let mut src = String::from("function f() {\n");
+    for i in 0..260 {
+        src.push_str(&format!("v{} = {}\n", i, i));
+    }
+    src.push_str("return v259 + v0 + 1\n}\nf()");
+    check("wide_local_arith", &src, "ok:260");
+}
+
+#[test]
 fn deep_recursion_reuses_pooled_frames() {
     // #97: depth-200 mutual recursion exceeds the old 16-frame pool
     // cap; repeated chains (both parities), keyword/default binding,

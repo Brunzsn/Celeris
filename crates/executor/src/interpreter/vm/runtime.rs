@@ -15,7 +15,8 @@ use levitas_core::host::{AsyncNativeStart, HostError, HostOpContext, HostWaker, 
 use levitas_core::channel::{ChannelOpError, TryReceive, TrySend, UnregisterOutcome, WaitOutcome, WaitToken, SEND_ON_CLOSED_CHANNEL_MESSAGE};
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::value::{
-    validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value, VmFunctionVal,
+    validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, Number, RecordTypeVal, RecordVal, Value,
+    VmFunctionVal,
 };
 use levitas_stdlib::{builtin_static, call_method_on_value, is_builtin, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
@@ -31,6 +32,16 @@ enum Step {
     /// The running task suspended at `await`; its frame segment stays
     /// on the VM stack for the scheduler slice to save into the task.
     Suspended,
+}
+
+/// Terminal outcome of one [`Interpreter::vm_dispatch_loop`] run (#141):
+/// the single tight dispatch loop shared by the synchronous runner and
+/// the task-slice runner, which only map this outcome onto their own
+/// return types.
+enum DispatchEnd {
+    Finished(Value),
+    Suspended,
+    Failed(RuntimeError),
 }
 
 /// Stack-first capture collection for OP_MAKE_CLOSURE (#99).
@@ -356,6 +367,308 @@ pub(super) fn sign_extend16(raw: u32) -> i32 {
         (v | 0xFFFF_0000) as i32
     } else {
         v as i32
+    }
+}
+
+// ---- per-instruction fast path (#141) --------------------------------------
+//
+// The dispatch loop first tries these helpers for the common pure
+// register instructions. A helper returns Some only for a case whose
+// result is byte-identical to the slow apply_binary / apply_unary
+// arm in vm_step (no error, no frame transition, no safepoint, no
+// wide decode); every other case (unset or out-of-bounds registers,
+// non-integer operands it does not cover, overflow, division by
+// zero, shift-count errors, NaN comparisons, 'in') returns None
+// and the caller falls back to vm_step with the instruction pointer
+// reset to the instruction start, which recomputes the source line
+// and raises exactly the original error. Fast success therefore
+// never needs Proto::line_for, a BinaryOp remap, or an
+// IResult<Step> round-trip: the line lookup stays lazy (slow path
+// and error path only).
+
+/// Direct numeric fast path for the grouped arithmetic/comparison
+/// opcodes, keyed on the opcode byte itself (register and *_CONST
+/// forms share the normalized operation). Mirrors the success cases
+/// of apply_binary in crates/core/src/ops.rs exactly; returns None
+/// for everything else so the caller delegates with the original line.
+fn fast_binary_value(op: u8, l: &Value, r: &Value) -> Option<Value> {
+    let op = if (OP_ADD_CONST..=OP_IN_CONST).contains(&op) { op - 63 } else { op };
+    match op {
+        OP_EQ => Some(Value::Bool(l == r)),
+        OP_NOT_EQ => Some(Value::Bool(l != r)),
+        OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_REM | OP_POW | OP_BITAND | OP_BITOR | OP_BITXOR | OP_SHL | OP_SHR
+        | OP_LT | OP_LT_EQ | OP_GT | OP_GT_EQ => {
+            let (Value::Number(x), Value::Number(y)) = (l, r) else {
+                return None;
+            };
+            match (*x, *y) {
+                (Number::Int(a), Number::Int(b)) => match op {
+                    OP_ADD => a.checked_add(b).map(Value::int),
+                    OP_SUB => a.checked_sub(b).map(Value::int),
+                    OP_MUL => a.checked_mul(b).map(Value::int),
+                    OP_DIV => {
+                        if b == 0 { None } else { Some(Value::float(a as f64 / b as f64)) }
+                    }
+                    OP_REM => {
+                        if b == 0 { None }
+                        else if a == i64::MIN && b == -1 { Some(Value::int(0)) }
+                        else { Some(Value::int(a % b)) }
+                    }
+                    OP_POW => {
+                        if b >= 0 && b <= u32::MAX as i64 { a.checked_pow(b as u32).map(Value::int) } else { None }
+                    }
+                    OP_BITAND => Some(Value::int(a & b)),
+                    OP_BITOR => Some(Value::int(a | b)),
+                    OP_BITXOR => Some(Value::int(a ^ b)),
+                    OP_SHL => {
+                        if (0..64).contains(&b) { Some(Value::int(a.wrapping_shl(b as u32))) } else { None }
+                    }
+                    OP_SHR => {
+                        if (0..64).contains(&b) { Some(Value::int(a.wrapping_shr(b as u32))) } else { None }
+                    }
+                    OP_LT => Some(Value::Bool(a < b)),
+                    OP_LT_EQ => Some(Value::Bool(a <= b)),
+                    OP_GT => Some(Value::Bool(a > b)),
+                    _ => Some(Value::Bool(a >= b)),
+                },
+                _ => match op {
+                    OP_ADD => Some(Value::float(x.as_f64() + y.as_f64())),
+                    OP_SUB => Some(Value::float(x.as_f64() - y.as_f64())),
+                    OP_MUL => Some(Value::float(x.as_f64() * y.as_f64())),
+                    OP_DIV => {
+                        let d = y.as_f64();
+                        if d == 0.0 { None } else { Some(Value::float(x.as_f64() / d)) }
+                    }
+                    OP_REM => {
+                        let d = y.as_f64();
+                        if d == 0.0 { None } else { Some(Value::float(x.as_f64() % d)) }
+                    }
+                    _ => None,
+                },
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Direct numeric fast path for the grouped unary opcodes; None
+/// delegates to apply_unary with the original line.
+fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
+    match op {
+        OP_UNARY_NEG => match v {
+            Value::Number(Number::Int(i)) => i.checked_neg().map(Value::int),
+            Value::Number(Number::Float(f)) => Some(Value::float(-f)),
+            _ => None,
+        },
+        OP_UNARY_NOT => Some(Value::Bool(!v.truthy())),
+        OP_UNARY_BITNOT => match v {
+            Value::Number(n) => n.to_i64().map(|i| Value::int(!i)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Try to execute one non-wide instruction directly on the cached
+/// register slice (#141). Returns true only when the instruction
+/// completed exactly as the corresponding vm_step arm would, with
+/// ip advanced; on false nothing was mutated (registers and ip
+/// are unchanged) and the caller runs the slow vm_step arm.
+/// Only pure, frame-local operations qualify: calls, returns,
+/// awaits, throws, global/name loads, safepoint-bearing loop
+/// jumps (unless safepoint_inactive, where the safepoint is a
+/// proven no-op), statement-boundary temp clears (cycle-collector
+/// safepoint), and meta-driven ops all delegate to vm_step.
+fn try_fast_step(
+    regs: &mut [Option<Value>],
+    captures: &Captures,
+    proto: &Proto,
+    word: u32,
+    start_ip: usize,
+    ip: &mut usize,
+    safepoint_inactive: bool,
+) -> bool {
+    let op = (word & 0xFF) as u8;
+    let a = ((word >> 8) & 0xFF) as usize;
+    let b = ((word >> 16) & 0xFF) as usize;
+    let c = ((word >> 24) & 0xFF) as usize;
+    let next = start_ip + 1;
+    match op {
+        OP_LOAD_CONST => {
+            let Some(value) = proto.constants.get(b).cloned() else { return false };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_LOAD_NONE | OP_LOAD_TRUE | OP_LOAD_FALSE => {
+            let value = match op {
+                OP_LOAD_NONE => Value::None,
+                OP_LOAD_TRUE => Value::Bool(true),
+                _ => Value::Bool(false),
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_LOAD_LOCAL => {
+            let Some(value) = regs.get(b).and_then(|s| s.clone()) else { return false };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_STORE_LOCAL => {
+            let Some(value) = regs.get(b).and_then(|s| s.clone()) else { return false };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_LOAD_CAPTURE => {
+            let Some(value) = captures.get(b).and_then(|s| s.clone()) else { return false };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
+            let out = {
+                let Some(v) = regs.get(b).and_then(|s| s.as_ref()) else { return false };
+                match fast_unary_value(op, v) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(out);
+            *ip = next;
+            true
+        }
+        OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_REM | OP_POW | OP_BITAND | OP_BITOR | OP_BITXOR | OP_SHL | OP_SHR
+        | OP_EQ | OP_NOT_EQ | OP_LT | OP_LT_EQ | OP_GT | OP_GT_EQ => {
+            let out = {
+                let (Some(l), Some(r)) = (
+                    regs.get(b).and_then(|s| s.as_ref()),
+                    regs.get(c).and_then(|s| s.as_ref()),
+                ) else {
+                    return false;
+                };
+                match fast_binary_value(op, l, r) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(out);
+            *ip = next;
+            true
+        }
+        OP_ADD_CONST | OP_SUB_CONST | OP_MUL_CONST | OP_DIV_CONST | OP_REM_CONST | OP_POW_CONST | OP_BITAND_CONST
+        | OP_BITOR_CONST | OP_BITXOR_CONST | OP_SHL_CONST | OP_SHR_CONST | OP_EQ_CONST | OP_NOT_EQ_CONST
+        | OP_LT_CONST | OP_LT_EQ_CONST | OP_GT_CONST | OP_GT_EQ_CONST => {
+            let out = {
+                let (Some(l), Some(r)) = (
+                    regs.get(b).and_then(|s| s.as_ref()),
+                    proto.constants.get(c),
+                ) else {
+                    return false;
+                };
+                match fast_binary_value(op, l, r) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(out);
+            *ip = next;
+            true
+        }
+        OP_TRUTHY => {
+            let out = match regs.get(b).and_then(|s| s.as_ref()) {
+                Some(v) => v.truthy(),
+                None => return false,
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(Value::Bool(out));
+            *ip = next;
+            true
+        }
+        OP_JUMP | OP_LOOP_JUMP => {
+            if op == OP_LOOP_JUMP && !safepoint_inactive {
+                return false;
+            }
+            let delta = sign_extend24(word >> 8) as isize;
+            let target = start_ip as isize + delta;
+            if target < 0 || target as usize > proto.code.len() {
+                return false;
+            }
+            *ip = target as usize;
+            true
+        }
+        OP_JUMP_IF_FALSE => {
+            let truthy = match regs.get(a).and_then(|s| s.as_ref()) {
+                Some(v) => v.truthy(),
+                None => return false,
+            };
+            if truthy {
+                *ip = next;
+            } else {
+                let delta = sign_extend16(word >> 16) as isize;
+                *ip = (start_ip as isize + delta) as usize;
+            }
+            true
+        }
+        OP_JUMP_IF_FALSE_ABS => {
+            let truthy = match regs.get(a).and_then(|s| s.as_ref()) {
+                Some(v) => v.truthy(),
+                None => return false,
+            };
+            if truthy {
+                *ip = start_ip + 2;
+            } else {
+                let Some(&target) = proto.code.get(start_ip + 1) else { return false };
+                *ip = target as usize;
+            }
+            true
+        }
+        OP_FOR_RANGE_NEXT => {
+            let Some(meta) = proto.for_metas.get(b) else { return false };
+            if meta.clear_base.is_some() || meta.backedge_safepoint || meta.target_global.is_some() {
+                return false;
+            }
+            let base = a;
+            let (remaining, cur, step) = {
+                let num = |slot: usize| -> i64 {
+                    match regs.get(slot).and_then(|s| s.as_ref()) {
+                        Some(Value::Number(n)) => n.to_i64().unwrap_or(0),
+                        _ => 0,
+                    }
+                };
+                (num(base + 2), num(base), num(base + 1))
+            };
+            if remaining <= 0 {
+                *ip = meta.done_ip as usize;
+                return true;
+            }
+            let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+            if target >= regs.len() || base + 2 >= regs.len() || base >= regs.len() {
+                return false;
+            }
+            let next_remaining = remaining - 1;
+            regs[target] = Some(Value::int(cur));
+            regs[base + 2] = Some(Value::int(next_remaining));
+            if next_remaining > 0 {
+                regs[base] = Some(Value::int(((cur as i128) + (step as i128)) as i64));
+            }
+            *ip = match meta.loop_ip {
+                Some(loop_ip) => loop_ip as usize,
+                None => next,
+            };
+            true
+        }
+        _ => false,
     }
 }
 
@@ -914,52 +1227,95 @@ impl Interpreter {
 
     // ---- main loop ---------------------------------------------------------
 
-    fn vm_run_until(&mut self, base_depth: usize) -> IResult<Value> {
+    /// The single tight dispatch loop (#141): one envelope serving
+    /// both the synchronous runner and the task-slice runner. Common
+    /// pure instructions complete inline on the cached register slice
+    /// (no IResult<Step> round-trip, no line_for lookup, no repeated
+    /// frame indexing); everything else delegates to vm_step, whose
+    /// result drives the frame-transition / error-handler refresh
+    /// exactly as the former duplicated loops did. The frame ip and
+    /// last_ip are synchronized on suspension and error so handler
+    /// lookup and task resumption observe identical state.
+    fn vm_dispatch_loop(&mut self, base_depth: usize) -> DispatchEnd {
         let mut dispatch = VmDispatch::new(self);
         loop {
-            let (start_ip, result) = match dispatch.as_mut() {
-                Some(d) => (d.ip, self.vm_step(&d.proto, &mut d.ip)),
-                None => return Err(err_kind(0, "value", "internal error: empty VM stack")),
+            let Some(d) = dispatch.as_mut() else {
+                return DispatchEnd::Failed(err_kind(0, "value", "internal error: empty VM stack"));
             };
+            let start_ip = d.ip;
+            if d.depth > 0 && self.vm_frames.len() == d.depth {
+                let fi = d.depth - 1;
+                let safepoint_inactive =
+                    self.external_cancel.is_none() && !self.cancel_safepoints_active;
+                let handled = match d.proto.code.get(start_ip) {
+                    Some(&word) if (word & 0xFF) as u8 != OP_WIDE => {
+                        let frame = &mut self.vm_frames[fi];
+                        try_fast_step(
+                            &mut frame.registers,
+                            &frame.captures,
+                            &d.proto,
+                            word,
+                            start_ip,
+                            &mut d.ip,
+                            safepoint_inactive,
+                        )
+                    }
+                    _ => false,
+                };
+                if handled {
+                    #[cfg(feature = "vm-counters")]
+                    if let Some(&word) = d.proto.code.get(start_ip) {
+                        self.exec_counters.record_step((word & 0xFF) as u8);
+                    }
+                    continue;
+                }
+            }
+            let result = self.vm_step(&d.proto, &mut d.ip);
             match result {
                 Ok(Step::Continue) => {
-                    if let Some(d) = dispatch.as_mut() {
-                        if self.vm_frames.len() != d.depth {
-                            d.refresh(self);
-                        }
+                    if self.vm_frames.len() != d.depth {
+                        d.refresh(self);
                     }
                 }
-                Ok(Step::Finished(value)) => return Ok(value),
+                Ok(Step::Finished(value)) => return DispatchEnd::Finished(value),
                 Ok(Step::Suspended) => {
-                    if let Some(d) = dispatch.as_mut() {
-                        if self.vm_frames.len() == d.depth {
-                            if let Some(frame) = self.vm_frames.last_mut() {
-                                frame.last_ip = start_ip;
-                                frame.ip = d.ip;
-                            }
+                    if self.vm_frames.len() == d.depth {
+                        if let Some(frame) = self.vm_frames.last_mut() {
+                            frame.last_ip = start_ip;
+                            frame.ip = d.ip;
                         }
                     }
-                    return Err(err_kind(0, "task", "internal error: await suspended outside a task slice"));
+                    return DispatchEnd::Suspended;
                 }
                 Err(err) => {
-                    if let Some(d) = dispatch.as_mut() {
-                        if self.vm_frames.len() == d.depth {
-                            if let Some(frame) = self.vm_frames.last_mut() {
-                                frame.last_ip = start_ip;
-                                frame.ip = d.ip;
-                            }
+                    if self.vm_frames.len() == d.depth {
+                        if let Some(frame) = self.vm_frames.last_mut() {
+                            frame.last_ip = start_ip;
+                            frame.ip = d.ip;
                         }
                     }
                     if self.vm_frames.len() <= base_depth {
-                        return Err(err);
+                        return DispatchEnd::Failed(err);
                     }
-                    self.vm_handle_error(err, base_depth)?;
-                    match dispatch.as_mut() {
-                        Some(d) => d.refresh(self),
-                        None => dispatch = VmDispatch::new(self),
+                    match self.vm_handle_error(err, base_depth) {
+                        Ok(()) => match dispatch.as_mut() {
+                            Some(d) => d.refresh(self),
+                            None => dispatch = VmDispatch::new(self),
+                        },
+                        Err(err) => return DispatchEnd::Failed(err),
                     }
                 }
             }
+        }
+    }
+
+    fn vm_run_until(&mut self, base_depth: usize) -> IResult<Value> {
+        match self.vm_dispatch_loop(base_depth) {
+            DispatchEnd::Finished(value) => Ok(value),
+            DispatchEnd::Suspended => {
+                Err(err_kind(0, "task", "internal error: await suspended outside a task slice"))
+            }
+            DispatchEnd::Failed(err) => Err(err),
         }
     }
 
@@ -1810,55 +2166,10 @@ impl Interpreter {
     /// (an awaited task's cached error) go through the same handler
     /// machinery as ordinary runtime errors.
     fn vm_run_segment(&mut self, base: usize) -> SliceResult {
-        let mut dispatch = VmDispatch::new(self);
-        loop {
-            let (start_ip, result) = match dispatch.as_mut() {
-                Some(d) => (d.ip, self.vm_step(&d.proto, &mut d.ip)),
-                None => return SliceResult::Failed(err_kind(0, "value", "internal error: empty VM stack")),
-            };
-            match result {
-                Ok(Step::Continue) => {
-                    if let Some(d) = dispatch.as_mut() {
-                        if self.vm_frames.len() != d.depth {
-                            d.refresh(self);
-                        }
-                    }
-                }
-                Ok(Step::Suspended) => {
-                    if let Some(d) = dispatch.as_mut() {
-                        if self.vm_frames.len() == d.depth {
-                            if let Some(frame) = self.vm_frames.last_mut() {
-                                frame.last_ip = start_ip;
-                                frame.ip = d.ip;
-                            }
-                        }
-                    }
-                    return SliceResult::Suspended;
-                }
-                Ok(Step::Finished(value)) => return SliceResult::Finished(value),
-                Err(err) => {
-                    if let Some(d) = dispatch.as_mut() {
-                        if self.vm_frames.len() == d.depth {
-                            if let Some(frame) = self.vm_frames.last_mut() {
-                                frame.last_ip = start_ip;
-                                frame.ip = d.ip;
-                            }
-                        }
-                    }
-                    if self.vm_frames.len() <= base {
-                        return SliceResult::Failed(err);
-                    }
-                    match self.vm_handle_error(err, base) {
-                        Ok(()) => {
-                            match dispatch.as_mut() {
-                                Some(d) => d.refresh(self),
-                                None => dispatch = VmDispatch::new(self),
-                            }
-                        }
-                        Err(err) => return SliceResult::Failed(err),
-                    }
-                }
-            }
+        match self.vm_dispatch_loop(base) {
+            DispatchEnd::Finished(value) => SliceResult::Finished(value),
+            DispatchEnd::Suspended => SliceResult::Suspended,
+            DispatchEnd::Failed(err) => SliceResult::Failed(err),
         }
     }
 
@@ -2948,7 +3259,11 @@ impl Interpreter {
         Ok(handle)
     }
 
-    #[inline(always)]
+    // Slow/complex instruction path (#141): the tight dispatch loop
+    // handles common pure instructions inline (see try_fast_step),
+    // so this giant match is no longer #[inline(always)]-duplicated
+    // into every caller loop; it computes the source line once and
+    // implements full semantics (errors, safepoints, suspension).
     fn vm_step(&mut self, proto: &Proto, ip: &mut usize) -> IResult<Step> {
         let depth = self.vm_frames.len();
         if depth == 0 {
@@ -3066,7 +3381,10 @@ impl Interpreter {
                     let v = self.vm_frames[fi].registers[b as usize]
                         .as_ref()
                         .ok_or_else(|| unset_reg_error(proto, b, line))?;
-                    apply_unary(uop, v, line)?
+                    match fast_unary_value(op, v) {
+                        Some(out) => out,
+                        None => apply_unary(uop, v, line)?,
+                    }
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(out);
             }
@@ -3101,7 +3419,10 @@ impl Interpreter {
                     let r = frame.registers[c as usize]
                         .as_ref()
                         .ok_or_else(|| unset_reg_error(proto, c, line))?;
-                    apply_binary(bop, l, r, line)?
+                    match fast_binary_value(op, l, r) {
+                        Some(out) => out,
+                        None => apply_binary(bop, l, r, line)?,
+                    }
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(out);
             }
@@ -3135,7 +3456,10 @@ impl Interpreter {
                         .as_ref()
                         .ok_or_else(|| unset_reg_error(proto, b, line))?;
                     let r = &proto.constants[c as usize];
-                    apply_binary(bop, l, r, line)?
+                    match fast_binary_value(op, l, r) {
+                        Some(out) => out,
+                        None => apply_binary(bop, l, r, line)?,
+                    }
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(out);
             }
