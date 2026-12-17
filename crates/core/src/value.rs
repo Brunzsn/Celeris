@@ -4,7 +4,7 @@ use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::fmt;
-use std::ops::Index;
+use std::ops::{Deref, Index};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1044,6 +1044,292 @@ impl Hash for StrVal {
     }
 }
 
+/// Hash side-index state for a map larger than the linear threshold
+/// (#148). Ready maps a key hash (from value_equality_hash, the
+/// same contract map construction/equality already use) to entry
+/// positions in ascending (insertion) order: the first position for
+/// a hash is stored inline and only hashes shared by distinct keys
+/// (true hash collisions, or duplicate keys in a raw pair list) get
+/// an extra side list. Unsupported records that the index was
+/// built and some key is not indexable (value_equality_hash is
+/// None: host values, NaN-bearing or duplicate-key composite keys),
+/// so lookups on this map permanently fall back to the linear
+/// scan until the next mutation invalidates the state.
+#[derive(Debug)]
+enum MapIndexState {
+    Ready(MapIndex),
+    Unsupported,
+}
+
+#[derive(Debug)]
+struct MapIndex {
+    first: HashMap<u64, usize>,
+    extra: HashMap<u64, Vec<usize>>,
+}
+
+impl MapIndex {
+    fn insert_position(&mut self, hash: u64, pos: usize) {
+        match self.first.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(pos);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.extra.entry(hash).or_default().push(pos);
+            }
+        }
+    }
+}
+
+/// Candidate positions for one hash in a Ready index, copied out
+/// of the RefCell so no index borrow is held while candidate keys
+/// are compared with real Value equality. The common case (one
+/// candidate, no collisions) copies no Vec at all.
+enum MapCandidates {
+    Empty,
+    One(usize, Option<Vec<usize>>),
+    Unsupported,
+}
+
+/// Insertion-ordered map payload (#148): the ordered pair Vec stays
+/// the single source of truth (iteration, keys/values/items,
+/// repr, equality, transfer snapshots and the contiguous
+/// map_pairs/as_map_slice views all read it unchanged), and a
+/// lazily built hash side-index makes lookups/inserts on large maps
+/// expected O(1) instead of a linear scan with deep equality per
+/// entry. The index is interior (RefCell) because lookups take
+/// &Value; it stores only hashes and positions -- no Values -- so
+/// it adds no cycle-collector edges and retains no removed keys.
+///
+/// Lifecycle (every transition is in this module):
+/// - Maps with at most MAP_INDEX_THRESHOLD pairs never build an
+///   index and retain no index memory.
+/// - The first indexed lookup/insert-position search above the
+///   threshold builds the index; a map with any non-indexable key
+///   records Unsupported (O(1) retained) and stays linear.
+/// - Maintained mutations (Value::map_insert/map_insert_str/
+///   map_remove/map_clear) keep a Ready index current on
+///   insert/replace and discard it on remove/clear (positions after
+///   a removal shift; the next indexed search rebuilds, which is
+///   the same O(N) the Vec::remove shift already paid).
+/// - The raw mutable-Vec escape hatch (make_map_mut*) discards the
+///   index before handing out the slice, so direct push/remove/
+///   clear/assignment through it can never leave a stale index.
+/// - COW clones (the copies in make_map_mut* and the maintained
+///   mutators) start with no index and rebuild lazily;
+///   the shared original keeps its index untouched (alias isolation).
+///
+/// Retained-memory bound for a Ready map of N entries: one
+/// HashMap entry per distinct key hash in first (plus one
+/// extra entry per colliding hash, each holding its overflow
+/// positions). Measured in the map_index unit tests: a 1024-entry
+/// all-distinct-key map retains a 1024-entry first table
+/// (HashMap::capacity 1792) and no extra table -- 64 entries
+/// measure capacity 112 and 256 entries capacity 448; small maps
+/// retain nothing.
+#[derive(Debug)]
+pub struct MapVal {
+    pairs: Vec<(Value, Value)>,
+    index: RefCell<Option<MapIndexState>>,
+}
+
+impl Clone for MapVal {
+    /// Cloning a map payload (the COW copy) clones the pairs and
+    /// drops the side-index; the clone rebuilds it lazily on its
+    /// first indexed search above the threshold.
+    fn clone(&self) -> Self {
+        MapVal {
+            pairs: self.pairs.clone(),
+            index: RefCell::new(None),
+        }
+    }
+}
+
+impl MapVal {
+    /// Raw pair-list constructor with no index and no validation --
+    /// the former Rc::new(pairs) construction. Checked map
+    /// construction (NaN rejection, duplicate folding) is
+    /// Value::map.
+    pub fn new(pairs: Vec<(Value, Value)>) -> Self {
+        MapVal {
+            pairs,
+            index: RefCell::new(None),
+        }
+    }
+
+    /// The ordered pair list (source of truth; see the type docs).
+    pub fn pairs(&self) -> &Vec<(Value, Value)> {
+        &self.pairs
+    }
+
+    /// Build the side-index from the current pairs and store it,
+    /// recording Unsupported when any key is not indexable. Runs
+    /// with no index borrow held (hashing a composite key may run
+    /// equality checks); the result is stored afterwards. Pairs
+    /// cannot change during the build (mutation needs exclusive
+    /// access to a Value or the make_map_mut escape hatch, both of
+    /// which discard/rebuild), and a reentrant build triggered from
+    /// host equality code would store an equivalent index first.
+    fn build_index(&self) {
+        let mut index = MapIndex {
+            first: HashMap::with_capacity(self.pairs.len()),
+            extra: HashMap::new(),
+        };
+        for (pos, (key, _)) in self.pairs.iter().enumerate() {
+            match value_equality_hash(key) {
+                Some(hash) => index.insert_position(hash, pos),
+                None => {
+                    *self.index.borrow_mut() = Some(MapIndexState::Unsupported);
+                    return;
+                }
+            }
+        }
+        *self.index.borrow_mut() = Some(MapIndexState::Ready(index));
+    }
+
+    fn ensure_index(&self) {
+        if self.index.borrow().is_none() {
+            self.build_index();
+        }
+    }
+
+    /// Candidate positions for hash, or Unsupported when this
+    /// map has a non-indexable key (caller falls back to linear).
+    fn candidates(&self, hash: u64) -> MapCandidates {
+        self.ensure_index();
+        let state = self.index.borrow();
+        match &*state {
+            Some(MapIndexState::Ready(index)) => match index.first.get(&hash) {
+                Some(&first) => {
+                    MapCandidates::One(first, index.extra.get(&hash).cloned())
+                }
+                None => MapCandidates::Empty,
+            },
+            _ => MapCandidates::Unsupported,
+        }
+    }
+
+    /// First position whose key satisfies matches, in pair order.
+    /// hash is the search key hash (None when the search key is not
+    /// indexable); matches is the exact first-match predicate of
+    /// the linear scan (existing key on the left of ==, as in
+    /// map_position), so hash collisions are skipped by real
+    /// equality and duplicate keys resolve to the first entry
+    /// exactly as before.
+    fn position_with(
+        &self,
+        hash: Option<u64>,
+        matches: impl FnMut(&Value) -> bool,
+    ) -> Option<usize> {
+        self.position_with_build(hash, true, matches)
+    }
+
+    /// position_with with an explicit build policy: with
+    /// build=false a missing index stays missing (linear scan)
+    /// instead of being built -- used when a COW mutation follows
+    /// immediately, since the clone would drop a just-built index
+    /// (and building on a shared payload would charge the
+    /// allocation to a mutation that clones anyway; see
+    /// cow_capacity_allocations).
+    fn position_with_build(
+        &self,
+        hash: Option<u64>,
+        build: bool,
+        mut matches: impl FnMut(&Value) -> bool,
+    ) -> Option<usize> {
+        let hash = match hash {
+            Some(hash) if self.pairs.len() > MAP_INDEX_THRESHOLD => hash,
+            _ => {
+                return self.pairs.iter().position(|(key, _)| matches(key));
+            }
+        };
+        if !build && self.index.borrow().is_none() {
+            return self.pairs.iter().position(|(key, _)| matches(key));
+        }
+        match self.candidates(hash) {
+            MapCandidates::Empty => None,
+            MapCandidates::Unsupported => {
+                self.pairs.iter().position(|(key, _)| matches(key))
+            }
+            MapCandidates::One(first, extra) => {
+                if matches(&self.pairs[first].0) {
+                    return Some(first);
+                }
+                extra?.into_iter().find(|&pos| matches(&self.pairs[pos].0))
+            }
+        }
+    }
+
+    /// Insert-or-replace at a position already found by
+    /// position_with (positions are unchanged by the COW copy that
+    /// precedes this call). Replacement touches only the value: the
+    /// first key object and its position -- and therefore the index
+    /// -- stay. A genuine append maintains a Ready index, or
+    /// demotes it to Unsupported when the new key is not indexable
+    /// (a later indexable search could equal it in the
+    /// existing-key-first direction even though its hash is None,
+    /// e.g. asymmetric duplicate-key map keys). With no index yet,
+    /// none is built here: the next indexed search builds lazily.
+    /// The key is made lazily so a string-key replace allocates no
+    /// key (as map_insert_str guarantees).
+    fn insert_at(
+        &mut self,
+        pos: Option<usize>,
+        key_hash: Option<u64>,
+        make_key: impl FnOnce() -> Value,
+        value: Value,
+    ) {
+        match pos {
+            Some(pos) => {
+                self.pairs[pos].1 = value;
+            }
+            None => {
+                let pos = self.pairs.len();
+                self.pairs.push((make_key(), value));
+                match self.index.get_mut() {
+                    Some(MapIndexState::Ready(index)) => match key_hash {
+                        Some(hash) => index.insert_position(hash, pos),
+                        None => {
+                            *self.index.get_mut() = Some(MapIndexState::Unsupported);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Remove the entry at pos and discard the index (later
+    /// positions shift; the next indexed search rebuilds).
+    fn remove_at(&mut self, pos: usize) -> Value {
+        let (_, value) = self.pairs.remove(pos);
+        *self.index.get_mut() = None;
+        value
+    }
+
+    fn clear(&mut self) {
+        self.pairs.clear();
+        *self.index.get_mut() = None;
+    }
+
+    /// Discard the side-index (see the make_map_mut escape hatch).
+    fn invalidate_index(&mut self) {
+        *self.index.get_mut() = None;
+    }
+}
+
+impl Deref for MapVal {
+    type Target = Vec<(Value, Value)>;
+
+    /// Read-only view of the ordered pairs, so existing pair-slice
+    /// consumers (iter/len/get/as_slice on the Rc payload) keep
+    /// working unchanged. There is deliberately no DerefMut:
+    /// mutable access goes through the maintained mutators or the
+    /// index-invalidating make_map_mut hatch in this module.
+    fn deref(&self) -> &Self::Target {
+        &self.pairs
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
@@ -1055,7 +1341,7 @@ pub enum Value {
     /// Insertion-ordered map: pairs stay in first-insertion order, and that
     /// order is what `keys()`/`values()`/`items()` and iteration expose.
     /// (Replacing an existing key keeps its original position.)
-    Map(Rc<Vec<(Value, Value)>>),
+    Map(Rc<MapVal>),
     VmFunction(Rc<VmFunctionVal>),
     NativeFunction(Rc<NativeFnVal>),
     Host(Rc<HostValue>),
@@ -1200,6 +1486,34 @@ fn cow_make_mut<T: Clone>(rc: &mut Rc<Vec<T>>, spare: usize) -> &mut Vec<T> {
     Rc::get_mut(rc).expect("a freshly allocated Rc is uniquely owned")
 }
 
+
+/// COW-unique access to a map payload with the same spare-capacity
+/// clone policy as cow_make_mut (#96), except the result is the
+/// MapVal itself: a shared payload is cloned into a fresh MapVal
+/// (pairs cloned with len+spare capacity, side-index dropped -- the
+/// clone rebuilds lazily), while a uniquely owned payload is
+/// returned with its side-index state intact. Callers that hand the
+/// pairs out as a raw mutable Vec must invalidate the index
+/// themselves (make_map_mut_reserve does); maintained mutators keep
+/// or update it via MapVal methods.
+fn cow_make_map_unique(rc: &mut Rc<MapVal>, spare: usize) -> &mut MapVal {
+    if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 {
+        return Rc::get_mut(rc).expect("strong=1 and weak=0 means uniquely owned");
+    }
+    let capacity = rc
+        .pairs
+        .len()
+        .checked_add(spare)
+        .expect("capacity overflow");
+    let mut cloned = Vec::with_capacity(capacity);
+    cloned.extend_from_slice(&rc.pairs);
+    *rc = Rc::new(MapVal {
+        pairs: cloned,
+        index: RefCell::new(None),
+    });
+    Rc::get_mut(rc).expect("a freshly allocated Rc is uniquely owned")
+}
+
 impl Value {
     pub fn number(n: Number) -> Value { Value::Number(n) }
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
@@ -1323,7 +1637,7 @@ impl Value {
             }
         }
         match map_fold_indexed(pairs) {
-            Ok(built) => Ok(Value::Map(Rc::new(built))),
+            Ok(built) => Ok(Value::Map(Rc::new(MapVal::new(built)))),
             Err(pairs) => map_checked_linear(pairs),
         }
     }
@@ -1401,7 +1715,7 @@ impl Value {
         match self { Value::List(v) => Ok(v), other => Err(format!("expected list, got {}", other.type_name())) }
     }
     pub fn map_pairs(&self) -> Result<&Vec<(Value, Value)>, String> {
-        match self { Value::Map(v) => Ok(v), other => Err(format!("expected map, got {}", other.type_name())) }
+        match self { Value::Map(v) => Ok(&v.pairs), other => Err(format!("expected map, got {}", other.type_name())) }
     }
     pub fn bytes_items(&self) -> Result<&Vec<u8>, String> {
         match self { Value::Bytes(v) => Ok(v), other => Err(format!("expected bytes, got {}", other.type_name())) }
@@ -1453,7 +1767,179 @@ impl Value {
     /// slots after a shared clone (#96); see `make_list_mut_reserve`.
     pub fn make_map_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<(Value, Value)>, String> {
         match self {
-            Value::Map(rc) => Ok(cow_make_mut(rc, cow_spare_capacity(rc.len()).max(extra))),
+            Value::Map(rc) => {
+                let map = cow_make_map_unique(rc, cow_spare_capacity(rc.pairs.len()).max(extra));
+                // Raw-Vec escape hatch (#148): the caller may push,
+                // remove, clear or assign through this slice with no
+                // index bookkeeping, so any side-index is discarded
+                // up front and rebuilt lazily by the next indexed
+                // search. A shared original keeps its index (the
+                // clone starts with none).
+                map.invalidate_index();
+                Ok(&mut map.pairs)
+            }
+            other => Err(format!("expected map, got {}", other.type_name())),
+        }
+    }
+
+
+    /// First-entry map lookup (#148): the indexed analogue of the
+    /// free map_get over map_pairs -- returns the first entry whose
+    /// key equals `key` (existing key on the left of ==), expected
+    /// O(1) for a large indexable map, and the identical linear scan
+    /// for small maps, non-indexable search keys, and maps containing
+    /// a non-indexable key. None for a non-map value, as with
+    /// record_field_position.
+    pub fn map_get(&self, key: &Value) -> Option<&Value> {
+        match self {
+            Value::Map(rc) => {
+                let pos = rc.position_with(value_equality_hash(key), |existing| existing == key)?;
+                Some(&rc.pairs[pos].1)
+            }
+            _ => None,
+        }
+    }
+
+    /// First-entry map position: see map_get. Used by place
+    /// descent (descend_mut) to resolve a segment before COW, so the
+    /// position is the indexed one and stays valid across the clone.
+    pub fn map_position(&self, key: &Value) -> Option<usize> {
+        match self {
+            Value::Map(rc) => rc.position_with(value_equality_hash(key), |existing| existing == key),
+            _ => None,
+        }
+    }
+
+
+    /// Position search preceding a COW mutation (place descent in
+    /// the executor): uses an already-built Ready index if one is
+    /// present, otherwise the linear scan -- it never builds an
+    /// index, because the make_map_mut that follows discards the
+    /// index anyway (building would allocate only to throw away).
+    /// The result is identical to map_position; only the index
+    /// side effect (and its allocation) differs.
+    pub fn map_position_for_mutation(&self, key: &Value) -> Option<usize> {
+        match self {
+            Value::Map(rc) => rc.position_with_build(
+                value_equality_hash(key),
+                false,
+                |existing| existing == key,
+            ),
+            _ => None,
+        }
+    }
+
+    /// Borrowed-string-key variant of map_position_for_mutation.
+    pub fn map_position_str_for_mutation(&self, key: &str) -> Option<usize> {
+        match self {
+            Value::Map(rc) => rc.position_with_build(
+                Some(str_equality_hash(key)),
+                false,
+                |existing| matches!(existing, Value::Str(s) if s.as_str() == key),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Borrowed string-key lookup: see map_get_str (free fn) for the
+    /// semantics; the hash is computed from the borrowed slice, so a
+    /// large-map dot read allocates no temporary string key.
+    pub fn map_get_str(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Map(rc) => {
+                let pos = rc.position_with(Some(str_equality_hash(key)), |existing| {
+                    matches!(existing, Value::Str(s) if s.as_str() == key)
+                })?;
+                Some(&rc.pairs[pos].1)
+            }
+            _ => None,
+        }
+    }
+
+    /// Borrowed string-key position: see map_get_str.
+    pub fn map_position_str(&self, key: &str) -> Option<usize> {
+        match self {
+            Value::Map(rc) => rc.position_with(Some(str_equality_hash(key)), |existing| {
+                matches!(existing, Value::Str(s) if s.as_str() == key)
+            }),
+            _ => None,
+        }
+    }
+
+    /// Maintained insert-or-replace (#148): the Value analogue of the
+    /// free map_insert over map_pairs (first equal key keeps its
+    /// position and key object; only its value is replaced), through
+    /// the COW-unique payload so aliases are isolated. A Ready
+    /// side-index is maintained across an append; after a COW clone
+    /// the fresh payload simply rebuilds lazily. Err (type name)
+    /// when self is not a map, matching make_map_mut*.
+    pub fn map_insert(&mut self, key: Value, value: Value) -> Result<(), String> {
+        let hash = value_equality_hash(&key);
+        match self {
+            Value::Map(rc) => {
+                // Build a missing index only on a uniquely owned
+                // payload (insert_at maintains it); on a shared one
+                // the COW clone would drop it, so search linearly
+                // (or reuse an existing index) instead.
+                let pos = rc.position_with_build(hash, Rc::strong_count(rc) == 1, |existing| {
+                    existing == &key
+                });
+                let spare = cow_spare_capacity(rc.pairs.len()).max(1);
+                cow_make_map_unique(rc, spare).insert_at(pos, hash, || key, value);
+                Ok(())
+            }
+            other => Err(format!("expected map, got {}", other.type_name())),
+        }
+    }
+
+    /// Maintained borrowed-string-key insert-or-replace: see
+    /// map_insert_str (free fn); allocates a string key only when
+    /// appending a genuinely new key.
+    pub fn map_insert_str(&mut self, key: &str, value: Value) -> Result<(), String> {
+        let hash = str_equality_hash(key);
+        match self {
+            Value::Map(rc) => {
+                let pos = rc.position_with_build(Some(hash), Rc::strong_count(rc) == 1, |existing| {
+                    matches!(existing, Value::Str(s) if s.as_str() == key)
+                });
+                let spare = cow_spare_capacity(rc.pairs.len()).max(1);
+                cow_make_map_unique(rc, spare).insert_at(pos, Some(hash), || Value::str(key), value);
+                Ok(())
+            }
+            other => Err(format!("expected map, got {}", other.type_name())),
+        }
+    }
+
+    /// Maintained removal by key (#148; the map pop/remove methods):
+    /// removes the first equal entry and returns its value, COWing a
+    /// shared payload first. The side-index is discarded (later
+    /// positions shift). Ok(None) when the key is absent -- in which
+    /// case no COW clone is made, unlike the former
+    /// make_map_mut-first sequence (unobservable: values are equal).
+    pub fn map_remove(&mut self, key: &Value) -> Result<Option<Value>, String> {
+        // Removal discards the index, so never build one here.
+        let pos = self.map_position_for_mutation(key);
+        match self {
+            Value::Map(rc) => match pos {
+                Some(pos) => {
+                    let spare = cow_spare_capacity(rc.pairs.len());
+                    Ok(Some(cow_make_map_unique(rc, spare).remove_at(pos)))
+                }
+                None => Ok(None),
+            },
+            other => Err(format!("expected map, got {}", other.type_name())),
+        }
+    }
+
+    /// Maintained clear (#148): empties the map through its
+    /// COW-unique payload and discards the side-index.
+    pub fn map_clear(&mut self) -> Result<(), String> {
+        match self {
+            Value::Map(rc) => {
+                let spare = cow_spare_capacity(rc.pairs.len());
+                cow_make_map_unique(rc, spare).clear();
+                Ok(())
+            }
             other => Err(format!("expected map, got {}", other.type_name())),
         }
     }
@@ -1719,6 +2205,13 @@ const MAP_EQ_LINEAR_THRESHOLD: usize = 16;
 /// uses the indexed fold above it when every key is indexable.
 const MAP_CONSTRUCTION_LINEAR_THRESHOLD: usize = 16;
 
+/// Like the thresholds above, but for the lookup side-index
+/// (#148): maps with at most this many pairs always use the linear
+/// scan (cheaper than hashing, and no index allocation is retained
+/// for the small maps that dominate most programs); above it, the
+/// first indexed search builds a hash side-index (see MapVal).
+const MAP_INDEX_THRESHOLD: usize = 16;
+
 fn eq_hash_add(seed: &mut u64, word: u64) {
     // boost::hash_combine-style mixing of one word into the seed.
     *seed ^= word
@@ -1747,6 +2240,17 @@ fn eq_hash_bytes(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// String-content equality hash: the Str arm of
+/// value_equality_hash factored out so borrowed-&str map searches
+/// (dot access, map_insert_str) hash identically without allocating
+/// a temporary Rc<str> key.
+fn str_equality_hash(key: &str) -> u64 {
+    const TAG_STR: u64 = 0x04;
+    let mut seed = TAG_STR;
+    eq_hash_add(&mut seed, eq_hash_bytes(key.as_bytes()));
+    eq_hash_finish(seed)
 }
 
 fn number_equality_hash(number: Number) -> Option<u64> {
@@ -1822,7 +2326,6 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
     const TAG_NONE: u64 = 0x01;
     const TAG_BOOL: u64 = 0x02;
     const TAG_NUMBER: u64 = 0x03;
-    const TAG_STR: u64 = 0x04;
     const TAG_BYTES: u64 = 0x05;
     const TAG_LIST: u64 = 0x06;
     const TAG_MAP: u64 = 0x07;
@@ -1855,11 +2358,7 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
             eq_hash_add(&mut seed, number_equality_hash(*n)?);
             Some(eq_hash_finish(seed))
         }
-        Value::Str(s) => {
-            let mut seed = TAG_STR;
-            eq_hash_add(&mut seed, eq_hash_bytes(s.as_bytes()));
-            Some(eq_hash_finish(seed))
-        }
+        Value::Str(s) => Some(str_equality_hash(s.as_str())),
         Value::Bytes(data) => {
             let mut seed = TAG_BYTES;
             eq_hash_add(&mut seed, eq_hash_bytes(data));
@@ -2264,7 +2763,7 @@ fn map_checked_linear(mut pairs: Vec<(Value, Value)>) -> Result<Value, HostError
         }
     }
     pairs.truncate(w);
-    Ok(Value::Map(Rc::new(pairs)))
+    Ok(Value::Map(Rc::new(MapVal::new(pairs))))
 }
 
 /// Indexed construction fold (#66) for large, NaN-free inputs (the
@@ -2363,7 +2862,7 @@ mod tests {
     use super::*;
     use std::cmp::Ordering;
 
-    fn raw_map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(pairs)) }
+    fn raw_map(pairs: Vec<(Value, Value)>) -> Value { Value::Map(Rc::new(MapVal::new(pairs))) }
 
     /// Append 24 distinct pad entries so the resulting map exceeds
     /// `MAP_EQ_LINEAR_THRESHOLD` and exercises the indexed equality
@@ -2867,6 +3366,315 @@ mod tests {
             large_best < Duration::from_secs(2),
             "large map construction must stay fast, took {large_best:?}"
         );
+    }
+
+    // -- #148 hash side-index -------------------------------------
+    // These tests inspect the private index state directly: the
+    // observable contract is that indexed results always equal the
+    // linear free-function scans, while the state transitions
+    // (lazy build above the threshold, maintained insert, discard
+    // on remove/clear/COW/make_map_mut, Unsupported fallback) keep
+    // the retained-memory bound the MapVal docs promise.
+
+    fn int_map(n: i64) -> Value {
+        Value::map((0..n).map(|i| (Value::int(i), Value::int(i * 10))).collect())
+            .expect("distinct int keys")
+    }
+
+    /// (first.len(), first.capacity(), extra.len()) for a Ready
+    /// index, None for no index yet; panics on Unsupported (tests
+    /// that expect it use map_index_unsupported).
+    fn ready_stats(m: &Value) -> Option<(usize, usize, usize)> {
+        match m {
+            Value::Map(rc) => match &*rc.index.borrow() {
+                Some(MapIndexState::Ready(idx)) => {
+                    Some((idx.first.len(), idx.first.capacity(), idx.extra.len()))
+                }
+                Some(MapIndexState::Unsupported) => {
+                    panic!("expected Ready, got Unsupported")
+                }
+                None => None,
+            },
+            other => panic!("expected map, got {}", other.type_name()),
+        }
+    }
+
+    fn map_index_unsupported(m: &Value) -> bool {
+        match m {
+            Value::Map(rc) => {
+                matches!(&*rc.index.borrow(), Some(MapIndexState::Unsupported))
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn map_index_builds_lazily_above_threshold_only() {
+        // At the threshold the linear scan always wins and no index
+        // is ever retained.
+        let at = int_map(MAP_INDEX_THRESHOLD as i64);
+        assert_eq!(at.map_get(&Value::int(3)), Some(&Value::int(30)));
+        assert_eq!(ready_stats(&at), None, "threshold-size map must not build");
+        // One past it, the first indexed search builds exactly one
+        // entry per distinct key hash and no side list.
+        let over = int_map(MAP_INDEX_THRESHOLD as i64 + 1);
+        assert_eq!(ready_stats(&over), None, "no search yet, no index");
+        assert_eq!(over.map_get(&Value::int(16)), Some(&Value::int(160)));
+        let (entries, _capacity, extra) = ready_stats(&over).expect("built");
+        assert_eq!(entries, MAP_INDEX_THRESHOLD + 1);
+        assert_eq!(extra, 0);
+        // Absent keys and repeat searches reuse the same index.
+        assert_eq!(over.map_get(&Value::int(999)), None);
+        assert_eq!(over.map_position(&Value::int(0)), Some(0));
+        assert_eq!(ready_stats(&over).expect("ready").0, entries);
+    }
+
+    #[test]
+    fn map_index_retained_counts_at_scale() {
+        // Measured retained-memory evidence for the MapVal docs:
+        // distinct keys produce one first-table entry each and no
+        // overflow side list; the table capacity stays within a
+        // small constant factor of the entry count.
+        for n in [64i64, 256, 1024] {
+            let m = int_map(n);
+            assert_eq!(m.map_get(&Value::int(n - 1)), Some(&Value::int((n - 1) * 10)));
+            let (entries, capacity, extra) = ready_stats(&m).expect("ready");
+            eprintln!("map_index n={n} entries={entries} capacity={capacity} extra={extra}");
+            assert_eq!(entries as i64, n);
+            assert_eq!(extra, 0, "distinct int keys must not collide into extra");
+            assert!(capacity >= entries && capacity <= entries * 4, "capacity {capacity} for {entries} entries");
+        }
+        // String keys at scale (dot-access shape): same bound.
+        let m = Value::map(
+            (0..256)
+                .map(|i| (Value::str_owned(format!("key{i}")), Value::int(i)))
+                .collect(),
+        )
+        .expect("string keys");
+        assert_eq!(m.map_get_str("key255"), Some(&Value::int(255)));
+        let (entries, capacity, extra) = ready_stats(&m).expect("ready");
+        eprintln!("map_index strings n=256 entries={entries} capacity={capacity} extra={extra}");
+        assert_eq!((entries, extra), (256, 0));
+    }
+
+    #[test]
+    fn map_index_duplicates_first_match_and_first_key_retained() {
+        // Raw map (bypassing the folding constructor) with duplicate
+        // keys spanning int/float subtypes, above the threshold.
+        let mut pairs: Vec<(Value, Value)> = (0..20)
+            .map(|i| (Value::str_owned(format!("pad{i}")), Value::int(i)))
+            .collect();
+        pairs.push((Value::int(1), Value::str("first")));
+        pairs.push((Value::str("mid"), Value::int(0)));
+        pairs.push((Value::float(1.0), Value::str("second")));
+        let mut m = raw_map(pairs);
+        // First entry wins for both get and position, from either
+        // numeric subtype spelling of the search key.
+        assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("first")));
+        assert_eq!(m.map_get(&Value::float(1.0)), Some(&Value::str("first")));
+        assert_eq!(m.map_position(&Value::float(1.0)), Some(20));
+        assert_eq!(m.map_position_str("mid"), Some(21));
+        // Replace: value at the first position, first key object
+        // (the Int) retained, length and order unchanged.
+        m.map_insert(Value::float(1.0), Value::str("replaced")).unwrap();
+        let built = m.map_pairs().expect("map");
+        assert_eq!(built.len(), 23);
+        assert!(matches!(built[20].0, Value::Number(Number::Int(1))));
+        assert_eq!(built[20].1, Value::str("replaced"));
+        assert_eq!(built[22].1, Value::str("second"), "shadowed duplicate untouched");
+        assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("replaced")));
+    }
+
+    #[test]
+    fn map_index_mixed_key_types_match_linear_scan() {
+        let mut pairs: Vec<(Value, Value)> = vec![
+            (Value::int(1), Value::str("int-one")),
+            (Value::Bool(true), Value::str("bool-true")),
+            (Value::str("1"), Value::str("str-one")),
+            (Value::float(-0.0), Value::str("neg-zero")),
+            (Value::list(vec![Value::int(1), Value::str("x")]), Value::str("list")),
+            (Value::None, Value::str("none")),
+            (Value::bytes(b"1".to_vec()), Value::str("bytes")),
+        ];
+        for i in 0..30 {
+            pairs.push((Value::str_owned(format!("pad{i}")), Value::int(i)));
+        }
+        let m = raw_map(pairs);
+        let linear = m.map_pairs().expect("map").clone();
+        // int 1 and float 1.0 are the same key; bool true, "1" and
+        // b"1" are different keys from it and from each other.
+        for (key, expected) in [
+            (Value::int(1), Some("int-one")),
+            (Value::float(1.0), Some("int-one")),
+            (Value::Bool(true), Some("bool-true")),
+            (Value::str("1"), Some("str-one")),
+            (Value::int(0), Some("neg-zero")),
+            (Value::float(0.0), Some("neg-zero")),
+            (Value::list(vec![Value::float(1.0), Value::str("x")]), Some("list")),
+            (Value::None, Some("none")),
+            (Value::bytes(b"1".to_vec()), Some("bytes")),
+        ] {
+            assert_eq!(m.map_get(&key).map(|v| v.clone()), expected.map(Value::str), "key {}", key.repr());
+            assert_eq!(m.map_get(&key), map_get(&linear, &key), "linear parity for {}", key.repr());
+            assert_eq!(m.map_position(&key), map_position(&linear, &key), "position parity for {}", key.repr());
+        }
+        assert_eq!(m.map_get(&Value::int(2)), None);
+        assert_eq!(m.map_get(&Value::str("true")), None);
+    }
+
+    #[test]
+    fn map_index_maintained_insert_remove_clear() {
+        let mut m = int_map(64);
+        assert!(m.map_get(&Value::int(63)).is_some());
+        let (entries, _, _) = ready_stats(&m).expect("ready");
+        assert_eq!(entries, 64);
+        // Append maintains the Ready index in place (no rebuild:
+        // the entry count grows by exactly one).
+        m.map_insert(Value::int(1000), Value::str("new")).unwrap();
+        assert_eq!(ready_stats(&m).expect("ready").0, entries + 1);
+        assert_eq!(m.map_get(&Value::int(1000)), Some(&Value::str("new")));
+        assert_eq!(m.map_position(&Value::int(1000)), Some(64));
+        // Replace keeps the entry count and the position.
+        m.map_insert(Value::int(1000), Value::str("newer")).unwrap();
+        assert_eq!(ready_stats(&m).expect("ready").0, entries + 1);
+        assert_eq!(m.map_get(&Value::int(1000)), Some(&Value::str("newer")));
+        // Remove returns the value, discards the index, and the
+        // next search rebuilds over the shifted positions.
+        assert_eq!(m.map_remove(&Value::int(0)).unwrap(), Some(Value::int(0)));
+        assert_eq!(ready_stats(&m), None);
+        assert_eq!(m.map_get(&Value::int(1)), Some(&Value::int(10)));
+        assert_eq!(m.map_position(&Value::int(1)), Some(0), "shifted after removal");
+        assert_eq!(ready_stats(&m).expect("rebuilt").0, 64);
+        assert_eq!(m.map_remove(&Value::int(424242)).unwrap(), None);
+        // Clear discards everything; the map stays usable.
+        m.map_clear().unwrap();
+        assert_eq!(m.map_pairs().expect("map").len(), 0);
+        assert_eq!(ready_stats(&m), None);
+        m.map_insert(Value::str("again"), Value::int(1)).unwrap();
+        assert_eq!(m.map_get_str("again"), Some(&Value::int(1)));
+    }
+
+    #[test]
+    fn map_index_cow_alias_isolation_and_escape_hatch() {
+        let mut base = int_map(64);
+        assert!(base.map_get(&Value::int(63)).is_some(), "build base index");
+        let mut alias = base.clone();
+        // Mutating the alias (COW) must not disturb the base pairs,
+        // order, or values -- and the alias stays correct through
+        // its own lazy rebuild.
+        alias.map_insert(Value::int(63), Value::str("alias")).unwrap();
+        alias.map_insert(Value::int(5000), Value::int(1)).unwrap();
+        assert_eq!(alias.map_remove(&Value::int(0)).unwrap(), Some(Value::int(0)));
+        assert_eq!(base.map_get(&Value::int(63)), Some(&Value::int(630)));
+        assert_eq!(base.map_get(&Value::int(5000)), None);
+        assert_eq!(base.map_position(&Value::int(0)), Some(0));
+        assert_eq!(base.map_pairs().expect("map").len(), 64);
+        assert_eq!(alias.map_get(&Value::int(63)), Some(&Value::str("alias")));
+        assert_eq!(alias.map_get(&Value::int(0)), None);
+        assert_eq!(alias.map_position(&Value::int(1)), Some(0));
+        // The raw make_map_mut escape hatch discards the index
+        // before handing out the Vec, so direct mutation through it
+        // (push/remove/assign) can never stale the index.
+        {
+            let pairs = base.make_map_mut().unwrap();
+            pairs.push((Value::int(777), Value::str("raw")));
+            pairs.remove(0);
+            pairs[0].1 = Value::str("raw-assigned");
+        }
+        assert_eq!(ready_stats(&base), None, "escape hatch must discard");
+        assert_eq!(base.map_get(&Value::int(777)), Some(&Value::str("raw")));
+        assert_eq!(base.map_get(&Value::int(1)), Some(&Value::str("raw-assigned")));
+        assert_eq!(base.map_get(&Value::int(0)), None);
+    }
+
+    #[test]
+    fn map_index_nonindexable_keys_fall_back_to_linear() {
+        use crate::host::HostType;
+
+        struct EqBox {
+            v: i64,
+        }
+        let descriptor = HostType::<EqBox>::new("eqbox")
+            .value_equality(|a: &EqBox, b: &EqBox| a.v == b.v, |b: &EqBox| b.v as u64)
+            .build()
+            .expect("eqbox descriptor");
+        let a_host = descriptor.wrap(EqBox { v: 3 }).expect("wrap a");
+        let b_host = descriptor.wrap(EqBox { v: 3 }).expect("wrap b");
+        let mut pairs: Vec<(Value, Value)> = (0..20)
+            .map(|i| (Value::int(i), Value::int(i * 2)))
+            .collect();
+        pairs.push((a_host.clone(), Value::str("x")));
+        let m = raw_map(pairs);
+        // Host keys are not indexable: the map records Unsupported
+        // and every search (host or int) takes the linear path with
+        // descriptor equality intact.
+        assert_eq!(m.map_get(&a_host), Some(&Value::str("x")));
+        // A host search key is itself non-indexable, so it takes
+        // the linear path without building; an int-key search
+        // builds and records Unsupported.
+        assert_eq!(m.map_get(&Value::int(0)), Some(&Value::int(0)));
+        assert!(map_index_unsupported(&m));
+        assert_eq!(m.map_get(&b_host), Some(&Value::str("x")), "descriptor-equal distinct handle");
+        assert_eq!(m.map_get(&Value::int(19)), Some(&Value::int(38)));
+        assert_eq!(m.map_get(&Value::int(99)), None);
+        // Appending a host key to a Ready map demotes it, and the
+        // host entry stays findable linearly.
+        let mut m2 = int_map(64);
+        assert!(m2.map_get(&Value::int(1)).is_some());
+        assert!(!map_index_unsupported(&m2));
+        m2.map_insert(a_host.clone(), Value::str("hosted")).unwrap();
+        assert!(map_index_unsupported(&m2));
+        assert_eq!(m2.map_get(&a_host), Some(&Value::str("hosted")));
+        assert_eq!(m2.map_get(&Value::int(63)), Some(&Value::int(630)));
+        // NaN keys in a raw map: hash is None, search never matches
+        // (NaN != NaN) and other entries still resolve linearly.
+        let mut pairs: Vec<(Value, Value)> = (0..20)
+            .map(|i| (Value::int(i), Value::int(i)))
+            .collect();
+        pairs.push((Value::float(f64::NAN), Value::int(1)));
+        let raw_nan = raw_map(pairs);
+        assert_eq!(raw_nan.map_get(&Value::float(f64::NAN)), None);
+        assert_eq!(raw_nan.map_get(&Value::int(20)), None);
+        assert_eq!(raw_nan.map_get(&Value::int(5)), Some(&Value::int(5)));
+        assert!(map_index_unsupported(&raw_nan));
+    }
+
+    #[test]
+    fn map_index_shared_mutation_search_does_not_build() {
+        // A maintained mutation on a shared payload must not build
+        // an index on the shared original: the COW clone would drop
+        // it, and the allocation would be charged to the clone
+        // (cow_capacity_allocations counts shared set-new-key as
+        // exactly buffer + Rc box). The search falls back to linear
+        // (or an existing index); a later read builds lazily.
+        let base = int_map(64);
+        let mut alias = base.clone();
+        alias.map_insert(Value::int(999), Value::int(1)).unwrap();
+        assert_eq!(ready_stats(&base), None, "shared set must not build on the base");
+        assert_eq!(ready_stats(&alias), None, "clone starts with no index");
+        assert_eq!(alias.map_get(&Value::int(999)), Some(&Value::int(1)));
+        assert!(ready_stats(&alias).is_some(), "read on the unique clone builds");
+        assert_eq!(ready_stats(&base), None, "base still untouched");
+        assert_eq!(alias.map_remove(&Value::int(999)).unwrap(), Some(Value::int(1)));
+        assert_eq!(ready_stats(&alias), None, "remove discards without rebuilding");
+        assert_eq!(ready_stats(&base), None);
+    }
+
+    #[test]
+    fn map_index_large_equality_unchanged() {
+        // Permuted large maps are equal; a changed value or key is
+        // not; the side-index build on lookup must not perturb
+        // equality (it is not consulted by PartialEq).
+        let a = int_map(300);
+        let mut reversed: Vec<(Value, Value)> =
+            a.map_pairs().expect("map").iter().rev().cloned().collect();
+        let b = Value::map(reversed.clone()).expect("valid");
+        assert_eq!(a, b);
+        assert!(a.map_get(&Value::int(299)).is_some());
+        assert_eq!(a, b, "equality after index build");
+        reversed[0].1 = Value::str("changed");
+        let c = Value::map(reversed).expect("valid");
+        assert_ne!(a, c);
     }
 
     #[test]
