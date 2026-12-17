@@ -885,7 +885,10 @@ fn run_child_isolate_inner(
                 message: e.message().to_string(),
             },
         },
-        Err(err) => ExternalOutcome::Error { kind: err.kind, message: err.msg },
+        Err(err) => {
+            let (kind, message, _line) = err.into_parts();
+            ExternalOutcome::Error { kind, message }
+        }
     };
     parent_queue.push_completion(ExternalEvent {
         task_key: parent_task_key,

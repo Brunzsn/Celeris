@@ -1141,8 +1141,8 @@ fn lazy_init_failure_aborts_before_importer_body_runs() {
     interp.register_native_module(test_module()).expect("register test");
     interp.register_native_module(failing_module()).expect("register failing");
     let err = interp.run_entry_file(&project.entry()).expect_err("init failure must abort loading");
-    assert_eq!(err.kind, "host", "{}", err);
-    assert!(err.msg.contains("init boom"), "{}", err.msg);
+    assert_eq!(err.kind(), "host", "{}", err);
+    assert!(err.msg().contains("init boom"), "{}", err.msg());
     assert_eq!(TOUCHES.load(Ordering::SeqCst), touches_before, "importer body must not run");
     assert_eq!(FAIL_INIT_CALLS.load(Ordering::SeqCst), fails_before + 1);
 }
@@ -1167,14 +1167,14 @@ fn from_import_private_and_missing_native_exports_are_load_errors() {
     let mut interp = Interpreter::new();
     interp.register_native_module(test_module()).expect("register");
     let err = interp.run_entry_file(&project.entry()).expect_err("private from-import must fail");
-    assert!(err.msg.contains("name '_secret' in module 'myapp.test' is private"), "{}", err.msg);
+    assert!(err.msg().contains("name '_secret' in module 'myapp.test' is private"), "{}", err.msg());
 
     let project2 = TempProject::new("missload");
     project2.write("main.lv", "from myapp.test import nope\nresult = 1\n");
     let mut interp2 = Interpreter::new();
     interp2.register_native_module(test_module()).expect("register");
     let err2 = interp2.run_entry_file(&project2.entry()).expect_err("missing from-import must fail");
-    assert!(err2.msg.contains("module 'myapp.test' has no exported name 'nope'"), "{}", err2.msg);
+    assert!(err2.msg().contains("module 'myapp.test' has no exported name 'nope'"), "{}", err2.msg());
 }
 
 #[test]
@@ -1183,15 +1183,15 @@ fn unregistered_and_std_modules_are_not_found() {
     let mut interp = Interpreter::new();
     interp.set_project_root(project.dir.clone());
     let e = run_err(&mut interp, "import std.math\n");
-    assert_eq!(e.kind, "io");
-    assert!(e.msg.contains("module 'std.math' not found"), "{}", e.msg);
+    assert_eq!(e.kind(), "io");
+    assert!(e.msg().contains("module 'std.math' not found"), "{}", e.msg());
 
     let project2 = TempProject::new("notfound2");
     let mut interp2 = Interpreter::new();
     interp2.set_project_root(project2.dir.clone());
     let e2 = run_err(&mut interp2, "import nope.mod\n");
-    assert_eq!(e2.kind, "io");
-    assert!(e2.msg.contains("module 'nope.mod' not found"), "{}", e2.msg);
+    assert_eq!(e2.kind(), "io");
+    assert!(e2.msg().contains("module 'nope.mod' not found"), "{}", e2.msg());
 }
 
 #[test]

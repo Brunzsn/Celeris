@@ -1039,7 +1039,7 @@ impl Interpreter {
                         let state = &mut self.vm_frames[fi].try_states[tid as usize];
                         state.completion = Completion::Error;
                         state.value = None;
-                        state.line = err.line;
+                        state.line = err.line();
                         state.error = Some(err);
                         state.from_finally = false;
                         self.vm_frames[fi].ip = h.target as usize;
@@ -1694,7 +1694,7 @@ impl Interpreter {
                 // order) until the owner's own await observes it
                 // or the owner's scope closes.
                 match &outcome {
-                    Err(err) if err.kind != "cancelled" => {
+                    Err(err) if err.kind() != "cancelled" => {
                         o.children.complete_child(key, Some(err.clone()));
                     }
                     _ => {

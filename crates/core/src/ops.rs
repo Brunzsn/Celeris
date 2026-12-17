@@ -624,7 +624,8 @@ mod tests {
 
     fn err<T: std::fmt::Debug>(result: IResult<T>) -> (String, String) {
         let e = result.expect_err("expected error");
-        (e.kind, e.msg)
+        let (kind, msg, _line) = e.into_parts();
+        (kind, msg)
     }
 
     fn str_index(s: &str, i: i64) -> Value {
@@ -652,7 +653,7 @@ mod tests {
                         (Ok(()), Ok(())) => assert!(allowed.contains(&got), "{method} got={got} allowed={allowed:?}"),
                         (Err(a), Err(b)) => {
                             assert!(!allowed.contains(&got), "{method} got={got} allowed={allowed:?}");
-                            assert_eq!((a.kind.as_str(), a.msg.as_str(), a.line), (b.kind.as_str(), b.msg.as_str(), b.line), "{method} allowed={allowed:?} got={got}");
+                            assert_eq!((a.kind(), a.msg(), a.line()), (b.kind(), b.msg(), b.line()), "{method} allowed={allowed:?} got={got}");
                         }
                         _ => panic!("arity_method and arity disagree: {method} allowed={allowed:?} got={got}"),
                     }
@@ -661,11 +662,11 @@ mod tests {
         }
         // Exact pinned messages, including the " or "-joined counts.
         let e = arity_method("remove", &[Value::None, Value::None, Value::None], &[1, 2], 5).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "remove() expects 1 or 2 argument(s), got 3", 5));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("arity", "remove() expects 1 or 2 argument(s), got 3", 5));
         let e = arity_method("append", &[], &[1], 6).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "append() expects 1 argument(s), got 0", 6));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("arity", "append() expects 1 argument(s), got 0", 6));
         let e = arity_method("strip", &[Value::None], &[0], 7).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "strip() expects 0 argument(s), got 1", 7));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("arity", "strip() expects 0 argument(s), got 1", 7));
     }
 
     #[test]
@@ -986,13 +987,13 @@ mod tests {
         assert_eq!(err(apply_binary(BinaryOp::In, &Value::int(300), &Value::bytes(vec![1]), 1)), ("value".into(), "byte value must be in 0..255".into()));
         // Exact kind/message/line through the lazy `in` path.
         let e = apply_binary(BinaryOp::In, &Value::str("x"), &Value::bytes(vec![1]), 9).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("type", "left side of 'in' for bytes must be a byte integer or bytes, got string", 9));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("type", "left side of 'in' for bytes must be a byte integer or bytes, got string", 9));
         let e = apply_binary(BinaryOp::In, &Value::channel(1), &Value::bytes(vec![1]), 11).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("type", "left side of 'in' for bytes must be a byte integer or bytes, got channel", 11));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("type", "left side of 'in' for bytes must be a byte integer or bytes, got channel", 11));
         let e = apply_binary(BinaryOp::In, &Value::int(300), &Value::bytes(vec![1]), 13).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("value", "byte value must be in 0..255", 13));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("value", "byte value must be in 0..255", 13));
         let e = apply_binary(BinaryOp::In, &Value::float(1.5), &Value::bytes(vec![1]), 17).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("value", "byte must be an integer", 17));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("value", "byte must be an integer", 17));
     }
 
     #[test]
@@ -1024,7 +1025,7 @@ mod tests {
         // kind/message/line are exactly the supplied message at `line`.
         let e = bytes_find_arg(&haystack, &Value::str("x"), 7, || { built.set(true); "wrong type here".to_string() }).unwrap_err();
         assert!(built.get());
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("type", "wrong type here", 7));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("type", "wrong type here", 7));
     }
 
     #[test]

@@ -3654,7 +3654,7 @@ mod tests {
     fn repr_of(source: &str) -> String { ok_value(source).repr() }
     fn err_contains(source: &str, needle: &str) {
         let err = run_source(source).unwrap_err();
-        assert!(err.msg.contains(needle), "expected {:?} in {:?}", needle, err.msg);
+        assert!(err.msg().contains(needle), "expected {:?} in {:?}", needle, err.msg());
     }
 
     fn run_value(source: &str) -> Value {
@@ -3681,7 +3681,7 @@ mod tests {
 
     fn assert_error(source: &str, expected: &str) {
         let e = run_source(source).unwrap_err();
-        assert!(e.msg.contains(expected), "expected error containing {:?}, got {:?}", expected, e.msg);
+        assert!(e.msg().contains(expected), "expected error containing {:?}, got {:?}", expected, e.msg());
     }
 
     #[test]
@@ -3698,7 +3698,7 @@ mod tests {
             "function helper() { return x }\nfunction outer() {\n  x = 41\n  return helper()\n}\nouter()",
         )
         .unwrap_err();
-        assert!(err.msg.contains("undefined variable 'x'"), "{}", err.msg);
+        assert!(err.msg().contains("undefined variable 'x'"), "{}", err.msg());
     }
 
     #[test]
@@ -3707,7 +3707,7 @@ mod tests {
             "function make() { return () => x }\nfunction caller() {\n  x = 7\n  return make()()\n}\ncaller()",
         )
         .unwrap_err();
-        assert!(err.msg.contains("undefined variable 'x'"), "{}", err.msg);
+        assert!(err.msg().contains("undefined variable 'x'"), "{}", err.msg());
     }
 
     #[test]
@@ -4300,7 +4300,7 @@ mod tests {
     #[test]
     fn sort_rejects_nan_keys() {
         let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
-        assert!(err.msg.contains("cannot compare NaN"), "{}", err.msg);
+        assert!(err.msg().contains("cannot compare NaN"), "{}", err.msg());
     }
 
     fn eval_display(source: &str) -> String { format!("{}", eval_value(source)) }
@@ -5154,9 +5154,9 @@ mod tests {
     #[test]
     fn leading_operators_when_run() {
         let err = run_source("a = 1\n+ a\n").unwrap_err();
-        assert!(err.msg.contains("2:1: expected expression, found Plus"), "{}", err.msg);
+        assert!(err.msg().contains("2:1: expected expression, found Plus"), "{}", err.msg());
         let err = run_source("a = true\nand false\n").unwrap_err();
-        assert!(err.msg.contains("2:1: expected expression, found 'and'"), "{}", err.msg);
+        assert!(err.msg().contains("2:1: expected expression, found 'and'"), "{}", err.msg());
         // "- x" is a separate unary-negation statement, so x keeps its value.
         assert!(matches!(value_of("x = 5\n- x\nx"), Value::Number(Number::Int(5))));
     }
@@ -5169,7 +5169,7 @@ mod tests {
         assert!(matches!(value_of("function f(c) { return if c { 1 } else { 2 } }\nf(false)"), Value::Number(Number::Int(2))));
         assert!(matches!(value_of("function f() { return function() { return 7 } }\ng = f()\ng()"), Value::Number(Number::Int(7))));
         let err = run_source("return 5\n").unwrap_err();
-        assert!(err.msg.contains("'return' outside a function"), "{}", err.msg);
+        assert!(err.msg().contains("'return' outside a function"), "{}", err.msg());
     }
 
     #[test]
@@ -5790,7 +5790,7 @@ f()
         };
         let mut interp = Interpreter::new();
         let e = interp.run(&[stmt]).unwrap_err();
-        assert!(e.msg.contains("invalid destructuring pattern"), "{}", e.msg);
+        assert!(e.msg().contains("invalid destructuring pattern"), "{}", e.msg());
     }
 
     #[test]
@@ -5808,7 +5808,7 @@ f()
         };
         let mut interp = Interpreter::new();
         let e = interp.run(&[stmt]).unwrap_err();
-        assert!(e.msg.contains("invalid assignment target"), "{}", e.msg);
+        assert!(e.msg().contains("invalid assignment target"), "{}", e.msg());
     }
 
     #[test]
@@ -6466,7 +6466,7 @@ f()
         ];
         for &(source, expected) in cases {
             let err = run_source(source).unwrap_err();
-            assert_eq!(err.msg, expected, "source: {:?}", source);
+            assert_eq!(err.msg(), expected, "source: {:?}", source);
         }
     }
     #[test]
@@ -6536,8 +6536,8 @@ f()
 
     fn nan_key_error(source: &str) {
         let err = run_source(source).unwrap_err();
-        assert_eq!(err.msg, "cannot use NaN as a map key", "source: {source}");
-        assert_eq!(err.kind, "value", "source: {source}");
+        assert_eq!(err.msg(), "cannot use NaN as a map key", "source: {source}");
+        assert_eq!(err.kind(), "value", "source: {source}");
     }
 
     fn nan_ok(source: &str) -> Value {
@@ -6655,11 +6655,11 @@ f()
     #[test]
     fn non_map_nan_uses_keep_existing_errors() {
         let err = run_source("[10, 20][float(\"NaN\")]").unwrap_err();
-        assert!(err.msg.contains("index must be an integer"), "{}", err.msg);
+        assert!(err.msg().contains("index must be an integer"), "{}", err.msg());
         let err = run_source("\"ab\"[float(\"NaN\")]").unwrap_err();
-        assert!(err.msg.contains("index must be an integer"), "{}", err.msg);
+        assert!(err.msg().contains("index must be an integer"), "{}", err.msg());
         let err = run_source("{\"a\": 1}[\"b\"]").unwrap_err();
-        assert!(err.msg.contains("key not found"), "{}", err.msg);
+        assert!(err.msg().contains("key not found"), "{}", err.msg());
     }
 
     fn run_on(interp: &mut Interpreter, source: &str) -> IResult<Option<Value>> {
@@ -6681,8 +6681,8 @@ f()
             "d.remove(float(\"NaN\"), 0)",
         ] {
             let err = run_on(&mut interp, source).unwrap_err();
-            assert_eq!(err.msg, "cannot use NaN as a map key", "source: {source}");
-            assert_eq!(err.kind, "value", "source: {source}");
+            assert_eq!(err.msg(), "cannot use NaN as a map key", "source: {source}");
+            assert_eq!(err.kind(), "value", "source: {source}");
             let len = run_on(&mut interp, "length(d)").unwrap().expect("length");
             assert!(matches!(len, Value::Number(Number::Int(1))), "source: {source}");
             let a = run_on(&mut interp, "d[\"a\"]").unwrap().expect("d[a]");
@@ -6700,8 +6700,8 @@ f()
         )
         .unwrap();
         let err = run_on(&mut interp, "d[idx()] = rhs()").unwrap_err();
-        assert_eq!(err.msg, "cannot use NaN as a map key");
-        assert_eq!(err.kind, "value");
+        assert_eq!(err.msg(), "cannot use NaN as a map key");
+        assert_eq!(err.kind(), "value");
         let order = run_on(&mut interp, "log[0] + \",\" + log[1]").unwrap().expect("order");
         assert!(matches!(&order, Value::Str(s) if &**s == "rhs,idx"), "{}", order.repr());
         let len = run_on(&mut interp, "length(d)").unwrap().expect("length");
@@ -6826,9 +6826,9 @@ f()
     #[test]
     fn chained_comparisons_across_lines_are_rejected_when_run() {
         let err = run_source("a = 1\nb = 2\nc = 3\na == b\n== c").unwrap_err();
-        assert_eq!(err.msg, "5:1: comparison operators cannot be chained; use parentheses to group comparisons");
+        assert_eq!(err.msg(), "5:1: comparison operators cannot be chained; use parentheses to group comparisons");
         let err = run_source("x = (1 < 2\n< 3)").unwrap_err();
-        assert!(err.msg.contains("comparison operators cannot be chained"), "{}", err.msg);
+        assert!(err.msg().contains("comparison operators cannot be chained"), "{}", err.msg());
     }
     #[test]
     fn formatted_strings_with_newline_termination_when_run() {
@@ -6964,7 +6964,7 @@ result
         run_source(source).unwrap().expect("trailing value")
     }
     fn err_msg(source: &str) -> String {
-        run_source(source).unwrap_err().msg
+        run_source(source).unwrap_err().into_parts().1
     }
     fn num(n: f64) -> Value { Value::float(n) }
     fn list(items: Vec<Value>) -> Value { Value::list(items) }

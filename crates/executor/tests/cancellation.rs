@@ -1266,8 +1266,8 @@ fn root_uncaught_cancellation_is_an_ordinary_runtime_error() {
         &mut interp,
         "from std.task import cancel, yield_now\nfrom std.cell import cell\nholder = cell(none)\nasync function victim() { cancel(holder.get()); await yield_now() }\nv = victim()\nholder.set(v)\nawait v\n",
     );
-    assert_eq!(err.kind, "cancelled");
-    assert_eq!(err.msg, "task cancelled");
+    assert_eq!(err.kind(), "cancelled");
+    assert_eq!(err.msg(), "task cancelled");
 }
 
 #[test]

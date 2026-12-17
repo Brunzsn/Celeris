@@ -14,7 +14,7 @@ fn run(source: &str) -> Result<Value, String> {
     match interp.run_repl(&stmts) {
         Ok(Some(v)) => Ok(v),
         Ok(None) => Ok(Value::None),
-        Err(e) => Err(e.msg),
+        Err(e) => Err(e.into_parts().1),
     }
 }
 

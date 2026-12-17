@@ -377,8 +377,8 @@ mod tests {
                 _ => panic!("copy must stay the same handle kind"),
             }
             let e = call_method_on_value(&mut receiver, "copy", &[Value::int(1)], 1).unwrap_err();
-            assert_eq!(e.kind, "arity");
-            assert_eq!(e.msg, "copy() expects 0 argument(s), got 1");
+            assert_eq!(e.kind(), "arity");
+            assert_eq!(e.msg(), "copy() expects 0 argument(s), got 1");
         }
     }
 
@@ -386,17 +386,17 @@ mod tests {
     fn task_and_channel_have_no_other_methods_yet() {
         let mut t = Value::task(1);
         let e = call_method_on_value(&mut t, "foo", &[], 3).unwrap_err();
-        assert_eq!(e.kind, "type");
-        assert_eq!(e.msg, "task has no method 'foo'");
-        assert_eq!(e.line, 3);
+        assert_eq!(e.kind(), "type");
+        assert_eq!(e.msg(), "task has no method 'foo'");
+        assert_eq!(e.line(), 3);
         let mut ch = Value::channel(1);
         let e = call_method_on_value(&mut ch, "foo", &[], 4).unwrap_err();
-        assert_eq!(e.kind, "type");
-        assert_eq!(e.msg, "channel has no method 'foo'");
+        assert_eq!(e.kind(), "type");
+        assert_eq!(e.msg(), "channel has no method 'foo'");
         let e = call_method_on_value(&mut ch, "length", &[], 4).unwrap_err();
-        assert_eq!(e.msg, "channel has no method 'length'");
+        assert_eq!(e.msg(), "channel has no method 'length'");
         let e = call_method_on_value(&mut t, "length", &[], 4).unwrap_err();
-        assert_eq!(e.msg, "task has no method 'length'");
+        assert_eq!(e.msg(), "task has no method 'length'");
     }
     #[test]
     fn direct_channel_close_drains_buffered_and_wakes_waiters() {
@@ -451,7 +451,7 @@ mod tests {
         }
         // Executor-only async methods still refuse direct callers.
         let err = call_method_on_value(&mut rendezvous, "send", &[Value::int(1)], 1).unwrap_err();
-        assert_eq!(err.kind, "host");
+        assert_eq!(err.kind(), "host");
     }
 
     #[test]
@@ -488,20 +488,20 @@ mod tests {
             ("split", vec![Value::int(1)], "split() separator must be a string, got number"),
         ] {
             let e = call_method_on_value(&mut receiver, method, &args, 7).unwrap_err();
-            assert_eq!(e.kind, "type", "{method}");
-            assert_eq!(e.msg, msg, "{method}");
-            assert_eq!(e.line, 7, "{method}");
+            assert_eq!(e.kind(), "type", "{method}");
+            assert_eq!(e.msg(), msg, "{method}");
+            assert_eq!(e.line(), 7, "{method}");
         }
         let e = call_method_on_value(&mut receiver, "split", &[Value::str("")], 1).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("value", "split() separator must not be empty"));
+        assert_eq!((e.kind(), e.msg()), ("value", "split() separator must not be empty"));
         let e = call_method_on_value(&mut receiver, "replace", &[Value::int(1), Value::str("y")], 1).unwrap_err();
-        assert_eq!(e.msg, "replace() first argument must be a string, got number");
+        assert_eq!(e.msg(), "replace() first argument must be a string, got number");
         let e = call_method_on_value(&mut receiver, "replace", &[Value::str("y"), Value::int(1)], 1).unwrap_err();
-        assert_eq!(e.msg, "replace() second argument must be a string, got number");
+        assert_eq!(e.msg(), "replace() second argument must be a string, got number");
         let e = call_method_on_value(&mut receiver, "join", &[Value::str("ab")], 1).unwrap_err();
-        assert_eq!(e.msg, "join() expects a list, got string");
+        assert_eq!(e.msg(), "join() expects a list, got string");
         let e = call_method_on_value(&mut receiver, "foo", &[], 1).unwrap_err();
-        assert_eq!(e.msg, "string has no method 'foo'");
+        assert_eq!(e.msg(), "string has no method 'foo'");
     }
 
     #[test]
@@ -521,18 +521,18 @@ mod tests {
         let mut edge = Value::bytes(vec![0, 15, 16, 255, 171]);
         assert_eq!(call_method_on_value(&mut edge, "hex", &[], 1).unwrap(), Value::str("000f10ffab"));
         let e = call_method_on_value(&mut receiver, "get", &[Value::int(99)], 3).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("index", "index out of bounds: 99 (length 6)", 3));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("index", "index out of bounds: 99 (length 6)", 3));
         let e = call_method_on_value(&mut receiver, "contains", &[Value::str("x")], 1).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("type", "contains() argument must be a byte integer or bytes, got string"));
+        assert_eq!((e.kind(), e.msg()), ("type", "contains() argument must be a byte integer or bytes, got string"));
         let e = call_method_on_value(&mut receiver, "find", &[Value::None], 1).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("type", "find() argument must be a byte integer or bytes, got none"));
+        assert_eq!((e.kind(), e.msg()), ("type", "find() argument must be a byte integer or bytes, got none"));
         let e = call_method_on_value(&mut receiver, "contains", &[Value::int(256)], 1).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("value", "byte value must be in 0..255"));
+        assert_eq!((e.kind(), e.msg()), ("value", "byte value must be in 0..255"));
         let e = call_method_on_value(&mut receiver, "find", &[Value::float(1.5)], 1).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("value", "byte must be an integer"));
+        assert_eq!((e.kind(), e.msg()), ("value", "byte must be an integer"));
         let mut invalid = Value::bytes(vec![b'a', 0xff]);
         let e = call_method_on_value(&mut invalid, "decode", &[], 1).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str()), ("value", "invalid UTF-8 at byte 1"));
+        assert_eq!((e.kind(), e.msg()), ("value", "invalid UTF-8 at byte 1"));
     }
 
     #[test]
@@ -550,7 +550,7 @@ mod tests {
         call_method_on_value(&mut own, "extend", &[arg], 1).unwrap();
         assert_eq!(own.bytes_items().unwrap().as_slice(), b"abab");
         let e = call_method_on_value(&mut own, "extend", &[Value::str("x")], 1).unwrap_err();
-        assert_eq!(e.msg, "extend() expects bytes, got string");
+        assert_eq!(e.msg(), "extend() expects bytes, got string");
 
         let original = Value::list(vec![Value::int(1), Value::int(2)]);
         let mut copy = original.clone();
@@ -562,7 +562,7 @@ mod tests {
         call_method_on_value(&mut own, "extend", &[arg], 1).unwrap();
         assert_eq!(own, Value::list(vec![Value::int(1), Value::int(2), Value::int(1), Value::int(2)]));
         let e = call_method_on_value(&mut own, "extend", &[Value::int(5)], 1).unwrap_err();
-        assert_eq!(e.msg, "extend() expects a list, got number");
+        assert_eq!(e.msg(), "extend() expects a list, got number");
     }
 
     #[test]
@@ -573,7 +573,7 @@ mod tests {
         // failed arity check mutates nothing.
         fn arity_err(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> (String, String, usize) {
             let e = call_method_on_value(receiver, method, args, line).unwrap_err();
-            (e.kind, e.msg, e.line)
+            e.into_parts()
         }
         // List append/push ([1]): 0 args and too many.
         for (method, expected0, expected2) in [
@@ -715,7 +715,7 @@ mod tests {
 
         // Arity error stays exact.
         let e = call_method_on_value(&mut receiver, "items", &[Value::int(1)], 7).unwrap_err();
-        assert_eq!((e.kind.as_str(), e.msg.as_str(), e.line), ("arity", "items() expects 0 argument(s), got 1", 7));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("arity", "items() expects 0 argument(s), got 1", 7));
         assert_eq!(receiver, original, "failed items() must not mutate the map");
     }
 }

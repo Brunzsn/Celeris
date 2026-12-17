@@ -1092,9 +1092,9 @@ mod tests {
         // 30 completes with an error before 20 does, but 20 was
         // attached first, so 20's error must win once both landed.
         assert!(children.complete_child(30, Some(err38("third"))));
-        assert_eq!(children.first_unobserved_error().expect("error").msg, "third");
+        assert_eq!(children.first_unobserved_error().expect("error").msg(), "third");
         assert!(children.complete_child(20, Some(err38("second"))));
-        assert_eq!(children.first_unobserved_error().expect("error").msg, "second");
+        assert_eq!(children.first_unobserved_error().expect("error").msg(), "second");
         // Success releases the entry immediately (bounded bookkeeping).
         assert!(children.complete_child(10, None));
         assert!(!children.contains(10));
@@ -1104,7 +1104,7 @@ mod tests {
         // next attached unobserved error.
         assert!(children.mark_observed(20));
         assert!(!children.contains(20));
-        assert_eq!(children.first_unobserved_error().expect("error").msg, "third");
+        assert_eq!(children.first_unobserved_error().expect("error").msg(), "third");
         // Observing an incomplete entry is a no-op for the entry.
         assert!(!children.mark_observed(40));
         assert_eq!(children.incomplete_keys(), vec![40]);
@@ -1158,7 +1158,7 @@ mod tests {
         // first-attached error wins despite reverse completion.
         assert_eq!(children.present_count(), 8);
         assert!(!children.has_incomplete());
-        assert_eq!(children.first_unobserved_error().expect("error").msg, "boom");
+        assert_eq!(children.first_unobserved_error().expect("error").msg(), "boom");
         // Prune at a full sweep: retained errors survive even with
         // no live child runtime; everything else present drops.
         let live: HashSet<usize> = HashSet::new();
@@ -1176,6 +1176,6 @@ mod tests {
         let dropped2 = children2.prune_bookkeeping(&live2);
         assert_eq!(dropped2, vec![5]);
         assert_eq!(children2.incomplete_keys(), vec![7]);
-        assert_eq!(children2.first_unobserved_error().expect("error").msg, "kept");
+        assert_eq!(children2.first_unobserved_error().expect("error").msg(), "kept");
     }
 }

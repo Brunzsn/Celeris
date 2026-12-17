@@ -93,7 +93,8 @@ impl std::error::Error for HostError {}
 
 impl From<crate::error::RuntimeError> for HostError {
     fn from(e: crate::error::RuntimeError) -> Self {
-        HostError::new(e.kind, e.msg)
+        let (kind, msg, _line) = e.into_parts();
+        HostError::new(kind, msg)
     }
 }
 

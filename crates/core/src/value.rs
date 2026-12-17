@@ -2528,9 +2528,9 @@ mod tests {
     #[test]
     fn validate_map_key_error_message_and_line() {
         let err = validate_map_key(&Value::list(vec![nan()]), 7).unwrap_err();
-        assert_eq!(err.msg, "cannot use NaN as a map key");
-        assert_eq!(err.kind, "value");
-        assert_eq!(err.line, 7);
+        assert_eq!(err.msg(), "cannot use NaN as a map key");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(err.line(), 7);
         assert!(validate_map_key(&Value::str("a"), 7).is_ok());
         assert!(validate_map_key(&raw_map(vec![(Value::str("a"), nan())]), 1).is_err());
     }

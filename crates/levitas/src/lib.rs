@@ -107,19 +107,21 @@ impl ErrorReport {
     }
 
     fn from_runtime(e: RuntimeError) -> Self {
-        if e.kind == "parse" && let Some((path, line, column, message)) = split_parse_prefix(&e.msg) {
+        if e.kind() == "parse" && let Some((path, line, column, message)) = split_parse_prefix(e.msg()) {
+            let (kind, _msg, _line) = e.into_parts();
             return ErrorReport {
-                kind: e.kind,
+                kind,
                 message,
                 line,
                 column,
                 path: Some(path),
             };
         }
+        let (kind, message, line) = e.into_parts();
         ErrorReport {
-            kind: e.kind,
-            message: e.msg,
-            line: e.line,
+            kind,
+            message,
+            line,
             column: 0,
             path: None,
         }

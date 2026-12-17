@@ -41,7 +41,7 @@ fn err_of(source: &str) -> String {
     let mut interp = fresh_interp();
     match interp.run_repl(&stmts) {
         Ok(v) => panic!("expected error, got success: {:?}", v.map(|v| v.repr())),
-        Err(e) => format!("err:{}:{}:{}", e.kind, e.msg, e.line),
+        Err(e) => format!("err:{}:{}:{}", e.kind(), e.msg(), e.line()),
     }
 }
 
@@ -84,7 +84,7 @@ fn project_err(name: &str, main: &str) -> String {
     let e = interp
         .run_entry_file(&project.entry())
         .expect_err("project should fail");
-    format!("err:{}:{}:{}", e.kind, e.msg, e.line)
+    format!("err:{}:{}:{}", e.kind(), e.msg(), e.line())
 }
 
 #[test]
