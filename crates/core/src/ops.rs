@@ -35,11 +35,16 @@ fn str_byte_offset(s: &str, char_pos: usize) -> Option<usize> {
     }
 }
 
-fn str_char_slice_at(s: &str, char_pos: usize) -> Option<&str> {
+/// The scalar at `char_pos` as a one-character string value (#146):
+/// ASCII scalars come from the bounded cached payload (no fresh
+/// Rc<StrVal> per index), non-ASCII scalars allocate their one
+/// inline box exactly as before. Returns None when `char_pos` is
+/// past the end.
+fn str_char_value_at(s: &str, char_pos: usize) -> Option<Value> {
     let byte_idx = str_byte_offset(s, char_pos)?;
     let rest = s.get(byte_idx..)?;
     let ch = rest.chars().next()?;
-    Some(&rest[..ch.len_utf8()])
+    Some(Value::char_str(ch))
 }
 
 /// Start byte of the scalar ending at a char boundary end (end > 0):
@@ -53,9 +58,10 @@ fn prev_char_start(s: &str, end: usize) -> usize {
     start
 }
 
-/// The scalar back positions from the end of s (0 is the last scalar),
+/// The scalar `back` positions from the end of s (0 is the last scalar)
+/// as a one-character string value (#146; see `str_char_value_at`),
 /// walking byte offsets backwards. Returns None when back is past the start.
-fn str_char_slice_from_end(s: &str, back: usize) -> Option<&str> {
+fn str_char_value_from_end(s: &str, back: usize) -> Option<Value> {
     let mut end = s.len();
     for _ in 0..=back {
         if end == 0 { return None; }
@@ -63,7 +69,7 @@ fn str_char_slice_from_end(s: &str, back: usize) -> Option<&str> {
     }
     let rest = s.get(end..)?;
     let ch = rest.chars().next()?;
-    Some(&rest[..ch.len_utf8()])
+    Some(Value::char_str(ch))
 }
 
 /// Slice bound resolution shared by strings, lists and bytes: negative
@@ -278,7 +284,8 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
                 // (byte length == scalar length here) gives the exact
                 // bounds/error semantics, negatives included.
                 let pos = resolve_index(key, text.len(), line)?;
-                return Ok(Value::str(&text[pos..pos + 1]));
+                // #146: the cached ASCII payload, no fresh box per index.
+                return Ok(Value::char_str(text.as_bytes()[pos] as char));
             }
             if i >= 0 {
                 // Non-ASCII: walk scalars to the wanted position. The
@@ -288,14 +295,14 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
                 // not exist): the walk finds nothing and the cached
                 // scalar length below reports the exact error.
                 if let Ok(pos) = usize::try_from(i) {
-                    if let Some(slice) = str_char_slice_at(text, pos) {
-                        return Ok(Value::str(slice));
+                    if let Some(value) = str_char_value_at(text, pos) {
+                        return Ok(value);
                     }
                 }
             } else if let Some(back) = i.checked_neg().and_then(|n| n.checked_sub(1)) {
                 if let Ok(back) = usize::try_from(back) {
-                    if let Some(slice) = str_char_slice_from_end(text, back) {
-                        return Ok(Value::str(slice));
+                    if let Some(value) = str_char_value_from_end(text, back) {
+                        return Ok(value);
                     }
                 }
             }
@@ -304,7 +311,7 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             // payload cache (#147): counted once per string payload,
             // never rescanned per failed index.
             let pos = resolve_index(key, s.char_len(), line)?;
-            Ok(Value::str(str_char_slice_at(text, pos).expect("resolve_index validated the position")))
+            Ok(str_char_value_at(text, pos).expect("resolve_index validated the position"))
         }
         Value::Bytes(data) => {
             let pos = resolve_index(key, data.len(), line)?;

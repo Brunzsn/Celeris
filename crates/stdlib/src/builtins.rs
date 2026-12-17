@@ -318,10 +318,11 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             arity("enumerate()", args, &[1], line)?;
             // Iterate the source directly into a pre-sized outer Vec: no
             // intermediate items Vec and no clone of a list source. The
-            // per-pair lists (Vec buffer + Rc box) -- and, for strings,
-            // each one-char Value::str (the Rc<str> box from the char
-            // slice) -- are
-            // inherent to the returned representation.
+            // per-pair lists (Vec buffer + Rc box) are inherent to the
+            // returned representation. For strings, each one-char value
+            // comes from Value::char_str (#146): ASCII chars clone the
+            // bounded cached payload (no per-char allocation), while
+            // non-ASCII chars allocate their one inline Rc<StrVal> box as before.
             let out: Vec<Value> = match &args[0] {
                 Value::List(items) => {
                     let mut out = Vec::with_capacity(items.len());
@@ -331,10 +332,10 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
                     out
                 }
                 Value::Str(s) => {
-                    let mut out = Vec::with_capacity(s.chars().count());
-                    for (i, (start, c)) in s.char_indices().enumerate() {
-                        let end = start + c.len_utf8();
-                        out.push(Value::list(vec![Value::int(i as i64), Value::str(&s[start..end])]));
+                    // Cached scalar count (#147): O(1) here, no rescan.
+                    let mut out = Vec::with_capacity(s.char_len());
+                    for (i, c) in s.chars().enumerate() {
+                        out.push(Value::list(vec![Value::int(i as i64), Value::char_str(c)]));
                     }
                     out
                 }
