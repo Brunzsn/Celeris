@@ -1,6 +1,6 @@
 use levitas_syntax::ast::{BinaryOp, UnaryOp};
 use crate::error::{err_kind, IResult};
-use crate::value::{map_get, numbers_cmp, validate_map_key, Number, StrVal, Value};
+use crate::value::{numbers_cmp, validate_map_key, Number, StrVal, Value};
 use std::cmp::Ordering;
 
 
@@ -526,9 +526,9 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             let pos = resolve_index(key, data.len(), line)?;
             Ok(Value::int(i64::from(data[pos])))
         }
-        Value::Map(pairs) => {
+        Value::Map(_) => {
             validate_map_key(key, line)?;
-            match map_get(pairs, key) {
+            match base.map_get(key) {
                 Some(v) => Ok(v.clone()),
                 None => Err(err_kind(line, "key", format!("key not found: {}", key.repr()))),
             }
@@ -695,9 +695,9 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
         BinaryOp::In => match r {
             Value::List(items) => Ok(Value::Bool(items.iter().any(|v| v == l))),
-            Value::Map(pairs) => {
+            Value::Map(_) => {
                 validate_map_key(l, line)?;
-                Ok(Value::Bool(map_get(pairs, l).is_some()))
+                Ok(Value::Bool(r.map_get(l).is_some()))
             }
             Value::Str(haystack) => match l {
                 Value::Str(needle) => Ok(Value::Bool(haystack.contains(needle.as_str()))),

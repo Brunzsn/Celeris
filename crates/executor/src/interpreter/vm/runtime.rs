@@ -11,7 +11,9 @@ use super::super::{
 use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
 use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
-use levitas_core::host::{AsyncNativeStart, HostError, HostOpContext, HostWaker, NativeFnVal, NativeResult, Poll};
+use levitas_core::host::{
+    AsyncNativeStart, HostError, HostOpContext, HostValue, HostWaker, NativeFnVal, NativeResult, Poll,
+};
 use levitas_core::channel::{ChannelOpError, TryReceive, TrySend, UnregisterOutcome, WaitOutcome, WaitToken, SEND_ON_CLOSED_CHANNEL_MESSAGE};
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::value::{
@@ -44,26 +46,25 @@ enum DispatchEnd {
     Failed(RuntimeError),
 }
 
-/// Stack-first capture collection for OP_MAKE_CLOSURE (#99).
+/// Spill collector for OP_MAKE_CLOSURE cell host-compat appends (#154).
 ///
-/// Capture sources are evaluated in proto order into a fixed stack
-/// array (no heap allocation). Finishing is inline-aware (#99):
-/// zero captures become Captures::Empty and one capture becomes
-/// Captures::One (moved out of the stack slot with mem::take, no
-/// Value clone), so those closures allocate no captures box at
-/// all. Two to eight captures convert with Rc::from(&slice), which
-/// allocates exactly one Rc<[Option<Value>]> box and copies the
-/// handles -- one captures allocation instead of the old temporary
-/// Vec buffer plus Rc copy (two allocations). Both core crates forbid
-/// unsafe_code, so Rc::new_uninit_slice slot writes (which need
-/// unsafe pointer writes, and would leak already-written slots on a
-/// panic mid-fill) are not available; the stack array needs no
-/// unsafe and drops normally on every path -- capture evaluation
-/// here is infallible register/capture reads, and any panic would
-/// unwind through the array with correct drops. Past 8 captures
-/// (rare; the host-compat appends below can also spill) the
-/// collector spills once into a Vec pre-sized from the source count
-/// and finishes through the old Vec -> Rc::from conversion.
+/// Common closure creation no longer builds this collector: the
+/// lean builders below branch on the proto capture-source count
+/// first (0 sources -> Captures::Empty with no scan, 1 -> One,
+/// 2..=8 -> an exact-size stack array initializing only the slots
+/// actually captured, >8 -> a pre-sized Vec), so the 8-slot stack
+/// array (192 bytes of None initialization) is never zeroed for an
+/// ordinary closure. This collector is seeded lazily -- only when
+/// a Cell capture actually requires appending a host local (see
+/// captures_from_sources) -- and then behaves exactly as the #99
+/// collector did: zero/one finish inline, 2..=8 finish as one
+/// Rc<[Option<Value>]> box built from the stack array, and past 8
+/// total it spills once into a Vec pre-sized from the source count
+/// (capacity_hint) and finishes through the Vec -> Rc::from
+/// conversion. Seeding and the spill move handles with mem::take
+/// (no Value clones), and the fixed array needs no unsafe: both
+/// crates forbid unsafe_code, and drops stay correct on every path
+/// because capture evaluation is infallible register/capture reads.
 struct CaptureCollector {
     small: [Option<Value>; 8],
     len: usize,
@@ -154,6 +155,157 @@ impl SmallArgs {
             SmallArgs::Many(values) => values,
         }
     }
+}
+
+/// Evaluate one capture source against the defining frame, in proto
+/// order (#154). The slot value -- including the None
+/// uninitialized-capture marker -- is exactly the former inline
+/// read: ParentLocal reads a defining-frame register, ParentCapture
+/// reads the defining frame's own capture. get(...).cloned() on
+/// the register/capture slot snapshots the Value handle (refcount
+/// bump or scalar copy) and flatten() collapses a missing slot
+/// and an uninitialized marker identically, so later mutation of
+/// the source cannot affect the captured snapshot while Cell/List/
+/// Map handles keep their shared/COW semantics unchanged.
+fn eval_capture_source(frame: &Frame, source: &CaptureSource) -> Option<Value> {
+    match source {
+        CaptureSource::ParentLocal(slot) => frame.registers.get(*slot as usize).cloned().flatten(),
+        CaptureSource::ParentCapture(idx) => frame.captures.get(*idx as usize).cloned().flatten(),
+    }
+}
+
+/// Whether slots already holds this exact host allocation (the
+/// unchanged host-compat dedup: Rc identity, None markers skipped).
+fn slice_contains_host(slots: &[Option<Value>], host: &Rc<HostValue>) -> bool {
+    slots.iter().flatten().any(|v| matches!(v, Value::Host(x) if Rc::ptr_eq(x, host)))
+}
+
+/// Host values held in defining-frame locals 0..local_count, in
+/// ascending slot order -- the former host-compat scan candidates.
+/// Each candidate is the register's Rc clone, exactly as the inline
+/// scan produced it (the clone drops unused when already captured).
+fn host_local_candidates(frame: &Frame, local_count: usize) -> impl Iterator<Item = Rc<HostValue>> + '_ {
+    (0..local_count).filter_map(move |slot| match frame.registers.get(slot).and_then(|v| v.as_ref()) {
+        Some(Value::Host(h)) => Some(h.clone()),
+        _ => None,
+    })
+}
+
+/// Lean capture construction for OP_MAKE_CLOSURE (#154): branch on
+/// the proto capture-source count before evaluating anything, so
+/// the common 0/1/2-capture closures never touch a [Option<Value>; 8]
+/// array, and 2..=8 captures initialize only the exact slots used.
+///
+/// Cell host-compat (unchanged semantics): when a captured value is
+/// a Cell, keep host locals of the defining frame alive inside the
+/// closure's capture snapshot until the cycle is collected
+/// (by-value capture of the defining frame has this effect).
+/// Appended after the proto captures, in ascending slot order,
+/// skipping hosts already captured. Empty captures skip the scan
+/// entirely (no captured Cell can be present); the collector is
+/// seeded lazily only on the first real append, preserving the
+/// exact #99 allocation counts on every path (inline One/Empty,
+/// one Rc captures box for 2..=8 total, Vec+Rc-copy spill past 8).
+fn captures_from_sources(frame: &Frame, sources: &[CaptureSource], local_count: usize) -> Captures {
+    match sources.len() {
+        0 => Captures::Empty,
+        1 => captures_one_source(frame, &sources[0], local_count),
+        2 => captures_small::<2>(frame, sources, local_count),
+        3 => captures_small::<3>(frame, sources, local_count),
+        4 => captures_small::<4>(frame, sources, local_count),
+        5 => captures_small::<5>(frame, sources, local_count),
+        6 => captures_small::<6>(frame, sources, local_count),
+        7 => captures_small::<7>(frame, sources, local_count),
+        8 => captures_small::<8>(frame, sources, local_count),
+        _ => captures_heap(frame, sources, local_count),
+    }
+}
+
+fn captures_one_source(frame: &Frame, source: &CaptureSource, local_count: usize) -> Captures {
+    let mut slot = eval_capture_source(frame, source);
+    if !matches!(&slot, Some(Value::Cell(_))) {
+        return Captures::One(slot);
+    }
+    // Cell capture: append distinct host locals, seeding the spill
+    // collector only if one is actually appended (#154).
+    let mut collector: Option<CaptureCollector> = None;
+    for host in host_local_candidates(frame, local_count) {
+        let already = match &collector {
+            Some(c) => slice_contains_host(c.as_slice(), &host),
+            None => matches!(&slot, Some(Value::Host(x)) if Rc::ptr_eq(x, &host)),
+        };
+        if already {
+            continue;
+        }
+        collector
+            .get_or_insert_with(|| {
+                let mut c = CaptureCollector::with_capacity_hint(1);
+                c.push(std::mem::take(&mut slot));
+                c
+            })
+            .push(Some(Value::Host(host)));
+    }
+    match collector {
+        Some(c) => c.into_captures(),
+        None => Captures::One(slot),
+    }
+}
+
+fn captures_small<const N: usize>(frame: &Frame, sources: &[CaptureSource], local_count: usize) -> Captures {
+    debug_assert_eq!(sources.len(), N);
+    // Exact-size array: from_fn evaluates the sources in order and
+    // initializes only the N used slots (#154, no unsafe).
+    let mut slots: [Option<Value>; N] = std::array::from_fn(|i| eval_capture_source(frame, &sources[i]));
+    if !slots.iter().flatten().any(|v| matches!(v, Value::Cell(_))) {
+        return Captures::Many(Rc::from(&slots[..]));
+    }
+    // Cell capture: append distinct host locals, seeding the spill
+    // collector only if one is actually appended (#154).
+    let mut collector: Option<CaptureCollector> = None;
+    for host in host_local_candidates(frame, local_count) {
+        let already = match &collector {
+            Some(c) => slice_contains_host(c.as_slice(), &host),
+            None => slice_contains_host(&slots, &host),
+        };
+        if already {
+            continue;
+        }
+        collector
+            .get_or_insert_with(|| {
+                let mut c = CaptureCollector::with_capacity_hint(sources.len());
+                for slot in slots.iter_mut() {
+                    c.push(std::mem::take(slot));
+                }
+                c
+            })
+            .push(Some(Value::Host(host)));
+    }
+    match collector {
+        Some(c) => c.into_captures(),
+        None => Captures::Many(Rc::from(&slots[..])),
+    }
+}
+
+fn captures_heap(frame: &Frame, sources: &[CaptureSource], local_count: usize) -> Captures {
+    // >8 sources went straight to the former collector spill Vec;
+    // keep its exact capacity (max(source count, 16)) and finish.
+    let mut captures: Vec<Option<Value>> = Vec::with_capacity(sources.len().max(16));
+    let mut has_cell = false;
+    for source in sources {
+        let value = eval_capture_source(frame, source);
+        if matches!(value, Some(Value::Cell(_))) {
+            has_cell = true;
+        }
+        captures.push(value);
+    }
+    if has_cell {
+        for host in host_local_candidates(frame, local_count) {
+            if !slice_contains_host(&captures, &host) {
+                captures.push(Some(Value::Host(host)));
+            }
+        }
+    }
+    Captures::from(captures)
 }
 
 /// Dispatch loop state carried across instructions while the active
@@ -4227,58 +4379,33 @@ impl Interpreter {
             }
             OP_MAKE_CLOSURE => {
                 let child_id = b as usize;
+                // Borrow (never clone/drop) the child proto Rc (#154):
+                // capture evaluation below is infallible reads of the
+                // disjoint vm_frames field, no user code runs and
+                // vm_protos is append-only during dispatch, so holding
+                // &Proto across it cannot observe a change. The name
+                // Rc<str> clone and module_identity Rc<str> clone are
+                // the shareable interned handles from #99 (refcount
+                // bumps, no allocation) -- VmFunctionVal must own them
+                // for transfer snapshots, and embedding Rc<Proto> in
+                // every closure would retain whole protos per closure
+                // and grow the value, so proto_id stays the reference.
                 let child = self
                     .vm_protos
                     .get(child_id)
-                    .ok_or_else(|| err_kind(line, "value", "internal error: missing child proto"))?
-                    .clone();
-                // Capture sources evaluate in proto order into the
-                // stack-first collector (#99): 0 captures finish as
-                // Captures::Empty and 1 as Captures::One (no captures
-                // allocation at all); 2..=8 finish as one Rc captures
-                // box built from the stack array with no temporary
-                // Vec. The slot values (including None uninitialized
-                // markers) and their order are exactly as before.
-                let mut captures = CaptureCollector::with_capacity_hint(child.capture_sources.len());
-                for source in &child.capture_sources {
-                    match source {
-                        CaptureSource::ParentLocal(slot) => {
-                            captures.push(self.vm_frames[fi].registers.get(*slot as usize).cloned().flatten());
-                        }
-                        CaptureSource::ParentCapture(idx) => {
-                            captures.push(self.vm_frames[fi].captures.get(*idx as usize).cloned().flatten());
-                        }
-                    }
-                }
-                // Drop-timing compatibility for Cell-rooted closure cycles:
-                // when a closure captures a cell handle, keep host locals of
-                // the defining frame alive inside the closure's capture
-                // snapshot until the cycle is collected (by-value capture of
-                // the defining frame has this effect). Appended after the
-                // proto captures, in ascending slot order, skipping hosts
-                // already captured -- unchanged from the Vec version; the
-                // collector spills to its Vec fallback only past 8 total.
-                if captures.as_slice().iter().flatten().any(|v| matches!(v, Value::Cell(_))) {
-                    let local_count = proto.local_count as usize;
-                    for slot in 0..local_count {
-                        let host = match self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) {
-                            Some(Value::Host(h)) => Some(h.clone()),
-                            _ => None,
-                        };
-                        if let Some(h) = host {
-                            let already = captures.as_slice().iter().flatten().any(|v| matches!(v, Value::Host(x) if Rc::ptr_eq(x, &h)));
-                            if !already {
-                                captures.push(Some(Value::Host(h)));
-                            }
-                        }
-                    }
-                }
+                    .ok_or_else(|| err_kind(line, "value", "internal error: missing child proto"))?;
                 let module_id = self.vm_frames[fi].module_id;
-                // Shared module identity/name are Rc<str> clones (refcount
-                // bumps, no allocation): ModuleEnv.identity is interned
-                // per module and Proto.name once per proto (#99).
+                // Lean capture construction (#154): 0 captures finish
+                // as Empty with no collector or scan, 1 as One, 2..=8
+                // from an exact-size array, >8 from a pre-sized Vec;
+                // slot values (including None uninitialized markers),
+                // order, and cell host-compat appends are unchanged.
+                let captures = captures_from_sources(
+                    &self.vm_frames[fi],
+                    &child.capture_sources,
+                    proto.local_count as usize,
+                );
                 let module_identity = self.modules.get(module_id).map(|env| env.identity.clone());
-                let captures = captures.into_captures();
                 let func = VmFunctionVal {
                     name: child.name.clone(),
                     proto_id: child_id,
