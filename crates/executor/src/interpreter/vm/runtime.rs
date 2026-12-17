@@ -608,6 +608,7 @@ pub(super) fn sign_extend16(raw: u32) -> i32 {
 /// forms share the normalized operation). Mirrors the success cases
 /// of apply_binary in crates/core/src/ops.rs exactly; returns None
 /// for everything else so the caller delegates with the original line.
+#[inline(always)]
 fn fast_binary_value(op: u8, l: &Value, r: &Value) -> Option<Value> {
     let op = if (OP_ADD_CONST..=OP_IN_CONST).contains(&op) { op - 63 } else { op };
     match op {
@@ -697,6 +698,7 @@ fn binary_opcode_of(op: BinaryOp) -> Option<u8> {
 
 /// Direct numeric fast path for the grouped unary opcodes; None
 /// delegates to apply_unary with the original line.
+#[inline(always)]
 fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
     match op {
         OP_UNARY_NEG => match v {
@@ -727,15 +729,29 @@ fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
 /// global loads/stores, fused global arithmetic, binary sources,
 /// and global loop targets stay on this path without touching the
 /// frame registers of another module.
+#[inline(always)]
+fn fast_clear_temps(regs: &mut [Option<Value>], base: usize, end: usize) {
+    let end = if end == 0 { regs.len() } else { end.min(regs.len()) };
+    if base < end {
+        for slot in &mut regs[base..end] {
+            if slot.is_some() {
+                *slot = None;
+            }
+        }
+    }
+}
+
+#[inline(always)]
 fn try_fast_step(
     regs: &mut [Option<Value>],
     captures: &Captures,
-    loop_states: &mut [Option<LoopState>],
+    loop_states: &mut Vec<Option<LoopState>>,
     proto: &Proto,
     word: u32,
     start_ip: usize,
     ip: &mut usize,
     safepoint_inactive: bool,
+    sweep_armed: bool,
     global_slots: &mut [Option<Value>],
 ) -> bool {
     let op = (word & 0xFF) as u8;
@@ -1060,17 +1076,20 @@ fn try_fast_step(
             // same local target write, and the advance uses
             // wrapping_add exactly as the slow arm.
             let Some(meta) = proto.for_metas.get(b) else { return false };
-            // A fused clear delegates (it also runs the cycle-collector
-            // safepoint in vm_clear_temps_range). A back-edge safepoint
-            // delegates only while cancellation could deliver: when
-            // safepoint_inactive holds, vm_check_safepoint is a proven
-            // no-op (the same condition the OP_LOOP_JUMP arm uses), so
-            // the bottom-of-loop step runs inline like the entry step.
-            if meta.clear_base.is_some() {
-                return false;
-            }
+            // A back-edge safepoint delegates while cancellation could
+            // deliver: when safepoint_inactive holds, vm_check_safepoint
+            // is a proven no-op, so the bottom-of-loop step runs inline
+            // like the entry step. A fused clear runs inline only when
+            // the cycle-collector safepoint is not armed; an armed sweep
+            // delegates so the collector runs at the exact boundary.
             if meta.backedge_safepoint && !safepoint_inactive {
                 return false;
+            }
+            if let Some(clear_base) = meta.clear_base {
+                if sweep_armed {
+                    return false;
+                }
+                fast_clear_temps(regs, clear_base as usize, meta.clear_end as usize);
             }
             let base = a;
             let (cur, step, remaining) =
@@ -1114,19 +1133,350 @@ fn try_fast_step(
             };
             true
         }
+        OP_CLEAR_TEMPS => {
+            // Statement-boundary temp clear. When the cycle-collector
+            // safepoint is not armed, vm_clear_temps_range only clears
+            // the register range; do that inline and skip vm_step's
+            // decode/line/dispatch work. Armed sweeps delegate so the
+            // collector safepoint still runs at the exact boundary.
+            if sweep_armed {
+                return false;
+            }
+            fast_clear_temps(regs, a, b);
+            *ip = next;
+            true
+        }
+        OP_GET_INDEX | OP_GET_INDEX_CONST => {
+            // Fast path for the dominant container+integer index shapes.
+            // Only succeed when the result is byte-identical to
+            // index_value and no error can occur; any other base/key,
+            // negative/out-of-range index, or unset register delegates
+            // to vm_step so the exact error kind/message/line is kept.
+            let base = match regs.get(b).and_then(|s| s.as_ref()) {
+                Some(v) => v,
+                None => return false,
+            };
+            let key = if op == OP_GET_INDEX {
+                match regs.get(c).and_then(|s| s.as_ref()) {
+                    Some(v) => v,
+                    None => return false,
+                }
+            } else {
+                match proto.constants.get(c) {
+                    Some(v) => v,
+                    None => return false,
+                }
+            };
+            let Value::Number(Number::Int(i)) = key else { return false };
+            let out = match base {
+                Value::List(items) => {
+                    let len = items.len() as i64;
+                    let idx = if *i < 0 { *i + len } else { *i };
+                    if idx < 0 || idx as usize >= items.len() {
+                        return false;
+                    }
+                    items[idx as usize].clone()
+                }
+                Value::Str(s) if s.is_ascii() => {
+                    let len = s.byte_len() as i64;
+                    let idx = if *i < 0 { *i + len } else { *i };
+                    if idx < 0 || idx as usize >= len as usize {
+                        return false;
+                    }
+                    Value::char_str(s.as_bytes()[idx as usize] as char)
+                }
+                Value::Bytes(data) => {
+                    let len = data.len() as i64;
+                    let idx = if *i < 0 { *i + len } else { *i };
+                    if idx < 0 || idx as usize >= data.len() {
+                        return false;
+                    }
+                    Value::int(i64::from(data[idx as usize]))
+                }
+                _ => return false,
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(out);
+            *ip = next;
+            true
+        }
+        OP_MAKE_LIST => {
+            let base = b;
+            let count = c;
+            let Some(end) = base.checked_add(count) else { return false };
+            if end > regs.len() {
+                return false;
+            }
+            let mut items = Vec::with_capacity(count);
+            for i in 0..count {
+                let Some(value) = regs.get(base + i).and_then(|s| s.as_ref()) else {
+                    return false;
+                };
+                items.push(value.clone());
+            }
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(Value::list(items));
+            *ip = next;
+            true
+        }
+        OP_FOR_PREPARE => {
+            let base = a;
+            if base + 4 > regs.len() {
+                return false;
+            }
+            let Some(iter_val) = regs.get(base).and_then(|s| s.clone()) else {
+                return false;
+            };
+            let kind = match &iter_val {
+                Value::List(_) => LoopIterKind::List,
+                Value::Map(_) => LoopIterKind::Map,
+                Value::Bytes(_) => LoopIterKind::Bytes,
+                Value::Str(_) => LoopIterKind::Str,
+                _ => return false,
+            };
+            regs[base] = Some(Value::None);
+            regs[base + 1] = Some(iter_val);
+            regs[base + 2] = Some(Value::None);
+            regs[base + 3] = Some(Value::None);
+            if base >= loop_states.len() {
+                loop_states.resize(base + 1, None);
+            }
+            loop_states[base] = Some(LoopState::Iter { kind, idx: 0 });
+            *ip = next;
+            true
+        }
+        OP_CALL_STATIC => {
+            let Some(meta) = proto.calls.get(b) else { return false };
+            if !meta.keywords.is_empty() || meta.args.len() != 1 {
+                return false;
+            }
+            let Some(StaticCallee::BuiltinRef("length")) = meta.callee.as_ref() else {
+                return false;
+            };
+            let arg = match &meta.args[0] {
+                ArgSource::Reg(r) => regs.get(*r as usize).and_then(|s| s.as_ref()),
+                ArgSource::Const(k) => proto.constants.get(*k as usize),
+                ArgSource::Local { slot, .. } => {
+                    regs.get(*slot as usize).and_then(|s| s.as_ref())
+                }
+                ArgSource::Capture { idx, .. } => {
+                    captures.get(*idx as usize).and_then(|s| s.as_ref())
+                }
+            };
+            let Some(arg) = arg else { return false };
+            let len = match arg {
+                Value::List(items) => items.len(),
+                Value::Str(s) => s.char_len(),
+                Value::Bytes(data) => data.len(),
+                _ => return false,
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(Value::int(len as i64));
+            *ip = next;
+            true
+        }
+        OP_METHOD_CALL => {
+            let Some(meta) = proto.methods.get(b) else { return false };
+            if !meta.keywords.is_empty() || meta.args.len() > 1 {
+                return false;
+            }
+            let id = meta.id;
+            if !matches!(id, MethodId::Append | MethodId::Push | MethodId::Pop) {
+                return false;
+            }
+            let MethodReceiver::Place(place) = &meta.receiver else {
+                return false;
+            };
+            if !place.segments.is_empty() {
+                return false;
+            }
+            let RootRef::Local(slot) = place.root else {
+                return false;
+            };
+            let arg = if meta.args.len() == 1 {
+                let value = match &meta.args[0] {
+                    ArgSource::Reg(r) => {
+                        regs.get(*r as usize).and_then(|s| s.as_ref()).cloned()
+                    }
+                    ArgSource::Const(k) => proto.constants.get(*k as usize).cloned(),
+                    ArgSource::Local { slot, .. } => {
+                        regs.get(*slot as usize).and_then(|s| s.as_ref()).cloned()
+                    }
+                    ArgSource::Capture { idx, .. } => {
+                        captures.get(*idx as usize).and_then(|s| s.as_ref()).cloned()
+                    }
+                };
+                let Some(value) = value else { return false };
+                Some(value)
+            } else {
+                None
+            };
+            let result = {
+                let Some(receiver) = regs.get_mut(slot as usize).and_then(|s| s.as_mut()) else {
+                    return false;
+                };
+                if !matches!(receiver, Value::List(_)) {
+                    return false;
+                }
+                match id {
+                    MethodId::Append | MethodId::Push => {
+                        if arg.is_none() {
+                            return false;
+                        }
+                        let items = match receiver.make_list_mut_reserve(1) {
+                            Ok(items) => items,
+                            Err(_) => return false,
+                        };
+                        items.push(arg.expect("checked above"));
+                        Value::None
+                    }
+                    MethodId::Pop => {
+                        // Validate before make_list_mut so a delegated
+                        // error path never COW-clones a shared receiver.
+                        let idx = if arg.is_none() {
+                            if meta.args.len() != 0 {
+                                return false;
+                            }
+                            let empty = match receiver {
+                                Value::List(items) => items.is_empty(),
+                                _ => return false,
+                            };
+                            if empty {
+                                return false;
+                            }
+                            None
+                        } else {
+                            let Some(Value::Number(Number::Int(i))) = arg.as_ref() else {
+                                return false;
+                            };
+                            let len = match receiver {
+                                Value::List(items) => items.len() as i64,
+                                _ => return false,
+                            };
+                            let idx = if *i < 0 { *i + len } else { *i };
+                            if idx < 0 || idx as usize >= len as usize {
+                                return false;
+                            }
+                            Some(idx as usize)
+                        };
+                        let items = match receiver.make_list_mut() {
+                            Ok(items) => items,
+                            Err(_) => return false,
+                        };
+                        match idx {
+                            Some(idx) => items.remove(idx),
+                            None => items.pop().expect("checked non-empty"),
+                        }
+                    }
+                    _ => return false,
+                }
+            };
+            let Some(dest_slot) = regs.get_mut(a) else { return false };
+            *dest_slot = Some(result);
+            *ip = next;
+            true
+        }
+        OP_ASSIGN_PLACE => {
+            let Some(meta) = proto.assigns.get(a) else { return false };
+            if meta.op.is_some() {
+                return false;
+            }
+            let RootRef::Local(slot) = meta.place.root else {
+                return false;
+            };
+            let segs = &meta.place.segments;
+            if segs.is_empty() || segs.len() > 2 {
+                return false;
+            }
+            let Some(rhs) = regs.get(meta.rhs_reg as usize).and_then(|s| s.as_ref()).cloned()
+            else {
+                return false;
+            };
+            let mut raw_keys = [0i64; 2];
+            let mut seg_count = 0usize;
+            for seg in segs {
+                let SegmentDesc::Index(reg) = seg else { return false };
+                let Some(Value::Number(Number::Int(i))) =
+                    regs.get(*reg as usize).and_then(|s| s.as_ref())
+                else {
+                    return false;
+                };
+                raw_keys[seg_count] = *i;
+                seg_count += 1;
+            }
+            let slot_idx = slot as usize;
+            // Validate the whole path before taking/mutating the root so
+            // any error case delegates cleanly with no side effects.
+            let (idx1, idx2) = {
+                let Some(root) = regs.get(slot_idx).and_then(|s| s.as_ref()) else {
+                    return false;
+                };
+                let Value::List(items) = root else { return false };
+                let len = items.len() as i64;
+                let i1 = if raw_keys[0] < 0 { raw_keys[0] + len } else { raw_keys[0] };
+                if i1 < 0 || i1 as usize >= items.len() {
+                    return false;
+                }
+                if seg_count == 1 {
+                    (i1 as usize, 0usize)
+                } else {
+                    let Some(Value::List(row)) = items.get(i1 as usize) else {
+                        return false;
+                    };
+                    let rlen = row.len() as i64;
+                    let i2 = if raw_keys[1] < 0 { raw_keys[1] + rlen } else { raw_keys[1] };
+                    if i2 < 0 || i2 as usize >= row.len() {
+                        return false;
+                    }
+                    (i1 as usize, i2 as usize)
+                }
+            };
+            let Some(mut root) = regs.get_mut(slot_idx).and_then(|s| s.take()) else {
+                return false;
+            };
+            let ok = match root.make_list_mut() {
+                Ok(items) => {
+                    if seg_count == 1 {
+                        items[idx1] = rhs;
+                        true
+                    } else if let Some(row) = items.get_mut(idx1) {
+                        match row.make_list_mut() {
+                            Ok(row_items) => {
+                                row_items[idx2] = rhs;
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            regs[slot_idx] = Some(root);
+            if !ok {
+                return false;
+            }
+            *ip = next;
+            true
+        }
         OP_FOR_NEXT => {
             // Snapshot-iteration step (#155/#143): mirrors the
             // vm_step arm for the prepare-cached non-host kinds.
             // Host iterators, snapshot mismatches, and exhaustion
-            // delegate untouched; a fused clear delegates (cycle
-            // safepoint), and a back-edge safepoint delegates only
-            // while cancellation could deliver.
+            // delegate untouched; a fused clear runs inline only when
+            // the cycle-collector safepoint is not armed, and a
+            // back-edge safepoint delegates only while cancellation
+            // could deliver.
             let Some(meta) = proto.for_metas.get(b) else { return false };
-            if meta.clear_base.is_some() {
-                return false;
-            }
             if meta.backedge_safepoint && !safepoint_inactive {
                 return false;
+            }
+            if let Some(clear_base) = meta.clear_base {
+                if sweep_armed {
+                    return false;
+                }
+                fast_clear_temps(regs, clear_base as usize, meta.clear_end as usize);
             }
             let base = a;
             let (kind, idx) = match loop_states.get(base).copied().flatten() {
@@ -1997,47 +2347,55 @@ impl Interpreter {
             let Some(d) = dispatch.as_mut() else {
                 return DispatchEnd::Failed(err_kind(0, "value", "internal error: empty VM stack"));
             };
-            let start_ip = d.ip;
+            let mut start_ip = d.ip;
             if d.depth > 0 && self.vm_frames.len() == d.depth {
                 let fi = d.depth - 1;
                 // Single gate bool (#152): inactive iff no parent signal
                 // is installed and no sticky request was recorded.
                 let safepoint_inactive = !self.safepoint_checks_active;
-                let handled = match d.proto.code.get(start_ip) {
-                    Some(&word) if (word & 0xFF) as u8 != OP_WIDE => {
-                        let module_id = self.vm_frames[fi].module_id;
-                        let frame = &mut self.vm_frames[fi];
-                        // The frame's module-global slots for the #155
-                        // global fast arms; a missing module (invalid
-                        // frame state the slow arms would reject) gets
-                        // an empty slice so every global arm delegates.
-                        let mut empty_slots: [Option<Value>; 0] = [];
-                        let global_slots: &mut [Option<Value>] =
-                            match self.modules.get_mut(module_id) {
-                                Some(env) => &mut env.global_slots,
-                                None => &mut empty_slots,
-                            };
-                        try_fast_step(
-                            &mut frame.registers,
-                            &frame.captures,
-                            &mut frame.loop_states,
-                            &d.proto,
-                            word,
-                            start_ip,
-                            &mut d.ip,
-                            safepoint_inactive,
-                            global_slots,
-                        )
+                let sweep_armed = self.scoped_sweep_armed;
+                let module_id = self.vm_frames[fi].module_id;
+                let frame = &mut self.vm_frames[fi];
+                // The frame's module-global slots for the #155
+                // global fast arms; a missing module (invalid
+                // frame state the slow arms would reject) gets
+                // an empty slice so every global arm delegates.
+                let mut empty_slots: [Option<Value>; 0] = [];
+                let global_slots: &mut [Option<Value>] =
+                    match self.modules.get_mut(module_id) {
+                        Some(env) => &mut env.global_slots,
+                        None => &mut empty_slots,
+                    };
+                let proto = &d.proto;
+                let mut ip = d.ip;
+                // Run consecutive fast instructions without re-entering
+                // the outer dispatch bookkeeping (frame/proto/module
+                // lookups, depth checks, VmDispatch access). Stop at the
+                // first slow/wide instruction and let vm_step handle it.
+                loop {
+                    let Some(&word) = proto.code.get(ip) else { break };
+                    if (word & 0xFF) as u8 == OP_WIDE {
+                        break;
                     }
-                    _ => false,
-                };
-                if handled {
+                    if !try_fast_step(
+                        &mut frame.registers,
+                        &frame.captures,
+                        &mut frame.loop_states,
+                        proto,
+                        word,
+                        ip,
+                        &mut ip,
+                        safepoint_inactive,
+                        sweep_armed,
+                        global_slots,
+                    ) {
+                        break;
+                    }
                     #[cfg(feature = "vm-counters")]
-                    if let Some(&word) = d.proto.code.get(start_ip) {
-                        self.exec_counters.record_step((word & 0xFF) as u8);
-                    }
-                    continue;
+                    self.exec_counters.record_step((word & 0xFF) as u8);
                 }
+                d.ip = ip;
+                start_ip = ip;
             }
             let result = self.vm_step(&d.proto, &mut d.ip);
             match result {
