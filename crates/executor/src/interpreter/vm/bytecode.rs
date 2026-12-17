@@ -7,6 +7,10 @@
 
 use levitas_syntax::ast::BinaryOp;
 use levitas_core::value::{EnumTypeVal, EnumVariantVal, Number, RecordTypeVal, Value};
+
+/// Method identity/flags interned at compile time (#144), re-exported
+/// so bytecode consumers read them through `MethodMeta`.
+pub use levitas_core::ops::{MethodFlags, MethodId};
 use std::rc::Rc;
 
 // ---- opcodes --------------------------------------------------------------
@@ -415,7 +419,17 @@ pub enum MethodReceiver {
 
 #[derive(Debug, Clone)]
 pub struct MethodMeta {
+    /// The method name exactly as written. Preserved verbatim for
+    /// diagnostics (`<name> has no method '<name>'`, alias arity
+    /// messages such as `push() expects ...`) and for dispatching
+    /// names with no interned id (module exports, host methods).
     pub method: String,
+    /// Interned method identity resolved once at compile time (#144):
+    /// hot dispatch matches this tag, never the name string.
+    pub id: MethodId,
+    /// Receiver-independent dispatch flags derived from `id` at
+    /// compile time (copy/sort/mutating-name/read-only/channel).
+    pub flags: MethodFlags,
     pub args: Vec<ArgSource>,
     pub keywords: Vec<(u16, String)>,
     pub receiver: MethodReceiver,

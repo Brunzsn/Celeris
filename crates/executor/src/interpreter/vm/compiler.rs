@@ -2630,8 +2630,14 @@ impl<'a> FnCompiler<'a> {
             MethodReceiver::Value(r)
         };
         let meta_idx = self.methods.len() as u32;
+        // #144: intern the method identity/flags once at compile time;
+        // the original name stays for exact diagnostics and for
+        // un-interned (module-export/host) dispatch.
+        let id = MethodId::from_name(method);
         self.methods.push(MethodMeta {
             method: method.to_string(),
+            id,
+            flags: id.flags(),
             args: arg_sources,
             keywords,
             receiver: receiver_meta,
@@ -3424,6 +3430,34 @@ mod tests {
             finally_stack: Vec::new(),
             finally_body_loop_depths: Vec::new(),
         }
+    }
+
+    #[test]
+    fn method_meta_interns_id_and_flags_but_keeps_original_name() {
+        // #144: compile-time tags replace per-call string matching,
+        // while the written name (incl. aliases) is preserved verbatim
+        // for arity / "has no method" diagnostics.
+        let protos = compile_source(
+            "xs.append(1)\nxs.push(2)\nxs.length()\nxs.copy()\nxs.sort()\nxs.foo()\ns.trim()\ns.strip()\n",
+        );
+        let tags: Vec<(&str, MethodId, MethodFlags)> = protos[0]
+            .methods
+            .iter()
+            .map(|m| (m.method.as_str(), m.id, m.flags))
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                ("append", MethodId::Append, MethodFlags::MUTATING_NAME),
+                ("push", MethodId::Push, MethodFlags::MUTATING_NAME),
+                ("length", MethodId::Length, MethodFlags::READ_ONLY),
+                ("copy", MethodId::Copy, MethodFlags::COPY.union(MethodFlags::READ_ONLY)),
+                ("sort", MethodId::Sort, MethodFlags::SORT.union(MethodFlags::MUTATING_NAME)),
+                ("foo", MethodId::Unknown, MethodFlags::empty()),
+                ("trim", MethodId::Trim, MethodFlags::READ_ONLY),
+                ("strip", MethodId::Strip, MethodFlags::READ_ONLY),
+            ]
+        );
     }
 
     #[test]

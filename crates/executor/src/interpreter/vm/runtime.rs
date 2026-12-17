@@ -18,7 +18,7 @@ use levitas_core::value::{
     validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, Number, RecordTypeVal, RecordVal, Value,
     VmFunctionVal,
 };
-use levitas_stdlib::{builtin_static, call_method_on_value, range_spec};
+use levitas_stdlib::{builtin_static, call_method_on_value_id, call_method_on_value_readonly, range_spec};
 use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -3405,19 +3405,19 @@ impl Interpreter {
     /// sweep. Arity/keyword rules are the uniform method rules
     /// (keywords were rejected by the caller paths); copy() never
     /// reaches here.
-    fn vm_channel_method(&mut self, receiver: &Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
+    fn vm_channel_method(&mut self, receiver: &Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
         let shared = receiver.as_channel_shared().expect("channel receiver");
         self.note_channel_value(receiver);
-        match method {
-            "send" => {
+        match id {
+            MethodId::Send => {
                 arity("send()", args, &[1], line)?;
                 Ok(self.vm_make_task(TaskKind::ChannelSend { channel: shared, value: args[0].clone(), line }, false))
             }
-            "receive" => {
+            MethodId::Receive => {
                 arity("receive()", args, &[0], line)?;
                 Ok(self.vm_make_task(TaskKind::ChannelReceive { channel: shared, line }, false))
             }
-            "close" => {
+            MethodId::Close => {
                 arity("close()", args, &[0], line)?;
                 shared.close();
                 self.vm_drain_channel_wakes();
@@ -5913,209 +5913,33 @@ impl Interpreter {
         dest: u16,
         line: usize,
     ) -> IResult<()> {
-        let method = &meta.method;
-        // Fast path: a bare local binding with only positional arguments.
-        // This covers the dominant container-method loops without root
-        // probes, metadata plumbing, or COW copies caused by held aliases.
-        if meta.keywords.is_empty() && method != "sort" {
+        let flags = meta.flags;
+        // Fast paths (#144): bare local and module-global bindings
+        // with no place segments and only positional arguments,
+        // dispatched on the compile-time interned id/flags. Receiver
+        // values are borrowed for read-only methods; module/host/
+        // channel headers are cloned only for their own dispatch.
+        if meta.keywords.is_empty() && !flags.contains(MethodFlags::SORT) {
             if let MethodReceiver::Place(place) = &meta.receiver {
                 if place.segments.is_empty() {
                     if let RootRef::Local(slot) = place.root {
-                        let slot = slot as usize;
-                        let argc = meta.args.len();
-                        let mut stack = [Value::None, Value::None, Value::None, Value::None];
-                        let args_vec;
-                        let args_slice: &[Value] = if argc <= 4 {
-                            for i in 0..argc {
-                                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
-                            }
-                            &stack[..argc]
-                        } else {
-                            let mut v = Vec::with_capacity(argc);
-                            for arg in &meta.args {
-                                v.push(self.vm_arg_value(fi, proto, arg, line)?);
-                            }
-                            args_vec = v;
-                            &args_vec
-                        };
-                        let Some(probe) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.clone()) else {
-                            let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
-                            return Err(uninitialized_error(line, name));
-                        };
-                        if matches!(probe, Value::Module(_)) && method != "copy" {
-                            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
-                        }
-                        if method != "copy" && matches!(probe, Value::Host(_)) {
-                            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
-                        }
-                        if method != "copy" && matches!(probe, Value::Channel(_)) {
-                            let out = self.vm_channel_method(&probe, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
-                        }
-                        if Self::is_mutating_method(&probe, method) {
-                            drop(probe);
-                            let target = self.vm_frames[fi].registers[slot].as_mut().expect("checked local");
-                            let out = call_method_on_value(target, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
-                        }
-                        let mut owned = probe;
-                        self.register_cell_value(&owned);
-                        let out = call_method_on_value(&mut owned, method, args_slice, line)?;
-                        self.vm_store_dest(fi, dest, out);
-                        return Ok(());
+                        return self.vm_method_call_local(fi, proto, meta, slot, dest, line);
                     }
-                    // Fast path for a bare module-global binding (#145):
-                    // the exact analogue of the local path above for
-                    // top-level receivers such as `xs.append(i)` at
-                    // module scope. The assigned-slot check is a
-                    // read-only name lookup done before argument
-                    // evaluation (arguments may reassign the global,
-                    // and the post-argument recheck below then reads
-                    // the current value, exactly as the generic path
-                    // resolves the root after evaluating arguments).
-                    // Unassigned/missing/imported/builtin names never
-                    // enter: no argument has been evaluated yet, so
-                    // they fall through to the generic dispatch with
-                    // unchanged evaluation order and errors.
-                    if let RootRef::Name(global_name) = &place.root {
-                        let module_id = self.vm_frames[fi].module_id;
-                        if let Some(slot) = self.vm_global_assigned_slot(fi, global_name) {
-                            let argc = meta.args.len();
-                            let mut stack = [Value::None, Value::None, Value::None, Value::None];
-                            let args_vec;
-                            let args_slice: &[Value] = if argc <= 4 {
-                                for i in 0..argc {
-                                    stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
-                                }
-                                &stack[..argc]
-                            } else {
-                                let mut v = Vec::with_capacity(argc);
-                                for arg in &meta.args {
-                                    v.push(self.vm_arg_value(fi, proto, arg, line)?);
-                                }
-                                args_vec = v;
-                                &args_vec
-                            };
-                            // Arguments evaluated: the slot mapping is
-                            // stable, but if the value vanished (module
-                            // reset during a nested call), hand the
-                            // already-evaluated arguments to the generic
-                            // path instead of re-evaluating them.
-                            let still_global = self.modules[module_id]
-                                .global_index
-                                .get(global_name.as_str())
-                                .copied()
-                                == Some(slot)
-                                && self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref())
-                                    .is_some();
-                            if !still_global {
-                                return self.vm_method_call_inner(
-                                    fi,
-                                    proto,
-                                    meta,
-                                    dest,
-                                    line,
-                                    args_slice,
-                                    &[],
-                                );
-                            }
-                            // Classification reads the slot by reference
-                            // (no clone); each dispatch branch mirrors
-                            // the local fast path exactly: module/host/
-                            // channel values are cloned once for the
-                            // `&mut self` dispatch, mutating methods
-                            // borrow the slot mutably in place, and all
-                            // other methods run on one owned clone.
-                            let slot_kind_is_module = matches!(
-                                self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref()),
-                                Some(Value::Module(_))
-                            );
-                            if slot_kind_is_module && method != "copy" {
-                                let probe = self.modules[module_id].global_slots[slot]
-                                    .clone()
-                                    .expect("checked global slot");
-                                let out =
-                                    self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
-                                self.vm_store_dest(fi, dest, out);
-                                return Ok(());
-                            }
-                            let slot_is_host = matches!(
-                                self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref()),
-                                Some(Value::Host(_))
-                            );
-                            if slot_is_host && method != "copy" {
-                                let probe = self.modules[module_id].global_slots[slot]
-                                    .clone()
-                                    .expect("checked global slot");
-                                let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
-                                self.vm_store_dest(fi, dest, out);
-                                return Ok(());
-                            }
-                            let slot_is_channel = matches!(
-                                self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref()),
-                                Some(Value::Channel(_))
-                            );
-                            if slot_is_channel && method != "copy" {
-                                let probe = self.modules[module_id].global_slots[slot]
-                                    .clone()
-                                    .expect("checked global slot");
-                                let out = self.vm_channel_method(&probe, method, args_slice, line)?;
-                                self.vm_store_dest(fi, dest, out);
-                                return Ok(());
-                            }
-                            let slot_is_mutating = {
-                                let value = self.modules[module_id]
-                                    .global_slots
-                                    .get(slot)
-                                    .and_then(|v| v.as_ref())
-                                    .expect("checked global slot");
-                                Self::is_mutating_method(value, method)
-                            };
-                            if slot_is_mutating {
-                                let target = self.modules[module_id].global_slots[slot]
-                                    .as_mut()
-                                    .expect("checked global slot");
-                                let out = call_method_on_value(target, method, args_slice, line)?;
-                                self.vm_store_dest(fi, dest, out);
-                                return Ok(());
-                            }
-                            let mut owned = self.modules[module_id].global_slots[slot]
-                                .clone()
-                                .expect("checked global slot");
-                            self.register_cell_value(&owned);
-                            let out = call_method_on_value(&mut owned, method, args_slice, line)?;
-                            self.vm_store_dest(fi, dest, out);
-                            return Ok(());
+                    if let RootRef::Name(name) = &place.root {
+                        if let Some(global_slot) = self.vm_global_assigned_slot(fi, name) {
+                            return self.vm_method_call_global(fi, proto, meta, global_slot, dest, line);
                         }
                     }
                 }
             }
         }
-        if method == "sort" {
+        if flags.contains(MethodFlags::SORT) {
             let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
             return self.vm_sort_call(fi, proto, &meta.receiver, args, dest, line);
         }
         // Stack-args slow path (#98): keywords-free calls with at most
-        // four arguments (the captured/imported/global/module-receiver
-        // shapes the local fast path above cannot take) evaluate into a
+        // four arguments (the captured/imported/segmented and
+        // value-receiver shapes the fast paths above cannot take) evaluate into a
         // stack array — the same pattern as that fast path and the
         // OP_CALL small-arg paths — and dispatch on the slice, so no
         // `EvaluatedArgs` Vec materializes. Arguments are still
@@ -6133,6 +5957,194 @@ impl Interpreter {
         self.vm_method_call_inner(fi, proto, meta, dest, line, &args.positional, &args.keywords)
     }
 
+    /// Evaluate method arguments in source order into stack (up to
+    /// four) or heap storage owned by the caller (#144 fast paths).
+    fn vm_eval_method_args<'a>(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        line: usize,
+        stack: &'a mut [Value; 4],
+        storage: &'a mut Option<Vec<Value>>,
+    ) -> IResult<&'a [Value]> {
+        let argc = meta.args.len();
+        if argc <= 4 {
+            for i in 0..argc {
+                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
+            }
+            Ok(&stack[..argc])
+        } else {
+            let mut v = Vec::with_capacity(argc);
+            for arg in &meta.args {
+                v.push(self.vm_arg_value(fi, proto, arg, line)?);
+            }
+            *storage = Some(v);
+            Ok(storage.as_ref().expect("method args storage").as_slice())
+        }
+    }
+
+    /// Bare-local empty-segment fast path (#144): arguments are
+    /// evaluated first (as before), then the receiver register is
+    /// classified by borrowing it -- no receiver clone on the
+    /// read-only path. Module/host/channel headers are cloned only
+    /// for their own dispatch (which can re-enter the interpreter).
+    fn vm_method_call_local(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        slot: u16,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let slot = slot as usize;
+        let method = &meta.method;
+        let id = meta.id;
+        let is_copy = meta.flags.contains(MethodFlags::COPY);
+        let mut stack = [Value::None, Value::None, Value::None, Value::None];
+        let mut storage = None;
+        let args_slice = self.vm_eval_method_args(fi, proto, meta, line, &mut stack, &mut storage)?;
+        let (is_module, is_host, is_channel, is_cell, mutating) = {
+            let Some(receiver) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) else {
+                let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
+                return Err(uninitialized_error(line, name));
+            };
+            (
+                matches!(receiver, Value::Module(_)),
+                matches!(receiver, Value::Host(_)),
+                matches!(receiver, Value::Channel(_)),
+                matches!(receiver, Value::Cell(_)),
+                id.is_receiver_mutating(receiver),
+            )
+        };
+        if !is_copy && is_module {
+            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
+            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if !is_copy && is_host {
+            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
+            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if !is_copy && is_channel {
+            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
+            let out = self.vm_channel_method(&probe, id, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if mutating {
+            let target = self.vm_frames[fi].registers[slot].as_mut().expect("checked local");
+            let out = call_method_on_value_id(target, id, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if is_cell {
+            let cell_handle = match self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) {
+                Some(Value::Cell(cell)) => cell.clone(),
+                _ => unreachable!("checked cell local"),
+            };
+            self.register_cell_value(&Value::Cell(cell_handle));
+        }
+        let receiver = self.vm_frames[fi].registers[slot].as_ref().expect("checked local");
+        let out = call_method_on_value_readonly(receiver, id, method, args_slice, line)?;
+        self.vm_store_dest(fi, dest, out);
+        Ok(())
+    }
+
+    /// Bare module-global empty-segment fast path (#144): takes or
+    /// borrows the global slot directly, without root-info clones,
+    /// segment-view construction, or a place re-read. Arguments are
+    /// evaluated in source order before the receiver is re-read,
+    /// exactly as the slow place path observes them; mutating calls
+    /// take the slot and put it back on error too (mirroring
+    /// vm_mutate_root), so copy-on-write alias isolation is kept.
+    fn vm_method_call_global(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        slot: usize,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let method = &meta.method;
+        let id = meta.id;
+        let is_copy = meta.flags.contains(MethodFlags::COPY);
+        let name = match &meta.receiver {
+            MethodReceiver::Place(place) => match &place.root {
+                RootRef::Name(name) => name.as_str(),
+                _ => unreachable!("global fast path requires a name root"),
+            },
+            _ => unreachable!("global fast path requires a place receiver"),
+        };
+        let module_id = self.vm_frames[fi].module_id;
+        let mut stack = [Value::None, Value::None, Value::None, Value::None];
+        let mut storage = None;
+        let args_slice = self.vm_eval_method_args(fi, proto, meta, line, &mut stack, &mut storage)?;
+        let (is_module, is_host, is_channel, is_cell, mutating) = {
+            // Post-argument recheck (#145 nuance, kept): the slot
+            // mapping is stable, but if the name no longer maps to
+            // this assigned slot (module reset during a nested
+            // call), hand the already-evaluated arguments to the
+            // generic place path instead of re-evaluating them.
+            let still_global = self.modules[module_id].global_index.get(name).copied() == Some(slot)
+                && self.modules[module_id].global_slots.get(slot).and_then(|v| v.as_ref()).is_some();
+            if !still_global {
+                return self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[]);
+            }
+            let receiver = self.modules[module_id].global_slots[slot].as_ref().expect("checked global");
+            (
+                matches!(receiver, Value::Module(_)),
+                matches!(receiver, Value::Host(_)),
+                matches!(receiver, Value::Channel(_)),
+                matches!(receiver, Value::Cell(_)),
+                id.is_receiver_mutating(receiver),
+            )
+        };
+        if !is_copy && is_module {
+            let probe = self.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
+            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if !is_copy && is_host {
+            let probe = self.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
+            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if !is_copy && is_channel {
+            let probe = self.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
+            let out = self.vm_channel_method(&probe, id, method, args_slice, line)?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if mutating {
+            let mut value = self.modules[module_id].global_slots[slot].take()
+                .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
+            let out = call_method_on_value_id(&mut value, id, method, args_slice, line);
+            self.modules[module_id].global_slots[slot] = Some(value);
+            let out = out?;
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if is_cell {
+            let cell_handle = match self.modules[module_id].global_slots.get(slot).and_then(|v| v.as_ref()) {
+                Some(Value::Cell(cell)) => cell.clone(),
+                _ => unreachable!("checked cell global"),
+            };
+            self.register_cell_value(&Value::Cell(cell_handle));
+        }
+        let receiver = self.modules[module_id].global_slots[slot].as_ref().expect("checked global");
+        let out = call_method_on_value_readonly(receiver, id, method, args_slice, line)?;
+        self.vm_store_dest(fi, dest, out);
+        Ok(())
+    }
+
     fn vm_method_call_inner(
         &mut self,
         fi: usize,
@@ -6144,29 +6156,62 @@ impl Interpreter {
         keywords: &[(String, Value)],
     ) -> IResult<()> {
         let method = &meta.method;
+        let id = meta.id;
+        let flags = meta.flags;
         match &meta.receiver {
             MethodReceiver::Value(reg) => {
-                let mut owned = self.reg_get(fi, *reg as u32)?;
-                if matches!(owned, Value::Module(_)) && method != "copy" {
+                let reg = *reg;
+                let is_copy = flags.contains(MethodFlags::COPY);
+                // Classify by borrowing the register (#144): only
+                // module/host/channel/mutating dispatches clone the
+                // receiver header (or a throwaway owned copy).
+                let (is_module, is_host, is_channel, is_cell, mutating) = {
+                    let receiver = self.vm_frames[fi].registers.get(reg as usize).and_then(|v| v.as_ref())
+                        .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))?;
+                    (
+                        matches!(receiver, Value::Module(_)),
+                        matches!(receiver, Value::Host(_)),
+                        matches!(receiver, Value::Channel(_)),
+                        matches!(receiver, Value::Cell(_)),
+                        id.is_receiver_mutating(receiver),
+                    )
+                };
+                if !is_copy && is_module {
+                    let owned = self.reg_get(fi, reg as u32)?;
                     let out = self.vm_call_module_export_args(&owned, method, positional, keywords, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                self.register_cell_value(&owned);
+                if is_cell {
+                    let cell_handle = match self.vm_frames[fi].registers.get(reg as usize).and_then(|v| v.as_ref()) {
+                        Some(Value::Cell(cell)) => cell.clone(),
+                        _ => unreachable!("checked cell value receiver"),
+                    };
+                    self.register_cell_value(&Value::Cell(cell_handle));
+                }
                 if !keywords.is_empty() {
                     return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
                 }
-                if method != "copy" && matches!(owned, Value::Host(_)) {
+                if !is_copy && is_host {
+                    let owned = self.reg_get(fi, reg as u32)?;
                     let out = self.dispatch_host_method(&owned, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                if method != "copy" && matches!(owned, Value::Channel(_)) {
-                    let out = self.vm_channel_method(&owned, method, positional, line)?;
+                if !is_copy && is_channel {
+                    let owned = self.reg_get(fi, reg as u32)?;
+                    let out = self.vm_channel_method(&owned, id, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                let out = call_method_on_value(&mut owned, method, positional, line)?;
+                if mutating {
+                    let mut owned = self.reg_get(fi, reg as u32)?;
+                    let out = call_method_on_value_id(&mut owned, id, method, positional, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                let receiver = self.vm_frames[fi].registers[reg as usize].as_ref().expect("checked value receiver");
+                let out = call_method_on_value_readonly(receiver, id, method, positional, line)?;
                 self.vm_store_dest(fi, dest, out);
                 Ok(())
             }
@@ -6178,24 +6223,28 @@ impl Interpreter {
                 let info = self.vm_root_info(fi, proto, root);
                 let root_name = info.name;
                 let is_enum = matches!(info.value, Some(Value::EnumType(_)) | Some(Value::EnumValue(_)));
-                let by_value = method == "copy" || is_enum;
+                let by_value = flags.contains(MethodFlags::COPY) || is_enum;
                 let segments = self.vm_place_seg_views(fi, place)?;
                 if by_value {
                     let mut owned = self.vm_read_place(&info, &segments, line)?;
-                    self.register_cell_value(&owned);
+                    if matches!(owned, Value::Cell(_)) {
+                        self.register_cell_value(&owned);
+                    }
                     if !keywords.is_empty() {
                         return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", method)));
                     }
-                    let out = call_method_on_value(&mut owned, method, positional, line)?;
+                    let out = call_method_on_value_id(&mut owned, id, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
                 let kind = info.kind;
-                if kind == RootKind::BuiltinOnly && Self::is_mutating_method_name(method) {
+                if kind == RootKind::BuiltinOnly && flags.contains(MethodFlags::MUTATING_NAME) {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
                 }
-                let mut receiver_value = self.vm_read_place(&info, &segments, line)?;
-                self.register_cell_value(&receiver_value);
+                let receiver_value = self.vm_read_place(&info, &segments, line)?;
+                if matches!(receiver_value, Value::Cell(_)) {
+                    self.register_cell_value(&receiver_value);
+                }
                 if matches!(receiver_value, Value::Module(_)) {
                     let out = self.vm_call_module_export_args(&receiver_value, method, positional, keywords, line)?;
                     self.vm_store_dest(fi, dest, out);
@@ -6214,13 +6263,13 @@ impl Interpreter {
                 // receive are read-only lazy tasks and close() is the
                 // shared-handle mutating exception, including on
                 // captured/imported bindings and temporaries.
-                if method != "copy" && matches!(receiver_value, Value::Channel(_)) {
-                    let out = self.vm_channel_method(&receiver_value, method, positional, line)?;
+                if !flags.contains(MethodFlags::COPY) && matches!(receiver_value, Value::Channel(_)) {
+                    let out = self.vm_channel_method(&receiver_value, id, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
-                if !Self::is_mutating_method(&receiver_value, method) {
-                    let out = call_method_on_value(&mut receiver_value, method, positional, line)?;
+                if !id.is_receiver_mutating(&receiver_value) {
+                    let out = call_method_on_value_readonly(&receiver_value, id, method, positional, line)?;
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
@@ -6260,7 +6309,7 @@ impl Interpreter {
                                 target = descend_mut(target, segments.get(i).seg_ref(), line)?;
                             }
                             let _ = interp;
-                            call_method_on_value(target, method, positional, line)
+                            call_method_on_value_id(target, id, method, positional, line)
                         })?;
                         self.vm_store_dest(fi, dest, out);
                         return Ok(());
