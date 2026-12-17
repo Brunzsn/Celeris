@@ -2289,7 +2289,7 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
                 let idx = self.formats.len() as u32;
-                self.formats.push(FormatMeta { parts: metas });
+                self.formats.push(FormatMeta::new(metas));
                 self.emit(OP_FORMAT, dest as u32, idx, 0, line);
                 self.release_to(mark);
             }
@@ -2488,9 +2488,26 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Slice { object, start, stop, step } => {
                 let mark = self.next_reg;
                 let o = self.compile_operand(shared, object)?;
-                let eval = |c: &mut Self, e: &Option<Box<Expr>>| -> IResult<Option<u16>> {
+                let eval = |c: &mut Self, e: &Option<Box<Expr>>| -> IResult<Option<SliceBoundMeta>> {
                     match e {
-                        Some(e) => Ok(Some(c.compile_operand(shared, e)?)),
+                        Some(e) => {
+                            // Constant-foldable bounds (literals and pure
+                            // literal arithmetic, #156) go straight into
+                            // the constant pool: no temp-register load at
+                            // execution and no operand clone. Folding is
+                            // exact: try_const_eval only succeeds for
+                            // expressions whose runtime evaluation is
+                            // pure and cannot fail, so every erroring or
+                            // non-constant bound still compiles to a
+                            // register operand evaluated in the same
+                            // object -> start -> stop -> step order.
+                            if let Some(value) = try_const_eval(e) {
+                                let idx = c.add_const(value);
+                                Ok(Some(SliceBoundMeta::Const(idx)))
+                            } else {
+                                Ok(Some(SliceBoundMeta::Reg(c.compile_operand(shared, e)?)))
+                            }
+                        }
                         None => Ok(None),
                     }
                 };
