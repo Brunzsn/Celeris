@@ -740,25 +740,20 @@ fn method_meta(proto: &Proto, idx: u32) -> String {
 fn compound_global_meta(proto: &Proto, globals: &[String], idx: u32) -> String {
     match proto.compound_globals.get(idx as usize) {
         Some(m) => {
-            let op = match m.op {
-                levitas_syntax::ast::BinaryOp::Add => "+",
-                levitas_syntax::ast::BinaryOp::Sub => "-",
-                levitas_syntax::ast::BinaryOp::Mul => "*",
-                levitas_syntax::ast::BinaryOp::Div => "/",
-                levitas_syntax::ast::BinaryOp::Rem => "%",
-                levitas_syntax::ast::BinaryOp::Pow => "**",
-                levitas_syntax::ast::BinaryOp::BitAnd => "&",
-                levitas_syntax::ast::BinaryOp::BitOr => "|",
-                levitas_syntax::ast::BinaryOp::BitXor => "^",
-                levitas_syntax::ast::BinaryOp::Shl => "<<",
-                levitas_syntax::ast::BinaryOp::Shr => ">>",
-                _ => "?",
-            };
+            let op = binary_op_text(m.op);
             let rhs = match m.rhs {
                 GlobalRhs::Const(k) => konst(proto, k),
                 GlobalRhs::Reg(r) => reg(r as u32),
+                GlobalRhs::DirectReg { reg: r, .. } => reg(r as u32),
+                GlobalRhs::Global { slot, .. } => format!("global=g{slot}"),
+                GlobalRhs::Import { name, .. } => name_ref(proto, name),
+                GlobalRhs::Capture { idx, .. } => capture(proto, idx as u32),
             };
-            format!("{} {}= {} [compound#{idx}]", global_ref(globals, m.slot as u32), op, rhs)
+            if m.rhs_first {
+                format!("{} {}= {} [compound#{idx}]", global_ref(globals, m.slot as u32), op, rhs)
+            } else {
+                format!("{} {} {} [compound#{idx}]", global_ref(globals, m.slot as u32), op, rhs)
+            }
         }
         None => format!("compound#{idx}"),
     }

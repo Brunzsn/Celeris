@@ -485,6 +485,33 @@ fn fast_binary_value(op: u8, l: &Value, r: &Value) -> Option<Value> {
     }
 }
 
+/// Opcode byte for a meta-carried BinaryOp (compound-global and
+/// binary-source metas), for the opcode-keyed fast_binary_value.
+/// And/Or are short-circuit forms and never reach these metas.
+fn binary_opcode_of(op: BinaryOp) -> Option<u8> {
+    Some(match op {
+        BinaryOp::Add => OP_ADD,
+        BinaryOp::Sub => OP_SUB,
+        BinaryOp::Mul => OP_MUL,
+        BinaryOp::Div => OP_DIV,
+        BinaryOp::Rem => OP_REM,
+        BinaryOp::Pow => OP_POW,
+        BinaryOp::BitAnd => OP_BITAND,
+        BinaryOp::BitOr => OP_BITOR,
+        BinaryOp::BitXor => OP_BITXOR,
+        BinaryOp::Shl => OP_SHL,
+        BinaryOp::Shr => OP_SHR,
+        BinaryOp::Eq => OP_EQ,
+        BinaryOp::NotEq => OP_NOT_EQ,
+        BinaryOp::Lt => OP_LT,
+        BinaryOp::LtEq => OP_LT_EQ,
+        BinaryOp::Gt => OP_GT,
+        BinaryOp::GtEq => OP_GT_EQ,
+        BinaryOp::In => OP_IN,
+        BinaryOp::And | BinaryOp::Or => return None,
+    })
+}
+
 /// Direct numeric fast path for the grouped unary opcodes; None
 /// delegates to apply_unary with the original line.
 fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
@@ -508,11 +535,15 @@ fn fast_unary_value(op: u8, v: &Value) -> Option<Value> {
 /// completed exactly as the corresponding vm_step arm would, with
 /// ip advanced; on false nothing was mutated (registers and ip
 /// are unchanged) and the caller runs the slow vm_step arm.
-/// Only pure, frame-local operations qualify: calls, returns,
-/// awaits, throws, global/name loads, safepoint-bearing loop
-/// jumps (unless safepoint_inactive, where the safepoint is a
-/// proven no-op), statement-boundary temp clears (cycle-collector
-/// safepoint), and meta-driven ops all delegate to vm_step.
+/// Only pure operations qualify: calls, returns, awaits, throws,
+/// dynamic name loads, safepoint-bearing loop jumps (unless
+/// safepoint_inactive, where the safepoint is a proven no-op),
+/// statement-boundary temp clears (cycle-collector safepoint),
+/// and meta-driven ops without a fast arm delegate to vm_step.
+/// Module-global slots (#155) ride along as a disjoint slice so
+/// global loads/stores, fused global arithmetic, binary sources,
+/// and global loop targets stay on this path without touching the
+/// frame registers of another module.
 fn try_fast_step(
     regs: &mut [Option<Value>],
     captures: &Captures,
@@ -522,6 +553,7 @@ fn try_fast_step(
     start_ip: usize,
     ip: &mut usize,
     safepoint_inactive: bool,
+    global_slots: &mut [Option<Value>],
 ) -> bool {
     let op = (word & 0xFF) as u8;
     let a = ((word >> 8) & 0xFF) as usize;
@@ -565,6 +597,28 @@ fn try_fast_step(
             let Some(value) = captures.get(b).and_then(|s| s.clone()) else { return false };
             let Some(slot) = regs.get_mut(a) else { return false };
             *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_LOAD_GLOBAL => {
+            // Undefined/out-of-range slots delegate: vm_step raises
+            // the undefined-variable error with the stored name/line.
+            let Some(value) = global_slots.get(b).and_then(|s| s.clone()) else { return false };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_STORE_GLOBAL => {
+            // Bounds are prechecked before the take so an out-of-range
+            // slot delegates with the source register intact (vm_step
+            // takes the value, then raises the internal slot error).
+            if a >= global_slots.len() {
+                return false;
+            }
+            let Some(src) = regs.get_mut(b) else { return false };
+            let value = src.take();
+            global_slots[a] = value;
             *ip = next;
             true
         }
@@ -668,6 +722,153 @@ fn try_fast_step(
             }
             true
         }
+        OP_COMPOUND_GLOBAL => {
+            // Fused module-global self-arithmetic (#155): succeeds
+            // only when both operands resolve and the numeric fast
+            // path covers the op; any missing operand or uncovered
+            // op delegates untouched so vm_step raises the first
+            // error in the meta's encoded order (rhs_first for
+            // compound assignments, lhs-first for plain ones).
+            let Some(meta) = proto.compound_globals.get(a) else { return false };
+            let slot = meta.slot as usize;
+            let out = {
+                let Some(old) = global_slots.get(slot).and_then(|s| s.as_ref()) else {
+                    return false;
+                };
+                let rhs = match meta.rhs {
+                    GlobalRhs::Const(idx) => match proto.constants.get(idx as usize) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    GlobalRhs::Reg(r) | GlobalRhs::DirectReg { reg: r, .. } => {
+                        match regs.get(r as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    GlobalRhs::Global { slot: g, .. } => {
+                        match global_slots.get(g as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    GlobalRhs::Import { .. } => return false,
+                    GlobalRhs::Capture { idx, .. } => {
+                        match captures.get(idx as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                };
+                let Some(opc) = binary_opcode_of(meta.op) else { return false };
+                match fast_binary_value(opc, old, rhs) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            let Some(dst) = global_slots.get_mut(slot) else { return false };
+            *dst = Some(out);
+            *ip = next;
+            true
+        }
+        OP_BINARY_SRC => {
+            // Borrowed-operand numeric fast path (#155/#141): both
+            // sources must resolve by reference and the fast path
+            // must cover the op, otherwise delegate untouched so
+            // vm_step resolves sources in rhs_first order and
+            // raises the original first error.
+            let Some(meta) = proto.binary_srcs.get(b) else { return false };
+            let out = {
+                let lhs = match meta.lhs {
+                    ValueSource::Reg(r) => match regs.get(r as usize).and_then(|s| s.as_ref()) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    ValueSource::Const(k) => match proto.constants.get(k as usize) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    ValueSource::Capture { idx, .. } => {
+                        match captures.get(idx as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    ValueSource::Global { slot, .. } => {
+                        match global_slots.get(slot as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    ValueSource::Import { .. } => return false,
+                };
+                let rhs = match meta.rhs {
+                    ValueSource::Reg(r) => match regs.get(r as usize).and_then(|s| s.as_ref()) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    ValueSource::Const(k) => match proto.constants.get(k as usize) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    ValueSource::Capture { idx, .. } => {
+                        match captures.get(idx as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    ValueSource::Global { slot, .. } => {
+                        match global_slots.get(slot as usize).and_then(|s| s.as_ref()) {
+                            Some(v) => v,
+                            None => return false,
+                        }
+                    }
+                    ValueSource::Import { .. } => return false,
+                };
+                let Some(opc) = binary_opcode_of(meta.op) else { return false };
+                match fast_binary_value(opc, lhs, rhs) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            let Some(dst) = regs.get_mut(a) else { return false };
+            *dst = Some(out);
+            *ip = next;
+            true
+        }
+        OP_JUMP_IF_CMP => {
+            let Some(meta) = proto.cmp_branches.get(a) else { return false };
+            let out = {
+                let l = match &meta.lhs {
+                    CmpLhs::Reg(r) => match regs.get(*r as usize).and_then(|s| s.as_ref()) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    CmpLhs::BinaryConst { .. } => return false,
+                };
+                let r = match &meta.rhs {
+                    CmpRhs::Reg(r) => match regs.get(*r as usize).and_then(|s| s.as_ref()) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    CmpRhs::Const(k) => match proto.constants.get(*k as usize) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                };
+                let Some(opc) = binary_opcode_of(meta.op) else { return false };
+                match fast_binary_value(opc, l, r) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            };
+            if out.truthy() == meta.jump_if_true {
+                *ip = meta.target_ip as usize;
+            } else {
+                *ip = next;
+            }
+            true
+        }
         OP_FOR_RANGE_NEXT => {
             // Mirrors the vm_step arm on the #143 raw loop state:
             // counters live in loop_states[base] (prepare always
@@ -676,7 +877,16 @@ fn try_fast_step(
             // same local target write, and the advance uses
             // wrapping_add exactly as the slow arm.
             let Some(meta) = proto.for_metas.get(b) else { return false };
-            if meta.clear_base.is_some() || meta.backedge_safepoint || meta.target_global.is_some() {
+            // A fused clear delegates (it also runs the cycle-collector
+            // safepoint in vm_clear_temps_at). A back-edge safepoint
+            // delegates only while cancellation could deliver: when
+            // safepoint_inactive holds, vm_check_safepoint is a proven
+            // no-op (the same condition the OP_LOOP_JUMP arm uses), so
+            // the bottom-of-loop step runs inline like the entry step.
+            if meta.clear_base.is_some() {
+                return false;
+            }
+            if meta.backedge_safepoint && !safepoint_inactive {
                 return false;
             }
             let base = a;
@@ -692,18 +902,98 @@ fn try_fast_step(
                 *ip = meta.done_ip as usize;
                 return true;
             }
-            let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
-            if target >= regs.len() {
-                return false;
+            if let Some(gslot) = meta.target_global {
+                if gslot as usize >= global_slots.len() {
+                    return false;
+                }
+            } else {
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                if target >= regs.len() {
+                    return false;
+                }
             }
             let Some(state_slot) = loop_states.get_mut(base) else { return false };
-            regs[target] = Some(Value::int(cur));
+            if let Some(gslot) = meta.target_global {
+                global_slots[gslot as usize] = Some(Value::int(cur));
+            } else {
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                regs[target] = Some(Value::int(cur));
+            }
             let next_remaining = remaining - 1;
             *state_slot = Some(LoopState::Range {
                 cur: if next_remaining > 0 { cur.wrapping_add(step) } else { cur },
                 step,
                 remaining: next_remaining,
             });
+            *ip = match meta.loop_ip {
+                Some(loop_ip) => loop_ip as usize,
+                None => next,
+            };
+            true
+        }
+        OP_FOR_NEXT => {
+            // Snapshot-iteration step (#155/#143): mirrors the
+            // vm_step arm for the prepare-cached non-host kinds.
+            // Host iterators, snapshot mismatches, and exhaustion
+            // delegate untouched; a fused clear delegates (cycle
+            // safepoint), and a back-edge safepoint delegates only
+            // while cancellation could deliver.
+            let Some(meta) = proto.for_metas.get(b) else { return false };
+            if meta.clear_base.is_some() {
+                return false;
+            }
+            if meta.backedge_safepoint && !safepoint_inactive {
+                return false;
+            }
+            let base = a;
+            let (kind, idx) = match loop_states.get(base).copied().flatten() {
+                Some(LoopState::Iter { kind, idx }) => (kind, idx),
+                _ => {
+                    *ip = meta.done_ip as usize;
+                    return true;
+                }
+            };
+            if matches!(kind, LoopIterKind::Host) {
+                return false;
+            }
+            let next_item: Option<(Value, usize)> = {
+                let snapshot = regs.get(base + 1).and_then(|s| s.as_ref());
+                match (kind, snapshot) {
+                    (LoopIterKind::List, Some(Value::List(items))) => {
+                        items.get(idx).cloned().map(|v| (v, idx + 1))
+                    }
+                    (LoopIterKind::Map, Some(Value::Map(pairs))) => {
+                        pairs.get(idx).map(|(k, _)| (k.clone(), idx + 1))
+                    }
+                    (LoopIterKind::Bytes, Some(Value::Bytes(data))) => {
+                        data.get(idx).map(|byte| (Value::int(i64::from(*byte)), idx + 1))
+                    }
+                    (LoopIterKind::Str, Some(Value::Str(s))) => s
+                        .get(idx..)
+                        .and_then(|rest| rest.chars().next())
+                        .map(|ch| (Value::char_str(ch), idx + ch.len_utf8())),
+                    _ => None,
+                }
+            };
+            let Some((item, next_idx)) = next_item else { return false };
+            if let Some(gslot) = meta.target_global {
+                if gslot as usize >= global_slots.len() {
+                    return false;
+                }
+            } else {
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                if target >= regs.len() {
+                    return false;
+                }
+            }
+            let Some(state_slot) = loop_states.get_mut(base) else { return false };
+            if let Some(gslot) = meta.target_global {
+                global_slots[gslot as usize] = Some(item);
+            } else {
+                let target = meta.target_slot.map(|s| s as usize).unwrap_or(base + 3);
+                regs[target] = Some(item);
+            }
+            *state_slot = Some(LoopState::Iter { kind, idx: next_idx });
             *ip = match meta.loop_ip {
                 Some(loop_ip) => loop_ip as usize,
                 None => next,
@@ -1529,7 +1819,18 @@ impl Interpreter {
                     self.external_cancel.is_none() && !self.cancel_safepoints_active;
                 let handled = match d.proto.code.get(start_ip) {
                     Some(&word) if (word & 0xFF) as u8 != OP_WIDE => {
+                        let module_id = self.vm_frames[fi].module_id;
                         let frame = &mut self.vm_frames[fi];
+                        // The frame's module-global slots for the #155
+                        // global fast arms; a missing module (invalid
+                        // frame state the slow arms would reject) gets
+                        // an empty slice so every global arm delegates.
+                        let mut empty_slots: [Option<Value>; 0] = [];
+                        let global_slots: &mut [Option<Value>] =
+                            match self.modules.get_mut(module_id) {
+                                Some(env) => &mut env.global_slots,
+                                None => &mut empty_slots,
+                            };
                         try_fast_step(
                             &mut frame.registers,
                             &frame.captures,
@@ -1539,6 +1840,7 @@ impl Interpreter {
                             start_ip,
                             &mut d.ip,
                             safepoint_inactive,
+                            global_slots,
                         )
                     }
                     _ => false,
@@ -3746,14 +4048,20 @@ impl Interpreter {
             }
             OP_BINARY_SRC => {
                 let meta = &proto.binary_srcs[b as usize];
-                let out = if meta.rhs_first {
+                let (lhs, rhs) = if meta.rhs_first {
                     let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
                     let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
-                    apply_binary(meta.op, &lhs, &rhs, line)?
+                    (lhs, rhs)
                 } else {
                     let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
                     let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
-                    apply_binary(meta.op, &lhs, &rhs, line)?
+                    (lhs, rhs)
+                };
+                let out = match binary_opcode_of(meta.op)
+                    .and_then(|opc| fast_binary_value(opc, &lhs, &rhs))
+                {
+                    Some(out) => out,
+                    None => apply_binary(meta.op, &lhs, &rhs, line)?,
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(out);
             }
@@ -4207,22 +4515,30 @@ impl Interpreter {
                 let meta = &proto.compound_globals[a as usize];
                 let module_id = self.vm_frames[fi].module_id;
                 let slot = meta.slot as usize;
-                let old = match self.modules[module_id].global_slots.get(slot).and_then(|v| v.clone()) {
-                    Some(v) => v,
-                    None => {
-                        let name = self.modules[module_id]
-                            .global_names
-                            .get(slot)
-                            .cloned()
-                            .unwrap_or_else(|| "<global>".to_string());
-                        return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
-                    }
+                // Resolve in the meta's encoded order (#155): compound
+                // assignments evaluated the rhs first (former temp
+                // load), plain self-assignments read the lhs first
+                // (former BINARY_SRC). Undefined-old errors use the
+                // meta lhs line; apply errors use the instruction
+                // line (statement line for compound, binary line for
+                // plain), matching the former paths.
+                let (old, rhs) = if meta.rhs_first {
+                    let rhs = self.vm_global_rhs_value(fi, proto, &meta.rhs, line)?;
+                    let old =
+                        self.vm_global_old_value(module_id, slot, meta.lhs_line as usize)?;
+                    (old, rhs)
+                } else {
+                    let old =
+                        self.vm_global_old_value(module_id, slot, meta.lhs_line as usize)?;
+                    let rhs = self.vm_global_rhs_value(fi, proto, &meta.rhs, line)?;
+                    (old, rhs)
                 };
-                let rhs = match meta.rhs {
-                    GlobalRhs::Const(idx) => proto.constants[idx as usize].clone(),
-                    GlobalRhs::Reg(reg) => self.reg_get_named(fi, proto, reg as u32, line)?,
+                let out = match binary_opcode_of(meta.op)
+                    .and_then(|opc| fast_binary_value(opc, &old, &rhs))
+                {
+                    Some(out) => out,
+                    None => apply_binary(meta.op, &old, &rhs, line)?,
                 };
-                let out = apply_binary(meta.op, &old, &rhs, line)?;
                 let slots = &mut self.modules[module_id].global_slots;
                 if slot >= slots.len() {
                     return Err(err_kind(line, "value", "internal error: global slot out of range"));
@@ -4811,6 +5127,62 @@ impl Interpreter {
         // pruning and guarded channel-graph collection when
         // due; a no-op for shared-handle-free scripts.
         self.scoped_cycle_safepoint();
+    }
+
+    /// Resolve a fused global-arithmetic rhs (#155) by reusing the
+    /// value-source reader: a deferred source reads exactly as its
+    /// former temp-load or BINARY_SRC form did (same kind, message,
+    /// and line), with DirectReg carrying its binary-expression
+    /// line and an evaluated Reg temp using the instruction line.
+    fn vm_global_rhs_value(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        rhs: &GlobalRhs,
+        instr_line: usize,
+    ) -> IResult<Value> {
+        let (source, op_line) = match rhs {
+            GlobalRhs::Const(k) => (ValueSource::Const(*k), instr_line),
+            GlobalRhs::Reg(r) => (ValueSource::Reg(*r), instr_line),
+            GlobalRhs::DirectReg { reg, line } => {
+                (ValueSource::Reg(*reg), *line as usize)
+            }
+            GlobalRhs::Global { slot, line } => {
+                (ValueSource::Global { slot: *slot, line: *line }, instr_line)
+            }
+            GlobalRhs::Import { name, line } => {
+                (ValueSource::Import { name: *name, line: *line }, instr_line)
+            }
+            GlobalRhs::Capture { idx, line } => {
+                (ValueSource::Capture { idx: *idx, line: *line }, instr_line)
+            }
+        };
+        self.vm_value_source(fi, proto, &source, op_line)
+    }
+
+    /// Undefined-old reader for fused global arithmetic (#155): the
+    /// former inline slot read, with the error at the meta lhs line.
+    fn vm_global_old_value(
+        &self,
+        module_id: usize,
+        slot: usize,
+        lhs_line: usize,
+    ) -> IResult<Value> {
+        match self.modules[module_id].global_slots.get(slot).and_then(|v| v.clone()) {
+            Some(v) => Ok(v),
+            None => {
+                let name = self.modules[module_id]
+                    .global_names
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_else(|| "<global>".to_string());
+                Err(err_kind(
+                    lhs_line,
+                    "undefined",
+                    format!("undefined variable '{}'", name),
+                ))
+            }
+        }
     }
 
     fn vm_value_source(
