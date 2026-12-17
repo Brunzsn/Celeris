@@ -28,7 +28,7 @@ pub const OP_STORE_GLOBAL: u8 = 9;     // a=slot b=src
 pub const OP_LOAD_IMPORT: u8 = 10;     // a=dest b=name_idx
 pub const OP_LOAD_NAME: u8 = 11;       // a=dest b=name_idx (dynamic fallback)
 pub const OP_LOAD_UNDEFINED: u8 = 12;  // a=name_idx
-pub const OP_CLEAR_TEMPS: u8 = 13;     // a=base (statement boundary + safepoint)
+pub const OP_CLEAR_TEMPS: u8 = 13;     // a=base b=exclusive end (0=frame end; statement boundary + safepoint)
 
 pub const OP_UNARY_NEG: u8 = 14;       // a=dest b=src
 pub const OP_UNARY_NOT: u8 = 15;
@@ -582,6 +582,12 @@ pub struct ForMeta {
     /// Optional fused statement-end temp clear (register base). Runs before
     /// the back-edge cancellation check, matching CLEAR_TEMPS + LOOP_JUMP.
     pub clear_base: Option<u16>,
+    /// Exclusive end of the fused clear range (#152): one past the
+    /// highest temp slot the loop body could have written. `0` means
+    /// frame end and is only for hand-built/legacy metas — compiler
+    /// emission always sets a precise end (or no clear at all when the
+    /// body cannot write any temp).
+    pub clear_end: u16,
 }
 
 #[derive(Debug, Clone)]
