@@ -126,6 +126,37 @@ impl CaptureCollector {
     }
 }
 
+/// Positional argument storage for the OP_CALL and method-call fast
+/// paths (#153). Each small arity owns exactly-sized slots, so a
+/// zero-, one-, two-, three-, or four-argument call initialises (and
+/// drops) only the Values actually supplied instead of a fixed
+/// four-slot array whose unused slots were written with Value::None
+/// and dropped on every call. Arguments are evaluated in source
+/// order into this storage before the slice reaches the callee;
+/// past four arguments the pre-sized Vec fallback applies, exactly
+/// as before. The variants mirror the sized-enum shape of SegViews.
+enum SmallArgs {
+    Empty,
+    One(Value),
+    Two([Value; 2]),
+    Three([Value; 3]),
+    Four([Value; 4]),
+    Many(Vec<Value>),
+}
+
+impl SmallArgs {
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            SmallArgs::Empty => &[],
+            SmallArgs::One(value) => std::slice::from_ref(value),
+            SmallArgs::Two(values) => values,
+            SmallArgs::Three(values) => values,
+            SmallArgs::Four(values) => values,
+            SmallArgs::Many(values) => values,
+        }
+    }
+}
+
 /// Evaluate one capture source against the defining frame, in proto
 /// order (#154). The slot value -- including the None
 /// uninitialized-capture marker -- is exactly the former inline
@@ -4742,43 +4773,13 @@ impl Interpreter {
                             Value::Builtin(n) => n.as_str(),
                             _ => unreachable!(),
                         };
-                        let argc = meta.args.len();
-                        let mut stack = [Value::None, Value::None, Value::None, Value::None];
-                        let vec_args;
-                        let args_slice: &[Value] = if argc <= 4 {
-                            for i in 0..argc {
-                                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
-                            }
-                            &stack[..argc]
-                        } else {
-                            let mut v = Vec::with_capacity(argc);
-                            for arg in &meta.args {
-                                v.push(self.vm_arg_value(fi, proto, arg, line)?);
-                            }
-                            vec_args = v;
-                            &vec_args
-                        };
-                        let result = call_builtin_on_stdio(&mut self.stdio, name, args_slice, line, &self.script_args)?;
+                        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+                        let result = call_builtin_on_stdio(&mut self.stdio, name, small_args.as_slice(), line, &self.script_args)?;
                         self.reg_set(fi, dest as u32, result);
                     }
                     Value::NativeFunction(nf) if meta.keywords.is_empty() => {
-                        let argc = meta.args.len();
-                        let mut stack = [Value::None, Value::None, Value::None, Value::None];
-                        let vec_args;
-                        let args_slice: &[Value] = if argc <= 4 {
-                            for i in 0..argc {
-                                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
-                            }
-                            &stack[..argc]
-                        } else {
-                            let mut v = Vec::with_capacity(argc);
-                            for arg in &meta.args {
-                                v.push(self.vm_arg_value(fi, proto, arg, line)?);
-                            }
-                            vec_args = v;
-                            &vec_args
-                        };
-                        let result = self.call_native_function_slice(nf, args_slice, line)?;
+                        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+                        let result = self.call_native_function_slice(nf, small_args.as_slice(), line)?;
                         self.reg_set(fi, dest as u32, result);
                     }
                     _ => {
@@ -5206,11 +5207,25 @@ impl Interpreter {
                 let base = a as usize;
                 let arg_base = b as usize;
                 let argc = c as usize;
-                let mut vals = [Value::None, Value::None, Value::None];
-                for i in 0..argc.min(3) {
-                    vals[i] = self.reg_get(fi, (arg_base + i) as u32)?;
-                }
-                let spec = range_spec(&vals[..argc.min(3)], line)?;
+                // Only the registers actually supplied are read into
+                // sized storage (#153, same pattern as the call sites):
+                // argc above 3 keeps the former first-three behaviour.
+                let vals = match argc.min(3) {
+                    0 => SmallArgs::Empty,
+                    1 => SmallArgs::One(self.reg_get(fi, arg_base as u32)?),
+                    2 => {
+                        let first = self.reg_get(fi, arg_base as u32)?;
+                        let second = self.reg_get(fi, (arg_base + 1) as u32)?;
+                        SmallArgs::Two([first, second])
+                    }
+                    _ => {
+                        let first = self.reg_get(fi, arg_base as u32)?;
+                        let second = self.reg_get(fi, (arg_base + 1) as u32)?;
+                        let third = self.reg_get(fi, (arg_base + 2) as u32)?;
+                        SmallArgs::Three([first, second, third])
+                    }
+                };
+                let spec = range_spec(vals.as_slice(), line)?;
                 let frame = &mut self.vm_frames[fi];
                 // Working counters live only in the raw loop state
                 // (#143); no Value counters are written to the block.
@@ -5557,6 +5572,54 @@ impl Interpreter {
                         proto.capture_names.get(*idx as usize).map(|s| s.as_str()).unwrap_or("<capture>"),
                     )
                 }),
+        }
+    }
+
+    /// Evaluate positional argument sources in source order into
+    /// sized stack storage (#153): zero to four arguments initialise
+    /// exactly the supplied slots (no unused Value::None slots, no
+    /// heap allocation); more fall back to a Vec pre-sized to the
+    /// argument count. Evaluation order and error precedence are
+    /// unchanged: each source is read strictly left to right, and
+    /// on error the already-evaluated arguments drop as this helper
+    /// returns, exactly as the former stack array dropped then.
+    fn vm_small_args(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        arg_sources: &[ArgSource],
+        line: usize,
+    ) -> IResult<SmallArgs> {
+        match arg_sources.len() {
+            0 => Ok(SmallArgs::Empty),
+            1 => Ok(SmallArgs::One(
+                self.vm_arg_value(fi, proto, &arg_sources[0], line)?,
+            )),
+            2 => {
+                let first = self.vm_arg_value(fi, proto, &arg_sources[0], line)?;
+                let second = self.vm_arg_value(fi, proto, &arg_sources[1], line)?;
+                Ok(SmallArgs::Two([first, second]))
+            }
+            3 => {
+                let first = self.vm_arg_value(fi, proto, &arg_sources[0], line)?;
+                let second = self.vm_arg_value(fi, proto, &arg_sources[1], line)?;
+                let third = self.vm_arg_value(fi, proto, &arg_sources[2], line)?;
+                Ok(SmallArgs::Three([first, second, third]))
+            }
+            4 => {
+                let first = self.vm_arg_value(fi, proto, &arg_sources[0], line)?;
+                let second = self.vm_arg_value(fi, proto, &arg_sources[1], line)?;
+                let third = self.vm_arg_value(fi, proto, &arg_sources[2], line)?;
+                let fourth = self.vm_arg_value(fi, proto, &arg_sources[3], line)?;
+                Ok(SmallArgs::Four([first, second, third, fourth]))
+            }
+            _ => {
+                let mut values = Vec::with_capacity(arg_sources.len());
+                for arg in arg_sources {
+                    values.push(self.vm_arg_value(fi, proto, arg, line)?);
+                }
+                Ok(SmallArgs::Many(values))
+            }
         }
     }
 
@@ -6612,51 +6675,21 @@ impl Interpreter {
             let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
             return self.vm_sort_call(fi, proto, &meta.receiver, args, dest, line);
         }
-        // Stack-args slow path (#98): keywords-free calls with at most
+        // Stack-args slow path (#98, #153): keywords-free calls with at most
         // four arguments (the captured/imported/segmented and
-        // value-receiver shapes the fast paths above cannot take) evaluate into a
-        // stack array — the same pattern as that fast path and the
+        // value-receiver shapes the fast paths above cannot take) evaluate into
+        // sized stack storage — the same pattern as that fast path and the
         // OP_CALL small-arg paths — and dispatch on the slice, so no
         // `EvaluatedArgs` Vec materializes. Arguments are still
         // evaluated, in source order, before the receiver is resolved.
         // Keyword or larger calls keep the pre-sized `vm_collect_args`
         // fallback in `vm_method_call_inner`.
         if meta.keywords.is_empty() && meta.args.len() <= 4 {
-            let mut stack = [Value::None, Value::None, Value::None, Value::None];
-            for i in 0..meta.args.len() {
-                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
-            }
-            return self.vm_method_call_inner(fi, proto, meta, dest, line, &stack[..meta.args.len()], &[]);
+            let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+            return self.vm_method_call_inner(fi, proto, meta, dest, line, small_args.as_slice(), &[]);
         }
         let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
         self.vm_method_call_inner(fi, proto, meta, dest, line, &args.positional, &args.keywords)
-    }
-
-    /// Evaluate method arguments in source order into stack (up to
-    /// four) or heap storage owned by the caller (#144 fast paths).
-    fn vm_eval_method_args<'a>(
-        &mut self,
-        fi: usize,
-        proto: &Proto,
-        meta: &MethodMeta,
-        line: usize,
-        stack: &'a mut [Value; 4],
-        storage: &'a mut Option<Vec<Value>>,
-    ) -> IResult<&'a [Value]> {
-        let argc = meta.args.len();
-        if argc <= 4 {
-            for i in 0..argc {
-                stack[i] = self.vm_arg_value(fi, proto, &meta.args[i], line)?;
-            }
-            Ok(&stack[..argc])
-        } else {
-            let mut v = Vec::with_capacity(argc);
-            for arg in &meta.args {
-                v.push(self.vm_arg_value(fi, proto, arg, line)?);
-            }
-            *storage = Some(v);
-            Ok(storage.as_ref().expect("method args storage").as_slice())
-        }
     }
 
     /// Bare-local empty-segment fast path (#144): arguments are
@@ -6677,9 +6710,8 @@ impl Interpreter {
         let method = &meta.method;
         let id = meta.id;
         let is_copy = meta.flags.contains(MethodFlags::COPY);
-        let mut stack = [Value::None, Value::None, Value::None, Value::None];
-        let mut storage = None;
-        let args_slice = self.vm_eval_method_args(fi, proto, meta, line, &mut stack, &mut storage)?;
+        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+        let args_slice = small_args.as_slice();
         let (is_module, is_host, is_channel, is_cell, mutating) = {
             let Some(receiver) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) else {
                 let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
@@ -6757,9 +6789,8 @@ impl Interpreter {
             _ => unreachable!("global fast path requires a place receiver"),
         };
         let module_id = self.vm_frames[fi].module_id;
-        let mut stack = [Value::None, Value::None, Value::None, Value::None];
-        let mut storage = None;
-        let args_slice = self.vm_eval_method_args(fi, proto, meta, line, &mut stack, &mut storage)?;
+        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+        let args_slice = small_args.as_slice();
         let (is_module, is_host, is_channel, is_cell, mutating) = {
             // Post-argument recheck (#145 nuance, kept): the slot
             // mapping is stable, but if the name no longer maps to
