@@ -126,7 +126,7 @@ pub const OP_JUMP_IF_CMP: u8 = 98;      // a=cmp_branch_idx (fused compare + bra
 pub const OP_CALL_STATIC: u8 = 99;     // a=dest b=call_meta_idx (statically resolved builtin/import callee)
 pub const OP_TEST_PATTERN_JUMP: u8 = 100; // a=pattern_idx b=value_reg c=pattern_branch_idx (branch on mismatch)
 pub const OP_DEFAULT_CONST: u8 = 101;   // a=param_idx b=const_idx (bind constant default only if omitted)
-pub const OP_COMPOUND_GLOBAL: u8 = 102; // a=compound_global_meta_idx (global op= rhs in one dispatch)
+pub const OP_COMPOUND_GLOBAL: u8 = 102; // a=compound_global_meta_idx (fused global self-arithmetic in one dispatch, #155)
 pub const OP_GET_INDEX_CONST: u8 = 103; // a=dest b=obj c=const_idx
 pub const OP_GET_ATTR_PATH: u8 = 104;   // a=dest b=obj c=attr_path_meta_idx
 pub const OP_RETURN_CONST: u8 = 105;    // a=const_idx (return a constant literal value)
@@ -322,7 +322,20 @@ pub enum CmpRhs {
 #[derive(Debug, Clone, Copy)]
 pub enum GlobalRhs {
     Const(u32),
+    /// Already-evaluated temporary register (compound-assignment rhs
+    /// evaluated before this instruction); read errors use the
+    /// instruction line, exactly as the former temp read did.
     Reg(u16),
+    /// Deferred direct local-slot read (plain self-assignment with a
+    /// local rhs, fused #155); line is the binary expression line,
+    /// matching the former BINARY_SRC Reg-source error line.
+    DirectReg { reg: u16, line: u32 },
+    /// Deferred module-global read; line is the rhs variable line.
+    Global { slot: u16, line: u32 },
+    /// Deferred imported-binding read; line is the rhs variable line.
+    Import { name: u32, line: u32 },
+    /// Deferred capture read; line is the rhs variable line.
+    Capture { idx: u16, line: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +343,15 @@ pub struct CompoundGlobalMeta {
     pub slot: u16,
     pub op: BinaryOp,
     pub rhs: GlobalRhs,
+    /// Line for the undefined-old-value error: lhs variable line for
+    /// a plain self-assignment, statement line for a compound
+    /// assignment (identical to the former paths' errors, #155).
+    pub lhs_line: u32,
+    /// Evaluation order encoded at compile time (#155): true for
+    /// compound assignments (rhs evaluated first, as the former
+    /// temp-load path did), false for plain self-assignments
+    /// (lhs read first, as BINARY_SRC did).
+    pub rhs_first: bool,
 }
 
 #[derive(Debug, Clone)]
