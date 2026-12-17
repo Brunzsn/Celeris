@@ -2229,7 +2229,17 @@ impl Interpreter {
     }
 
     pub(in crate::interpreter) fn vm_task_runtime(&self, key: usize) -> Rc<RefCell<TaskRuntime>> {
-        self.tasks.get(&key).expect("registered task runtime").clone()
+        self.vm_task_runtime_opt(key).expect("registered task runtime")
+    }
+
+    /// Fetch a task's runtime handle by key: one hash lookup plus
+    /// one `Rc` clone. Hot scheduler paths fetch once per key per
+    /// operation and reuse the handle (#157) instead of repeating
+    /// `vm_task_runtime` lookups for every field they touch; the
+    /// `RefCell` borrow itself is still taken per phase (never held
+    /// across slice execution or reentrant calls).
+    pub(in crate::interpreter) fn vm_task_runtime_opt(&self, key: usize) -> Option<Rc<RefCell<TaskRuntime>>> {
+        self.tasks.get(&key).cloned()
     }
 
     pub(in crate::interpreter) fn vm_register_task(&mut self, handle: Value, kind: TaskKind, internal: bool) -> usize {
@@ -2239,6 +2249,7 @@ impl Interpreter {
             handle,
             state: TaskState::Unstarted,
             kind,
+            queued: false,
             frames: Vec::new(),
             owner: None,
             children: OwnedChildren::new(),
@@ -2300,14 +2311,32 @@ impl Interpreter {
     }
 
     pub(in crate::interpreter) fn vm_enqueue_task(&mut self, key: usize) {
-        if key == 0 || self.queued_tasks.contains(&key) {
+        if key == 0 {
             return;
         }
-        let completed = !matches!(self.tasks.get(&key), Some(runtime) if !matches!(runtime.borrow().state, TaskState::Completed));
-        if completed {
+        let Some(runtime) = self.vm_task_runtime_opt(key) else { return };
+        self.vm_enqueue_runtime(key, &runtime);
+    }
+
+    /// Enqueue `key` at the ready tail using an already-fetched
+    /// runtime handle (#157): ready-queue membership is the
+    /// runtime's `queued` flag, so dedup, the completed check, and
+    /// the flag set happen under one borrow with no registry lookup
+    /// and no parallel `HashSet`. Semantics are exactly the former
+    /// set-based gate: a task is pushed at most once while queued,
+    /// and missing/completed tasks are never queued. Callers must
+    /// not hold a borrow of this runtime across the call.
+    pub(in crate::interpreter) fn vm_enqueue_runtime(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>) {
+        if key == 0 {
             return;
         }
-        self.queued_tasks.insert(key);
+        {
+            let mut t = runtime.borrow_mut();
+            if t.queued || matches!(t.state, TaskState::Completed) {
+                return;
+            }
+            t.queued = true;
+        }
         self.ready_queue.push_back(key);
     }
 
@@ -2320,23 +2349,25 @@ impl Interpreter {
     /// Whether `key` has a pending cancellation request that is not
     /// masked by shielding (SPEC 6.7 delivery rule).
     fn vm_task_unmasked_pending(&self, key: usize) -> bool {
-        match self.tasks.get(&key) {
-            Some(runtime) => {
-                let t = runtime.borrow();
-                t.pending_cancelled && !t.shielded
-            }
+        match self.vm_task_runtime_opt(key) {
+            Some(runtime) => Self::vm_runtime_unmasked_pending(&runtime),
             None => false,
         }
     }
 
-    /// Whether the currently executing task has an unmasked pending
-    /// request (the VM safepoint / await-point test).
-    fn vm_current_unmasked_pending(&self) -> bool {
-        match self.current_task {
-            Some(key) => self.vm_task_unmasked_pending(key),
-            None => false,
-        }
+    /// Unmasked-pending test on an already-fetched runtime handle
+    /// (#157): same predicate as `vm_task_unmasked_pending` without
+    /// a registry lookup, for slice/await/channel paths that
+    /// already hold the task's `Rc`.
+    fn vm_runtime_unmasked_pending(runtime: &Rc<RefCell<TaskRuntime>>) -> bool {
+        let t = runtime.borrow();
+        t.pending_cancelled && !t.shielded
     }
+
+    // The former `vm_current_unmasked_pending` key-based helper is
+    // gone (#157): its only caller (await resumption in
+    // `vm_run_slice`) now reads the running task's pending state
+    // from the slice's already-fetched runtime handle.
 
     /// Cancellation-point check for a task (SPEC 6.7): raises the
     /// cancellation error when `key` has a pending request that is not
@@ -2382,27 +2413,27 @@ impl Interpreter {
     /// await. This is the hook a cancelled channel waiter or host
     /// operation uses to detach without consuming a message. Returns
     /// whether the task was woken.
-    pub(in crate::interpreter) fn vm_wake_cancelled_waiter(&mut self, key: usize) -> bool {
+    /// Wake a cancelled waiter using the cancel-tree walk's
+    /// already-fetched handle (#157): the walk fetched this task's
+    /// runtime to stamp the request and reuses it here. The host-op
+    /// screen, the await screen, the delivery preset, and the
+    /// requeue all share this handle (borrows still scoped per
+    /// phase). (The former key-based entry point had this walk as
+    /// its only caller.)
+    fn vm_wake_cancelled_waiter_rc(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>) -> bool {
         // Async host operation (SPEC 10.6): a task suspended on a pending
         // operation with an unmasked request is requeued so its next
         // slice cancels/drops the operation and resumes cancelled.
         // Shielded tasks keep their in-flight operation untouched.
-        let host_suspended = match self.tasks.get(&key) {
-            Some(runtime) => {
-                let t = runtime.borrow();
-                !matches!(t.state, TaskState::Completed) && t.pending_cancelled && !t.shielded && t.host_op.is_some()
-            }
-            None => false,
+        let host_suspended = {
+            let t = runtime.borrow();
+            !matches!(t.state, TaskState::Completed) && t.pending_cancelled && !t.shielded && t.host_op.is_some()
         };
         if host_suspended {
-            self.vm_enqueue_task(key);
+            self.vm_enqueue_runtime(key, runtime);
             return true;
         }
         let (target_key, line) = {
-            let runtime = match self.tasks.get(&key) {
-                Some(r) => r.clone(),
-                None => return false,
-            };
             let t = runtime.borrow();
             if matches!(t.state, TaskState::Completed) || !t.pending_cancelled || t.shielded {
                 return false;
@@ -2412,20 +2443,18 @@ impl Interpreter {
                 _ => return false,
             }
         };
-        let target_blocked = match self.tasks.get(&target_key) {
-            Some(runtime) => {
-                let t = runtime.borrow();
-                t.shielded || t.outcome.is_some() || matches!(t.state, TaskState::Completed)
-            }
-            None => true,
+        // One registry fetch for the target too; a missing target
+        // blocks the wake exactly as before.
+        let Some(target_runtime) = self.vm_task_runtime_opt(target_key) else { return false };
+        let target_blocked = {
+            let t = target_runtime.borrow();
+            t.shielded || t.outcome.is_some() || matches!(t.state, TaskState::Completed)
         };
         if target_blocked {
             return false;
         }
-        if let Some(runtime) = self.tasks.get(&target_key) {
-            runtime.borrow_mut().waiters.remove(key);
-        }
-        if let Some(runtime) = self.tasks.get(&key) {
+        target_runtime.borrow_mut().waiters.remove(key);
+        {
             let mut t = runtime.borrow_mut();
             if let Some(p) = &mut t.pending_await {
                 if p.target == target_key && p.delivery.is_none() {
@@ -2433,7 +2462,7 @@ impl Interpreter {
                 }
             }
         }
-        self.vm_enqueue_task(key);
+        self.vm_enqueue_runtime(key, runtime);
         true
     }
 
@@ -2449,12 +2478,12 @@ impl Interpreter {
     /// path cross-isolate cancellation takes: apply_external_cancel
     /// runs vm_cancel_task_tree, which reaches channel-waiting
     /// descendants here.
-    pub(in crate::interpreter) fn vm_cancel_channel_waiter(&mut self, key: usize) -> bool {
+    /// Cancel a channel waiter using the cancel-tree walk's
+    /// already-fetched handle (#157): one fetch shared by the
+    /// walk, the delivery store, and the requeue. (The former
+    /// key-based entry point had this walk as its only caller.)
+    fn vm_cancel_channel_waiter_rc(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>) -> bool {
         let token = {
-            let runtime = match self.tasks.get(&key) {
-                Some(r) => r.clone(),
-                None => return false,
-            };
             let t = runtime.borrow();
             if matches!(t.state, TaskState::Completed) || !t.pending_cancelled || t.shielded {
                 return false;
@@ -2466,17 +2495,17 @@ impl Interpreter {
         };
         match token.cancel() {
             UnregisterOutcome::Removed => {
-                self.vm_enqueue_task(key);
+                self.vm_enqueue_runtime(key, runtime);
                 true
             }
             UnregisterOutcome::AlreadyCompleted(outcome) => {
-                if let Some(runtime) = self.tasks.get(&key) {
+                {
                     let mut t = runtime.borrow_mut();
                     if t.channel_delivery.is_none() {
                         t.channel_delivery = Some(outcome);
                     }
                 }
-                self.vm_enqueue_task(key);
+                self.vm_enqueue_runtime(key, runtime);
                 true
             }
         }
@@ -2566,11 +2595,11 @@ impl Interpreter {
             if !seen.insert(key) {
                 continue;
             }
+            // Fetch this node's runtime once (#157): the stamp
+            // below, the unstarted completion, and the waiter/
+            // channel wake helpers all reuse this handle.
+            let Some(runtime) = self.vm_task_runtime_opt(key) else { continue };
             let (child_keys, unstarted, shielded, external_signal) = {
-                let runtime = match self.tasks.get(&key) {
-                    Some(r) => r.clone(),
-                    None => continue,
-                };
                 let mut t = runtime.borrow_mut();
                 if matches!(t.state, TaskState::Completed) {
                     continue;
@@ -2603,7 +2632,7 @@ impl Interpreter {
                 // defensive unstarted descendant): complete cancelled
                 // without running defaults or body. Completion also
                 // drives the owner's scope closing re-entrantly.
-                self.vm_complete_task(key, Err(Self::vm_cancelled_error(0)));
+                self.vm_complete_task_rc(key, &runtime, Err(Self::vm_cancelled_error(0)));
                 continue;
             }
             if unstarted && shielded {
@@ -2617,8 +2646,8 @@ impl Interpreter {
                 }
                 continue;
             }
-            self.vm_wake_cancelled_waiter(key);
-            self.vm_cancel_channel_waiter(key);
+            self.vm_wake_cancelled_waiter_rc(key, &runtime);
+            self.vm_cancel_channel_waiter_rc(key, &runtime);
             for child in child_keys.iter().rev() {
                 stack.push(*child);
             }
@@ -2637,20 +2666,34 @@ impl Interpreter {
         if owner_key == target_key {
             return;
         }
+        // Fetch each runtime once (#157); both keys are registered
+        // by every caller (current/owner task plus an ensured or
+        // freshly made target), as the former repeated
+        // `vm_task_runtime` calls required.
+        let owner = self.vm_task_runtime(owner_key);
+        let target = self.vm_task_runtime(target_key);
+        self.vm_attach_child_rc(owner_key, &owner, target_key, &target);
+    }
+
+    /// `vm_attach_child` on already-fetched runtime handles (#157):
+    /// await/adopt/spawn paths that hold both tasks' `Rc`s attach
+    /// without repeating the registry lookups. Borrows of owner and
+    /// target are scoped per phase exactly as in the key-based
+    /// entry point.
+    fn vm_attach_child_rc(&mut self, owner_key: usize, owner: &Rc<RefCell<TaskRuntime>>, target_key: usize, target: &Rc<RefCell<TaskRuntime>>) {
+        if owner_key == target_key {
+            return;
+        }
         // Attachment inheritance (SPEC 6.7): a child attached to a
         // shielded owner inherits the shielded state; a child attached
         // to an owner with a pending request records that request and,
         // unless shielded, completes cancelled at its first start
         // without running defaults or body (`cancel_at_start`).
-        let (owner_pending, owner_shielded) = match self.tasks.get(&owner_key) {
-            Some(runtime) => {
-                let o = runtime.borrow();
-                (o.pending_cancelled, o.shielded)
-            }
-            None => (false, false),
+        let (owner_pending, owner_shielded) = {
+            let o = owner.borrow();
+            (o.pending_cancelled, o.shielded)
         };
         {
-            let target = self.vm_task_runtime(target_key);
             let mut t = target.borrow_mut();
             if t.owner.is_some() {
                 return;
@@ -2678,7 +2721,6 @@ impl Interpreter {
             .entry(owner_key)
             .or_default()
             .insert(target_key);
-        let owner = self.vm_task_runtime(owner_key);
         let mut o = owner.borrow_mut();
         o.children.attach(target_key);
     }
@@ -2691,6 +2733,16 @@ impl Interpreter {
     /// A non-owner waiter has no entry here, so its await never clears
     /// the owner's obligation.
     fn vm_mark_observed(&mut self, owner_key: usize, target_key: usize) {
+        match self.vm_task_runtime_opt(owner_key) {
+            Some(runtime) => self.vm_mark_observed_rc(owner_key, &runtime, target_key),
+            None => {}
+        }
+    }
+
+    /// `vm_mark_observed` on the owner's already-fetched runtime
+    /// handle (#157): await/adopt/resumption paths hold the
+    /// awaiting task's `Rc` and observe through it directly.
+    fn vm_mark_observed_rc(&mut self, owner_key: usize, owner_runtime: &Rc<RefCell<TaskRuntime>>, target_key: usize) {
         // Indexed observe (#38): clearing the error and releasing a
         // completed entry is O(1). No whole-list retain is needed:
         // completed entries are only ever created with an error
@@ -2699,10 +2751,7 @@ impl Interpreter {
         // released at completion, so a completed entry with no
         // unobserved error never persists. The full-sweep prune
         // (prune_task_bookkeeping) remains the defensive guard.
-        let removed_completed = match self.tasks.get(&owner_key) {
-            Some(runtime) => runtime.borrow_mut().children.mark_observed(target_key),
-            None => false,
-        };
+        let removed_completed = owner_runtime.borrow_mut().children.mark_observed(target_key);
         if removed_completed {
             // Keep the per-owner incomplete-child set (#51 F1) in step
             // with the entry removal above (completed entries were
@@ -2717,11 +2766,19 @@ impl Interpreter {
     /// its frames/kind, wake waiters FIFO at the ready tail, record the
     /// outcome in the owner's bookkeeping, and let the owner close.
     pub(in crate::interpreter) fn vm_complete_task(&mut self, key: usize, outcome: Result<Value, RuntimeError>) {
+        let Some(runtime) = self.vm_task_runtime_opt(key) else { return };
+        self.vm_complete_task_rc(key, &runtime, outcome);
+    }
+
+    /// `vm_complete_task` on an already-fetched runtime handle
+    /// (#157): the yield-now adoption paths in await/adopt already
+    /// hold the target's `Rc` and complete it without a second
+    /// registry lookup. The completing task's `queued` flag is
+    /// deliberately left as-is: a stale ready-queue entry for a
+    /// completed task is skipped at pop time (its flag is cleared
+    /// there), exactly as the former queued-set entry behaved.
+    fn vm_complete_task_rc(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>, outcome: Result<Value, RuntimeError>) {
         let (owner, waiters, frames, pending_host_op) = {
-            let runtime = match self.tasks.get(&key) {
-                Some(r) => r.clone(),
-                None => return,
-            };
             let mut t = runtime.borrow_mut();
             if matches!(t.state, TaskState::Completed) {
                 return;
@@ -2765,6 +2822,10 @@ impl Interpreter {
             self.vm_unregister_host_waker(&pending.waker);
             drop(pending);
         }
+        // Retained for the progress-close below (#157): the
+        // owner's handle is fetched once for the completion record
+        // and reused for its scope-close progression.
+        let mut owner_runtime: Option<Rc<RefCell<TaskRuntime>>> = None;
         if let Some(owner_key) = owner {
             // The completed child is no longer incomplete for its
             // owner (#51 F1), whether the entry below is removed or
@@ -2772,7 +2833,8 @@ impl Interpreter {
             if let Some(set) = self.incomplete_owned_children.get_mut(&owner_key) {
                 set.remove(&key);
             }
-            if let Some(runtime) = self.tasks.get(&owner_key).cloned() {
+            owner_runtime = self.vm_task_runtime_opt(owner_key);
+            if let Some(runtime) = &owner_runtime {
                 let mut o = runtime.borrow_mut();
                 // Indexed completion (#38): O(1) by child key, no
                 // position scan or Vec removal shift. The owner
@@ -2795,7 +2857,8 @@ impl Interpreter {
         let waiters = waiters.into_ordered_vec();
         for waiter in &waiters {
             let mut wake = false;
-            if let Some(runtime) = self.tasks.get(waiter).cloned() {
+            let waiter_runtime = self.vm_task_runtime_opt(*waiter);
+            if let Some(runtime) = &waiter_runtime {
                 let mut t = runtime.borrow_mut();
                 if let Some(p) = &mut t.pending_await {
                     if p.target == key && p.delivery.is_none() {
@@ -2805,7 +2868,11 @@ impl Interpreter {
                 }
             }
             if wake {
-                self.vm_enqueue_task(*waiter);
+                // Reuse the waiter's already-fetched handle for the
+                // requeue (#157): no second lookup per woken waiter.
+                if let Some(runtime) = &waiter_runtime {
+                    self.vm_enqueue_runtime(*waiter, runtime);
+                }
             }
         }
         if let Some(owner_key) = owner {
@@ -2813,7 +2880,10 @@ impl Interpreter {
             // delivers this outcome at resumption (vm_run_slice), not
             // here at completion time, so a delivery trumped by a
             // pending cancellation does not falsely observe it.
-            self.vm_progress_close(owner_key);
+            match &owner_runtime {
+                Some(runtime) => self.vm_progress_close_rc(owner_key, runtime),
+                None => self.vm_progress_close(owner_key),
+            }
         }
         // Safepoint (SPEC 10.7): task completion may have made cycles
         // unreachable (frames/outcomes released above).
@@ -2839,6 +2909,14 @@ impl Interpreter {
     /// - Unawaited child cancellations and successful results never
     ///   fail the owner (their bookkeeping was released at completion).
     fn vm_progress_close(&mut self, key: usize) {
+        let Some(runtime) = self.vm_task_runtime_opt(key) else { return };
+        self.vm_progress_close_rc(key, &runtime);
+    }
+
+    /// `vm_progress_close` on an already-fetched runtime handle
+    /// (#157): the drive loop (popped task) and task completion
+    /// (owner) already hold the closing task's `Rc`.
+    fn vm_progress_close_rc(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>) {
         // Snapshot the closing state, and record that closing has begun.
         // This runs on every child completion, so it must not scan or
         // collect the children list (#38): "any live children?" is
@@ -2848,11 +2926,11 @@ impl Interpreter {
         // this snapshot and that collection (only the close_final
         // freeze write), so the deferred list is the same list the
         // former upfront snapshot produced.
+        // The whole close progression reuses the one handle above
+        // (#157): snapshot, freeze write, teardown list, and the
+        // post-teardown recheck (still borrowing per phase, never
+        // across a cancel walk).
         let (body, has_live, frozen, cancelled_during_close) = {
-            let runtime = match self.tasks.get(&key) {
-                Some(r) => r.clone(),
-                None => return,
-            };
             let mut t = runtime.borrow_mut();
             if matches!(t.state, TaskState::Completed) {
                 return;
@@ -2877,13 +2955,9 @@ impl Interpreter {
                 let decided = match &body {
                     Err(err) => Some(err.clone()),
                     Ok(_) if cancelled_during_close => Some(Self::vm_cancelled_error(0)),
-                    Ok(_) => {
-                        let runtime = self.vm_task_runtime(key);
-                        runtime.borrow().children.first_unobserved_error()
-                    }
+                    Ok(_) => runtime.borrow().children.first_unobserved_error()
                 };
                 if let Some(err) = &decided {
-                    let runtime = self.vm_task_runtime(key);
                     let mut t = runtime.borrow_mut();
                     if matches!(t.state, TaskState::Completed) {
                         return;
@@ -2900,17 +2974,13 @@ impl Interpreter {
             // (idempotent), then wait for all of them to finish.
             // Collecting the live list is this path's inherent work:
             // each listed child is visited by the cancel walk.
-            let live = {
-                let runtime = self.vm_task_runtime(key);
-                runtime.borrow().children.incomplete_keys()
-            };
+            let live = runtime.borrow().children.incomplete_keys();
             for child in &live {
                 self.vm_cancel_task_tree(*child);
             }
             // A synchronous unstarted-child completion above may have
             // re-entered and already completed this task.
             let (completed, still_live) = {
-                let runtime = self.vm_task_runtime(key);
                 let t = runtime.borrow();
                 (
                     matches!(t.state, TaskState::Completed),
@@ -2920,7 +2990,7 @@ impl Interpreter {
             if completed || still_live {
                 return;
             }
-            self.vm_complete_task(key, Err(err));
+            self.vm_complete_task_rc(key, runtime, Err(err));
             return;
         }
         // Normal waiting: live children keep the scope open.
@@ -2928,8 +2998,8 @@ impl Interpreter {
             return;
         }
         match body {
-            Ok(value) => self.vm_complete_task(key, Ok(value)),
-            Err(err) => self.vm_complete_task(key, Err(err)),
+            Ok(value) => self.vm_complete_task_rc(key, runtime, Ok(value)),
+            Err(err) => self.vm_complete_task_rc(key, runtime, Err(err)),
         }
     }
 
@@ -2945,7 +3015,7 @@ impl Interpreter {
         }
     }
 
-    fn vm_run_slice(&mut self, key: usize) {
+    fn vm_run_slice(&mut self, key: usize, task_runtime: &Rc<RefCell<TaskRuntime>>) {
         enum Start {
             Frames,
             Init(ModuleInitProgress),
@@ -2960,11 +3030,11 @@ impl Interpreter {
             ChannelReceive { channel: Arc<ChannelShared>, line: usize },
             ChannelWait,
         }
-        let runtime = match self.tasks.get(&key) {
-            Some(r) => r.clone(),
-            None => return,
-        };
-        let (start, saved_frames, pending, cancel_at_start) = {
+        // The drive loop fetched this handle once for the popped
+        // key (#157); clone the Rc (no registry lookup) and reuse
+        // it for every phase of this slice.
+        let runtime = task_runtime.clone();
+        let (start, mut saved_frames, pending, cancel_at_start) = {
             let mut t = runtime.borrow_mut();
             if matches!(t.state, TaskState::Completed) {
                 return;
@@ -2998,8 +3068,11 @@ impl Interpreter {
                 t.cancel_at_start = false;
                 match std::mem::replace(&mut t.kind, TaskKind::Orphan) {
                     TaskKind::VmFrame(frame) => {
-                        t.frames = vec![frame];
-                        (Start::Frames, std::mem::take(&mut t.frames), pending, cancel_at_start)
+                        // `t.frames` is known empty in this branch, so
+                        // the bound frame moves straight into the
+                        // saved-frames buffer (formerly stored into
+                        // `t.frames` and immediately taken back out).
+                        (Start::Frames, vec![frame], pending, cancel_at_start)
                     }
                     TaskKind::HostOp(start) => (Start::HostOp(start), Vec::new(), pending, cancel_at_start),
                     TaskKind::Invoke { callable, args } => {
@@ -3050,7 +3123,7 @@ impl Interpreter {
             return;
         }
         if let Start::ChannelSend { channel, value, line } = start {
-            match self.vm_execute_channel_send(key, &channel, value, line) {
+            match self.vm_execute_channel_send(&runtime, &channel, value, line) {
                 ChannelStart::Immediate(result) => {
                     runtime.borrow_mut().body_outcome = Some(result);
                 }
@@ -3059,7 +3132,7 @@ impl Interpreter {
                     let completed = token.is_completed();
                     runtime.borrow_mut().channel_wait = Some(ChannelWait { token, line, send: true, channel });
                     if completed {
-                        self.vm_enqueue_task(key);
+                        self.vm_enqueue_runtime(key, &runtime);
                     }
                 }
             }
@@ -3067,7 +3140,7 @@ impl Interpreter {
             return;
         }
         if let Start::ChannelReceive { channel, line } = start {
-            match self.vm_execute_channel_receive(key, &channel, line) {
+            match self.vm_execute_channel_receive(&runtime, &channel, line) {
                 ChannelStart::Immediate(result) => {
                     runtime.borrow_mut().body_outcome = Some(result);
                 }
@@ -3076,7 +3149,7 @@ impl Interpreter {
                     let completed = token.is_completed();
                     runtime.borrow_mut().channel_wait = Some(ChannelWait { token, line, send: false, channel });
                     if completed {
-                        self.vm_enqueue_task(key);
+                        self.vm_enqueue_runtime(key, &runtime);
                     }
                 }
             }
@@ -3111,7 +3184,9 @@ impl Interpreter {
         let prev_current = self.current_task.replace(key);
         let base = self.vm_frames.len();
         let prev_base = self.active_slice_base.replace(base);
-        for frame in saved_frames {
+        // Drain (not consume) so the saved-frames buffer survives
+        // empty below and can be reused for the move back (#157).
+        for frame in saved_frames.drain(..) {
             self.vm_frames.push(frame);
         }
         let mut delivery_error: Option<RuntimeError> = None;
@@ -3130,16 +3205,19 @@ impl Interpreter {
             // (which stays cached on the target handle). Awaiting a
             // shielded target is not interrupting; the waiter's pending
             // request applies at its next point after that await.
-            let trumped = self.vm_current_unmasked_pending() && !target_shielded;
+            // The running task is this slice's task, whose handle
+            // is already in hand (#157); read its pending state
+            // directly instead of a registry lookup by current key.
+            let trumped = Self::vm_runtime_unmasked_pending(&runtime) && !target_shielded;
             if p.adopt {
                 adopt_result = Some(match &p.delivery {
                     _ if trumped => SliceResult::Failed(Self::vm_cancelled_error(p.line)),
                     Some(Ok(value)) => {
-                        self.vm_mark_observed(key, p.target);
+                        self.vm_mark_observed_rc(key, &runtime, p.target);
                         SliceResult::Finished(value.clone())
                     }
                     Some(Err(err)) => {
-                        self.vm_mark_observed(key, p.target);
+                        self.vm_mark_observed_rc(key, &runtime, p.target);
                         SliceResult::Failed(err.clone())
                     }
                     None => SliceResult::Failed(err_kind(0, "task", "internal error: adoption resumed without delivery")),
@@ -3149,12 +3227,12 @@ impl Interpreter {
             } else {
                 match &p.delivery {
                     Some(Ok(value)) => {
-                        self.vm_mark_observed(key, p.target);
+                        self.vm_mark_observed_rc(key, &runtime, p.target);
                         let fi = base + p.frame_pos;
                         self.reg_set(fi, p.dest as u32, value.clone());
                     }
                     Some(Err(err)) => {
-                        self.vm_mark_observed(key, p.target);
+                        self.vm_mark_observed_rc(key, &runtime, p.target);
                         delivery_error = Some(err.clone());
                     }
                     None => {}
@@ -3210,15 +3288,22 @@ impl Interpreter {
                 }
             }
             Start::AwaitTask(target) => self.vm_adopt_invocation_result(key, &target),
-            Start::HostOp(start) => self.vm_run_host_op_start(key, start),
-            Start::HostOpResume => self.vm_poll_host_op(key),
+            Start::HostOp(start) => self.vm_run_host_op_start(key, &runtime, start),
+            Start::HostOpResume => self.vm_poll_host_op(&runtime),
             Start::Adopt => unreachable!("adoption resumption handled above"),
             Start::Instant(_) => unreachable!("instant starts returned above"),
             Start::External => unreachable!("external starts returned above"),
             Start::ChannelSend { .. } | Start::ChannelReceive { .. } | Start::ChannelWait => unreachable!("channel starts handled above"),
             }
         };
-        let mut remaining: Option<Vec<Frame>> = Some(self.vm_frames.drain(base..).collect());
+        // Move the slice segment back out of the VM stack (#157):
+        // extend the drained saved-frames buffer (whose capacity
+        // came from the task's own frames Vec) instead of collecting
+        // the segment into a fresh Vec each slice. When suspended,
+        // that buffer becomes the task's frames again; otherwise the
+        // body outcome is stored first and the frames are recycled
+        // after, in exactly the former order.
+        saved_frames.extend(self.vm_frames.drain(base..));
         self.current_task = prev_current;
         self.active_slice_base = prev_base;
         let body_outcome = match &result {
@@ -3229,15 +3314,13 @@ impl Interpreter {
         {
             let mut t = runtime.borrow_mut();
             if matches!(result, SliceResult::Suspended) {
-                t.frames = remaining.take().expect("suspended frames");
+                t.frames = std::mem::take(&mut saved_frames);
             } else if let Some(outcome) = body_outcome {
                 t.body_outcome = Some(outcome);
             }
         }
-        if let Some(frames) = remaining {
-            for frame in frames {
-                self.vm_recycle_frame(frame);
-            }
+        for frame in saved_frames {
+            self.vm_recycle_frame(frame);
         }
         if matches!(&result, SliceResult::Suspended) {
             // Safepoint (SPEC 10.7): await suspension. The suspended
@@ -3260,20 +3343,17 @@ impl Interpreter {
     /// engine-neutral `HostOpContext` (no way back into the engine).
     /// An unmasked pending cancellation is delivered here: cancel,
     /// unregister, drop, resume cancelled. Shielded tasks poll normally.
-    fn vm_poll_host_op(&mut self, key: usize) -> SliceResult {
-        let pending = {
-            let runtime = match self.tasks.get(&key) {
-                Some(r) => r.clone(),
-                None => return SliceResult::Failed(err_kind(0, "task", "internal error: host-operation task vanished")),
-            };
-            runtime.borrow_mut().host_op.take()
-        };
+    fn vm_poll_host_op(&mut self, runtime: &Rc<RefCell<TaskRuntime>>) -> SliceResult {
+        // The caller fetched this task's handle once (#157); the
+        // operation is still taken out before any poll so no borrow
+        // is held across it.
+        let pending = runtime.borrow_mut().host_op.take();
         let Some(mut pending) = pending else {
             return SliceResult::Failed(err_kind(0, "task", "internal error: host-operation task resumed without a pending operation"));
         };
         let line = pending.line;
         self.apply_external_cancel();
-        if self.vm_task_unmasked_pending(key) {
+        if Self::vm_runtime_unmasked_pending(runtime) {
             pending.op.cancel();
             self.vm_unregister_host_waker(&pending.waker);
             drop(pending);
@@ -3294,7 +3374,7 @@ impl Interpreter {
                 SliceResult::Failed(host_err(line, &e))
             }
             Poll::Pending => {
-                self.vm_task_runtime(key).borrow_mut().host_op = Some(pending);
+                runtime.borrow_mut().host_op = Some(pending);
                 SliceResult::Suspended
             }
         }
@@ -3305,13 +3385,13 @@ impl Interpreter {
     /// the producer once with a normal `HostContext` (it may call back
     /// into script while no runtime borrow is held), then complete on a
     /// ready result or attach the pending operation and poll it once.
-    fn vm_run_host_op_start(&mut self, key: usize, start: HostOpStart) -> SliceResult {
+    fn vm_run_host_op_start(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>, start: HostOpStart) -> SliceResult {
         let line = match &start {
             HostOpStart::Native { line, .. } => *line,
             HostOpStart::HostMethod { line, .. } => *line,
         };
         self.apply_external_cancel();
-        if self.vm_task_unmasked_pending(key) {
+        if Self::vm_runtime_unmasked_pending(runtime) {
             return SliceResult::Failed(Self::vm_cancelled_error(line));
         }
         let started = match &start {
@@ -3339,7 +3419,7 @@ impl Interpreter {
             Ok(AsyncNativeStart::Ready(Err(e))) => SliceResult::Failed(host_err(line, &e)),
             Ok(AsyncNativeStart::Pending(op)) => {
                 self.apply_external_cancel();
-                if self.vm_task_unmasked_pending(key) {
+                if Self::vm_runtime_unmasked_pending(runtime) {
                     let mut op = op;
                     op.cancel();
                     drop(op);
@@ -3359,8 +3439,8 @@ impl Interpreter {
                     external_queue.notify_all();
                 });
                 let pending = PendingHostOp { op, waker, generation, line };
-                self.vm_task_runtime(key).borrow_mut().host_op = Some(pending);
-                self.vm_poll_host_op(key)
+                runtime.borrow_mut().host_op = Some(pending);
+                self.vm_poll_host_op(runtime)
             }
         }
     }
@@ -3370,16 +3450,16 @@ impl Interpreter {
     /// ignored, and each task is enqueued at most once.
     fn vm_drain_host_wakes(&mut self) {
         for (key, generation) in self.host_wakes.take_all() {
-            let valid = match self.tasks.get(&key) {
-                Some(runtime) => {
-                    let t = runtime.borrow();
-                    !matches!(t.state, TaskState::Completed)
-                        && t.host_op.as_ref().map(|p| p.generation == generation).unwrap_or(false)
-                }
-                None => false,
+            // One fetch per wake (#157): the generation/state check
+            // and the requeue share the woken task's handle.
+            let Some(runtime) = self.vm_task_runtime_opt(key) else { continue };
+            let valid = {
+                let t = runtime.borrow();
+                !matches!(t.state, TaskState::Completed)
+                    && t.host_op.as_ref().map(|p| p.generation == generation).unwrap_or(false)
             };
             if valid {
-                self.vm_enqueue_task(key);
+                self.vm_enqueue_runtime(key, &runtime);
             }
         }
     }
@@ -3407,33 +3487,40 @@ impl Interpreter {
         }
         self.vm_ensure_task(target);
         self.apply_external_cancel();
-        let outcome = self.vm_task_runtime(target_key).borrow().outcome.clone();
+        // Fetch each runtime once, after the external-cancel
+        // application (#157), and snapshot every target field this
+        // operation needs under a single borrow. No task runs
+        // between this snapshot and the actions below (the pending
+        // check is read-only), so the snapshot substitutes exactly
+        // for the former repeated lookups.
+        let target_runtime = self.vm_task_runtime(target_key);
+        let invoker_runtime = self.vm_task_runtime(key);
+        let (outcome, target_shielded, target_unstarted, is_yield, has_owner) = {
+            let t = target_runtime.borrow();
+            let unstarted = matches!(t.state, TaskState::Unstarted);
+            (
+                t.outcome.clone(),
+                t.shielded,
+                unstarted,
+                unstarted && matches!(t.kind, TaskKind::YieldNow) && t.owner.is_none(),
+                t.owner.is_some(),
+            )
+        };
         if let Some(outcome) = outcome {
-            self.vm_mark_observed(key, target_key);
+            self.vm_mark_observed_rc(key, &invoker_runtime, target_key);
             return match outcome {
                 Ok(value) => SliceResult::Finished(value),
                 Err(err) => SliceResult::Failed(err),
             };
         }
-        let (target_shielded, target_unstarted, is_yield) = {
-            let runtime = self.vm_task_runtime(target_key);
-            let t = runtime.borrow();
-            let unstarted = matches!(t.state, TaskState::Unstarted);
-            (
-                t.shielded,
-                unstarted,
-                unstarted && matches!(t.kind, TaskKind::YieldNow) && t.owner.is_none(),
-            )
-        };
-        if !target_shielded && self.vm_task_unmasked_pending(key) {
+        if !target_shielded && Self::vm_runtime_unmasked_pending(&invoker_runtime) {
             return SliceResult::Failed(Self::vm_cancelled_error(0));
         }
         if is_yield {
-            self.vm_attach_child(key, target_key);
-            self.vm_complete_task(target_key, Ok(Value::None));
+            self.vm_attach_child_rc(key, &invoker_runtime, target_key, &target_runtime);
+            self.vm_complete_task_rc(target_key, &target_runtime, Ok(Value::None));
             {
-                let runtime = self.vm_task_runtime(key);
-                let mut t = runtime.borrow_mut();
+                let mut t = invoker_runtime.borrow_mut();
                 t.pending_await = Some(PendingAwait {
                     target: target_key,
                     target_shielded,
@@ -3444,29 +3531,19 @@ impl Interpreter {
                     line: 0,
                 });
             }
-            self.vm_enqueue_task(key);
+            self.vm_enqueue_runtime(key, &invoker_runtime);
             return SliceResult::Suspended;
         }
-        let has_owner = self.vm_task_runtime(target_key).borrow().owner.is_some();
         if !has_owner {
-            self.vm_attach_child(key, target_key);
+            self.vm_attach_child_rc(key, &invoker_runtime, target_key, &target_runtime);
         }
         if target_unstarted {
-            {
-                let runtime = self.vm_task_runtime(target_key);
-                let mut t = runtime.borrow_mut();
-                t.state = TaskState::Running;
-            }
-            self.vm_enqueue_task(target_key);
+            target_runtime.borrow_mut().state = TaskState::Running;
+            self.vm_enqueue_runtime(target_key, &target_runtime);
         }
+        target_runtime.borrow_mut().waiters.register(key);
         {
-            let runtime = self.vm_task_runtime(target_key);
-            let mut t = runtime.borrow_mut();
-            t.waiters.register(key);
-        }
-        {
-            let runtime = self.vm_task_runtime(key);
-            let mut t = runtime.borrow_mut();
+            let mut t = invoker_runtime.borrow_mut();
             t.pending_await = Some(PendingAwait {
                 target: target_key,
                 target_shielded,
@@ -3532,6 +3609,16 @@ impl Interpreter {
             return Err(err_kind(0, "task", "internal error: nested scheduler drive"));
         }
         self.driving = true;
+        // Fetch the root runtime once for the whole drive (#157):
+        // the per-iteration completion check borrows this handle
+        // instead of re-looking the root key up in the registry on
+        // every loop turn. The root cannot be evicted from the
+        // registry while driving (every caller holds its handle and
+        // the collector forces running/queued/current tasks live),
+        // so a missing fetch here stays missing exactly as the
+        // former per-iteration lookup behaved. The outcome itself
+        // is still cloned only once, at completion.
+        let root_runtime = self.vm_task_runtime_opt(root_key);
         let mut final_outcome: Option<Result<Value, RuntimeError>> = None;
         while final_outcome.is_none() {
             // Snapshot the insertion-queue generation *before*
@@ -3544,7 +3631,7 @@ impl Interpreter {
             // Cross-thread cancellation of this isolate's root (when
             // running as a spawned child) applies before each slice.
             self.apply_external_cancel();
-            let root_done = self.tasks.get(&root_key).map(|r| {
+            let root_done = root_runtime.as_ref().map(|r| {
                 let t = r.borrow();
                 match (&t.state, &t.outcome) {
                     (TaskState::Completed, Some(outcome)) => Some(outcome.clone()),
@@ -3582,15 +3669,20 @@ impl Interpreter {
                 break;
             }
             let key = self.ready_queue.pop_front().expect("ready queue checked non-empty");
-            self.queued_tasks.remove(&key);
-            let completed = matches!(self.tasks.get(&key), Some(r) if matches!(r.borrow().state, TaskState::Completed));
-            if completed {
+            // One fetch for the popped key (#157): clear its queued
+            // flag before running (the former queued-set removal, so
+            // the slice may requeue itself), skip completed/missing
+            // tasks, and hand the same handle to the slice and the
+            // body-outcome check below.
+            let Some(runtime) = self.vm_task_runtime_opt(key) else { continue };
+            runtime.borrow_mut().queued = false;
+            if matches!(runtime.borrow().state, TaskState::Completed) {
                 continue;
             }
-            self.vm_run_slice(key);
-            let has_body = matches!(self.tasks.get(&key), Some(r) if r.borrow().body_outcome.is_some());
+            self.vm_run_slice(key, &runtime);
+            let has_body = runtime.borrow().body_outcome.is_some();
             if has_body {
-                self.vm_progress_close(key);
+                self.vm_progress_close_rc(key, &runtime);
             }
         }
         self.driving = false;
@@ -3609,10 +3701,10 @@ impl Interpreter {
         let key = Self::vm_task_key_of(&handle);
         {
             let runtime = self.vm_task_runtime(key);
-            let mut t = runtime.borrow_mut();
-            t.init = Some(ModuleInitProgress { loaded, loaded_by_id, steps, pos: 0, frame_started: false, result: Value::None });
+            runtime.borrow_mut().init = Some(ModuleInitProgress { loaded, loaded_by_id, steps, pos: 0, frame_started: false, result: Value::None });
+            // Reuse the just-fetched handle for the enqueue (#157).
+            self.vm_enqueue_runtime(key, &runtime);
         }
-        self.vm_enqueue_task(key);
         self.vm_drive_scheduler(key)
     }
 
@@ -3687,29 +3779,50 @@ impl Interpreter {
         }
         self.vm_ensure_task(target);
         self.apply_external_cancel();
+        // Fetch target and current runtimes once, after ensure +
+        // external-cancel application (#157), and snapshot every
+        // target field under one borrow. No task runs between this
+        // snapshot and the registration actions below (the current
+        // task's pending check is read-only), so the snapshot
+        // substitutes exactly for the former repeated lookups of
+        // outcome/shielded/owner on the target and pending/shielded
+        // on the current task.
+        let target_runtime = self.vm_task_runtime(target_key);
+        let current_runtime = self.vm_task_runtime_opt(current_key);
         enum Screen {
             Completed(Result<Value, RuntimeError>),
             YieldDirect,
             Incomplete { unstarted: bool },
         }
-        let screen = {
-            let runtime = self.vm_task_runtime(target_key);
-            let t = runtime.borrow();
-            if let Some(outcome) = &t.outcome {
+        let (screen, target_shielded, target_has_owner) = {
+            let t = target_runtime.borrow();
+            let unstarted = matches!(t.state, TaskState::Unstarted);
+            let screen = if let Some(outcome) = &t.outcome {
                 Screen::Completed(outcome.clone())
-            } else if matches!(t.state, TaskState::Unstarted) && matches!(t.kind, TaskKind::YieldNow) && t.owner.is_none() {
+            } else if unstarted && matches!(t.kind, TaskKind::YieldNow) && t.owner.is_none() {
                 Screen::YieldDirect
             } else {
-                Screen::Incomplete { unstarted: matches!(t.state, TaskState::Unstarted) }
-            }
+                Screen::Incomplete { unstarted }
+            };
+            (screen, t.shielded, t.owner.is_some())
         };
-        let target_shielded = self.vm_task_runtime(target_key).borrow().shielded;
         if !matches!(screen, Screen::Completed(_)) && !target_shielded {
-            self.vm_check_task_cancelled(current_key, line)?;
+            // The vm_check_task_cancelled test on the current task,
+            // read from its already-fetched handle (a missing current
+            // runtime -- unreachable for a running task -- reads as
+            // not pending, as the key-based check did).
+            if let Some(current) = &current_runtime {
+                if Self::vm_runtime_unmasked_pending(current) {
+                    return Err(Self::vm_cancelled_error(line));
+                }
+            }
         }
         match screen {
             Screen::Completed(outcome) => {
-                self.vm_mark_observed(current_key, target_key);
+                match &current_runtime {
+                    Some(current) => self.vm_mark_observed_rc(current_key, current, target_key),
+                    None => self.vm_mark_observed(current_key, target_key),
+                }
                 match outcome {
                     Ok(value) => {
                         self.reg_set(fi, dest as u32, value);
@@ -3719,37 +3832,30 @@ impl Interpreter {
                 }
             }
             Screen::YieldDirect => {
-                self.vm_attach_child(current_key, target_key);
-                self.vm_complete_task(target_key, Ok(Value::None));
+                // Suspend paths require the current runtime (the
+                // former code fetched it with vm_task_runtime here).
+                let current_runtime = current_runtime.expect("registered task runtime");
+                self.vm_attach_child_rc(current_key, &current_runtime, target_key, &target_runtime);
+                self.vm_complete_task_rc(target_key, &target_runtime, Ok(Value::None));
                 {
-                    let runtime = self.vm_task_runtime(current_key);
-                    let mut t = runtime.borrow_mut();
+                    let mut t = current_runtime.borrow_mut();
                     t.pending_await = Some(PendingAwait { target: target_key, target_shielded, frame_pos, dest, delivery: Some(Ok(Value::None)), adopt: false, line });
                 }
-                self.vm_enqueue_task(current_key);
+                self.vm_enqueue_runtime(current_key, &current_runtime);
                 Ok(Step::Suspended)
             }
             Screen::Incomplete { unstarted } => {
-                let has_owner = self.vm_task_runtime(target_key).borrow().owner.is_some();
-                if !has_owner {
-                    self.vm_attach_child(current_key, target_key);
+                let current_runtime = current_runtime.expect("registered task runtime");
+                if !target_has_owner {
+                    self.vm_attach_child_rc(current_key, &current_runtime, target_key, &target_runtime);
                 }
                 if unstarted {
-                    {
-                        let runtime = self.vm_task_runtime(target_key);
-                        let mut t = runtime.borrow_mut();
-                        t.state = TaskState::Running;
-                    }
-                    self.vm_enqueue_task(target_key);
+                    target_runtime.borrow_mut().state = TaskState::Running;
+                    self.vm_enqueue_runtime(target_key, &target_runtime);
                 }
+                target_runtime.borrow_mut().waiters.register(current_key);
                 {
-                    let runtime = self.vm_task_runtime(target_key);
-                    let mut t = runtime.borrow_mut();
-                    t.waiters.register(current_key);
-                }
-                {
-                    let runtime = self.vm_task_runtime(current_key);
-                    let mut t = runtime.borrow_mut();
+                    let mut t = current_runtime.borrow_mut();
                     t.pending_await = Some(PendingAwait { target: target_key, target_shielded, frame_pos, dest, delivery: None, adopt: false, line });
                 }
                 Ok(Step::Suspended)
@@ -3762,9 +3868,12 @@ impl Interpreter {
     /// committed, or enqueued; the value is transferred into a core
     /// snapshot (every send, even within one isolate); then the
     /// atomic registration commits, closes, or suspends FIFO.
-    fn vm_execute_channel_send(&mut self, key: usize, channel: &Arc<ChannelShared>, value: Value, line: usize) -> ChannelStart {
+    fn vm_execute_channel_send(&mut self, runtime: &Rc<RefCell<TaskRuntime>>, channel: &Arc<ChannelShared>, value: Value, line: usize) -> ChannelStart {
+        // Cancellation checks read the caller's already-fetched
+        // handle (#157), re-read after each external-cancel
+        // application exactly as the key-based checks did.
         self.apply_external_cancel();
-        if self.vm_task_unmasked_pending(key) {
+        if Self::vm_runtime_unmasked_pending(runtime) {
             return ChannelStart::Immediate(Err(Self::vm_cancelled_error(line)));
         }
         let resolver = super::super::ChannelTransferResolver::for_build(self.id);
@@ -3778,7 +3887,7 @@ impl Interpreter {
             self.channel_graph().register(&target);
         }
         self.apply_external_cancel();
-        let cancelled = self.vm_task_unmasked_pending(key);
+        let cancelled = Self::vm_runtime_unmasked_pending(runtime);
         match channel.try_send(snapshot, cancelled) {
             Ok(TrySend::Committed) => ChannelStart::Immediate(Ok(Value::None)),
             Ok(TrySend::Waiting(token)) => ChannelStart::Waiting(token),
@@ -3800,9 +3909,9 @@ impl Interpreter {
     /// already-materialized graph; a cross-isolate race that pops
     /// a different snapshot falls back to materializing the popped
     /// one, front-requeueing it on failure.
-    fn vm_execute_channel_receive(&mut self, key: usize, channel: &Arc<ChannelShared>, line: usize) -> ChannelStart {
+    fn vm_execute_channel_receive(&mut self, runtime: &Rc<RefCell<TaskRuntime>>, channel: &Arc<ChannelShared>, line: usize) -> ChannelStart {
         self.apply_external_cancel();
-        if self.vm_task_unmasked_pending(key) {
+        if Self::vm_runtime_unmasked_pending(runtime) {
             return ChannelStart::Immediate(Err(Self::vm_cancelled_error(line)));
         }
         let mut peek_materialized: Option<(u64, Value)> = None;
@@ -3813,7 +3922,7 @@ impl Interpreter {
             }
         }
         self.apply_external_cancel();
-        let cancelled = self.vm_task_unmasked_pending(key);
+        let cancelled = Self::vm_runtime_unmasked_pending(runtime);
         match channel.try_receive(cancelled) {
             Ok(TryReceive::Received(snapshot)) => {
                 if let Some((_peek_id, value)) = peek_materialized.filter(|(id, _)| *id == snapshot.id()) {
@@ -3927,7 +4036,11 @@ impl Interpreter {
         };
         self.apply_external_cancel();
         let key = self.vm_ensure_task(task);
-        let state = self.vm_task_runtime(key).borrow().state;
+        // One fetch for the spawned task (#157): state screen,
+        // attach, Running stamp, and requeue share this handle.
+        // The current task's handle is fetched once for the attach.
+        let runtime = self.vm_task_runtime(key);
+        let state = runtime.borrow().state;
         match state {
             TaskState::Completed => return Err(HostError::task("task has already completed")),
             TaskState::Running => return Err(HostError::task("task has already started")),
@@ -3936,13 +4049,10 @@ impl Interpreter {
         let Some(current_key) = self.current_task else {
             return Err(HostError::task("std.task.spawn() called outside a running task"));
         };
-        self.vm_attach_child(current_key, key);
-        {
-            let runtime = self.vm_task_runtime(key);
-            let mut t = runtime.borrow_mut();
-            t.state = TaskState::Running;
-        }
-        self.vm_enqueue_task(key);
+        let current_runtime = self.vm_task_runtime(current_key);
+        self.vm_attach_child_rc(current_key, &current_runtime, key, &runtime);
+        runtime.borrow_mut().state = TaskState::Running;
+        self.vm_enqueue_runtime(key, &runtime);
         Ok(task.clone())
     }
 
@@ -7254,5 +7364,77 @@ mod tests {
         assert!(frame.loop_states.iter().all(Option::is_none));
         assert_eq!(frame.bound_params, vec![false, false]);
         assert_eq!(frame.try_states.len(), 1);
+    }
+
+    /// #157: ready-queue membership is the runtime `queued` flag.
+    /// Enqueue (by key or by already-fetched handle) dedups through
+    /// the flag with no parallel set, the scheduler pop clears the
+    /// flag before the slice runs (so a slice may requeue itself),
+    /// and a completed task is never (re)queued. A stale queue entry
+    /// for a task completed while queued keeps its flag until the
+    /// pop that skips it, exactly as the former set entry behaved.
+    #[test]
+    fn queued_flag_dedups_ready_queue_and_pop_clears_it_157() {
+        let mut interp = Interpreter::new();
+        let handles: Vec<Value> = (0..3)
+            .map(|_| interp.vm_make_task(TaskKind::YieldNow, false))
+            .collect();
+        let keys: Vec<usize> = handles
+            .iter()
+            .map(|h| Interpreter::vm_task_key_of(h))
+            .collect();
+        assert!(keys.iter().all(|k| *k != 0));
+
+        interp.vm_enqueue_task(keys[0]);
+        interp.vm_enqueue_task(keys[0]);
+        interp.vm_enqueue_task(keys[1]);
+        interp.vm_enqueue_task(0);
+        interp.vm_enqueue_task(usize::MAX);
+        let rc2 = interp.vm_task_runtime(keys[2]);
+        interp.vm_enqueue_runtime(keys[2], &rc2);
+        interp.vm_enqueue_runtime(keys[2], &rc2);
+        assert_eq!(
+            interp.ready_queue.iter().copied().collect::<Vec<_>>(),
+            keys,
+            "each live task queued exactly once, FIFO"
+        );
+        for &k in &keys {
+            assert!(
+                interp.vm_task_runtime(k).borrow().queued,
+                "queued flag set for queued task {k}"
+            );
+        }
+
+        // Completing a queued task leaves its stale entry in place
+        // (flag still set, no duplicate pushed); the pop skips it.
+        interp.vm_complete_task(keys[1], Ok(Value::None));
+        interp.vm_enqueue_task(keys[1]);
+        assert_eq!(interp.ready_queue.len(), keys.len());
+
+        // Drive the first task to completion: its pop must have
+        // cleared the flag, while the still-queued third task
+        // keeps membership and its queue entry.
+        let driven = interp.vm_drive_scheduler(keys[0]);
+        assert!(matches!(driven, Ok(Value::None)), "yield-now root drives to none: {driven:?}");
+        assert!(
+            !interp.vm_task_runtime(keys[0]).borrow().queued,
+            "scheduler pop clears the queued flag before the slice"
+        );
+        assert!(interp.vm_task_runtime(keys[2]).borrow().queued);
+        assert_eq!(
+            interp.ready_queue.iter().copied().collect::<Vec<_>>(),
+            vec![keys[1], keys[2]]
+        );
+
+        // A completed task that was never queued stays unqueued.
+        let mut interp2 = Interpreter::new();
+        let handle = interp2.vm_make_task(TaskKind::YieldNow, false);
+        let key = Interpreter::vm_task_key_of(&handle);
+        interp2.vm_complete_task(key, Ok(Value::None));
+        interp2.vm_enqueue_task(key);
+        let rc = interp2.vm_task_runtime(key);
+        interp2.vm_enqueue_runtime(key, &rc);
+        assert!(interp2.ready_queue.is_empty(), "completed tasks are never queued");
+        assert!(!rc.borrow().queued);
     }
 }
