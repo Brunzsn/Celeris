@@ -3213,10 +3213,10 @@ This section specifies the Rust-backed standard library, native modules, host
 values, cells, the concurrency runtime and modules, and the embedding API. The
 0.1.0 reference interpreter implements the host-value, native-module, and
 embedding APIs (§§10.3, 10.4, 10.6), the bundled `std.cell`, `std.math`,
-`std.json`, `std.task`, `std.channel`, `std.isolate`, `std.time`, and
-`std.fs` modules (§10.5), and the concurrency runtime including its async
-host-operation ABI (§10.7). `std.test` and the remaining planned modules at
-the end of §10.5 are specified design not yet implemented (§14.4).
+`std.json`, `std.task`, `std.channel`, `std.isolate`, `std.time`, `std.fs`,
+and `std.env` modules (§10.5), and the concurrency runtime including its
+async host-operation ABI (§10.7). `std.test` and the remaining planned
+modules at the end of §10.5 are specified design not yet implemented (§14.4).
 
 ### 10.1 Principles
 
@@ -3479,6 +3479,9 @@ and cost nothing when unused.
   `test("name", () => assert_eq(1 + 1, 2))`). Available only in test runs;
   never loaded or paid for during normal script startup. Not yet implemented in
   0.1.0 (§14.4).
+- **`std.env`** — process-environment access: `get(name[, default])`,
+  `has(name)`, `set(name, value)`, `remove(name)`, and `vars()`; see the
+  detailed section below.
 
 **`std.fs`**
 
@@ -3656,6 +3659,71 @@ print(data.name)                          // ada
 print(stringify(Point { x: 1, y: 2 }))    // {"x":1,"y":2}
 ```
 
+**`std.env`**
+
+Process-environment capability. Environment variables are Unicode strings
+owned by the process: all interpreters and isolates in the same process see
+the same environment, and mutations made through this module are visible to
+later calls and to child processes started afterwards. Name matching follows
+platform rules (case-sensitive on Unix-like systems, case-insensitive on
+Windows). All functions are synchronous and create no host values. Argument
+validation uses kinds `"type"`, `"value"`, and `"arity"`; environment data
+that is not valid Unicode raises kind `"io"`; an operating-system failure to
+update the environment raises kind `"host"`.
+
+- **Names and values:** a variable name is a string that is non-empty and
+  contains neither `=` nor NUL (`\0`); every function that takes a name
+  enforces this rule (`"value"` error when violated). Values are strings;
+  they may be empty but must not contain NUL. There is no implicit coercion
+  to or from strings.
+- **`get(name[, default]) -> string | any`:** returns the value of `name` as
+  a string. When `name` is absent, returns `default` unchanged if supplied
+  (of any type), or `none` otherwise. An existing empty variable returns
+  `""`, not the default. If the stored value is not valid Unicode, raises
+  kind `"io"`.
+- **`has(name) -> bool`:** returns `true` when `name` exists in the
+  environment (including a variable with an empty or non-Unicode value), and
+  `false` otherwise.
+- **`set(name, value) -> none`:** creates or replaces `name` with string
+  `value` (which may be empty). `value` must be a string (`"type"` error
+  otherwise) and must not contain NUL (`"value"` error). The update is
+  process-global and visible to subsequent `get`/`has`/`vars` calls and to
+  child processes started later.
+- **`remove(name) -> bool`:** removes `name` if present and returns `true`;
+  returns `false` without error when `name` is absent. Removal is
+  idempotent.
+- **`vars() -> map`:** returns a fresh snapshot map from variable names to
+  their string values, with keys sorted in ascending Unicode code-point order
+  (the same order as sorted UTF-8 strings). Later environment changes do not
+  affect the snapshot, and mutating the returned map does not affect the
+  environment. Entries whose names violate the name rule (for example
+  Windows' hidden `=C:` drive entries) are omitted. If any variable name or
+  value is not valid Unicode, raises kind `"io"`.
+- **Concurrency:** environment mutation is process-global; isolates in the
+  same process observe each other's changes (this module creates no values
+  subject to transfer snapshots). Access made through `std.env` is
+  serialized internally so concurrent script calls do not race; embedders
+  that access the process environment from other native threads while
+  scripts mutate it must synchronize with script execution (on non-Windows
+  platforms C `setenv` is not thread-safe).
+- **Errors:** wrong argument types raise `"type"` (`NAME() ARG must be a
+  string, got TYPE`); invalid names and values raise `"value"`; wrong arity
+  and keyword arguments follow the uniform rules of §8.
+
+Example:
+
+```levitas
+from std.env import get, has, set, remove, vars
+
+home = get("HOME", "")          // "" when unset; any default value works
+set("APP_MODE", "debug")        // string value only; process-global
+print(has("APP_MODE"))          // true
+print(get("APP_MODE"))          // debug
+print(remove("APP_MODE"))       // true
+print(remove("APP_MODE"))       // false (idempotent)
+print(vars().has("HOME") == has("HOME")) // snapshot map; sorted keys
+```
+
 **Planned bundled modules (not yet implemented; scope decided, APIs designed when implemented)**
 
 Each module is one capability, so embedders can enable or disable it
@@ -3663,8 +3731,6 @@ independently (§10.6). All are bundled into the `lv` binary and lazily
 materialized on first import (§10.6); their exact exports are decided module
 by module in later passes and added here as normative sections.
 
-- `std.env` — environment variables only (for example `get(name[, default])`,
-  `vars()`, optionally `set`).
 - `std.process` — running other programs as a separate, stronger capability:
   direct argv with no shell by default, returning a record of exit status,
   stdout, and stderr, with stdout and stderr captured as `bytes` (child
@@ -5300,14 +5366,15 @@ tasks, bounded channels with atomic multi-wait registration, isolates with
 transfer snapshots and reachable module-environment transfer, the channel-graph
 cycle collector, the async host-operation ABI, and `std.time.sleep`), and the
 bundled `std.cell`, `std.math`, `std.json`, `std.task`, `std.channel`,
-`std.isolate`, `std.time`, and `std.fs` modules. Features listed under Under
-consideration (§14.2) or as non-goals (§14.3) are not implementation gaps.
+`std.isolate`, `std.time`, `std.fs`, and `std.env` modules. Features listed
+under Under consideration (§14.2) or as non-goals (§14.3) are not
+implementation gaps.
 
 The following gaps remain in 0.1.0; the specification is authoritative.
 
 - **Standard library:** `std.test` and the remaining planned bundled modules
-  (`std.env`, `std.process`, `std.random`, `std.regex`) are not yet
-  implemented. (Specified in §10.5, §12.5.)
+  (`std.process`, `std.random`, `std.regex`) are not yet implemented.
+  (Specified in §10.5, §12.5.)
 - **Tooling:** the runner and REPL are complete. `lint` implements syntax,
   control-flow, and undefined-variable errors plus an initial style warning
   set (`shadowed-builtin`, `empty-block`, `float-equality`) and
@@ -5383,11 +5450,11 @@ contract:
   and feedback/specialization thresholds are internal format details; they may
   evolve as long as the locked design and guarantees of §13.4 hold.
 - **Remaining standard-library APIs:** exact exports and signatures of the
-  planned modules `std.env`, `std.process`, `std.random`, and
-  `std.regex`, and the remaining assertion helper set in `std.test` (§10.5).
-  `std.fs`, `std.math`, `std.json`, `std.time`, and the concurrency module
-  APIs `std.task`, `std.channel`, and `std.isolate` (including their
-  settled functions/methods of §§6.7, 10.5, 10.7) are settled; exact Rust
+  planned modules `std.process`, `std.random`, and `std.regex`, and the
+  remaining assertion helper set in `std.test` (§10.5). `std.fs`, `std.math`,
+  `std.json`, `std.time`, `std.env`, and the concurrency module APIs
+  `std.task`, `std.channel`, and `std.isolate` (including their settled
+  functions/methods of §§6.7, 10.5, 10.7) are settled; exact Rust
   trait/type names for host async operations and isolate factory hooks remain
   implementation details of §10.6.
 - **Formatter edge cases:** layout details within the fixed canonical style

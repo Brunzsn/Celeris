@@ -370,6 +370,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-std-env"
+version = "0.1.0"
+dependencies = [
+ "levitas-core",
+]
+
+[[package]]
 name = "levitas-std-fs"
 version = "0.1.0"
 dependencies = [
@@ -418,6 +425,7 @@ dependencies = [
  "levitas-core",
  "levitas-std-cell",
  "levitas-std-channel",
+ "levitas-std-env",
  "levitas-std-fs",
  "levitas-std-isolate",
  "levitas-std-json",

@@ -1389,6 +1389,7 @@ fn file_module_exported_host_handle_mutates_through_namespace_and_import() {
 
 #[test]
 fn native_small_arg_slices() {
+    let _guard = serial_lock();
     // #153 OP_CALL native arm: zero to five supplied arguments
     // reach the native function as exactly that slice (sized
     // storage up to four, the pre-sized Vec fallback beyond);

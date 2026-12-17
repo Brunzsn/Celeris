@@ -10,6 +10,7 @@ doctest = false
 levitas-core.workspace = true
 levitas-std-cell.workspace = true
 levitas-std-channel.workspace = true
+levitas-std-env.workspace = true
 levitas-std-fs.workspace = true
 levitas-std-isolate.workspace = true
 levitas-std-json.workspace = true

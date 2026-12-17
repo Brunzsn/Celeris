@@ -26,7 +26,7 @@ Suite layout:
   closures, lists, maps, strings, bytes, records, enums, pattern matching,
   exceptions, builtins, `std.math`, `std.json`, `std.cell`, `std.task`
   and async/await, `std.channel`, `std.isolate`, `std.time`, `std.fs`,
-  modules, and host interop. Each script loops internally so
+  `std.env`, modules, and host interop. Each script loops internally so
   parsing/compilation and interpreter setup stay small relative to the
   measured op. Script bodies live in `fixtures/scripts/<group>/<name>.lv` and
   are embedded with `include_str!` by the case list in `src/cases/`; module

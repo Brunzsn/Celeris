@@ -6,6 +6,7 @@ mod methods;
 pub use builtins::{builtin_static, call_builtin, call_builtin_with_stdio, is_builtin, range_spec, RangeSpec};
 pub use levitas_std_cell::std_cell_module;
 pub use levitas_std_channel::std_channel_module;
+pub use levitas_std_env::std_env_module;
 pub use levitas_std_fs::std_fs_module;
 pub use levitas_std_isolate::std_isolate_module;
 pub use levitas_std_json::{
@@ -34,6 +35,7 @@ pub fn bundled_modules() -> Vec<NativeModule> {
         std_time_module(),
         std_channel_module(),
         std_fs_module(),
+        std_env_module(),
     ]
 }
 
