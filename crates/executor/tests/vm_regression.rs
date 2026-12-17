@@ -456,3 +456,27 @@ fn generalized_index_and_branch_opcodes() {
         assert!(!text.contains(old), "removed opcode {old} still emitted:\n{text}");
     }
 }
+
+#[test]
+fn generalized_pair_branch_fusion() {
+    use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
+    // Two adjacent pure BINARY_SRC updates feeding a comparison chain
+    // fuse into BINARY_PAIR_BRANCH (generalized grid_bfs bounds shape).
+    let src = "function step(row, col, rows, cols, dir) {\n  nr = row + dir[0]\n  nc = col + dir[1]\n  if nr < 0 or nr >= rows or nc < 0 or nc >= cols { return -1 }\n  return nr * cols + nc\n}\n[step(1, 1, 3, 3, [1, 0]), step(0, 0, 3, 3, [-1, 0]), step(1, 1, 3, 3, [0, 1]), step(1, 1, 3, 3, [0, -1])]";
+    let stmts = levitas_syntax::parse_source(src).expect("parse");
+    let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
+    let text = disassemble_protos(&protos, &globals);
+    assert!(text.contains("BINARY_PAIR_BRANCH"), "expected fused pair branch:\n{text}");
+    check(
+        "pair_branch_semantics",
+        src,
+        "ok:[7, -1, 5, 3]",
+    );
+    // The fused update order is sequential: the second source sees the
+    // first destination's new value.
+    check(
+        "pair_branch_sequential_dependency",
+        "function dep(x) {\n  a = x + 1\n  b = a + 1\n  if a < 0 or b < 0 { return 1 }\n  return a * 10 + b\n}\n[dep(1), dep(-5)]",
+        "ok:[23, 1]",
+    );
+}

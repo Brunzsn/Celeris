@@ -369,6 +369,7 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         }
         OP_JUMP_IF_CMP => cmp_branch_meta(proto, a),
         OP_JUMP_IF_CMP_CHAIN => cmp_chain_meta(proto, a),
+        OP_BINARY_PAIR_BRANCH => pair_branch_meta(proto, a),
         OP_JUMP_IF_VALUE => value_branch_meta(proto, a),
         OP_DEFAULT_CONST => format!("param#{a}, default={}", konst(proto, b)),
         OP_JUMP_IF_FALSE_ABS => {
@@ -529,6 +530,34 @@ fn index_path_text(proto: &Proto, idx: u32) -> String {
             s
         }
         None => format!("index_path#{idx}"),
+    }
+}
+
+fn pair_branch_meta(proto: &Proto, idx: u32) -> String {
+    match proto.pair_branches.get(idx as usize) {
+        Some(m) => {
+            let first = match proto.binary_srcs.get(m.first_src as usize) {
+                Some(_) => binary_src_meta(proto, m.first_src),
+                None => format!("bsrc#{}", m.first_src),
+            };
+            let second = match proto.binary_srcs.get(m.second_src as usize) {
+                Some(_) => binary_src_meta(proto, m.second_src),
+                None => format!("bsrc#{}", m.second_src),
+            };
+            let chain = match proto.cmp_chains.get(m.chain as usize) {
+                Some(_) => cmp_chain_meta(proto, m.chain),
+                None => format!("cmp_chain#{}", m.chain),
+            };
+            format!(
+                "{} <- {}; {} <- {}; {}",
+                reg(m.first_dest as u32),
+                first,
+                reg(m.second_dest as u32),
+                second,
+                chain
+            )
+        }
+        None => format!("pair_branch#{idx}"),
     }
 }
 

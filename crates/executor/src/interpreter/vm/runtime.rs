@@ -775,9 +775,33 @@ fn fast_index_const_value(base: &Value, i: i64) -> Option<Value> {
     }
 }
 
+/// Borrowed fast resolver for direct (non-computed) metadata sources.
+/// This is the hot path for ordinary register/constant/capture/global
+/// operands; computed sources (`Index`/`Length`) fall through to the
+/// cold helper below.
+#[inline(always)]
+fn fast_source_ref<'a>(
+    regs: &'a [Option<Value>],
+    captures: &'a Captures,
+    global_slots: &'a [Option<Value>],
+    proto: &'a Proto,
+    src: &ValueSource,
+) -> Option<&'a Value> {
+    match src {
+        ValueSource::Reg(r) => regs.get(*r as usize).and_then(|s| s.as_ref()),
+        ValueSource::Const(k) => proto.constants.get(*k as usize),
+        ValueSource::Capture { idx, .. } => {
+            captures.get(*idx as usize).and_then(|s| s.as_ref())
+        }
+        ValueSource::Global { slot, .. } => {
+            global_slots.get(*slot as usize).and_then(|s| s.as_ref())
+        }
+        _ => None,
+    }
+}
+
 /// Borrowed-or-owned result of resolving a metadata value source on the
-/// fast path. Common sources stay borrowed so hot ops do no cloning;
-/// computed sources (index paths, length) own their value.
+/// cold computed-source path.
 enum FastValue<'a> {
     Borrowed(&'a Value),
     Owned(Value),
@@ -815,32 +839,21 @@ fn fast_arg_ref<'a>(
     }
 }
 
-/// Fast resolver for a metadata ValueSource without error construction.
-/// Returns None for unsupported/unset sources so the caller delegates to
-/// vm_step for exact diagnostics and evaluation order.
-#[inline(always)]
-fn fast_value_source<'a>(
+/// Resolve a metadata value source, preferring direct borrowed reads.
+/// Returns None for unsupported/unset sources so callers delegate to the
+/// slow path for exact diagnostics and evaluation order.
+#[inline]
+fn fast_resolve_value<'a>(
     regs: &'a [Option<Value>],
     captures: &'a Captures,
     global_slots: &'a [Option<Value>],
     proto: &'a Proto,
     src: &ValueSource,
 ) -> Option<FastValue<'a>> {
+    if let Some(v) = fast_source_ref(regs, captures, global_slots, proto, src) {
+        return Some(FastValue::Borrowed(v));
+    }
     match src {
-        ValueSource::Reg(r) => regs
-            .get(*r as usize)
-            .and_then(|s| s.as_ref())
-            .map(FastValue::Borrowed),
-        ValueSource::Const(k) => proto.constants.get(*k as usize).map(FastValue::Borrowed),
-        ValueSource::Capture { idx, .. } => captures
-            .get(*idx as usize)
-            .and_then(|s| s.as_ref())
-            .map(FastValue::Borrowed),
-        ValueSource::Global { slot, .. } => global_slots
-            .get(*slot as usize)
-            .and_then(|s| s.as_ref())
-            .map(FastValue::Borrowed),
-        ValueSource::Import { .. } => None,
         ValueSource::Index(idx) => {
             let path = proto.index_paths.get(*idx as usize)?;
             fast_index_path(regs, captures, global_slots, proto, path).map(FastValue::Owned)
@@ -856,33 +869,97 @@ fn fast_value_source<'a>(
             };
             Some(FastValue::Owned(Value::int(n as i64)))
         }
-        ValueSource::BinaryConst { .. } => None,
+        _ => None,
     }
+}
+
+/// Direct integer/float comparison fast path used by fused chains.
+#[inline(always)]
+fn fast_compare_truthy(op: BinaryOp, l: &Value, r: &Value) -> Option<bool> {
+    if let (Value::Number(Number::Int(a)), Value::Number(Number::Int(b))) = (l, r) {
+        return Some(match op {
+            BinaryOp::Eq => *a == *b,
+            BinaryOp::NotEq => *a != *b,
+            BinaryOp::Lt => *a < *b,
+            BinaryOp::LtEq => *a <= *b,
+            BinaryOp::Gt => *a > *b,
+            BinaryOp::GtEq => *a >= *b,
+            _ => return None,
+        });
+    }
+    let opc = binary_opcode_of(op)?;
+    fast_binary_value(opc, l, r).map(|v| v.truthy())
 }
 
 /// One intermediate indexing step requiring a borrowed container so
 /// nested rows are never cloned (copy-on-write list Rc bump avoided).
 #[inline(always)]
-fn fast_index_step_ref<'a>(base: &'a Value, key: &Value) -> Option<&'a Value> {
-    let Value::Number(Number::Int(i)) = key else {
-        return None;
-    };
+fn fast_index_step_int_ref<'a>(base: &'a Value, i: i64) -> Option<&'a Value> {
     let Value::List(items) = base else {
         return None;
     };
     let len = items.len() as i64;
-    let idx = if *i < 0 { *i + len } else { *i };
+    let idx = if i < 0 { i + len } else { i };
     if idx < 0 || idx as usize >= items.len() {
         return None;
     }
     items.get(idx as usize)
 }
 
-/// Fast generalized chained index read `base[k0][k1]...`: intermediate
-/// list rows are walked by reference and the final list/ASCII-string/
-/// bytes index produces the value. Any other shape delegates slow.
+/// Borrowed-only index path walk for direct sources, specialized for the
+/// common one/two-step cases and generalized to arbitrary depth without
+/// intermediate row clones.
 #[inline(always)]
-fn fast_index_path(
+fn fast_index_path_borrowed(
+    base: &Value,
+    steps: &[IndexStep],
+    regs: &[Option<Value>],
+    captures: &Captures,
+    global_slots: &[Option<Value>],
+    proto: &Proto,
+) -> Option<Value> {
+    let len = steps.len();
+    if len == 0 {
+        return None;
+    }
+    if len == 1 {
+        let key = fast_source_ref(regs, captures, global_slots, proto, &steps[0].key)?;
+        let Value::Number(Number::Int(i)) = key else {
+            return None;
+        };
+        return fast_index_const_value(base, *i);
+    }
+    if len == 2 {
+        let k1 = fast_source_ref(regs, captures, global_slots, proto, &steps[0].key)?;
+        let Value::Number(Number::Int(i1)) = k1 else {
+            return None;
+        };
+        let row = fast_index_step_int_ref(base, *i1)?;
+        let k2 = fast_source_ref(regs, captures, global_slots, proto, &steps[1].key)?;
+        let Value::Number(Number::Int(i2)) = k2 else {
+            return None;
+        };
+        return fast_index_const_value(row, *i2);
+    }
+    let (last, rest) = steps.split_last()?;
+    let mut current = base;
+    for step in rest {
+        let key = fast_source_ref(regs, captures, global_slots, proto, &step.key)?;
+        let Value::Number(Number::Int(i)) = key else {
+            return None;
+        };
+        current = fast_index_step_int_ref(current, *i)?;
+    }
+    let key = fast_source_ref(regs, captures, global_slots, proto, &last.key)?;
+    let Value::Number(Number::Int(i)) = key else {
+        return None;
+    };
+    fast_index_const_value(current, *i)
+}
+
+/// Cold fallback for index paths whose base/key is itself computed.
+#[inline(never)]
+fn fast_index_path_computed(
     regs: &[Option<Value>],
     captures: &Captures,
     global_slots: &[Option<Value>],
@@ -890,17 +967,110 @@ fn fast_index_path(
     path: &IndexPathMeta,
 ) -> Option<Value> {
     let (last, rest) = path.steps.split_last()?;
-    let base_val = fast_value_source(regs, captures, global_slots, proto, &path.base)?;
+    let base_val = fast_resolve_value(regs, captures, global_slots, proto, &path.base)?;
     let mut current: &Value = base_val.as_value();
     for step in rest {
-        let key = fast_value_source(regs, captures, global_slots, proto, &step.key)?;
-        current = fast_index_step_ref(current, key.as_value())?;
+        let key = fast_resolve_value(regs, captures, global_slots, proto, &step.key)?;
+        let Value::Number(Number::Int(i)) = key.as_value() else {
+            return None;
+        };
+        current = fast_index_step_int_ref(current, *i)?;
     }
-    let key = fast_value_source(regs, captures, global_slots, proto, &last.key)?;
+    let key = fast_resolve_value(regs, captures, global_slots, proto, &last.key)?;
     let Value::Number(Number::Int(i)) = key.as_value() else {
         return None;
     };
     fast_index_const_value(current, *i)
+}
+
+/// Fast generalized chained index read `base[k0][k1]...`: direct
+/// sources use the tight borrowed walk; computed sources fall back to
+/// the cold recursive resolver.
+#[inline]
+fn fast_index_path(
+    regs: &[Option<Value>],
+    captures: &Captures,
+    global_slots: &[Option<Value>],
+    proto: &Proto,
+    path: &IndexPathMeta,
+) -> Option<Value> {
+    if let Some(base) = fast_source_ref(regs, captures, global_slots, proto, &path.base) {
+        if let Some(out) =
+            fast_index_path_borrowed(base, &path.steps, regs, captures, global_slots, proto)
+        {
+            return Some(out);
+        }
+    }
+    fast_index_path_computed(regs, captures, global_slots, proto, path)
+}
+
+/// Evaluate a fused short-circuit comparison chain without mutating state.
+/// Returns None if any term needs a slow-path fallback.
+#[inline]
+fn fast_cmp_chain_eval(
+    regs: &[Option<Value>],
+    captures: &Captures,
+    global_slots: &[Option<Value>],
+    proto: &Proto,
+    meta: &CmpChainMeta,
+) -> Option<bool> {
+    let mut out = meta.all;
+    for term in &meta.terms {
+        let truthy = if let (Some(l), Some(r)) = (
+            fast_source_ref(regs, captures, global_slots, proto, &term.lhs),
+            fast_source_ref(regs, captures, global_slots, proto, &term.rhs),
+        ) {
+            fast_compare_truthy(term.op, l, r)?
+        } else {
+            let l = fast_resolve_value(regs, captures, global_slots, proto, &term.lhs)?;
+            let r = fast_resolve_value(regs, captures, global_slots, proto, &term.rhs)?;
+            fast_compare_truthy(term.op, l.as_value(), r.as_value())?
+        };
+        if meta.all {
+            if !truthy {
+                out = false;
+                break;
+            }
+        } else if truthy {
+            out = true;
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Resolve a binary-source operand pair in the metadata's evaluation
+/// order, using borrowed direct operands on the common path.
+#[inline]
+fn fast_binary_src_eval(
+    regs: &[Option<Value>],
+    captures: &Captures,
+    global_slots: &[Option<Value>],
+    proto: &Proto,
+    meta: &BinarySrcMeta,
+) -> Option<Value> {
+    let opc = binary_opcode_of(meta.op)?;
+    if !meta.rhs_first {
+        if let (Some(l), Some(r)) = (
+            fast_source_ref(regs, captures, global_slots, proto, &meta.lhs),
+            fast_source_ref(regs, captures, global_slots, proto, &meta.rhs),
+        ) {
+            return fast_binary_value(opc, l, r);
+        }
+        let lhs = fast_resolve_value(regs, captures, global_slots, proto, &meta.lhs)?;
+        let rhs = fast_resolve_value(regs, captures, global_slots, proto, &meta.rhs)?;
+        fast_binary_value(opc, lhs.as_value(), rhs.as_value())
+    } else {
+        if let (Some(l), Some(r)) = (
+            fast_source_ref(regs, captures, global_slots, proto, &meta.lhs),
+            fast_source_ref(regs, captures, global_slots, proto, &meta.rhs),
+        ) {
+            return fast_binary_value(opc, l, r);
+        }
+        let rhs = fast_resolve_value(regs, captures, global_slots, proto, &meta.rhs)?;
+        let lhs = fast_resolve_value(regs, captures, global_slots, proto, &meta.lhs)?;
+        fast_binary_value(opc, lhs.as_value(), rhs.as_value())
+    }
 }
 
 /// Resolve a simple ArgSource (owned) without error construction.
@@ -1146,34 +1316,11 @@ fn try_fast_step(
             true
         }
         OP_BINARY_SRC => {
-            // Borrowed-operand numeric fast path (#155/#141): both
-            // sources must resolve and the fast path must cover the op,
-            // otherwise delegate untouched so vm_step resolves sources
-            // in rhs_first order and raises the original first error.
+            // Borrowed-operand fast path: direct sources stay borrowed,
+            // computed index/length sources resolve without mutating.
             let Some(meta) = proto.binary_srcs.get(b) else { return false };
-            let out = {
-                let (lhs, rhs) = if meta.rhs_first {
-                    let Some(rhs) = fast_value_source(&*regs, captures, &*global_slots, proto, &meta.rhs) else {
-                        return false;
-                    };
-                    let Some(lhs) = fast_value_source(&*regs, captures, &*global_slots, proto, &meta.lhs) else {
-                        return false;
-                    };
-                    (lhs, rhs)
-                } else {
-                    let Some(lhs) = fast_value_source(&*regs, captures, &*global_slots, proto, &meta.lhs) else {
-                        return false;
-                    };
-                    let Some(rhs) = fast_value_source(&*regs, captures, &*global_slots, proto, &meta.rhs) else {
-                        return false;
-                    };
-                    (lhs, rhs)
-                };
-                let Some(opc) = binary_opcode_of(meta.op) else { return false };
-                match fast_binary_value(opc, lhs.as_value(), rhs.as_value()) {
-                    Some(out) => out,
-                    None => return false,
-                }
+            let Some(out) = fast_binary_src_eval(&*regs, captures, &*global_slots, proto, meta) else {
+                return false;
             };
             let Some(dst) = regs.get_mut(a) else { return false };
             *dst = Some(out);
@@ -1182,11 +1329,20 @@ fn try_fast_step(
         }
         OP_JUMP_IF_CMP => {
             let Some(meta) = proto.cmp_branches.get(a) else { return false };
-            let out = {
-                let Some(l) = fast_value_source(&*regs, captures, &*global_slots, proto, &meta.lhs) else {
+            let out = if let (Some(l), Some(r)) = (
+                fast_source_ref(&*regs, captures, &*global_slots, proto, &meta.lhs),
+                fast_source_ref(&*regs, captures, &*global_slots, proto, &meta.rhs),
+            ) {
+                let Some(opc) = binary_opcode_of(meta.op) else { return false };
+                match fast_binary_value(opc, l, r) {
+                    Some(out) => out,
+                    None => return false,
+                }
+            } else {
+                let Some(l) = fast_resolve_value(&*regs, captures, &*global_slots, proto, &meta.lhs) else {
                     return false;
                 };
-                let Some(r) = fast_value_source(&*regs, captures, &*global_slots, proto, &meta.rhs) else {
+                let Some(r) = fast_resolve_value(&*regs, captures, &*global_slots, proto, &meta.rhs) else {
                     return false;
                 };
                 let Some(opc) = binary_opcode_of(meta.op) else { return false };
@@ -1204,33 +1360,45 @@ fn try_fast_step(
         }
         OP_JUMP_IF_CMP_CHAIN => {
             let Some(meta) = proto.cmp_chains.get(a) else { return false };
-            let mut out = meta.all;
-            for term in &meta.terms {
-                let truthy = {
-                    let Some(l) = fast_value_source(&*regs, captures, &*global_slots, proto, &term.lhs) else {
-                        return false;
-                    };
-                    let Some(r) = fast_value_source(&*regs, captures, &*global_slots, proto, &term.rhs) else {
-                        return false;
-                    };
-                    let Some(opc) = binary_opcode_of(term.op) else { return false };
-                    let Some(v) = fast_binary_value(opc, l.as_value(), r.as_value()) else {
-                        return false;
-                    };
-                    v.truthy()
-                };
-                if meta.all {
-                    if !truthy {
-                        out = false;
-                        break;
-                    }
-                } else if truthy {
-                    out = true;
-                    break;
-                }
-            }
+            let Some(out) = fast_cmp_chain_eval(&*regs, captures, &*global_slots, proto, meta) else {
+                return false;
+            };
             if out == meta.jump_if_true {
                 *ip = meta.target_ip as usize;
+            } else {
+                *ip = next;
+            }
+            true
+        }
+        OP_BINARY_PAIR_BRANCH => {
+            let Some(meta) = proto.pair_branches.get(a) else { return false };
+            let Some(first) = proto.binary_srcs.get(meta.first_src as usize) else { return false };
+            let Some(second) = proto.binary_srcs.get(meta.second_src as usize) else { return false };
+            let Some(chain) = proto.cmp_chains.get(meta.chain as usize) else { return false };
+            let d1 = meta.first_dest as usize;
+            let d2 = meta.second_dest as usize;
+            if d1 >= regs.len() || d2 >= regs.len() || d1 == d2 {
+                return false;
+            }
+            let Some(v1) = fast_binary_src_eval(&*regs, captures, &*global_slots, proto, first) else {
+                return false;
+            };
+            let old1 = std::mem::replace(&mut regs[d1], Some(v1));
+            let v2 = match fast_binary_src_eval(&*regs, captures, &*global_slots, proto, second) {
+                Some(v) => v,
+                None => {
+                    regs[d1] = old1;
+                    return false;
+                }
+            };
+            let old2 = std::mem::replace(&mut regs[d2], Some(v2));
+            let Some(out) = fast_cmp_chain_eval(&*regs, captures, &*global_slots, proto, chain) else {
+                regs[d1] = old1;
+                regs[d2] = old2;
+                return false;
+            };
+            if out == chain.jump_if_true {
+                *ip = chain.target_ip as usize;
             } else {
                 *ip = next;
             }
@@ -1356,7 +1524,7 @@ fn try_fast_step(
         }
         OP_JUMP_IF_VALUE => {
             let Some(meta) = proto.value_branches.get(a) else { return false };
-            let Some(value) = fast_value_source(&*regs, captures, &*global_slots, proto, &meta.value) else {
+            let Some(value) = fast_resolve_value(&*regs, captures, &*global_slots, proto, &meta.value) else {
                 return false;
             };
             if value.as_value().truthy() == meta.jump_if_true {
@@ -4875,21 +5043,7 @@ impl Interpreter {
             }
             OP_BINARY_SRC => {
                 let meta = &proto.binary_srcs[b as usize];
-                let (lhs, rhs) = if meta.rhs_first {
-                    let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
-                    let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
-                    (lhs, rhs)
-                } else {
-                    let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
-                    let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
-                    (lhs, rhs)
-                };
-                let out = match binary_opcode_of(meta.op)
-                    .and_then(|opc| fast_binary_value(opc, &lhs, &rhs))
-                {
-                    Some(out) => out,
-                    None => apply_binary(meta.op, &lhs, &rhs, line)?,
-                };
+                let out = self.vm_binary_src_value(fi, proto, meta, line)?;
                 self.vm_frames[fi].registers[a as usize] = Some(out);
             }
             OP_TRUTHY => {
@@ -4910,24 +5064,23 @@ impl Interpreter {
             }
             OP_JUMP_IF_CMP_CHAIN => {
                 let meta = &proto.cmp_chains[a as usize];
-                let mut out = meta.all;
-                for term in &meta.terms {
-                    let term_line = term.line as usize;
-                    let lhs = self.vm_value_source(fi, proto, &term.lhs, term_line)?;
-                    let rhs = self.vm_value_source(fi, proto, &term.rhs, term_line)?;
-                    let truthy = apply_binary(term.op, &lhs, &rhs, term_line)?.truthy();
-                    if meta.all {
-                        if !truthy {
-                            out = false;
-                            break;
-                        }
-                    } else if truthy {
-                        out = true;
-                        break;
-                    }
-                }
+                let out = self.vm_cmp_chain_truthy(fi, proto, meta)?;
                 if out == meta.jump_if_true {
                     *ip = meta.target_ip as usize;
+                }
+            }
+            OP_BINARY_PAIR_BRANCH => {
+                let meta = &proto.pair_branches[a as usize];
+                let first = &proto.binary_srcs[meta.first_src as usize];
+                let v1 = self.vm_binary_src_value(fi, proto, first, meta.first_line as usize)?;
+                self.reg_set(fi, meta.first_dest as u32, v1);
+                let second = &proto.binary_srcs[meta.second_src as usize];
+                let v2 = self.vm_binary_src_value(fi, proto, second, meta.second_line as usize)?;
+                self.reg_set(fi, meta.second_dest as u32, v2);
+                let chain = &proto.cmp_chains[meta.chain as usize];
+                let out = self.vm_cmp_chain_truthy(fi, proto, chain)?;
+                if out == chain.jump_if_true {
+                    *ip = chain.target_ip as usize;
                 }
             }
             OP_JUMP | OP_LOOP_JUMP => {
@@ -6102,6 +6255,55 @@ impl Interpreter {
                 apply_binary(*op, &lhs, &proto.constants[*k as usize], inner_line)
             }
         }
+    }
+
+    fn vm_binary_src_value(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        meta: &BinarySrcMeta,
+        line: usize,
+    ) -> IResult<Value> {
+        let (lhs, rhs) = if meta.rhs_first {
+            let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
+            let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
+            (lhs, rhs)
+        } else {
+            let lhs = self.vm_value_source(fi, proto, &meta.lhs, line)?;
+            let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
+            (lhs, rhs)
+        };
+        match binary_opcode_of(meta.op)
+            .and_then(|opc| fast_binary_value(opc, &lhs, &rhs))
+        {
+            Some(out) => Ok(out),
+            None => apply_binary(meta.op, &lhs, &rhs, line),
+        }
+    }
+
+    fn vm_cmp_chain_truthy(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        meta: &CmpChainMeta,
+    ) -> IResult<bool> {
+        let mut out = meta.all;
+        for term in &meta.terms {
+            let term_line = term.line as usize;
+            let lhs = self.vm_value_source(fi, proto, &term.lhs, term_line)?;
+            let rhs = self.vm_value_source(fi, proto, &term.rhs, term_line)?;
+            let truthy = apply_binary(term.op, &lhs, &rhs, term_line)?.truthy();
+            if meta.all {
+                if !truthy {
+                    out = false;
+                    break;
+                }
+            } else if truthy {
+                out = true;
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn vm_arg_value(

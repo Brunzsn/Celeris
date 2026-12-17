@@ -708,6 +708,7 @@ struct FnCompiler<'a> {
     cmp_branches: Vec<CCmpBranch>,
     cmp_chains: Vec<CCmpChain>,
     value_branches: Vec<CValueBranch>,
+    pair_branches: Vec<PairBranchMeta>,
     index_paths: Vec<IndexPathMeta>,
     pattern_branches: Vec<CPatternBranch>,
     compound_globals: Vec<CompoundGlobalMeta>,
@@ -844,6 +845,7 @@ fn compile_proto(
         cmp_branches: Vec::new(),
         cmp_chains: Vec::new(),
         value_branches: Vec::new(),
+        pair_branches: Vec::new(),
         index_paths: Vec::new(),
         pattern_branches: Vec::new(),
         compound_globals: Vec::new(),
@@ -1210,14 +1212,65 @@ impl<'a> FnCompiler<'a> {
                 line: term_line,
             });
         }
-        let idx = self.cmp_chains.len() as u32;
+        let chain_idx = self.cmp_chains.len() as u32;
         self.cmp_chains.push(CCmpChain {
             terms,
             all,
             jump_if_true,
             target_label: target,
         });
-        self.emit(OP_JUMP_IF_CMP_CHAIN, idx, 0, 0, expr.line);
+        // Generalized pair fusion: two immediately preceding compact
+        // BINARY_SRC updates plus this chain become one dispatch when
+        // no label sits between the second update and the branch, so
+        // all existing jumps/backedges stay valid. The pair meta keeps
+        // each original update line for exact error diagnostics.
+        let n = self.code.len();
+        if n >= 2 {
+            let w1 = self.code[n - 2];
+            let w2 = self.code[n - 1];
+            let op1 = (w1 & 0xFF) as u8;
+            let op2 = (w2 & 0xFF) as u8;
+            if op1 == OP_BINARY_SRC
+                && op2 == OP_BINARY_SRC
+                && ((w1 >> 24) & 0xFF) == 0
+                && ((w2 >> 24) & 0xFF) == 0
+            {
+                let d1 = ((w1 >> 8) & 0xFF) as u16;
+                let m1 = ((w1 >> 16) & 0xFF) as u32;
+                let d2 = ((w2 >> 8) & 0xFF) as u16;
+                let m2 = ((w2 >> 16) & 0xFF) as u32;
+                let pair_idx = self.pair_branches.len();
+                let no_labels = !self.placed_label_positions.contains_key(&((n - 1) as u32))
+                    && !self.placed_label_positions.contains_key(&(n as u32));
+                if d1 != d2
+                    && no_labels
+                    && pair_idx <= 0xFF
+                    && (m1 as usize) < self.binary_srcs.len()
+                    && (m2 as usize) < self.binary_srcs.len()
+                {
+                    let first_line = self.raw_lines[n - 2];
+                    let second_line = self.raw_lines[n - 1];
+                    self.code.pop();
+                    self.raw_lines.pop();
+                    self.code[n - 2] =
+                        compact_word(OP_BINARY_PAIR_BRANCH, pair_idx as u32, 0, 0);
+                    self.raw_lines[n - 2] = expr.line as u32;
+                    self.trailing_clear = None;
+                    self.pair_branches.push(PairBranchMeta {
+                        first_dest: d1,
+                        second_dest: d2,
+                        first_src: m1,
+                        second_src: m2,
+                        first_line,
+                        second_line,
+                        chain: chain_idx,
+                    });
+                    let _ = line;
+                    return Ok(true);
+                }
+            }
+        }
+        self.emit(OP_JUMP_IF_CMP_CHAIN, chain_idx, 0, 0, expr.line);
         let _ = line;
         Ok(true)
     }
@@ -3709,6 +3762,7 @@ impl<'a> FnCompiler<'a> {
             cmp_branches,
             cmp_chains,
             value_branches,
+            pair_branches: self.pair_branches,
             index_paths: self.index_paths,
             pattern_branches,
             compound_globals: self.compound_globals,
@@ -4010,6 +4064,7 @@ mod tests {
             cmp_branches: Vec::new(),
             cmp_chains: Vec::new(),
             value_branches: Vec::new(),
+            pair_branches: Vec::new(),
             index_paths: Vec::new(),
             pattern_branches: Vec::new(),
             compound_globals: Vec::new(),

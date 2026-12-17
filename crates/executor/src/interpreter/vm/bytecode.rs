@@ -136,6 +136,7 @@ pub const OP_BINARY_SRC: u8 = 108;      // a=dest b=binary_src_meta_idx (generic
 pub const OP_GET_INDEX_PATH: u8 = 109; // a=dest b=index_path_meta_idx (generalized chained index read)
 pub const OP_JUMP_IF_VALUE: u8 = 110;  // a=value_branch_meta_idx (truthiness branch on a metadata value source)
 pub const OP_JUMP_IF_CMP_CHAIN: u8 = 111; // a=cmp_chain_meta_idx (short-circuit chain of pure comparisons)
+pub const OP_BINARY_PAIR_BRANCH: u8 = 112; // a=pair_branch_meta_idx (two fused binary-source updates + chain branch)
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -252,6 +253,7 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_GET_INDEX_PATH => "GET_INDEX_PATH",
         OP_JUMP_IF_VALUE => "JUMP_IF_VALUE",
         OP_JUMP_IF_CMP_CHAIN => "JUMP_IF_CMP_CHAIN",
+        OP_BINARY_PAIR_BRANCH => "BINARY_PAIR_BRANCH",
         _ => "UNKNOWN",
     }
 }
@@ -417,6 +419,23 @@ pub struct ValueBranchMeta {
     pub value: ValueSource,
     pub jump_if_true: bool,
     pub target_ip: u32,
+}
+
+/// Fused two-update + comparison-chain branch. Executes `binary_srcs[first_src]`
+/// into `first_dest`, then `binary_srcs[second_src]` into `second_dest`, then
+/// branches on `cmp_chains[chain]`. This generalizes the former
+/// INDEX_PAIR_RANGE peephole to any two pure BINARY_SRC updates immediately
+/// preceding a comparison-chain branch, while preserving each original
+/// instruction's line for diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub struct PairBranchMeta {
+    pub first_dest: u16,
+    pub second_dest: u16,
+    pub first_src: u32,
+    pub second_src: u32,
+    pub first_line: u32,
+    pub second_line: u32,
+    pub chain: u32,
 }
 
 /// One argument value source: an already-evaluated register/temporary,
@@ -733,6 +752,7 @@ pub struct Proto {
     pub cmp_branches: Vec<CmpBranchMeta>,
     pub cmp_chains: Vec<CmpChainMeta>,
     pub value_branches: Vec<ValueBranchMeta>,
+    pub pair_branches: Vec<PairBranchMeta>,
     pub index_paths: Vec<IndexPathMeta>,
     pub pattern_branches: Vec<PatternBranchMeta>,
     pub compound_globals: Vec<CompoundGlobalMeta>,
@@ -913,6 +933,7 @@ pub struct SharedProto {
     pub cmp_branches: Vec<CmpBranchMeta>,
     pub cmp_chains: Vec<CmpChainMeta>,
     pub value_branches: Vec<ValueBranchMeta>,
+    pub pair_branches: Vec<PairBranchMeta>,
     pub index_paths: Vec<IndexPathMeta>,
     pub pattern_branches: Vec<PatternBranchMeta>,
     pub compound_globals: Vec<CompoundGlobalMeta>,
@@ -961,6 +982,7 @@ impl Proto {
             cmp_branches: self.cmp_branches.clone(),
             cmp_chains: self.cmp_chains.clone(),
             value_branches: self.value_branches.clone(),
+            pair_branches: self.pair_branches.clone(),
             index_paths: self.index_paths.clone(),
             pattern_branches: self.pattern_branches.clone(),
             compound_globals: self.compound_globals.clone(),
@@ -1016,6 +1038,7 @@ impl SharedProto {
             cmp_branches: self.cmp_branches,
             cmp_chains: self.cmp_chains,
             value_branches: self.value_branches,
+            pair_branches: self.pair_branches,
             index_paths: self.index_paths,
             pattern_branches: self.pattern_branches,
             compound_globals: self.compound_globals,
