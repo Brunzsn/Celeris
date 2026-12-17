@@ -860,12 +860,51 @@ pub(crate) struct TaskRuntime {
     pub external: Option<std::sync::Arc<IsolateShared>>,
 }
 
+/// Iterator container kind cached at FOR_PREPARE (#143): the
+/// FOR_NEXT step matches on this tag instead of re-checking the
+/// host descriptor and re-matching the container Value variant on
+/// every iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopIterKind {
+    List,
+    Map,
+    Bytes,
+    Str,
+    Host,
+}
+
+/// Raw loop state for one active for loop (#143), kept as plain
+/// integers instead of round-tripping through Value::Number
+/// registers every iteration. Indexed by the loop's 4-register block
+/// base in Frame::loop_states: simultaneously active loops (nesting)
+/// hold disjoint register blocks, and re-entering a loop re-prepares
+/// (overwrites) its slot, so the base is a stable key for the loop's
+/// whole activation. The iterated snapshot (or host iterator) itself
+/// stays in its register (base + 1, or base for host iterators),
+/// so collector roots scanned from frame registers are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopState {
+    Range {
+        cur: i64,
+        step: i64,
+        remaining: usize,
+    },
+    Iter {
+        kind: LoopIterKind,
+        idx: usize,
+    },
+}
+
 pub struct Frame {
     pub proto_id: usize,
     pub module_id: usize,
     pub ip: usize,
     pub last_ip: usize,
     pub registers: Vec<Option<Value>>,
+    /// Raw per-loop working state (#143), indexed by loop register
+    /// base; see LoopState. Entries are cleared when the frame is
+    /// recycled into the pool and overwritten by every loop prepare.
+    pub loop_states: Vec<Option<LoopState>>,
     /// Capture slots of the callee closure, inline for zero/one
     /// captures (#99): cloning the closure metadata for a call
     /// never allocates a captures slice per call.
