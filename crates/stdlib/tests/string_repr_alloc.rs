@@ -7,8 +7,8 @@
 //! Expected counts per call:
 //! - split()/split(sep): 1 allocation per piece (the Rc<str> box
 //!   copied from the source slice; formerly piece String + Rc box
-//!   was 2), plus the result list's own Vec buffer allocations/
-//!   growth reallocs and its Rc box.
+//!   was 2), plus the result list's own exact-capacity Vec buffer
+//!   allocation and its Rc box (pre-sized, no growth reallocs).
 //! - lower()/upper()/replace(): 2 allocations (the transformed
 //!   String buffer plus the Rc<str> box from str_owned).
 //! - strip()/lstrip()/rstrip(): 1 allocation (trimmed source slice
@@ -159,16 +159,16 @@ fn string_method_result_allocation_counts() {
             black_box(call_method_on_value(&mut recv, "split", &[], 1).unwrap());
         }
     });
-    // Per call: 9 piece Rc<str> boxes + 1 result-Vec buffer alloc +
-    // 1 list Rc box = 11 allocations, plus 2 result-Vec growth
-    // reallocs (collect does not know the piece count up front).
+    // Per call: 9 piece Rc<str> boxes + 1 exact-capacity result-Vec
+    // buffer alloc + 1 list Rc box = 11 allocations, 0 reallocs
+    // (the piece count is known before filling the Vec).
     // Before #91 the pieces were String + Rc box each: 20 allocs.
     println!(
         "split(): allocs={} reallocs={} over {ITERATIONS} calls",
         s.allocs, s.reallocs
     );
     assert_eq!(s.allocs, 11 * ITERATIONS, "split(): allocations per call");
-    assert_eq!(s.reallocs, 2 * ITERATIONS, "split(): result-Vec growth reallocs per call");
+    assert_eq!(s.reallocs, 0, "split(): must not reallocate");
     let pieces = {
         let mut recv = sentence.clone();
         call_method_on_value(&mut recv, "split", &[], 1).unwrap()
@@ -176,7 +176,7 @@ fn string_method_result_allocation_counts() {
     assert_eq!(pieces.list_items().unwrap().len(), 9);
     assert_eq!(pieces.list_items().unwrap()[0], Value::str("the"));
 
-    // split(sep): same 9 pieces through the separator path.
+    // split(sep): same 9 pieces through the separator path (also pre-sized).
     let (s, _) = measure(|| {
         for _ in 0..ITERATIONS {
             let mut recv = sentence.clone();
@@ -188,7 +188,7 @@ fn string_method_result_allocation_counts() {
         s.allocs, s.reallocs
     );
     assert_eq!(s.allocs, 11 * ITERATIONS, "split(sep): allocations per call");
-    assert_eq!(s.reallocs, 2 * ITERATIONS, "split(sep): result-Vec growth reallocs per call");
+    assert_eq!(s.reallocs, 0, "split(sep): must not reallocate");
 
     // lower()/upper(): transformed String buffer + Rc<str> box = 2.
     let (s, _) = measure(|| {

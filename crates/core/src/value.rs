@@ -957,6 +957,19 @@ impl StrVal {
         }
     }
 
+    /// Raw bytes of the text without revalidating inline UTF-8.
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.text {
+            StrText::Inline { buf, len } => &buf[..*len as usize],
+            StrText::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    /// Byte-wise equality against a borrowed string slice.
+    pub fn eq_str(&self, other: &str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+
     /// Byte length of the text.
     pub fn byte_len(&self) -> usize {
         match &self.text {
@@ -1012,7 +1025,7 @@ impl fmt::Display for StrVal {
 
 impl PartialEq for StrVal {
     fn eq(&self, other: &StrVal) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -1020,7 +1033,7 @@ impl PartialEq for StrVal {
 /// `&**s == key`) keep compiling against the new payload type.
 impl PartialEq<str> for StrVal {
     fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -1793,7 +1806,12 @@ impl Value {
     pub fn map_get(&self, key: &Value) -> Option<&Value> {
         match self {
             Value::Map(rc) => {
-                let pos = rc.position_with(value_equality_hash(key), |existing| existing == key)?;
+                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
+                    value_equality_hash(key)
+                } else {
+                    None
+                };
+                let pos = rc.position_with(hash, |existing| existing == key)?;
                 Some(&rc.pairs[pos].1)
             }
             _ => None,
@@ -1805,7 +1823,14 @@ impl Value {
     /// position is the indexed one and stays valid across the clone.
     pub fn map_position(&self, key: &Value) -> Option<usize> {
         match self {
-            Value::Map(rc) => rc.position_with(value_equality_hash(key), |existing| existing == key),
+            Value::Map(rc) => {
+                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
+                    value_equality_hash(key)
+                } else {
+                    None
+                };
+                rc.position_with(hash, |existing| existing == key)
+            }
             _ => None,
         }
     }
@@ -1820,11 +1845,14 @@ impl Value {
     /// side effect (and its allocation) differs.
     pub fn map_position_for_mutation(&self, key: &Value) -> Option<usize> {
         match self {
-            Value::Map(rc) => rc.position_with_build(
-                value_equality_hash(key),
-                false,
-                |existing| existing == key,
-            ),
+            Value::Map(rc) => {
+                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
+                    value_equality_hash(key)
+                } else {
+                    None
+                };
+                rc.position_with_build(hash, false, |existing| existing == key)
+            }
             _ => None,
         }
     }
@@ -1832,11 +1860,16 @@ impl Value {
     /// Borrowed-string-key variant of map_position_for_mutation.
     pub fn map_position_str_for_mutation(&self, key: &str) -> Option<usize> {
         match self {
-            Value::Map(rc) => rc.position_with_build(
-                Some(str_equality_hash(key)),
-                false,
-                |existing| matches!(existing, Value::Str(s) if s.as_str() == key),
-            ),
+            Value::Map(rc) => {
+                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
+                    Some(str_equality_hash(key))
+                } else {
+                    None
+                };
+                rc.position_with_build(hash, false, |existing| {
+                    matches!(existing, Value::Str(s) if s.eq_str(key))
+                })
+            }
             _ => None,
         }
     }
@@ -1847,8 +1880,13 @@ impl Value {
     pub fn map_get_str(&self, key: &str) -> Option<&Value> {
         match self {
             Value::Map(rc) => {
-                let pos = rc.position_with(Some(str_equality_hash(key)), |existing| {
-                    matches!(existing, Value::Str(s) if s.as_str() == key)
+                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
+                    Some(str_equality_hash(key))
+                } else {
+                    None
+                };
+                let pos = rc.position_with(hash, |existing| {
+                    matches!(existing, Value::Str(s) if s.eq_str(key))
                 })?;
                 Some(&rc.pairs[pos].1)
             }
@@ -1859,9 +1897,16 @@ impl Value {
     /// Borrowed string-key position: see map_get_str.
     pub fn map_position_str(&self, key: &str) -> Option<usize> {
         match self {
-            Value::Map(rc) => rc.position_with(Some(str_equality_hash(key)), |existing| {
-                matches!(existing, Value::Str(s) if s.as_str() == key)
-            }),
+            Value::Map(rc) => {
+                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
+                    Some(str_equality_hash(key))
+                } else {
+                    None
+                };
+                rc.position_with(hash, |existing| {
+                    matches!(existing, Value::Str(s) if s.eq_str(key))
+                })
+            }
             _ => None,
         }
     }
@@ -1874,9 +1919,13 @@ impl Value {
     /// the fresh payload simply rebuilds lazily. Err (type name)
     /// when self is not a map, matching make_map_mut*.
     pub fn map_insert(&mut self, key: Value, value: Value) -> Result<(), String> {
-        let hash = value_equality_hash(&key);
         match self {
             Value::Map(rc) => {
+                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
+                    value_equality_hash(&key)
+                } else {
+                    None
+                };
                 // Build a missing index only on a uniquely owned
                 // payload (insert_at maintains it); on a shared one
                 // the COW clone would drop it, so search linearly
@@ -1896,14 +1945,18 @@ impl Value {
     /// map_insert_str (free fn); allocates a string key only when
     /// appending a genuinely new key.
     pub fn map_insert_str(&mut self, key: &str, value: Value) -> Result<(), String> {
-        let hash = str_equality_hash(key);
         match self {
             Value::Map(rc) => {
-                let pos = rc.position_with_build(Some(hash), Rc::strong_count(rc) == 1, |existing| {
-                    matches!(existing, Value::Str(s) if s.as_str() == key)
+                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
+                    Some(str_equality_hash(key))
+                } else {
+                    None
+                };
+                let pos = rc.position_with_build(hash, Rc::strong_count(rc) == 1, |existing| {
+                    matches!(existing, Value::Str(s) if s.eq_str(key))
                 });
                 let spare = cow_spare_capacity(rc.pairs.len()).max(1);
-                cow_make_map_unique(rc, spare).insert_at(pos, Some(hash), || Value::str(key), value);
+                cow_make_map_unique(rc, spare).insert_at(pos, hash, || Value::str(key), value);
                 Ok(())
             }
             other => Err(format!("expected map, got {}", other.type_name())),
@@ -2247,9 +2300,13 @@ fn eq_hash_bytes(bytes: &[u8]) -> u64 {
 /// (dot access, map_insert_str) hash identically without allocating
 /// a temporary Rc<str> key.
 fn str_equality_hash(key: &str) -> u64 {
+    str_bytes_equality_hash(key.as_bytes())
+}
+
+fn str_bytes_equality_hash(bytes: &[u8]) -> u64 {
     const TAG_STR: u64 = 0x04;
     let mut seed = TAG_STR;
-    eq_hash_add(&mut seed, eq_hash_bytes(key.as_bytes()));
+    eq_hash_add(&mut seed, eq_hash_bytes(bytes));
     eq_hash_finish(seed)
 }
 
@@ -2358,7 +2415,7 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
             eq_hash_add(&mut seed, number_equality_hash(*n)?);
             Some(eq_hash_finish(seed))
         }
-        Value::Str(s) => Some(str_equality_hash(s.as_str())),
+        Value::Str(s) => Some(str_bytes_equality_hash(s.as_bytes())),
         Value::Bytes(data) => {
             let mut seed = TAG_BYTES;
             eq_hash_add(&mut seed, eq_hash_bytes(data));

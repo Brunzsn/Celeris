@@ -365,11 +365,17 @@ fn string_method(receiver: &Value, id: MethodId, method: &str, args: &[Value], l
         MethodId::Split => {
             arity("split()", args, &[0, 1], line)?;
             if args.is_empty() {
-                Ok(Value::list(text.split_whitespace().map(Value::str).collect()))
+                let count = text.split_whitespace().count();
+                let mut out = Vec::with_capacity(count);
+                out.extend(text.split_whitespace().map(Value::str));
+                Ok(Value::list(out))
             } else {
                 let sep = need_str(&args[0], "split() separator", line)?;
                 if sep.is_empty() { return Err(err_kind(line, "value", "split() separator must not be empty")); }
-                Ok(Value::list(text.split(sep).map(Value::str).collect()))
+                let count = text.split(sep).count();
+                let mut out = Vec::with_capacity(count);
+                out.extend(text.split(sep).map(Value::str));
+                Ok(Value::list(out))
             }
         }
         MethodId::Join => {
