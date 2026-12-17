@@ -263,6 +263,122 @@ fn iteration_snapshots_and_range_loops() {
 }
 
 #[test]
+fn dispatch_fast_path_regressions_141() {
+    // #141: the tight dispatch loop fast path must be indistinguishable
+    // from the former per-instruction vm_step envelope: identical
+    // values, identical error kind/message/line (errors delegate to
+    // vm_step, which owns line_for), across control flow, exceptions
+    // and finally, wide operands, and async suspension.
+    // Runtime (non-constant-foldable) operands via parameters, so
+    // every case below executes the dispatch-loop fast path (or its
+    // documented delegation) instead of compile-time folding.
+    check(
+        "int_runtime_ops",
+        "function f(a, b) { return [a + b, a - b, a * b, a / b, a % b, a ** b, a & b, a | b, a ^ b, a << b, a >> b, a < b, a <= b, a > b, a >= b, a == b, a != b] } [f(12, 5), f(7, 2)]",
+        "ok:[[17, 7, 60, 2.4, 2, 248832, 4, 13, 9, 384, 0, false, false, true, true, false, true], [9, 5, 14, 3.5, 1, 49, 2, 7, 5, 28, 1, false, false, true, true, false, true]]",
+    );
+    check(
+        "float_mixed_runtime_ops",
+        "function g(x, y) { return [x + y, x - y, x * y, x / y, x % y, x < y, x == y, x != y] } [g(7.5, 2.0), g(1, 0.5)]",
+        "ok:[[9.5, 5.5, 15, 3.75, 1.5, false, false, true], [1.5, 0.5, 0.5, 2, 0, false, false, true]]",
+    );
+    check(
+        "mixed_and_string_eq_via_vars",
+        "function h(a, b) { return [a == b, a != b] } [h(1, 1.0), h(1, 2.0), h(\"x\", \"x\"), h(\"x\", \"y\")]",
+        "ok:[[true, false], [false, true], [true, false], [false, true]]",
+    );
+    check(
+        "unary_runtime_ops",
+        "function u(a, b, c) { return [-a, not b, ~c] } [u(5, true, 5), u(2.5, none, 5.0)]",
+        "ok:[[-5, false, -6], [-2.5, true, -6]]",
+    );
+    check(
+        "bitnot_nonintegral_delegates",
+        "function u(c) { return ~c }\ntry { r = u(2.5) } catch e { r = [e.kind, e.message] }\nr",
+        "ok:[\"value\", \"bitwise operand must be an integer\"]",
+    );
+    // The captured variable is first bound standalone (t = v), so
+    // materialisation goes through compile_expr(Var) ->
+    // emit_load_name -> OP_LOAD_CAPTURE (compiler.rs), NOT through
+    // the OP_BINARY_SRC capture-source path that 'v + 1' alone takes.
+    // A separate disassembly test below pins the emitted opcode.
+    check(
+        "load_capture_runtime",
+        "function make(v) { return function() { t = v; return t + 1 } }\nfunction make2(v) { return function() { t = v; return t * 2 } }\n[make(41)(), make2(21)()]",
+        "ok:[42, 42]",
+    );
+    check(
+        "int_overflow_line",
+        "x = 9223372036854775807\ny = x + 1\ny",
+        "err:value:integer overflow:2",
+    );
+    check(
+        "div_zero_catch_finally",
+        "log = []\ntry {\n  x = 1 / 0\n} catch e {\n  log.append([e.kind, e.message])\n} finally {\n  log.append(\"fin\")\n}\nlog",
+        "ok:[[\"zero_division\", \"division by zero\"], \"fin\"]",
+    );
+    check(
+        "range_loop_local_break_continue",
+        "function f() {\n  s = 0\n  for i in range(10) {\n    if i == 3 { continue }\n    if i == 8 { break }\n    s += i\n  }\n  return s\n}\nf()",
+        "ok:25",
+    );
+    check(
+        "while_loop_backedge",
+        "function f() {\n  i = 0\n  s = 0\n  while i < 100 {\n    s += i\n    i += 1\n  }\n  return [s, i]\n}\nf()",
+        "ok:[4950, 100]",
+    );
+    check(
+        "uninitialized_local_caught",
+        "function f() {\n  try { return x } catch e { return [e.kind, e.message] }\n  x = 1\n}\nf()",
+        "ok:[\"undefined\", \"local variable 'x' is used before assignment\"]",
+    );
+    check(
+        "shift_and_type_errors_caught",
+        "log = []\ntry { x = 1 << 64 } catch e { log.append([e.kind, e.message]) }\ntry { y = \"a\" - 1 } catch e { log.append([e.kind, e.message]) }\nlog",
+        "ok:[[\"value\", \"shift count out of range\"], [\"type\", \"left operand must be a number, got string\"]]",
+    );
+    check(
+        "finally_error_propagates",
+        "log = []\nfunction f() {\n  try {\n    x = 10 / 0\n  } finally {\n    log.append(1 + 2)\n  }\n}\ntry { f() } catch e { log.append(e.kind) }\nlog",
+        "ok:[3, \"zero_division\"]",
+    );
+    check(
+        "async_range_loop_await",
+        "async function g() { return 1 }\nasync function f() {\n  s = 0\n  for i in range(4) {\n    s += i\n    await g()\n  }\n  return s\n}\nawait f()",
+        "ok:6",
+    );
+    // Wide (>255) local slots delegate through the wide decode path.
+    let mut src = String::from("function f() {\n");
+    for i in 0..260 {
+        src.push_str(&format!("v{} = {}\n", i, i));
+    }
+    src.push_str("return v259 + v0 + 1\n}\nf()");
+    check("wide_local_arith", &src, "ok:260");
+}
+
+#[test]
+fn load_capture_emits_op_load_capture_141() {
+    // Empirical opcode-path evidence for the fast OP_LOAD_CAPTURE arm
+    // (#141 round 3): a standalone capture bind compiles through
+    // compile_expr(Var) -> emit_load_name -> OP_LOAD_CAPTURE, while a
+    // capture used directly as a binary operand compiles to
+    // OP_BINARY_SRC with a Capture value source (no load emitted).
+    use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
+    let src = "function make(v) { return function() { t = v; return t + 1 } }\nmake(41)()";
+    let stmts = levitas_syntax::parse_source(src).expect("parse");
+    let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
+    let text = disassemble_protos(&protos, &globals);
+    assert!(text.contains("LOAD_CAPTURE"), "standalone capture bind must emit OP_LOAD_CAPTURE:\n{text}");
+
+    let src2 = "function make(v) { return () => v + 1 }\nmake(41)()";
+    let stmts2 = levitas_syntax::parse_source(src2).expect("parse2");
+    let (protos2, globals2) = compile_for_disassembly(&stmts2).expect("compile2");
+    let text2 = disassemble_protos(&protos2, &globals2);
+    assert!(text2.contains("BINARY_SRC"), "direct binary capture must emit OP_BINARY_SRC:\n{text2}");
+    assert!(!text2.contains("LOAD_CAPTURE"), "direct binary capture must not emit OP_LOAD_CAPTURE:\n{text2}");
+}
+
+#[test]
 fn deep_recursion_reuses_pooled_frames() {
     // #97: depth-200 mutual recursion exceeds the old 16-frame pool
     // cap; repeated chains (both parities), keyword/default binding,
