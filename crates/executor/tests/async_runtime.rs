@@ -1016,3 +1016,127 @@ fn entry_script_top_level_await_without_modules() {
     );
     assert_eq!(eval_repr(&mut interp, "result"), "7");
 }
+
+/// #157 regression: multiple waiters on one target wake in FIFO
+/// registration order, and every waiter's cached outcome is the
+/// target's own (registry accuracy across aliases of one handle).
+/// The sole-target yield also forces every waiter through the
+/// suspend/resume frame transfer in vm_run_slice.
+#[test]
+fn scheduler_157_fifo_waiter_wake_order_and_shared_target_outcome() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn, yield_now
+from std.cell import cell
+tholder = cell(none)
+log = []
+async function target() {
+    await yield_now()
+    log.append("target")
+    return 42
+}
+async function waiter(id) {
+    tt = tholder.get()
+    v = await tt
+    log.append(id)
+    return v
+}
+async function main() {
+    t = target()
+    tholder.set(t)
+    spawn(t)
+    w1 = waiter(1)
+    spawn(w1)
+    w2 = waiter(2)
+    spawn(w2)
+    w3 = waiter(3)
+    spawn(w3)
+    return [await w1, await w2, await w3]
+}
+[await main(), log]
+"#,
+    );
+    assert_eq!(v, "[[42, 42, 42], [\"target\", 1, 2, 3]]");
+}
+
+/// #157/#143 regression: raw loop state (range + list iteration,
+/// nested loops) survives repeated await suspension/resumption,
+/// and a long yield_now loop keeps requeueing at the tail (the
+/// scheduler pop must clear queue membership or the second yield
+/// would deadlock against a stale queued flag).
+#[test]
+fn scheduler_157_loop_state_survives_suspension_and_yield_requeues() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import yield_now
+async function work() {
+    total = 0
+    for x in [10, 20, 30] {
+        await yield_now()
+        total += x
+    }
+    for i in range(3) {
+        for y in [1, 2] {
+            await yield_now()
+            total += i * y
+        }
+    }
+    for k in range(3, 0, -1) {
+        await yield_now()
+        total += k
+    }
+    yields = 0
+    for n in range(300) {
+        await yield_now()
+        yields += 1
+    }
+    return [total, yields]
+}
+await work()
+"#,
+    );
+    // (10+20+30) + (0*1+0*2+1*1+1*2+2*1+2*2) + (3+2+1) = 69 + 6;
+    // plus 300 completed yields.
+    assert_eq!(v, "[75, 300]");
+}
+
+/// #157 regression: many spawned tasks keep distinct registry
+/// entries/outcomes when awaited in reverse completion-request
+/// order, and the registry does not retain their runtimes once
+/// the owning frame (and with it every handle) is gone.
+#[test]
+fn scheduler_157_many_tasks_registry_accuracy() {
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.task import spawn, yield_now
+async function sq(i) {
+    await yield_now()
+    return i * i
+}
+async function main() {
+    tasks = []
+    for i in range(40) {
+        t = sq(i)
+        spawn(t)
+        tasks.append(t)
+    }
+    out = []
+    for j in range(39, -1, -1) {
+        out.append(await tasks[j])
+    }
+    return out
+}
+await main()
+"#,
+    );
+    let expected: Vec<String> = (0..40i64).rev().map(|i| (i * i).to_string()).collect();
+    assert_eq!(v, format!("[{}]", expected.join(", ")));
+    let live = interp.live_task_count();
+    assert!(live < 10, "completed task runtimes must not accumulate in the registry, live={live}");
+}

@@ -1619,3 +1619,70 @@ await main()
     assert_eq!(interp.live_channel_count(), 0);
     assert_eq!(interp.channel_graph().registered_count(), 0);
 }
+
+/// #157 regression: rendezvous receivers queued FIFO receive
+/// messages in registration order (channel waiter registry stays
+/// accurate when wake/enqueue go through cached runtime handles
+/// and the per-task queued flag).
+#[test]
+fn scheduler_157_channel_receivers_wake_fifo() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.task import spawn, yield_now
+ch = channel()
+async function recv() { return await ch.receive() }
+async function main() {
+    r1 = recv()
+    spawn(r1)
+    r2 = recv()
+    spawn(r2)
+    r3 = recv()
+    spawn(r3)
+    await yield_now()
+    await ch.send(10)
+    await ch.send(20)
+    await ch.send(30)
+    return [await r1, await r2, await r3]
+}
+await main()
+"##,
+    );
+    assert_eq!(v, "[[true, 10], [true, 20], [true, 30]]");
+}
+
+/// #157 regression: cancelling a task suspended on a channel
+/// receive removes its waiter without consuming a message; a
+/// later receiver still gets the next send intact, and the
+/// cancelled receiver reports the cancellation error.
+#[test]
+fn scheduler_157_cancel_channel_waiter_consumes_no_message() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.task import cancel, spawn, yield_now
+ch = channel()
+async function recv() { return await ch.receive() }
+async function main() {
+    r = recv()
+    spawn(r)
+    await yield_now()
+    cancel(r)
+    outcome = ""
+    try { await r } catch e { outcome = e.kind }
+    r2 = recv()
+    spawn(r2)
+    await yield_now()
+    await ch.send(77)
+    pair = await r2
+    return [outcome, pair]
+}
+await main()
+"##,
+    );
+    assert_eq!(v, "[\"cancelled\", [true, 77]]");
+}
