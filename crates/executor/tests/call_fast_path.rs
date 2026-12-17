@@ -3,7 +3,10 @@
 //! binding, self binding (direct and captured by nested closures),
 //! recursion, mutual recursion, pooled-frame reuse across calls
 //! with and without a read self slot, async lazy binding, and the
-//! exact arity error diagnostics of the former slow path.
+//! exact arity error diagnostics of the former slow path. Also
+//! covers the #153 sized SmallArgs slices for the builtin, native,
+//! and method fast paths (0-5 arguments, exact arity/keyword
+//! errors, and argument side-effect order).
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
@@ -179,5 +182,166 @@ fn async_lazy_call_binding() {
         "async_missing_at_call",
         "async function af(a, b) { return a + b }\nt = af(1)",
         "err:arity:function 'af' missing required argument(s): 'b':2",
+    );
+}
+
+#[test]
+fn builtin_small_arg_slices() {
+    // #153 OP_CALL builtin arm: 0-5 supplied arguments reach the
+    // builtin as exactly that slice (sized storage up to four, the
+    // pre-sized Vec fallback beyond).
+    check(
+        "builtin_0_to_5_args",
+        "[args(), length(\"abcd\"), range(2, 5), range(0, 10, 3), max(1, 9, 3, 7), max(1, 9, 3, 7, 2), min(4, 2, 8, 1, 6)]",
+        "ok:[[], 4, [2, 3, 4], [0, 3, 6, 9], 9, 9, 1]",
+    );
+}
+
+#[test]
+fn builtin_arity_and_keyword_errors_are_exact() {
+    check(
+        "builtin_zero_for_one",
+        "length()",
+        "err:arity:length() expects 1 argument(s), got 0:1",
+    );
+    check(
+        "builtin_two_for_one",
+        "length(\"a\", \"b\")",
+        "err:arity:length() expects 1 argument(s), got 2:1",
+    );
+    check(
+        "builtin_four_for_one",
+        "abs(1, 2, 3, 4)",
+        "err:arity:abs() expects 1 argument(s), got 4:1",
+    );
+    check(
+        "builtin_one_for_zero",
+        "args(1)",
+        "err:arity:args() expects 0 argument(s), got 1:1",
+    );
+    check(
+        "builtin_keyword",
+        "length(x=[1])",
+        "err:arity:length() does not accept keyword arguments:1",
+    );
+    check(
+        "builtin_keyword_after_positional",
+        "length([1], extra=2)",
+        "err:arity:length() does not accept keyword arguments:1",
+    );
+}
+
+#[test]
+fn local_and_global_method_small_arg_slices() {
+    // Local receiver fast path (#153): zero, one, and two arguments.
+    check(
+        "local_method_0_1_2_args",
+        "function f() {\n  xs = [3, 1]\n  n = xs.length()\n  xs.append(2)\n  xs.insert(0, 9)\n  g = xs.get(0)\n  s = \"hi\"\n  return [n, g, xs, s.upper(), s.length()]\n}\nf()",
+        "ok:[2, 9, [9, 3, 1, 2], \"HI\", 2]",
+    );
+    // Bare global receiver fast path (#153): zero, one, and two args.
+    check(
+        "global_method_0_1_2_args",
+        "xs = [1]\nxs.append(2)\nn = xs.length()\nxs.insert(0, 9)\n[n, xs]",
+        "ok:[2, [9, 1, 2]]",
+    );
+}
+
+#[test]
+fn temporary_and_captured_receiver_slices() {
+    // Slow stack-args path (#153): temporary-value receivers and
+    // captured receivers dispatch on the same sized slice.
+    check(
+        "temporary_receiver_methods",
+        "[\"abc\".upper(), \"abc\".length(), [1, 2].length()]",
+        "ok:[\"ABC\", 3, 2]",
+    );
+    check(
+        "captured_receiver_zero_arg",
+        "function make() {\n  xs = [1, 2, 3]\n  return function() { return xs.length() }\n}\nf = make()\nf()",
+        "ok:3",
+    );
+    check(
+        "captured_receiver_mutation_error",
+        "function make() {\n  xs = [1]\n  f = function() { return xs.append(2) }\n  return f()\n}\nmake()",
+        "err:immutable:cannot mutate captured binding 'xs' (captured by value; use a cell):3",
+    );
+}
+
+#[test]
+fn method_arity_and_keyword_errors_are_exact() {
+    check(
+        "local_method_four_args_for_append",
+        "function f() { xs = [1]; return xs.append(1, 2, 3, 4) }\nf()",
+        "err:arity:append() expects 1 argument(s), got 4:1",
+    );
+    check(
+        "local_method_zero_args_for_append",
+        "function f() { xs = [1]; xs.append(); return xs }\nf()",
+        "err:arity:append() expects 1 argument(s), got 0:1",
+    );
+    check(
+        "global_method_five_args_for_append",
+        "xs = [1]\nxs.append(1, 2, 3, 4, 5)",
+        "err:arity:append() expects 1 argument(s), got 5:2",
+    );
+    check(
+        "local_method_keyword",
+        "function f() { xs = [1]; xs.append(x=2); return xs }\nf()",
+        "err:arity:append() does not accept keyword arguments:1",
+    );
+    check(
+        "global_method_keyword",
+        "xs = [1]\nxs.append(x=2)",
+        "err:arity:append() does not accept keyword arguments:2",
+    );
+    check(
+        "temporary_method_keyword",
+        "[1].append(x=2)",
+        "err:arity:append() does not accept keyword arguments:1",
+    );
+}
+
+#[test]
+fn argument_side_effect_order_is_preserved() {
+    // Builtin arm: side effects run in source order and the slice
+    // holds the values in position (four-arg sized storage, then
+    // the >4 Vec fallback).
+    check(
+        "builtin_arg_order",
+        "log = []\nfunction mark(v) { log.append(v); return v }\na = max(mark(3), mark(9), mark(4), mark(7))\nb = max(mark(1), mark(8), mark(2), mark(6), mark(5))\n[log, a, b]",
+        "ok:[[3, 9, 4, 7, 1, 8, 2, 6, 5], 9, 8]",
+    );
+    // Local method arm: insert(index, value) only succeeds with the
+    // arguments in their supplied positions, and the log proves
+    // left-to-right evaluation.
+    check(
+        "local_method_arg_order",
+        "log = []\nfunction mark(v) { log.append(v); return v }\nfunction f() {\n  xs = []\n  xs.insert(mark(0), mark(42))\n  return [log, xs]\n}\nf()",
+        "ok:[[0, 42], [42]]",
+    );
+    // Global receiver arm: the receiver is resolved after argument
+    // evaluation, so the argument call's append to the same global
+    // list lands first.
+    check(
+        "global_receiver_after_args",
+        "xs = [1]\nfunction side() { xs.append(2); return 99 }\nxs.append(side())\nxs",
+        "ok:[1, 2, 99]",
+    );
+}
+
+#[test]
+fn range_prepare_small_arg_slices() {
+    // OP_FOR_RANGE_PREPARE (#153 audit site): one, two, and three
+    // supplied registers reach range_spec as exactly that slice.
+    check(
+        "range_prepare_1_2_3_args",
+        "a = []\nfor i in range(3) { a.append(i) }\nb = []\nfor i in range(1, 6, 2) { b.append(i) }\nc = []\nfor i in range(5, 0, -2) { c.append(i) }\n[a, b, c]",
+        "ok:[[0, 1, 2], [1, 3, 5], [5, 3, 1]]",
+    );
+    check(
+        "range_prepare_zero_step",
+        "for i in range(1, 5, 0) { }",
+        "err:value:range() step must not be zero:1",
     );
 }

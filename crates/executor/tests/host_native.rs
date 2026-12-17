@@ -1386,3 +1386,50 @@ fn file_module_exported_host_handle_mutates_through_namespace_and_import() {
     let v = run_value(&mut interp, "result");
     assert_eq!(v.repr(), "[21, 21, true]");
 }
+
+#[test]
+fn native_small_arg_slices() {
+    // #153 OP_CALL native arm: zero to five supplied arguments
+    // reach the native function as exactly that slice (sized
+    // storage up to four, the pre-sized Vec fallback beyond);
+    // arity is checked at the call site before the function runs.
+    let (_p, mut interp) = repl_interp("smallargs153");
+    let v = run_value(
+        &mut interp,
+        r#"
+from myapp.test import count_args
+from myapp.test import touch
+from myapp.test import add
+[count_args(1), count_args(1, 2), count_args(1, 2, 3), count_args(1, 2, 3, 4), count_args(1, 2, 3, 4, 5), touch(), add(20, 22)]
+"#,
+    );
+    assert_eq!(v.repr(), "[1, 2, 3, 4, 5, none, 42]");
+
+    // Each rejected call runs on a fresh interpreter so the import
+    // binding and the call sit on known lines (import:1, call:2).
+    let err = |src: &str| {
+        let (_p, mut interp) = repl_interp("smallargs153err");
+        let e = run_err(&mut interp, src);
+        format!("err:{}:{}:{}", e.kind(), e.msg(), e.line())
+    };
+    assert_eq!(
+        err("from myapp.test import add\nadd(1)"),
+        "err:arity:add() expects 2 argument(s), got 1:2"
+    );
+    assert_eq!(
+        err("from myapp.test import add\nadd(1, 2, 3)"),
+        "err:arity:add() expects 2 argument(s), got 3:2"
+    );
+    assert_eq!(
+        err("from myapp.test import touch\ntouch(1)"),
+        "err:arity:touch() expects 0 argument(s), got 1:2"
+    );
+    assert_eq!(
+        err("from myapp.test import count_args\ncount_args()"),
+        "err:arity:count_args() expects at least 1 argument(s), got 0:2"
+    );
+    assert_eq!(
+        err("from myapp.test import add\nadd(a=1, b=2)"),
+        "err:arity:native function myapp.test.add() does not accept keyword arguments:2"
+    );
+}
