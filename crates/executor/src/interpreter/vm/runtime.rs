@@ -5428,21 +5428,48 @@ impl Interpreter {
         fields: &[(String, u16)],
         line: usize,
     ) -> IResult<Value> {
-        // #43: validation/reordering through the cached per-type field
-        // index instead of rescanning the supplied and declared fields
-        // per field. Precedence is unchanged: looping in supplied order,
-        // duplicate (against already-filled slots) before unknown for
-        // each name, then missing in declaration order.
+        // #150: no per-literal slot_regs heap Vec at any field
+        // count, and no construct-index cache work for the common
+        // declaration-order literal form.
+        let declared = record_type.fields();
+        // Fast path: supplied fields already appear in declaration
+        // order and the declared names are unique, so supplied
+        // order is declaration order and no field can be duplicate,
+        // unknown, or missing; fill the values buffer directly in
+        // supplied order. Uniqueness matters: a degenerate
+        // declaration repeating a name (only host-built types can;
+        // parser-built ones cannot) makes the second supplied
+        // occurrence of that name a duplicate in the general path,
+        // so such types must not take this path.
+        if fields.len() == declared.len()
+            && fields.iter().zip(declared.iter()).all(|((name, _), decl)| name == decl)
+            && declared.iter().enumerate().all(|(idx, decl)| !declared[..idx].contains(decl))
+        {
+            let mut values: Vec<Value> = Vec::with_capacity(declared.len());
+            for (_name, reg) in fields {
+                values.push(self.vm_frames[fi].registers[*reg as usize].clone().unwrap_or(Value::None));
+            }
+            return Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })));
+        }
+        // General path: validation/reordering re-scans the
+        // compile-time supplied list instead of tracking filled
+        // slots in a heap Vec (as the enum path does since #100).
+        // Precedence is unchanged: looping in supplied order,
+        // duplicate before unknown for each name, then missing in
+        // declaration order. A supplied name is a duplicate
+        // exactly when an earlier supplied entry declared the same
+        // slots (the former filled-slot test over declared_slots);
+        // distinct declared names own disjoint slot sets because
+        // each declared slot carries exactly one name, so slot
+        // intersection is non-empty iff the earlier name is the
+        // same name. Multi-slot declared names are covered: a
+        // repeated name intersects its own slots.
         let index = self.construct_index_cache.record_index(&record_type);
-        let mut slot_regs: Vec<Option<u16>> = vec![None; record_type.fields().len()];
-        for (name, reg) in fields {
+        for (supplied_idx, (name, _reg)) in fields.iter().enumerate() {
             match index.declared_slots(name) {
-                Some(declared) if declared.iter().any(|&slot| slot_regs[slot].is_some()) => {
-                    return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", name, record_type.name())));
-                }
-                Some(declared) => {
-                    for &slot in declared {
-                        slot_regs[slot] = Some(*reg);
+                Some(_slots) => {
+                    if fields[..supplied_idx].iter().any(|(prev_name, _)| prev_name == name) {
+                        return Err(err_kind(line, "value", format!("duplicate field '{}' in record {}", name, record_type.name())));
                     }
                 }
                 None => {
@@ -5450,14 +5477,17 @@ impl Interpreter {
                 }
             }
         }
-        for (slot, declared) in record_type.fields().iter().enumerate() {
-            if slot_regs[slot].is_none() {
-                return Err(err_kind(line, "value", format!("missing field '{}' for record {}", declared, record_type.name())));
-            }
-        }
-        let mut values: Vec<Value> = Vec::with_capacity(record_type.fields().len());
-        for slot_reg in slot_regs {
-            let reg = slot_reg.expect("validated");
+        // Build in declaration order in a single pass; the first
+        // declared field no supplied entry fills is the missing
+        // error (a declared slot is filled iff its declared name
+        // was supplied, multi-slot names included).
+        let mut values: Vec<Value> = Vec::with_capacity(declared.len());
+        for decl in declared {
+            let reg = fields
+                .iter()
+                .find(|(name, _)| name == decl)
+                .map(|(_, reg)| *reg)
+                .ok_or_else(|| err_kind(line, "value", format!("missing field '{}' for record {}", decl, record_type.name())))?;
             values.push(self.vm_frames[fi].registers[reg as usize].clone().unwrap_or(Value::None));
         }
         Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })))

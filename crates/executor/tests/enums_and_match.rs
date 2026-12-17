@@ -676,6 +676,94 @@ fn record_construction_error_precedence_and_ordering_43() {
 }
 
 #[test]
+fn record_construction_fast_and_general_paths_150() {
+    // #150: the declaration-order fast path and the re-scanning
+    // general path (neither allocates a slot_regs Vec) must store
+    // declaration order, read fields by declared slot, and keep
+    // nested/empty records, COW aliasing, and field evaluation
+    // side effects identical to the former slot_regs path. Exact
+    // kind/message/line for every validation error is pinned here
+    // as well as in the #43 precedence test above.
+    // Storage order and field reads, both paths, distinct values.
+    assert_eq!(
+        ok("record Point { x, y, z }\np = Point { x: 1, y: 2, z: 3 }\nq = Point { z: 30, x: 10, y: 20 }\n[p, q, p.x + p.y * 10 + p.z * 100, q.x + q.y * 10 + q.z * 100]").repr(),
+        "[Point { x: 1, y: 2, z: 3 }, Point { x: 10, y: 20, z: 30 }, 321, 3210]"
+    );
+    // Nested records (inner literal both paths) and empty record.
+    assert_eq!(
+        ok("record Inner { v }\nrecord Outer { inner, tag }\nrecord E {}\no = Outer { tag: 7, inner: Inner { v: 42 } }\n[o, o.inner.v, E {} == E {}, type(E {}), E {}]").repr(),
+        "[Outer { inner: Inner { v: 42 }, tag: 7 }, 42, true, \"E\", E {}]"
+    );
+    // COW aliasing of a general-path (reordered) nested record:
+    // mutating the alias at depth must not touch the original.
+    assert_eq!(
+        ok("record Inner { v }\nrecord Outer { inner, n }\no = Outer { n: 2, inner: Inner { v: 1 } }\na = o\na.inner.v = 5\n[o, a]").repr(),
+        "[Outer { inner: Inner { v: 1 }, n: 2 }, Outer { inner: Inner { v: 5 }, n: 2 }]"
+    );
+    // Exact kind/message/line per validation error. The construct
+    // expression is on line 3 of each source.
+    let err_parts = |body: &str| -> (String, String, usize) {
+        let src = format!("record Point {{ x, y }}\n\nPoint {body}");
+        let tokens = lexer::lex(&src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        let mut interp = Interpreter::new();
+        match interp.run_repl(&stmts) {
+            Err(e) => e.into_parts(),
+            Ok(v) => panic!("expected error, got {v:?} for {body}"),
+        }
+    };
+    assert_eq!(
+        err_parts("{ x: 1, x: 2 }"),
+        ("value".to_string(), "duplicate field 'x' in record Point".to_string(), 3)
+    );
+    assert_eq!(
+        err_parts("{ y: 1, x: 2, y: 3 }"),
+        ("value".to_string(), "duplicate field 'y' in record Point".to_string(), 3)
+    );
+    assert_eq!(
+        err_parts("{ x: 1, z: 2 }"),
+        ("key".to_string(), "record Point has no field 'z'".to_string(), 3)
+    );
+    // Earlier unknown beats a later duplicate; earlier duplicate
+    // beats a later unknown.
+    assert_eq!(
+        err_parts("{ z: 1, x: 2, x: 3 }"),
+        ("key".to_string(), "record Point has no field 'z'".to_string(), 3)
+    );
+    assert_eq!(
+        err_parts("{ x: 1, x: 2, z: 3 }"),
+        ("value".to_string(), "duplicate field 'x' in record Point".to_string(), 3)
+    );
+    // Missing is the first missing field in declaration order.
+    assert_eq!(
+        err_parts("{ y: 2 }"),
+        ("value".to_string(), "missing field 'x' for record Point".to_string(), 3)
+    );
+    assert_eq!(
+        err_parts("{ x: 1 }"),
+        ("value".to_string(), "missing field 'y' for record Point".to_string(), 3)
+    );
+    assert_eq!(
+        err_parts("{}"),
+        ("value".to_string(), "missing field 'x' for record Point".to_string(), 3)
+    );
+    // Field expressions evaluate in supplied order, all of them
+    // before construction validation raises.
+    assert_eq!(
+        ok("record Point { x, y }\nlog = []\nfunction t(v) { log.append(v); return v }\nr = ''\ntry { p = Point { z: t(1), y: t(2), x: t(3) } } catch e { r = e.kind }\n[log, r]").repr(),
+        "[[1, 2, 3], \"key\"]"
+    );
+    assert_eq!(
+        ok("record Point { x, y }\nlog = []\nfunction t(v) { log.append(v); return v }\nr = ''\ntry { p = Point { x: t(1), x: t(2), y: t(3) } } catch e { r = e.kind }\n[log, r]").repr(),
+        "[[1, 2, 3], \"value\"]"
+    );
+    assert_eq!(
+        ok("record Point { x, y }\nlog = []\nfunction t(v) { log.append(v); return v }\np = Point { y: t(2), x: t(1) }\n[log, p]").repr(),
+        "[[2, 1], Point { x: 1, y: 2 }]"
+    );
+}
+
+#[test]
 fn enum_construction_error_precedence_and_ordering_43() {
     // #43: duplicate/unknown/missing errors and storage ordering for
     // enum variants, including precedence and dynamic heads.
