@@ -297,9 +297,14 @@ fn dispatch_fast_path_regressions_141() {
         "function u(c) { return ~c }\ntry { r = u(2.5) } catch e { r = [e.kind, e.message] }\nr",
         "ok:[\"value\", \"bitwise operand must be an integer\"]",
     );
+    // The captured variable is first bound standalone (t = v), so
+    // materialisation goes through compile_expr(Var) ->
+    // emit_load_name -> OP_LOAD_CAPTURE (compiler.rs), NOT through
+    // the OP_BINARY_SRC capture-source path that 'v + 1' alone takes.
+    // A separate disassembly test below pins the emitted opcode.
     check(
         "load_capture_runtime",
-        "function make(v) { return () => v + 1 }\nfunction make2(v) { return () => v * 2 }\n[make(41)(), make2(21)()]",
+        "function make(v) { return function() { t = v; return t + 1 } }\nfunction make2(v) { return function() { t = v; return t * 2 } }\n[make(41)(), make2(21)()]",
         "ok:[42, 42]",
     );
     check(
@@ -349,6 +354,28 @@ fn dispatch_fast_path_regressions_141() {
     }
     src.push_str("return v259 + v0 + 1\n}\nf()");
     check("wide_local_arith", &src, "ok:260");
+}
+
+#[test]
+fn load_capture_emits_op_load_capture_141() {
+    // Empirical opcode-path evidence for the fast OP_LOAD_CAPTURE arm
+    // (#141 round 3): a standalone capture bind compiles through
+    // compile_expr(Var) -> emit_load_name -> OP_LOAD_CAPTURE, while a
+    // capture used directly as a binary operand compiles to
+    // OP_BINARY_SRC with a Capture value source (no load emitted).
+    use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
+    let src = "function make(v) { return function() { t = v; return t + 1 } }\nmake(41)()";
+    let stmts = levitas_syntax::parse_source(src).expect("parse");
+    let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
+    let text = disassemble_protos(&protos, &globals);
+    assert!(text.contains("LOAD_CAPTURE"), "standalone capture bind must emit OP_LOAD_CAPTURE:\n{text}");
+
+    let src2 = "function make(v) { return () => v + 1 }\nmake(41)()";
+    let stmts2 = levitas_syntax::parse_source(src2).expect("parse2");
+    let (protos2, globals2) = compile_for_disassembly(&stmts2).expect("compile2");
+    let text2 = disassemble_protos(&protos2, &globals2);
+    assert!(text2.contains("BINARY_SRC"), "direct binary capture must emit OP_BINARY_SRC:\n{text2}");
+    assert!(!text2.contains("LOAD_CAPTURE"), "direct binary capture must not emit OP_LOAD_CAPTURE:\n{text2}");
 }
 
 #[test]
