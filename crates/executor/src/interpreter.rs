@@ -2313,20 +2313,11 @@ impl Interpreter {
         }
     }
 
-    // Mutating-method classifiers shared with the VM's method dispatch
-    // (mutating calls require a mutable place, SPEC §6.5).
-    fn is_mutating_method_name(method: &str) -> bool {
-        matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear" | "set" | "sort" | "reverse")
-    }
-
-    fn is_mutating_method(receiver: &Value, method: &str) -> bool {
-        match receiver {
-            Value::List(_) => matches!(method, "append" | "push" | "extend" | "pop" | "insert" | "remove" | "clear"),
-            Value::Map(_) => matches!(method, "pop" | "remove" | "set" | "clear"),
-            Value::Bytes(_) => matches!(method, "append" | "push" | "extend" | "pop" | "clear" | "reverse"),
-            _ => false,
-        }
-    }
+    // Mutating-method classification lives on the interned MethodId
+    // (core ops, #144): id.is_receiver_mutating(receiver) is the
+    // receiver-dependent table and id.flags() carries the
+    // receiver-independent MUTATING_NAME set, so the VM never
+    // re-matches method name strings per call.
 
     fn call_module_export_value(&mut self, receiver: &Value, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
         let mv = match receiver {
