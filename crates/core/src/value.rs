@@ -995,6 +995,26 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+thread_local! {
+    // Bounded per-thread cache of single-character string payloads
+    // for ASCII scalars (#146, adapted to Rc<StrVal> under #147):
+    // one lazily built Rc<StrVal> per ASCII byte value 0x00..=0x7F
+    // (each a 1-byte inline StrVal built once via
+    // StrVal::from_borrowed), so at most 128 payloads are ever
+    // retained per thread and the cache never grows beyond that no
+    // matter how many distinct strings a thread processes --
+    // retained memory is therefore bounded by construction, with
+    // no eviction policy needed. Thread-local for the same reason
+    // as STATIC_TYPE_NAME_STRINGS above: the cached Rc<StrVal>
+    // payloads are not Send, Value itself is Rc-based, each thread
+    // lazily builds (and at thread exit drops) its own copies, and
+    // thread_local! gives that per-thread initialization with no
+    // unsafe and no Sync bound. Non-ASCII scalars are never
+    // inserted, so they cannot grow this cache.
+    static ASCII_CHAR_STRINGS: RefCell<[Option<Rc<StrVal>>; 128]> =
+        RefCell::new(std::array::from_fn(|_| None));
+}
+
 /// The interned Value::Str for a static type label: the first call for
 /// a label builds its Rc<StrVal> payload, later calls clone that Rc
 /// (a refcount bump, no allocation).
@@ -1089,6 +1109,42 @@ impl Value {
     /// moves into the payload) and no shrink realloc. Short buffers
     /// are copied inline into the box and then freed.
     pub fn str_owned(s: String) -> Value { Value::Str(Rc::new(StrVal::from_owned(s))) }
+    /// Single-character string value for `ch` (#146, on the #147
+    /// payload). ASCII chars (0x00..=0x7F) return a clone of the
+    /// bounded thread-local cached Rc<StrVal> for that byte (built
+    /// once per thread on first use via the inline
+    /// StrVal::from_borrowed path), so repeated indexing/iteration
+    /// over the same ASCII characters allocates nothing per
+    /// character. Non-ASCII scalars are not cached (they cannot
+    /// grow the bounded cache) and fall back to a fresh Value::str,
+    /// exactly one (inline, <= 4-byte) Rc<StrVal> box per char as
+    /// `Value::str` would. Either way the result is an ordinary
+    /// immutable `Value::Str` holding exactly the one scalar `ch`,
+    /// so equality, hashing, repr and transfer snapshots (all
+    /// content-based) are unchanged.
+    pub fn char_str(ch: char) -> Value {
+        if ch.is_ascii() {
+            // `is_ascii` guarantees the code point is 0x00..=0x7F, so
+            // the cast is a valid index into the 128-entry cache.
+            let payload = ASCII_CHAR_STRINGS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let slot = &mut cache[ch as usize];
+                if slot.is_none() {
+                    // Building the entry allocates the one inline
+                    // Rc<StrVal> box while the cache is borrowed;
+                    // allocation cannot re-enter this cache, so the
+                    // borrow stays sound.
+                    let mut buf = [0u8; 4];
+                    *slot = Some(Rc::new(StrVal::from_borrowed(ch.encode_utf8(&mut buf))));
+                }
+                slot.as_ref().expect("ASCII char cache slot just filled").clone()
+            });
+            Value::Str(payload)
+        } else {
+            let mut buf = [0u8; 4];
+            Value::str(ch.encode_utf8(&mut buf))
+        }
+    }
     pub fn bytes(data: Vec<u8>) -> Value { Value::Bytes(Rc::new(data)) }
     pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
         Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
@@ -2943,6 +2999,51 @@ mod tests {
             other => panic!("expected distinct payloads, got {other:?}"),
         }
     }
+    #[test]
+    fn char_str_caches_ascii_and_falls_back_for_non_ascii() {
+        // Every ASCII scalar (including NUL and DEL) round-trips to
+        // exactly that one-char string, and two calls for the same
+        // ASCII char on this thread share the one cached payload
+        // (Rc::ptr_eq), which is what makes warmed indexing /
+        // iteration allocation-free per char (#146). This test runs
+        // on a single harness thread, so the thread-local cache it
+        // observes is its own.
+        for code in 0u8..=0x7f {
+            let ch = code as char;
+            let first = Value::char_str(ch);
+            let second = Value::char_str(ch);
+            assert_eq!(first, Value::str(&ch.to_string()), "char_str({code:?})");
+            match (&first, &second) {
+                (Value::Str(a), Value::Str(b)) => {
+                    assert!(Rc::ptr_eq(a, b), "ASCII char {code} must share its cached payload")
+                }
+                other => panic!("expected strings, got {other:?}"),
+            }
+        }
+        // Distinct ASCII chars never share a payload (no aliasing of
+        // different contents), and non-ASCII scalars are exact but
+        // uncached: each call returns a fresh payload, so the cache
+        // stays bounded at the 128 ASCII entries per thread.
+        let a = Value::char_str('a');
+        let b = Value::char_str('b');
+        match (&a, &b) {
+            (Value::Str(x), Value::Str(y)) => assert!(!Rc::ptr_eq(x, y)),
+            other => panic!("expected strings, got {other:?}"),
+        }
+        for ch in ['\u{e9}', '\u{20ac}', '\u{1f600}', '\u{301}'] {
+            let first = Value::char_str(ch);
+            let second = Value::char_str(ch);
+            assert_eq!(first, second);
+            assert_eq!(first, Value::str(&ch.to_string()));
+            match (&first, &second) {
+                (Value::Str(x), Value::Str(y)) => {
+                    assert!(!Rc::ptr_eq(x, y), "non-ASCII {ch:?} must not be cached")
+                }
+                other => panic!("expected strings, got {other:?}"),
+            }
+        }
+    }
+
     fn record_value(name: &str, field_names: &[&str], values: Vec<Value>) -> Value {
         Value::Record(Rc::new(RecordVal {
             typ: Rc::new(RecordTypeVal::new(name, field_names.iter().map(|f| f.to_string()).collect())),

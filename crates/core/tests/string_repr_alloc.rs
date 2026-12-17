@@ -16,7 +16,13 @@
 //!   buffers move with no copy/shrink; a pre-built buffer costs
 //!   only the box (1), as under Rc<str>.
 //! - String indexing (ASCII fast path, scalar walk, and from-end):
-//!   1 allocation per indexed char (inline in the box).
+//!   since #146 a warmed ASCII char allocates 0 (its Rc<StrVal>
+//!   payload is the bounded thread-local cached clone from
+//!   `Value::char_str`; the warm-up below indexes the same chars on
+//!   this test's thread, building those cache entries), while a
+//!   non-ASCII scalar still allocates 1 per indexed char (its one
+//!   inline box, <= 4 bytes; formerly char.to_string() plus the
+//!   box was 2).
 //! - Step-1 string slices: 1 allocation at inline size.
 //! - Warmed static type_name_value(): 0 allocations (interned
 //!   Rc<StrVal> clone is a refcount bump).
@@ -200,9 +206,12 @@ fn rc_str_representation_allocation_counts() {
     check("char_len x1000 cached", &s, 0);
     assert_eq!(n, 64_000);
 
-    // String indexing: 1 allocation per char on every path.
+    // String indexing: warmed ASCII chars allocate 0 on every path
+    // (#146 cache of Rc<StrVal> payloads, built by the warm-up
+    // indexes above on this thread); non-ASCII chars still allocate
+    // their one inline box.
     let (s, r) = measure(|| index_value(&text, &Value::int(0), 1).unwrap());
-    check("index ASCII fast path s[0]", &s, 1);
+    check("index ASCII fast path s[0]", &s, 0);
     assert_eq!(r, Value::str("a"));
 
     let (s, r) = measure(|| index_value(&text, &Value::int(1), 1).unwrap());
@@ -214,7 +223,7 @@ fn rc_str_representation_allocation_counts() {
     assert_eq!(r, Value::str("\u{1f600}"));
 
     let (s, r) = measure(|| index_value(&text, &Value::int(-1), 1).unwrap());
-    check("index from end s[-1]", &s, 1);
+    check("index from end s[-1]", &s, 0);
     assert_eq!(r, Value::str("b"));
 
     // Step-1 slice: source slice copied straight into the box.

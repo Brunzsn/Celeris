@@ -4734,12 +4734,13 @@ impl Interpreter {
                                 (LoopIterKind::Str, Some(Value::Str(s))) => {
                                     // idx is a byte offset on a char
                                     // boundary by construction (starts
-                                    // at 0, advances by len_utf8). The
-                                    // per-char allocation is #146 and
-                                    // is unchanged here.
+                                    // at 0, advances by len_utf8).
+                                    // #146: warmed ASCII chars clone the
+                                    // bounded cached Rc<StrVal> payload;
+                                    // non-ASCII scalars allocate their
+                                    // one inline box via the fallback.
                                     if let Some(ch) = s.get(idx..).and_then(|rest| rest.chars().next()) {
-                                        let mut buf = [0u8; 4];
-                                        next = Some((Value::str(ch.encode_utf8(&mut buf)), idx + ch.len_utf8()));
+                                        next = Some((Value::char_str(ch), idx + ch.len_utf8()));
                                     }
                                 }
                                 _ => {}

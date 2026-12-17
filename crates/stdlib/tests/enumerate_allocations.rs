@@ -15,14 +15,20 @@
 //! - outer result list: Vec buffer (1) + `Rc<Vec>` box (1) = 2
 //!   (0-sized outer Vec for empty inputs needs no buffer: 1 total);
 //! - each pair list: Vec buffer (1) + `Rc<Vec>` box (1) = 2 per pair;
-//! - each string char value: the single `Rc<str>` box (1) per char
-//!   (the sliced char range is copied directly into the result box,
-//!   #91; there is no separate temporary char String and no
-//!   intermediate items Vec).
+//! - each string char value: since #146, ASCII chars clone the
+//!   bounded thread-local cached Rc<StrVal> payload (0 allocations
+//!   after warm-up; the warm-up below builds the 128-entry cache on
+//!   this test's thread), while non-ASCII chars still allocate
+//!   their single `Rc<StrVal>` inline box (1 per char, copied directly from
+//!   the char, #91). There is no separate temporary char String
+//!   and no intermediate items Vec in either case.
 //!
 //! Expected counts per call are therefore `2 + 2n` for list/bytes/map
-//! with n elements, and `2 + 3n` for a string with n chars (char box
-//! 1 + pair Vec/Rc 2). The old mechanism added exactly 1 more
+//! with n elements and for a warmed all-ASCII string with n chars
+//! (pair Vec/Rc 2, char payload cached), plus 1 per non-ASCII char
+//! in a mixed string. Before #146 a string cost `2 + 3n` (char box
+//! 1 + pair Vec/Rc 2); before #93 every kind also paid the
+//! intermediate Vec. The old mechanism added exactly 1 more
 //! allocation per call in every case (the intermediate/source-clone
 //! Vec buffer): 67 for a 32-element list/bytes, 35 for a 16-entry
 //! map, 43 for a 10-char string (pre-#91 string shape, since removed:
@@ -134,15 +140,19 @@ fn enumerate_allocates_only_the_returned_pair_lists() {
     // nothing.
     assert_eq!(enumerate_allocations("map16", &map16), 34);
 
-    // String: 10 chars. Outer 2 + per char (Rc<str> box + pair Vec
-    // buffer + pair Rc box) 3 x 10 = 32 (#91: the char box is one
-    // allocation from the source slice; formerly String buffer +
-    // Rc<String> box and the total was 42).
-    assert_eq!(enumerate_allocations("string10", &string10), 32);
+    // String: 10 ASCII chars, all warmed into the #146 cache by the
+    // warm-up call above (this test's single thread). Outer 2 + per
+    // char (pair Vec buffer + pair Rc box) 2 x 10 = 22, with zero
+    // per-char Rc<StrVal> allocations. Before #146 each char also paid
+    // its Rc<StrVal> box: 32 (#91 shape); before #91 the total was 42.
+    assert_eq!(enumerate_allocations("string10", &string10), 22);
 
-    // Multibyte string: 5 Unicode scalar chars (1-, 2-, 3- and 4-byte
-    // plus ASCII), counted per char, not per byte: 2 + 3 x 5 = 17.
-    assert_eq!(enumerate_allocations("string_multibyte_5chars", &string_multibyte), 17);
+    // Multibyte string: 5 Unicode scalar chars -- 'a' and 'b' are
+    // cached ASCII (0 char allocations) and the 2-, 3- and 4-byte
+    // scalars still pay their one inline Rc<StrVal> box each: counted per
+    // char, not per byte, 2 (outer) + 2 x 5 (pairs) + 3 (non-ASCII
+    // char boxes) = 15. Before #146 this was 17.
+    assert_eq!(enumerate_allocations("string_multibyte_5chars", &string_multibyte), 15);
 
     // Empty inputs: a zero-capacity outer Vec allocates no buffer, so
     // only the outer Rc box remains: exactly 1 per kind, and no pairs.
