@@ -3529,10 +3529,12 @@ fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) -> IResult<
             }
             Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
             Value::Record(_) => {
-                let typ_name = match &*cur { Value::Record(rec) => rec.typ.name().to_string(), _ => unreachable!() };
                 let pos = match cur.record_field_position(name) {
                     Some(pos) => pos,
-                    None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
+                    None => {
+                        let typ_name = match &*cur { Value::Record(rec) => rec.typ.name(), _ => unreachable!() };
+                        return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name)));
+                    }
                 };
                 let rec = cur.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
                 Ok(&mut rec.fields[pos])
@@ -3579,10 +3581,12 @@ fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line: usize) -> 
             }
             Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type().name()))),
             Value::Record(_) => {
-                let typ_name = match &*parent { Value::Record(rec) => rec.typ.name().to_string(), _ => unreachable!() };
                 let pos = match parent.record_field_position(name) {
                     Some(pos) => pos,
-                    None => return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name))),
+                    None => {
+                        let typ_name = match &*parent { Value::Record(rec) => rec.typ.name(), _ => unreachable!() };
+                        return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name)));
+                    }
                 };
                 let rec = parent.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
                 rec.fields[pos] = value;
