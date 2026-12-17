@@ -368,12 +368,8 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
             format!("param#{a}, -> ip {target}")
         }
         OP_JUMP_IF_CMP => cmp_branch_meta(proto, a),
-        OP_JUMP_IF_RANGE_CHAIN => range_branch_meta(proto, a),
-        OP_GET_INDEX2 => format!("{}, {}", reg(a), index2_meta(proto, b)),
-        OP_JUMP_IF_INDEX2 => index2_branch_meta(proto, a),
-        OP_JUMP_IF_CMP_INDEX2 => index2_cmp_meta(proto, a),
-        OP_INDEX_PAIR_RANGE => index_pair_range_meta(proto, a),
-        OP_JUMP_IF_LENGTH_GT_ZERO => length_branch_meta(proto, a),
+        OP_JUMP_IF_CMP_CHAIN => cmp_chain_meta(proto, a),
+        OP_JUMP_IF_VALUE => value_branch_meta(proto, a),
         OP_DEFAULT_CONST => format!("param#{a}, default={}", konst(proto, b)),
         OP_JUMP_IF_FALSE_ABS => {
             let target = ins
@@ -404,7 +400,7 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         OP_GET_INDEX => format!("{}, {}, {}", reg(a), reg(b), reg(c)),
         OP_GET_INDEX_CONST => format!("{}, {}, {}", reg(a), reg(b), konst(proto, c)),
         OP_GET_INDEX_COMPUTED => format!("{}, {}, {}", reg(a), reg(b), index_computed_meta(proto, c)),
-        OP_INDEX_BINARY_CONST => format!("{}, {}", reg(a), index_binary_const_meta(proto, b)),
+        OP_GET_INDEX_PATH => format!("{}, {}", reg(a), index_path_text(proto, b)),
         OP_SLICE => format!("{}, {}, {}", reg(a), reg(b), slice_meta(proto, c)),
         OP_FORMAT => format!("{}, {}", reg(a), format_meta(proto, b)),
         OP_CALL => format!("{}, -> {}, {}", reg(a), reg(b), call_meta(proto, c)),
@@ -518,127 +514,74 @@ fn attr_path_meta(proto: &Proto, idx: u32) -> String {
     }
 }
 
-fn length_branch_meta(proto: &Proto, idx: u32) -> String {
-    match proto.length_branches.get(idx as usize) {
-        Some(m) => format!(
-            "length({}) > 0 if {} -> ip {}",
-            arg_source(proto, &m.arg),
-            if m.jump_if_true { "true" } else { "false" },
-            m.target_ip
-        ),
-        None => format!("length_branch#{idx}"),
+fn index_path_text(proto: &Proto, idx: u32) -> String {
+    match proto.index_paths.get(idx as usize) {
+        Some(p) => {
+            let mut s = value_source_text(proto, &p.base);
+            for step in &p.steps {
+                let _ = write!(
+                    s,
+                    "[{}@L{}]",
+                    value_source_text(proto, &step.key),
+                    step.line
+                );
+            }
+            s
+        }
+        None => format!("index_path#{idx}"),
     }
 }
 
-fn index_pair_range_meta(proto: &Proto, idx: u32) -> String {
-    match proto.index_pair_ranges.get(idx as usize) {
+fn value_branch_meta(proto: &Proto, idx: u32) -> String {
+    match proto.value_branches.get(idx as usize) {
+        Some(m) => format!(
+            "{} if {} -> ip {}",
+            value_source_text(proto, &m.value),
+            if m.jump_if_true { "true" } else { "false" },
+            m.target_ip
+        ),
+        None => format!("value_branch#{idx}"),
+    }
+}
+
+fn cmp_chain_meta(proto: &Proto, idx: u32) -> String {
+    match proto.cmp_chains.get(idx as usize) {
         Some(m) => {
-            let checks: Vec<String> = m
-                .checks
+            let joiner = if m.all { " and " } else { " or " };
+            let terms: Vec<String> = m
+                .terms
                 .iter()
-                .map(|c| format!("{}<0 or {}>={}", reg(c.reg as u32), reg(c.reg as u32), reg(c.bound as u32)))
+                .map(|t| {
+                    format!(
+                        "{} {} {} @L{}",
+                        value_source_text(proto, &t.lhs),
+                        binary_op_text(t.op),
+                        value_source_text(proto, &t.rhs),
+                        t.line
+                    )
+                })
                 .collect();
             format!(
-                "{}={:?} {}[{}], {}={:?} {}[{}]; {} if {} -> ip {}",
-                reg(m.first_dest as u32),
-                m.first.op,
-                reg(m.first.lhs as u32),
-                reg(m.first.obj as u32),
-                reg(m.second_dest as u32),
-                m.second.op,
-                reg(m.second.lhs as u32),
-                reg(m.second.obj as u32),
-                checks.join(" or "),
+                "({}) if {} -> ip {}",
+                terms.join(joiner),
                 if m.jump_if_true { "true" } else { "false" },
                 m.target_ip
             )
         }
-        None => format!("index_pair_range#{idx}"),
-    }
-}
-
-fn index2_meta(proto: &Proto, idx: u32) -> String {
-    match proto.index2s.get(idx as usize) {
-        Some(m) => format!(
-            "{}[{}][{}] (inner line {})",
-            reg(m.obj as u32),
-            reg(m.outer as u32),
-            reg(m.inner as u32),
-            m.inner_line
-        ),
-        None => format!("index2#{idx}"),
-    }
-}
-
-fn index2_branch_meta(proto: &Proto, idx: u32) -> String {
-    match proto.index2_branches.get(idx as usize) {
-        Some(m) => format!(
-            "{}[{}][{}] if {} -> ip {}",
-            reg(m.index.obj as u32),
-            reg(m.index.outer as u32),
-            reg(m.index.inner as u32),
-            if m.jump_if_true { "true" } else { "false" },
-            m.target_ip
-        ),
-        None => format!("index2_branch#{idx}"),
-    }
-}
-
-fn index2_cmp_meta(proto: &Proto, idx: u32) -> String {
-    match proto.index2_cmps.get(idx as usize) {
-        Some(m) => format!(
-            "{} {:?} {} if {} -> ip {}",
-            reg(m.index.obj as u32),
-            m.op,
-            konst(proto, m.rhs_const),
-            if m.jump_if_true { "true" } else { "false" },
-            m.target_ip
-        ),
-        None => format!("index2_cmp#{idx}"),
-    }
-}
-
-fn range_branch_meta(proto: &Proto, idx: u32) -> String {
-    match proto.range_branches.get(idx as usize) {
-        Some(m) => {
-            let checks: Vec<String> = m
-                .checks
-                .iter()
-                .map(|c| format!("{}<0 or {}>={}", reg(c.reg as u32), reg(c.reg as u32), reg(c.bound as u32)))
-                .collect();
-            format!(
-                "{} if {} -> ip {}",
-                checks.join(" or "),
-                if m.jump_if_true { "true" } else { "false" },
-                m.target_ip
-            )
-        }
-        None => format!("range_branch#{idx}"),
+        None => format!("cmp_chain#{idx}"),
     }
 }
 
 fn cmp_branch_meta(proto: &Proto, idx: u32) -> String {
     match proto.cmp_branches.get(idx as usize) {
-        Some(m) => {
-            let lhs = match m.lhs {
-                CmpLhs::Reg(r) => reg(r as u32),
-                CmpLhs::BinaryConst { op, reg: r, k, .. } => {
-                    format!("({} {} {})", reg(r as u32), binary_op_text(op), konst(proto, k))
-                }
-            };
-            let rhs = match m.rhs {
-                CmpRhs::Reg(r) => reg(r as u32),
-                CmpRhs::Const(k) => konst(proto, k),
-            };
-            format!(
-                "{} {} {} {} -> ip {}",
-                lhs,
-                binary_op_text(m.op),
-                rhs,
-                if m.jump_if_true { "if true" } else { "if false" },
-                m.target_ip
-            )
-        }
+        Some(m) => format!(
+            "{} {} {} {} -> ip {}",
+            value_source_text(proto, &m.lhs),
+            binary_op_text(m.op),
+            value_source_text(proto, &m.rhs),
+            if m.jump_if_true { "if true" } else { "if false" },
+            m.target_ip
+        ),
         None => format!("cmp#{idx}"),
     }
 }
@@ -881,6 +824,13 @@ fn value_source_text(proto: &Proto, src: &ValueSource) -> String {
         ValueSource::Capture { idx, .. } => capture(proto, *idx as u32),
         ValueSource::Global { slot, .. } => format!("global=g{}", slot),
         ValueSource::Import { name, .. } => name_ref(proto, *name),
+        ValueSource::Index(idx) => index_path_text(proto, *idx),
+        ValueSource::Length { arg, call_line } => {
+            format!("length({})@L{}", arg_source(proto, arg), call_line)
+        }
+        ValueSource::BinaryConst { op, reg: r, k, line } => {
+            format!("({} {} {})@L{}", reg(*r as u32), binary_op_text(*op), konst(proto, *k), line)
+        }
     }
 }
 
@@ -894,20 +844,6 @@ fn binary_src_meta(proto: &Proto, idx: u32) -> String {
             if m.rhs_first { " (rhs-first)" } else { "" }
         ),
         None => format!("bsrc#{idx}"),
-    }
-}
-
-fn index_binary_const_meta(proto: &Proto, idx: u32) -> String {
-    match proto.index_binary_const.get(idx as usize) {
-        Some(m) => format!(
-            "{:?} {} + {}[{}] (line {})",
-            m.op,
-            reg(m.lhs as u32),
-            reg(m.obj as u32),
-            konst(proto, m.k),
-            m.inner_line
-        ),
-        None => format!("index_binary_const#{idx}"),
     }
 }
 

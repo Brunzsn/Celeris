@@ -390,3 +390,69 @@ fn deep_recursion_reuses_pooled_frames() {
         "ok:[20, 0, 103, 10, 100, 200]",
     );
 }
+
+#[test]
+fn generalized_index_and_branch_opcodes() {
+    // Chained indexing is no longer fixed to obj[i][j]: deeper paths,
+    // negative/constant keys, and string/bytes final rows all use the
+    // same OP_GET_INDEX_PATH / ValueSource::Index path metadata.
+    check(
+        "chained_index_depth_and_keys",
+        "g = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]\na = g[1][0][1]\nb = g[0][1][0]\nc = g[-1][-1][-1]\nd = [[\"ab\", \"cd\"], [\"ef\", \"gh\"]]\ne = d[1][1][0]\nf = [[b\"xy\"], [b\"z\"]][1][0][0]\n[a, b, c, e, f]",
+        "ok:[6, 3, 8, \"g\", 122]",
+    );
+
+    // Truthiness branches on single and nested index paths share the
+    // generalized OP_JUMP_IF_VALUE metadata source.
+    check(
+        "index_truthiness",
+        "a = [[false, true], [2, none]]\nr = []\nfor i in range(2) { for j in range(2) { if a[i][j] { r.append([i, j]) } } }\nr",
+        "ok:[[0, 1], [1, 0]]",
+    );
+
+    // Indexed operands work on either side of any binary operator via
+    // BINARY_SRC, not just local + container[const].
+    check(
+        "index_binary_sources",
+        "xs = [10, 20, 30]\ni = 1\nr = [xs[i] - 5, 100 - xs[i], xs[0] + xs[2], xs[i] * 2]\ni = 2\n[r, xs[i] + xs[0]]",
+        "ok:[[15, 80, 40, 40], 40]",
+    );
+
+    // length() comparisons are generalized to any comparison op and
+    // constant/local rhs through ValueSource::Length.
+    check(
+        "length_compare_generalized",
+        "xs = [1, 2, 3]\ns = \"hello\"\nm = {1: \"a\"}\nflags = [length(xs) > 0, length(xs) == 3, length(xs) < 2, length(s) == 5, length(s) >= 5, length(m) == 0]\nflags",
+        "ok:[true, true, false, true, true, false]",
+    );
+
+    // Short-circuit AND/OR chains of pure comparisons (including index
+    // paths and length()) lower to one OP_JUMP_IF_CMP_CHAIN branch.
+    check(
+        "comparison_chain_and_or",
+        "g = [[1, 2], [3, 4]]\nfunction inside(r, c, rows, cols) { if r >= 0 and r < rows and c >= 0 and c < cols { return true } return false }\nfunction edge(x, n) { if x < 0 or x >= n or x == 5 { return true } return false }\nfunction at(r, c) { if g[r][c] == 4 { return \"four\" } if g[r][c] > 2 { return \"big\" } return \"small\" }\n[inside(1, 2, 3, 4), inside(-1, 0, 3, 4), edge(5, 10), edge(4, 10), at(0, 0), at(1, 0), at(1, 1)]",
+        "ok:[true, false, true, false, \"small\", \"big\", \"four\"]",
+    );
+
+    // Disassembly exposes the generalized opcodes (and none of the old
+    // pattern-specific names removed by the refactor).
+    use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
+    let src = "function f(a, i, j, n) {\n  x = a[i][j]\n  if a[i][j] { return 1 }\n  if length(a) == 0 or length(a) < n { return 2 }\n  if i < 0 or i >= n or j < 0 or j >= n { return a[i][j] + 1 }\n  return x\n}\nf([[1]], 0, 0, 1)";
+    let stmts = levitas_syntax::parse_source(src).expect("parse");
+    let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
+    let text = disassemble_protos(&protos, &globals);
+    for op in ["GET_INDEX_PATH", "JUMP_IF_VALUE", "JUMP_IF_CMP_CHAIN", "BINARY_SRC"] {
+        assert!(text.contains(op), "expected {op} in disassembly:\n{text}");
+    }
+    for old in [
+        "INDEX_BINARY_CONST",
+        "JUMP_IF_RANGE_CHAIN",
+        "GET_INDEX2",
+        "JUMP_IF_INDEX2",
+        "JUMP_IF_CMP_INDEX2",
+        "INDEX_PAIR_RANGE",
+        "JUMP_IF_LENGTH_GT_ZERO",
+    ] {
+        assert!(!text.contains(old), "removed opcode {old} still emitted:\n{text}");
+    }
+}
