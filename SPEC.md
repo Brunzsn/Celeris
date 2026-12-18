@@ -116,8 +116,8 @@ the standard library and tooling continue to grow under the properties in §1.3.
    reference; the register-based bytecode VM is its execution engine, without
    sacrificing cold start, memory, safety, or semantics (§13.4).
 6. **Rust-backed ecosystem.** Scripts get native functionality through
-   standard and embedder-registered native modules, with opaque host values
-   when a resource is not a plain Levitas value (§10).
+   standard, embedder-registered, and dynamically loaded native modules, with
+   opaque host values when a resource is not a plain Levitas value (§10).
 7. **All-in-one toolchain.** Checking, linting, testing, and formatting ship in
    the `lv` binary itself (§12).
 8. **Concurrent and predictable.** Isolates execute Levitas code in parallel
@@ -2898,27 +2898,35 @@ Rules:
     tooling configuration keys in it are specified by the tooling sections
     (§12).
 - **Name → file mapping:** a dotted module name `a.b.c` maps to exactly one
-  path:
+  source path:
 
   ```
   <project-root>/a/b/c.lv
   ```
 
   Each dotted segment is an identifier; the `.lv` extension is implicit and
-  fixed. There is no search path, no `LEVITAS_PATH`/environment lookup, no
-  extension alternatives, no package `__init__`/index file convention, and no
-  filesystem probing beyond the exact mapped path.
+  fixed. Source modules have no search path, no `LEVITAS_PATH`/environment
+  lookup, no extension alternatives, no package `__init__`/index file
+  convention, and no filesystem probing beyond the exact mapped path.
 - **Native modules:** the top-level segment `std` is reserved for bundled
   native modules supplied by the runtime (§10.2), and an embedder may register
   additional native modules by explicit registration. These resolve against
   the runtime's native module registry rather than the filesystem, before file
-  mapping is attempted; see §10.2 for naming and collision rules.
+  mapping or dynamic-plugin probing is attempted; see §10.2 for naming and
+  collision rules.
+- **Dynamic plugins:** when dynamic native plugin loading is enabled by policy
+  (§10.8), a non-`std` module name consisting of a single identifier that has
+  no source file mapping is resolved against the enabled plugin search
+  directories in order. The official CLI's only search directory is
+  `<project-root>/src/`. Plugin probing never applies to dotted names and
+  never shadows a mapped `.lv` source file or registered native module.
 - **Identity:** a file module's identity is its canonical file path. The same
   file imported via multiple paths/aliases is the **same module**, initialized
   once. The entry file itself is the root module and participates in identity
   resolution: an import that resolves to the entry file's path is a circular
   import. Native modules (§10.2) are identified by their registered module
-  name instead of a path.
+  name instead of a path; dynamically loaded native modules (§10.8) are
+  likewise identified by module name.
 - **Display name:** the module's dotted name relative to the project root
   (e.g. `utils.math`); the entry file displays by its file stem (e.g. `main`).
 - Missing or unreadable module files are **load-time errors**, reported before
@@ -3055,13 +3063,17 @@ executes. The order is:
 
 1. **Parse entry:** lex/parse the entry file and collect its top-level import
    declarations.
-2. **Resolve graph:** for every imported dotted name, resolve the path under
-   the project root (or the runtime's native module registry for native
-   modules, §10.2), read UTF-8 source, lex/parse it, and recursively collect
-   its imports. Each canonical file is parsed once. Any missing file, read
-   error, or lex/parse error aborts loading before any user code runs. Errors
-   identify the offending file/module. Manifest discovery for the project root
-   happens here, only for files that have import/from declarations (§9.2).
+2. **Resolve graph:** for every imported name, resolve it in the order of
+   §9.2/§10.8: the runtime's native module registry, the project-root source
+   mapping, then (for an enabled dynamic plugin name with no source file) the
+   plugin search directories. Source modules are read as UTF-8, lexed, and
+   parsed; each canonical file is parsed once. Dynamically loaded plugins are
+   opened and their ABI version, module descriptor, and export metadata are
+   validated. Recursively collect each module's imports. Any missing module,
+   read error, plugin load/ABI/validation error, or lex/parse error aborts
+   loading before any user code runs. Errors identify the offending
+   file/module. Manifest discovery for the project root happens here, only for
+   files that have import/from declarations (§9.2).
 3. **Static validation:** check for:
    - circular imports (§ below);
    - duplicate imported binding names within a module
@@ -3081,7 +3093,10 @@ executes. The order is:
    deterministic dependency-first order. For each module, visit its import
    declarations in source order (depth-first); initialize each not-yet-initialized
    dependency recursively, then execute the module's own top-level statements
-   in order. All of the module's imports are bound before its body starts.
+   in order. Native modules — bundled, embedder-registered, or dynamically
+   loaded (§10.2, §10.8) — initialize once per interpreter through their init
+   hook (if any) when first reached, before the importing module's body runs.
+   All of the module's imports are bound before its body starts.
    Already-initialized dependencies are skipped. After a dependency's exports
    are frozen, every `from ... import` binding from that dependency is
    resolved: a missing or private name aborts execution with the error from
@@ -3231,10 +3246,12 @@ planned modules at the end of §10.5 are specified design not yet implemented
 - **Rust-backed, narrowly exposed.** Native functionality is written in Rust
   and exposed through a small host interface rather than ad-hoc hidden
   builtins.
-- **Lazy.** Unused standard-library and native modules cost no startup time or
-  memory (§13.3).
+- **Lazy.** Unused standard-library, native, and dynamic-plugin modules cost no
+  startup time or memory; plugin directories are not probed without an import
+  (§10.8, §13.3).
 - **Capability-scoped.** Scripts can reach only the host functionality that the
-  runtime or embedder actually registers.
+  runtime or embedder actually registers or explicitly enables (for example
+  dynamic plugin search directories, §10.8).
 
 ### 10.2 Native modules and resolution
 
@@ -3254,9 +3271,18 @@ planned modules at the end of §10.5 are specified design not yet implemented
   frozen namespace, with `_` privacy and read-only imports. They are not live
   bindings; shared state is carried by host values and `std.cell` handles.
 - Native modules are declared in Rust through the native-module definitions
-  of §10.6 and are compiled into the interpreter binary or embedding
-  application; modules are not loaded from dynamic libraries.
-- Only modules actually imported by the program are initialized.
+  of §10.6. Bundled and embedder-registered modules are compiled into the
+  interpreter binary or embedding application; external plugins are loaded on
+  demand from shared libraries through the versioned ABI of §10.8. Both forms
+  expose the same native-module contract.
+- Dynamically loaded native plugins are not registered ahead of time. When
+  dynamic loading is enabled by policy (§10.8), a non-`std` single-identifier
+  module name with no project source file resolves to a plugin library in the
+  enabled search directories. The native registry and project source files
+  always take precedence, and plugin files are never probed by filesystem
+  scanning at startup.
+- Only modules actually imported by the program are initialized, and only
+  imported plugin libraries are loaded.
 
 ### 10.3 Host values (opaque handles)
 
@@ -4080,9 +4106,9 @@ reentrancy tests in the standard library and conformance suite (§13.5).
 **Native module definitions**
 
 Native modules are compiled into the interpreter binary or the embedding
-application; runtime loading of dynamic libraries is not part of this design
-(§14.2). A module is declared through a `NativeModule` descriptor/builder that
-lists, without executing anything:
+application (§10.2), or delivered as dynamically loaded plugins (§10.8); all
+use the same contract. A module is declared through a `NativeModule`
+descriptor/builder that lists, without executing anything:
 
 - its dotted module name (for example `std.math` or `myapp.fs`);
 - exported functions (name, `Arity`, synchronous or asynchronous native
@@ -4117,9 +4143,11 @@ Registration and loading rules:
   by an explicit isolate spawn.
 - **Native function values** have `type() == "function"` and display as
   `<native MODULE.NAME>` (for example `<native std.math.idiv>`).
-- **Capability scoping** follows from registration: an interpreter exposes
-  exactly the bundled modules it was built with plus the native modules the
-  embedder registered (§10.2); importing anything else is a module-not-found
+- **Capability scoping** follows from registration and policy: an interpreter
+  exposes exactly the bundled modules it was built with, the native modules
+  the embedder registered, and — only when the embedder (or the official CLI)
+  enables dynamic plugins — modules resolvable in the configured search
+  directories (§10.2, §10.8); importing anything else is a module-not-found
   load error (§9.5).
 
 **Embedding API**
@@ -4129,13 +4157,14 @@ same contract:
 
 - An interpreter is created through a builder that selects which bundled
   standard-library modules are enabled (none, a subset, or all; the CLI binary
-  enables all), registers additional native modules, sets script arguments
-  (`args()`, §8), provides standard I/O (used by `input`, `print`, and
-  standard-library I/O), sets the project root for imports (§9.2), and
-  supplies the host async-operation driver/reactor used to drive pending host
-  operations and wake tasks. Capability-based sandboxing means a script can
-  reach only what the embedder provided: with no modules enabled or
-  registered, only builtins exist.
+  enables all), registers additional native modules, optionally enables
+  dynamic native plugins with an ordered list of search directories (disabled
+  by default; §10.8), sets script arguments (`args()`, §8), provides standard
+  I/O (used by `input`, `print`, and standard-library I/O), sets the project
+  root for imports (§9.2), and supplies the host async-operation driver/reactor
+  used to drive pending host operations and wake tasks. Capability-based
+  sandboxing means a script can reach only what the embedder provided: with no
+  modules enabled, registered, or plugin-enabled, only builtins exist.
 - Entry points run a source string or a file as an entry module in the
   project-root environment, or load modules by name. Running drives the
   isolate's root task and executor to completion (including module top-level
@@ -4152,9 +4181,10 @@ same contract:
   runtime.
 - Isolate spawning (§10.7) uses the same interpreter configuration for child
   isolates: enabled bundled modules, registered native module descriptors,
-  script arguments/standard I/O/project root, and host async driver. Embedders
-  may intercept isolate creation to enforce resource limits or choose the OS
-  thread policy while preserving isolate semantics.
+  dynamic plugin enablement and search directories, script arguments/standard
+  I/O/project root, and host async driver. Embedders may intercept isolate
+  creation to enforce resource limits or choose the OS thread policy while
+  preserving isolate semantics.
 - Function values remember the interpreter that defined them. Calling a
   function value through any other interpreter — including after its defining
   interpreter has been dropped — returns a catchable `"host"` error and never
@@ -4511,6 +4541,103 @@ failure leaves no partial isolate or queued message.
   module-transfer isolation, and isolate-local and cross-isolate channel cycle
   collection (§13.5).
 
+### 10.8 Dynamic native plugins
+
+Native modules may also be delivered as separately compiled shared libraries
+(`.dll`, `.so`, or `.dylib`) loaded on demand. A dynamically loaded plugin
+implements the same host contract as compiled-in native modules (§10.6: host
+values, synchronous and asynchronous callables, `Arity` metadata, error and
+`HostContext` rules, frozen exports, and per-interpreter identity) across a
+stable, versioned C ABI boundary. The boundary is wrapped by a safe Rust SDK
+for plugin authors.
+
+**Enabled by policy, not by the script.**
+
+- The official CLI enables dynamic plugin loading by default for commands that
+  execute scripts (`run`, `repl`, and `test`) and accepts `--no-plugins` to
+  disable it for an invocation (§12.1). When disabled, no plugin search
+  directory is consulted and no plugin library is loaded; imports that only a
+  plugin could satisfy fail as module-not-found.
+- An embedded host disables dynamic plugin loading by default. An embedder
+  opting in supplies an ordered list of search directories through the
+  interpreter configuration (§10.6). There are no implicit search directories
+  for an embedded interpreter.
+- There is no script-level loader API: a plugin is imported with the ordinary
+  `import`/`from` syntax (§9.1). Plugins are trusted native code with the same
+  trust as the host process; dynamic loading is not a sandbox.
+
+**Resolution and naming.**
+
+- Dynamic plugins are considered only for a non-`std` module name that is a
+  single identifier with no dots. Dotted names never probe for plugins.
+- Resolution order for such a name is: (1) the native module registry
+  (bundled `std.*` modules and embedder-registered modules, §10.2), (2) the
+  project source mapping `<project-root>/<name>.lv` (§9.2), and (3) the enabled
+  plugin search directories in order. Registered modules and project source
+  files are never shadowed by a plugin library.
+- Each search directory is probed for exactly one platform file name for the
+  module name, matching Cargo's default `cdylib` output: `<name>.dll` on
+  Windows, `lib<name>.so` on Linux/Unix systems, and `lib<name>.dylib` on
+  macOS. No alternative extensions or prefixes are probed. The first matching
+  directory wins.
+- The official CLI's search directory list contains exactly
+  `<project-root>/src/`. It is resolved relative to the project root, never the
+  current working directory, and there is no environment-variable search path.
+  An embedder's search directories are used as supplied in order.
+- A module name with no matching source file or library is the ordinary
+  module-not-found load-time error (§11.5).
+- A plugin's module name and every export name follow §10.6: the module name
+  is a single valid identifier (`std` is reserved), export names must be valid
+  identifiers, export names beginning with `_` are private (§9.3), exports
+  must be unique, and invalid descriptor or export metadata is a load-time
+  error.
+
+**Loading, initialization, and lifecycle.**
+
+- Plugins are located and loaded lazily during the static loading phase of
+  §9.5, only for modules actually imported. A program with no imports performs
+  no plugin search-directory probes and loads no plugin libraries; scripts
+  without plugins pay no startup cost and allocate no plugin state (§13.3).
+- During graph resolution the loader opens the library and validates its ABI
+  version and shape, module descriptor, and export metadata before any module
+  body runs. Library-open, ABI-mismatch, or descriptor-validation failures are
+  load-time errors, like a missing or unreadable source file, and abort loading
+  before any user code executes.
+- A plugin module is materialized once per interpreter by the same rules as a
+  native module (§10.6): its init hook (if any) runs before the importing
+  module's body, initializes exports that are frozen into a read-only namespace,
+  creates one function value per export per interpreter, and reports
+  initialization failure as a load-time error. Isolate children receive fresh
+  per-isolate instances under the same interpreter configuration; a plugin
+  module holds no hidden global state and carries per-interpreter state only
+  through host values, `std.cell` handles, or state owned by its exported
+  function values.
+- A loaded plugin library is never unloaded while any host value, callback,
+  exported function value, task, or interpreter that can refer to it remains
+  alive; the loader may keep libraries resident for the process lifetime.
+  Callbacks and host values owned by plugin code therefore remain valid for as
+  long as the §10.4 ownership rules permit them to exist.
+- **ABI boundary.** The plugin boundary is a versioned C ABI with a host API
+  function table passed to the plugin at load time (function pointers plus ABI
+  version and table-size metadata), one fixed plugin entry point exporting the
+  module descriptor and exports, and explicit compatibility checks in both
+  directions (§1.3). The exact `repr(C)` layouts, symbol names, status codes,
+  table entries, and version constants live in a separate versioned interface
+  reference (`levitas-abi` crate documentation and generated C header), not in
+  this document. `unsafe` code for library loading, ABI marshalling, and entry
+  glue is confined to an audited boundary (§1.3); the authoring SDK exposes
+  safe Rust wrappers over the same native-module concepts as §10.6.
+- The ABI preserves §10.6 semantics across the boundary: conversions are
+  explicit and checked on both sides, handle use is validated, arity is
+  declared and enforced, errors carry their kind and message as catchable
+  errors, and panics never unwind across the boundary (they are caught and
+  converted to `"host"` errors). Plugin code remains compiled native code;
+  dynamic loading adds boundary conversion overhead per call, not interpreted
+  execution.
+- Static inspection never loads plugin libraries. `lint` and `fmt` do not open
+  plugin libraries; an import that resolves to a plugin is opaque to `lint`'s
+  export-name validation because exports are known only by loading the library.
+
 ---
 
 ## 11. Errors and Diagnostics
@@ -4808,9 +4935,17 @@ code 1 in file mode):
 
 - `module 'a.b' not found (expected PATH)`
 - `cannot read module 'a.b' (PATH): OS_ERROR`
+- `cannot load native module 'foo' (PATH): OS_ERROR` (dynamic plugin open
+  failure)
+- `native module 'foo' has incompatible ABI (plugin ABI X, host ABI Y)`
+- `native module 'foo' has invalid export name 'bar'` (or duplicate-export
+  diagnostic `duplicate export 'bar' in native module 'foo'`)
 - `circular import: a -> b -> a`
 - `duplicate import binding 'x'`
 - `cannot bind import name 'x': already defined in this module`
+
+Dynamic plugin load/ABI/descriptor errors are detected while resolving the
+module graph (§9.5 step 2, §10.8) before any module body runs.
 
 **Import-resolution errors during initialization** (detected in §9.5 step 4
 after the dependency's exports are frozen and before the importing module's
@@ -4855,23 +4990,29 @@ design.
 Invocation forms:
 
 ```
-lv                                   start the REPL
-lv <file.lv> [args...]               run a program (0.1.0-compatible shorthand)
-lv run [--root DIR] [--] <file.lv> [args...]
-lv repl [--root DIR]
+lv                                     start the REPL
+lv [--no-plugins] <file.lv> [args...]  run a program (0.1.0-compatible shorthand)
+lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]
+lv repl [--root DIR] [--no-plugins]
 lv lint [--root DIR] [paths...]
-lv test [--root DIR] [paths...] [--filter PATTERN]
+lv test [--root DIR] [--no-plugins] [paths...] [--filter PATTERN]
 lv fmt [--root DIR] [--check] [paths...]
-lv --help | -h                       print help
-lv help                              same as --help
-lv --version | -V                    print lv VERSION
-lv version                           same as --version
+lv --help | -h                         print help
+lv help                                same as --help
+lv --version | -V                      print lv VERSION
+lv version                             same as --version
 ```
 
 - A first argument matching one of the reserved subcommands (`run`, `repl`,
   `lint`, `test`, `fmt`, `help`, `version`) selects that command. A
   source file whose name collides with a subcommand is run explicitly with
   `lv run ./lint` (or any path containing a separator).
+- `--no-plugins` disables dynamic native plugin loading for that invocation.
+  It is accepted by `run`, `repl`, `test`, and the `lv <file.lv>` shorthand
+  (before the source file path); when given, no plugin search directory is
+  consulted and no plugin library is loaded (§10.8). Without it, those commands
+  have dynamic plugin loading enabled by default and search only
+  `<project-root>/src/`. `lint` and `fmt` never load plugins.
 - `lv` with no arguments starts the REPL. `lv <file.lv> [args...]`
   is shorthand for `run` and remains compatible with 0.1.0.
 - `--help` / `-h` and `help` print help and exit 0; `--version` / `-V` and
@@ -4902,6 +5043,8 @@ lv version                           same as --version
   above, including `run`, `repl`, `lint`, `test`, `fmt`, `help`,
   `version`, and `--root`; the tool subcommands provide the initial subsets
   listed in §14.4, and arguments after the script path become `args()`.
+  Dynamic native plugin loading and `--no-plugins` (§10.8) are specified but
+  not yet implemented in 0.1.0 (§14.4).
 
 ### 12.2 Running files
 
@@ -4910,10 +5053,12 @@ lv version                           same as --version
    code 1.
 2. Lexes and parses. Lex/parse error: prints `PATH: line:col: MESSAGE` to
    stderr, exit code 1.
-3. Creates a fresh interpreter (root module), sets script arguments from the
-   arguments after the file path (`args()`), and executes the program in the
-   project root environment (§9.2). Success exit code is 0. Expression
-   statement results are discarded (nothing prints except via `print`).
+3. Creates a fresh interpreter (root module) with dynamic native plugin
+   loading enabled by default unless `--no-plugins` was given (§10.8), sets
+   script arguments from the arguments after the file path (`args()`), and
+   executes the program in the project root environment (§9.2). Success exit
+   code is 0. Expression statement results are discarded (nothing prints
+   except via `print`).
    Uncaught runtime error: prints `Error: MESSAGE` to stderr (runtime message
    includes `line N: ` when line > 0), exit code 1. `exit(code)` terminates
    immediately with `code` and is not catchable.
@@ -4954,7 +5099,9 @@ Started by `lv` with no arguments or by `lv repl`.
 
 - Lints without executing code: it lexes, parses, resolves imports and names,
   and reports **definite** errors before the program runs. Nothing with side
-  effects is evaluated.
+  effects is evaluated, and dynamic plugin libraries are never loaded: an
+  import that resolves to a plugin is opaque to export-name validation
+  (§10.8).
 - Definite errors include syntax errors, misplaced `return`/`break`/`continue`,
   undefined variable references where resolution is definite, reads of
   uninitialized function-wide locals, invalid assignment targets, place or
@@ -5144,6 +5291,11 @@ guarantee.
   (§9.2) runs only when a source file actually contains top-level `import` or
   `from` declarations. Single-file scripts perform zero extra filesystem
   probes.
+- **Lazy plugins.** Dynamic plugin loading performs no search-directory
+  probing, file stat calls, or library loads at startup. Plugin search
+  directories are consulted only during static loading for an imported
+  single-identifier name with no project source file; programs with no such
+  imports pay no plugin cost (§10.8).
 - **Zero cost without shared handles.** Scripts that never create a `cell`,
   `task`, or `channel` never run or initialize the shared-handle cycle
   collector, and ordinary values carry no GC header bytes (§10.5, §10.7).
@@ -5474,11 +5626,6 @@ evaluation against §1.2 and §1.3. Appearance here is not a promise:
   FIFO waiter ordering.
 - Additional `levitas.toml` tooling configuration keys beyond marking the
   project root.
-- Runtime dynamic loading of native libraries (`.dll`/`.so`/`.dylib`) as
-  plugins. If added, it exports the host contract of §10.6 through a versioned
-  C ABI with a separate, audited `unsafe` loader; loading is explicit opt-in
-  and never triggered by `import`; a loaded library is never unloaded while
-  any host value or callback that refers to it is still alive.
 
 ### 14.3 Non-goals
 
@@ -5550,6 +5697,12 @@ The following gaps remain in 0.1.0; the specification is authoritative.
 - **Standard library:** `std.test` and the remaining planned bundled modules
   (`std.random`, `std.regex`) are not yet implemented.
   (Specified in §10.5, §12.5.)
+- **Dynamic native plugins:** runtime loading of shared libraries
+  (`.dll`/`.so`/`.dylib`) through the versioned C ABI, automatic resolution
+  from `<project-root>/src/` on import, the `levitas-abi` reference and Rust
+  plugin SDK, and the CLI `--no-plugins` option (§10.8) are specified but not
+  yet implemented in 0.1.0. The reference implementation loads only bundled
+  and embedder-registered native modules.
 - **Tooling:** the runner and REPL are complete. `lint` implements syntax,
   control-flow, and undefined-variable errors plus an initial style warning
   set (`shadowed-builtin`, `empty-block`, `float-equality`) and
@@ -5586,9 +5739,12 @@ The following gaps remain in 0.1.0; the specification is authoritative.
 
 - **Contractual:** values and their semantics, evaluation rules, error
   conditions and exit codes, error value `kind` categories (new kinds may be
-  added; existing meanings stay stable), supported syntax, module resolution,
+  added; existing meanings stay stable), supported syntax, module resolution
+  (including dynamic plugin search order and policy, §10.8),
   `levitas.toml` root discovery behavior, and (once implemented) tool
-  subcommand exit codes.
+  subcommand exit codes. The exact C ABI layouts, symbol names, and version
+  constants for dynamic plugins are defined by the separate versioned
+  `levitas-abi` interface reference (§10.8).
 - **Non-contractual:** exact diagnostic message wording, incidental
   implementation ordering not stated as a guarantee (for example the order in
   which independent diagnostics are emitted), benchmark numbers, and API names
