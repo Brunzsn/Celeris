@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use levitas_core::ops::{apply_binary, index_slice, repeat};
 use levitas_core::Value;
-use levitas_syntax::ast::BinaryOp;
+use levitas_core::ops::BinaryOp;
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);

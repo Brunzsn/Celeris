@@ -1,0 +1,379 @@
+// Levitas whole-language coverage fixture (diagnostic for bytecode disassembly).
+// Covers lexical forms, values, operators, control flow, functions, closures,
+// records/enums/match, exceptions/finally, async/tasks/channels/isolates,
+// modules/imports, std library calls, and assignment places.
+
+/* Nested block comment /* inner comment */ back to outer. */
+
+import std.math
+import std.json as js
+from std.math import floor as floor2, ceil, abs as abs2
+from std.json import parse as json_parse
+from std.cell import cell
+from std.task import yield_now
+from std.channel import channel
+from std.isolate import spawn
+from std.fs import read_text as read_text2
+from std.time import unix
+
+// ---- top-level literal globals ----
+g_none = none
+g_bool = true
+g_false = false
+g_int = 42000
+g_large = 9223372036854775807
+g_zero = 0
+g_float = 3.141592
+g_leading_dot = .5
+g_exp = 1.25e-3
+g_str = "line\n\ttab \"quote\" \\ end"
+g_single = 'single quoted'
+g_bytes = b"hello\x00world"
+g_list = [1, 2, 3, "four", none, true]
+g_map = {"a": 1, "b": [2, 3], 4: "num"}
+g_fmt = f"int={g_int} large={g_large} float={g_float} dot={g_leading_dot}"
+
+// ---- declarations ----
+record Point { x, y }
+record Rect { origin, size }
+
+enum Shape { Circle { radius }, Rect { width, height }, Empty }
+enum Token { Num { value }, Add { left, right }, Neg { value } }
+enum Color { Red, Green, Blue }
+
+// ---- literals, operators, builtins ----
+function fn_literals_and_operators(a, b) {
+  x = 10 + 20 - 3 * 4 / 2 % 5 ** 2
+  bits = (a & 255) | ((b << 2) ^ (a >> 1)) & ~b
+  cmp = [a == b, a != b, a < b, a <= b, a > b, a >= b, a in [1, 2, 3]]
+  logic = (a > 0 and not (b > 0)) or (a == 0 or b == 0)
+  truth = [boolean(0), boolean(""), boolean([]), not true, -a, ~b]
+  conv = [
+    integer("42"),
+    float("1.5"),
+    string(42),
+    bytes("hi"),
+    type(a),
+    length("hello"),
+    abs(-7),
+    min(a, b, 1),
+    max(a, b, 2)
+  ]
+  ranges = [range(3), range(1, 4), range(5, 0, -2)]
+  enum_list = enumerate([10, 20, 30])
+  fmt = f"{a}:{b}:{a + b}"
+  return [x, bits, cmp, logic, truth, conv, ranges, enum_list, fmt]
+}
+
+// ---- strings and bytes ----
+function fn_strings_bytes(s, data) {
+  lower = s.lower()
+  upper = s.upper()
+  trimmed = s.strip().lstrip().rstrip()
+  parts_ws = s.split()
+  parts_sep = s.split(",")
+  joined = "-".join(parts_ws)
+  replaced = s.replace("a", "b")
+  found = s.find("b")
+  starts = s.starts_with("pre")
+  ends = s.ends_with("suf")
+  idx = s[0]
+  sl = s[1:5:2]
+  rev = s[::-1]
+  ln = s.length()
+  b2 = data + b"tail"
+  b3 = data[1:4]
+  b4 = bytes([65, 66, 67])
+  b5 = b4.copy()
+  b5.append(68)
+  b5.extend(b"EF")
+  b6 = b5.pop()
+  b7 = b5.decode()
+  b8 = b5.hex()
+  b9 = b5[0]
+  b10 = 66 in b5
+  b11 = b"abc" in b5
+  b12 = b5[:3]
+  b13 = b5[::-1]
+  b14 = length(b5)
+  return [
+    lower, upper, trimmed, parts_ws, parts_sep, joined, replaced, found,
+    starts, ends, idx, sl, rev, ln, b2, b3, b4, b5, b6, b7, b8, b9, b10,
+    b11, b12, b13, b14
+  ]
+}
+
+// ---- lists and maps ----
+function fn_lists_maps(xs, m) {
+  xs.append(10)
+  xs.push(11)
+  xs.extend([12, 13])
+  popped = xs.pop()
+  popped0 = xs.pop(0)
+  xs.insert(1, 99)
+  xs.remove(99)
+  ys = xs.copy()
+  ys.sort()
+  ys.sort(x => -x)
+  count1 = ys.count(1)
+  index2 = ys.index(2)
+  get0 = ys.get(0)
+  ylen = ys.length()
+  ys.clear()
+  has_a = m.contains("a")
+  has_b = m.has("b")
+  keys = m.keys()
+  vals = m.values()
+  items = m.items()
+  got = m.get("a", 0)
+  m.set("z", 9)
+  removed = m.pop("z", none)
+  m.remove("a", none)
+  mcopy = m.copy()
+  mlen = m.length()
+  m.clear()
+  return [
+    xs, popped, popped0, ys, count1, index2, get0, ylen, has_a, has_b,
+    keys, vals, items, got, removed, mcopy, mlen
+  ]
+}
+
+// ---- control flow, loops, and assignment places ----
+function fn_control_flow(n, xs, m) {
+  total = 0
+  if n < 0 {
+    total = -1
+  } elif n == 0 {
+    total = 0
+  } else {
+    total = n
+  }
+  i = 0
+  while i < n {
+    i += 1
+    if i % 2 == 0 { continue }
+    if i > 10 { break }
+    total += i
+  }
+  for j in range(n) { total += j }
+  for j in range(1, n, 2) { total -= j }
+  for j in range(n, 0, -1) { total *= 1 }
+  for x in xs { total += x }
+  for ch in "abc" { total += 1 }
+  for byte in b"abc" { total += byte }
+  for k in m { total += 1 }
+  for [idx, val] in enumerate(xs) { total += idx + val }
+  for [k, v] in m.items() { total += v }
+  for [a, [b, c]] in [[1, [2, 3]]] { total += a + b + c }
+
+  xs[0] = 5
+  xs[-1] += 1
+  m["k"] = 1
+  m.k2 = 2
+  m["k"] += 3
+  p = Point { x: 1, y: 2 }
+  p.x = 10
+  p.x += 5
+  p.y -= 1
+  rect = Rect { origin: p, size: [3, 4] }
+  rect.origin.x *= 2
+  arr = [[1, 2], [3, 4]]
+  arr[0][1] = 7
+  arr[0][1] += 3
+  return total
+}
+
+// ---- destructuring assignment and compound operators ----
+function fn_destructuring_and_ops(a, b, c) {
+  [a, [b, c]] = [a + 1, [b + 2, c + 3]]
+  a += 1
+  a -= 1
+  a *= 2
+  a /= 2
+  a %= 5
+  a **= 2
+  b += c
+  c -= a
+  return [a, b, c]
+}
+
+// ---- functions, defaults, keyword args, closures, arrows, recursion ----
+function fn_with_defaults(a, b = 2, c = 3) {
+  return a + b + c
+}
+
+function fn_keyword_call(x) {
+  return fn_with_defaults(c=9, a=x) + fn_with_defaults(1, c=3) + fn_with_defaults(1, 2, 3)
+}
+
+function fn_closures(a, b) {
+  inner = function(c) {
+    return function(d) {
+      return a + b + c + d
+    }
+  }
+  arrow1 = x => x * 2
+  arrow2 = (x, y = 1) => x + y
+  f = inner(3)
+  return f(4) + arrow1(5) + arrow2(6, 7)
+}
+
+function fact(n) {
+  if n <= 1 { return 1 }
+  return n * fact(n - 1)
+}
+
+function mutual_even(n) {
+  if n == 0 { return true }
+  return mutual_odd(n - 1)
+}
+
+function mutual_odd(n) {
+  if n == 0 { return false }
+  return mutual_even(n - 1)
+}
+
+// ---- records, enums, and pattern matching ----
+function fn_records_enums(pt, shape, token) {
+  p2 = Point { x: pt.y, y: pt.x }
+  eq = p2 == pt
+  t = type(p2)
+  r = match shape {
+    Shape.Circle { radius } => radius * radius * 3
+    Shape.Rect { width, height } => width * height
+    Shape.Empty => 0
+    _ => -1
+  }
+  r2 = match token {
+    Token.Num { value: 0 } => "zero"
+    Token.Num { value } if value > 100 => "big"
+    Token.Num { value } => value
+    Token.Add { left: Token.Num { value: 1 }, right } => 1
+    Token.Add { left, right } => 2
+    Token.Neg { value } => -value
+    _ => none
+  }
+  lit = match 5 {
+    0 => "zero"
+    5 => "five"
+    n if n > 10 => "big"
+    _ => "other"
+  }
+  color = if shape == Shape.Empty { Color.Red } elif t == "Point" { Color.Green } else { Color.Blue }
+  color_map = {Color.Red: "r", Color.Green: "g", Color.Blue: "b"}
+  return [p2, eq, t, r, r2, lit, color, color_map]
+}
+
+// ---- try / catch / finally / throw / control flow through finally ----
+function fn_exceptions(x) {
+  out = 0
+  try {
+    if x < 0 { throw "negative" }
+    out += 1
+  } catch e {
+    out += length(e.message)
+    out += length(e.kind)
+  } finally {
+    out += 10
+  }
+  try {
+    try {
+      if x > 0 { throw "boom" }
+    } catch inner {
+      throw inner
+    }
+  } catch outer {
+    out += length(outer.message)
+  }
+  for i in range(4) {
+    try {
+      if i == 1 { continue }
+      if i == 2 { break }
+      out += i
+    } finally {
+      out += 100
+    }
+  }
+  try {
+    out += 1
+  } catch e2 {
+    out += 2
+  } finally {
+    out += 3
+  }
+  return out
+}
+
+function fn_return_through_finally(x) {
+  try {
+    if x > 0 { return x }
+    return 0
+  } catch e {
+    return -1
+  } finally {
+    x = x + 1
+  }
+}
+
+// ---- async/await, tasks, channels, isolates ----
+function fn_worker(a, b) {
+  return a + b
+}
+
+async function async_chain(x) {
+  return x + 1
+}
+
+async function fn_async_await(n) {
+  s = 0
+  for i in range(n) {
+    s = await async_chain(s)
+    await yield_now()
+  }
+  add = async (a, b = 1) => a + b
+  mul = async x => x * 2
+  s += await mul(await add(s))
+  ch = channel(4)
+  await ch.send(s)
+  pair = await ch.receive()
+  s += pair[1]
+  result = await spawn(fn_worker, s, 1)
+  s += result
+  return s
+}
+
+// ---- modules and std library calls ----
+function fn_modules_and_std(text) {
+  a = std.math.floor(1.5)
+  b = js.stringify({"n": 1})
+  c = json_parse("{\"a\": 1}")
+  d = floor2(2.25)
+  e = ceil(2.25)
+  f = abs2(-3)
+  cell_value = cell(0)
+  cell_value.set(cell_value.get() + 1)
+  t = unix()
+  content = read_text2("missing.txt")
+  return [a, b, c, d, e, f, cell_value.get(), t, content]
+}
+
+// ---- top-level usage (all prototypes compiled; execution not needed for disasm) ----
+g_point = Point { x: 1, y: 2 }
+g_rect = Rect { origin: g_point, size: [3, 4] }
+g_shape = Shape.Circle { radius: 3 }
+g_token = Token.Add { left: Token.Num { value: 1 }, right: Token.Neg { value: 2 } }
+g_color = Color.Red
+g_lit_result = fn_literals_and_operators(3, 4)
+g_str_result = fn_strings_bytes("  Hello,World  ", b"abc")
+g_list_result = fn_lists_maps([1, 2, 3], {"a": 1, "b": 2})
+g_flow_result = fn_control_flow(12, [1, 2, 3], {"a": 1})
+g_destruct_result = fn_destructuring_and_ops(1, 2, 3)
+g_call_result = fn_keyword_call(5) + fn_closures(1, 2) + fact(5)
+g_bool_result = mutual_even(4) and not mutual_odd(4)
+g_enum_result = fn_records_enums(g_point, g_shape, g_token)
+g_exc_result = fn_exceptions(1) + fn_return_through_finally(2)
+g_mod_result = fn_modules_and_std("x")
+await fn_async_await(3)
+print(g_fmt, g_lit_result, g_str_result, g_list_result, g_flow_result)
+print(g_destruct_result, g_call_result, g_bool_result, g_enum_result)
+print(g_exc_result, g_mod_result)

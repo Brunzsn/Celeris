@@ -7,4 +7,5 @@ edition.workspace = true
 doctest = false
 
 [dependencies]
+levitas-core.workspace = true
 levitas-diagnostics.workspace = true

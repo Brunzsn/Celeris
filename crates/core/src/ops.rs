@@ -1,4 +1,16 @@
-use levitas_syntax::ast::{BinaryOp, UnaryOp};
+/// Unary operator vocabulary shared by the parser, compiler, and runtime.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp { Neg, Not, BitNot, Await }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add, Sub, Mul, Div, Rem, Pow,
+    BitAnd, BitOr, BitXor, Shl, Shr,
+    Eq, NotEq, Lt, LtEq, Gt, GtEq, In,
+    And, Or,
+}
+
 use crate::error::{err_kind, IResult};
 use crate::value::{numbers_cmp, validate_map_key, Number, StrVal, Value};
 use std::cmp::Ordering;
@@ -843,7 +855,6 @@ fn numeric_binary(op: BinaryOp, a: Number, b: Number, line: usize) -> IResult<Va
 #[cfg(test)]
 mod tests {
     use super::*;
-    use levitas_syntax::ast::{BinaryOp, UnaryOp};
 
     fn err<T: std::fmt::Debug>(result: IResult<T>) -> (String, String) {
         let e = result.expect_err("expected error");

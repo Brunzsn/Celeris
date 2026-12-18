@@ -49,6 +49,9 @@
 //! transfer to a child thread; `materialize_into` verifies the
 //! destination shares a program of the recorded length.
 
+
+use resolver::DestResolver;
+use walk::*;
 use super::{Interpreter, ModuleEnv};
 use levitas_core::host::{validate_exports, HostError, NativeExport, NativeFnVal};
 use levitas_core::transfer::{
@@ -61,6 +64,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+
+mod materialize;
+mod resolver;
+mod walk;
+
+pub(crate) use resolver::ChannelTransferResolver;
 
 /// One symbolic import binding of an included module, rebuilt in the
 /// destination by module/export identity (never copied as a value).
@@ -204,6 +213,7 @@ impl MaterializedModuleTransfer {
     }
 }
 
+
 impl PreparedModuleTransfer {
     /// Number of included user modules.
     pub fn module_count(&self) -> usize {
@@ -253,417 +263,6 @@ impl PreparedModuleTransfer {
         }
     }
 
-    /// Materialize into `dest`. `dest` must share the source compiled
-    /// program (see `Interpreter::share_compiled_program_from`) and
-    /// have the same native module descriptors registered (the child
-    /// factory/configuration responsibility). On error `dest` may hold
-    /// partially allocated environments and must be discarded.
-    pub fn materialize_into(mut self, dest: &mut Interpreter) -> Result<MaterializedModuleTransfer, HostError> {
-        let has_vm_function = self
-            .snapshot
-            .nodes()
-            .iter()
-            .any(|n| matches!(n, TransferNode::VmFunction { .. }));
-        if has_vm_function && dest.vm_protos.len() != self.proto_count {
-            return Err(HostError::host(format!(
-                "destination interpreter does not share the source compiled program ({} protos, expected {})",
-                dest.vm_protos.len(),
-                self.proto_count
-            )));
-        }
-        if !dest.vm_protos.is_empty() && dest.vm_protos.len() != self.proto_count {
-            return Err(HostError::host(format!(
-                "destination interpreter has an incompatible compiled program ({} protos, expected {})",
-                dest.vm_protos.len(),
-                self.proto_count
-            )));
-        }
-        for entry in &self.modules {
-            if dest.module_cache.contains_key(&entry.identity) {
-                return Err(HostError::host(format!(
-                    "destination interpreter already contains module '{}'",
-                    entry.display
-                )));
-            }
-        }
-
-        // Allocate destination environments first so every copied
-        // function can be rebound to its destination module id.
-        let mut module_map: HashMap<usize, usize> = HashMap::new();
-        for entry in &self.modules {
-            let dest_id = dest.modules.len();
-            let mut env = ModuleEnv::new(entry.display.clone(), Rc::from(entry.identity.as_str()), entry.canonical.clone());
-            for name in &entry.global_names {
-                env.ensure_global_slot(name);
-            }
-            dest.modules.push(env);
-            dest.module_cache.insert(entry.identity.clone(), dest_id);
-            module_map.insert(entry.source_id, dest_id);
-        }
-
-        // Freshly initialize each referenced native module in the
-        // destination (one instance per destination interpreter).
-        let mut native_map: HashMap<String, usize> = HashMap::new();
-        let mut native_exports: HashMap<String, HashMap<String, Value>> = HashMap::new();
-        for name in &self.native_modules {
-            let dest_id = dest.ensure_native_module(name)?;
-            native_map.insert(name.clone(), dest_id);
-            native_exports.insert(name.clone(), dest.modules[dest_id].exports.clone());
-        }
-
-        let dest_interpreter_id = dest.id;
-        let values = {
-            let resolver = DestResolver {
-                dest_interpreter_id,
-                module_map: module_map.clone(),
-                env_bound: &self.env_bound,
-                native_exports,
-                canonical: RefCell::new(HashMap::new()),
-            };
-            self.snapshot.materialize_roots(&resolver)?
-        };
-
-        // Fill globals, frozen exports, and symbolic import wiring.
-        let mut namespaces: HashMap<usize, Value> = HashMap::new();
-        let mut displays: Vec<(usize, String)> = Vec::new();
-        for entry in &self.modules {
-            let dest_id = module_map[&entry.source_id];
-            displays.push((entry.source_id, entry.display.clone()));
-            let mut slots: Vec<Option<Value>> = Vec::with_capacity(entry.global_roots.len());
-            for root in &entry.global_roots {
-                slots.push(root.map(|r| values[r].clone()));
-            }
-            dest.modules[dest_id].global_slots = slots;
-            if entry.source_initialized {
-                let mut exports: HashMap<String, Value> = HashMap::new();
-                for (name, root) in &entry.export_roots {
-                    exports.insert(name.clone(), values[*root].clone());
-                }
-                dest.modules[dest_id].exports = exports;
-            } else {
-                // Source module had not frozen exports yet (e.g. an
-                // entry module spawning mid-execution): freeze the
-                // destination copy from its copied globals, exactly
-                // the snapshot a completed initialization would take.
-                let env = &dest.modules[dest_id];
-                let mut exports: HashMap<String, Value> = HashMap::new();
-                for (idx, name) in entry.global_names.iter().enumerate() {
-                    if !name.starts_with('_') {
-                        if let Some(Some(value)) = env.global_slots.get(idx) {
-                            exports.insert(name.clone(), value.clone());
-                        }
-                    }
-                }
-                dest.modules[dest_id].exports = exports;
-            }
-        }
-        // Second pass: symbolic import wiring, now that every
-        // destination dependency's exports are in place.
-        for entry in &self.modules {
-            let dest_id = module_map[&entry.source_id];
-            for imp in &entry.imports {
-                let (value, dep_dest_id) = if let Some(native_name) = &imp.native_name {
-                    let nid = native_map.get(native_name).copied().ok_or_else(|| {
-                        HostError::host(format!("native module '{}' was not materialized in the destination", native_name))
-                    })?;
-                    let v = match &imp.export {
-                        None => dest.namespace_value(nid),
-                        Some(export) => dest.modules[nid].exports.get(export).cloned().ok_or_else(|| {
-                            HostError::host(format!("native module '{}' has no export '{}' in the destination isolate", native_name, export))
-                        })?,
-                    };
-                    (v, nid)
-                } else {
-                    let did = module_map.get(&imp.dep).copied().ok_or_else(|| {
-                        HostError::host("imported module is missing from the transfer graph")
-                    })?;
-                    let v = match &imp.export {
-                        None => dest.namespace_value(did),
-                        Some(export) => dest.modules[did].exports.get(export).cloned().ok_or_else(|| {
-                            HostError::host(format!("module holding binding '{}' has no export '{}' in the destination isolate", imp.binding, export))
-                        })?,
-                    };
-                    (v, did)
-                };
-                dest.modules[dest_id].imports.insert(imp.binding.clone(), value);
-                // Preserve symbolic sources in the destination so a
-                // nested spawn from this isolate can re-transfer the
-                // same module graph (SPEC 10.7 nested isolates).
-                dest.modules[dest_id]
-                    .import_sources
-                    .insert(imp.binding.clone(), (dep_dest_id, imp.export.clone()));
-            }
-            dest.modules[dest_id].initialized = true;
-            namespaces.insert(entry.source_id, dest.namespace_value(dest_id));
-        }
-
-        let callable = values[self.callable_root].clone();
-        let args: Vec<Value> = self.arg_roots.iter().map(|r| values[*r].clone()).collect();
-        // Destination adoption (SPEC 10.7): materialized channel
-        // wrappers were never charged by a producer, so the charged
-        // deep path charges each new wrapper one external reference
-        // in the destination isolate, released when it dies there.
-        // If this transfer was handed across a spawn thread, its
-        // snapshot's internal channel edges are released after the
-        // external charges land (and by Drop on any error path).
-        // One batch adoption across every root of this
-        // materialization (globals, exports, callable, args), in
-        // the same order as before: a single seen set means aliased
-        // roots sharing a large graph are scanned once, not once
-        // per root (#61). callable/args are clones of values
-        // entries, so rooting through values covers them too.
-        let mut root_indices: Vec<usize> = Vec::new();
-        for entry in &self.modules {
-            root_indices.extend(entry.global_roots.iter().flatten().copied());
-            root_indices.extend(entry.export_roots.iter().map(|(_, r)| *r));
-        }
-        root_indices.push(self.callable_root);
-        root_indices.extend(self.arg_roots.iter().copied());
-        let roots: Vec<&Value> = root_indices.iter().map(|r| &values[*r]).collect();
-        dest.adopt_values_deep_roots(&roots);
-        self.release_channel_edges();
-
-        Ok(MaterializedModuleTransfer {
-            callable,
-            args,
-            module_map,
-            native_map,
-            namespaces,
-            displays,
-        })
-    }
-}
-
-/// Destination-side resolver: rebinds snapshot identities to this
-/// isolate's copied module environments and fresh native instances.
-struct DestResolver<'a> {
-    dest_interpreter_id: u64,
-    module_map: HashMap<usize, usize>,
-    env_bound: &'a HashSet<(usize, String, usize)>,
-    native_exports: HashMap<String, HashMap<String, Value>>,
-    canonical: RefCell<HashMap<(usize, String, usize), Value>>,
-}
-
-impl TransferResolver for DestResolver<'_> {
-    fn resolve_named_module_function(
-        &self,
-        identity: &VmFunctionIdentity,
-        captures: &[Option<Value>],
-    ) -> Result<Option<Value>, HostError> {
-        let Some(name) = &identity.name else {
-            return Ok(None);
-        };
-        // Only true module-environment bindings resolve through the
-        // copied environment. They are top-level functions: created
-        // once by the module body with no captures. Any other named
-        // function (a closure stored in a global, an inner function)
-        // falls through to capture-based rebinding below.
-        if !captures.is_empty()
-            || !self.env_bound.contains(&(identity.module_id, name.clone(), identity.proto_id))
-        {
-            return Ok(None);
-        }
-        let dest_module = self.module_map.get(&identity.module_id).copied().ok_or_else(|| {
-            HostError::host("transfer snapshot function refers to a module outside the transfer graph")
-        })?;
-        let key = (dest_module, name.clone(), identity.proto_id);
-        if let Some(existing) = self.canonical.borrow().get(&key) {
-            return Ok(Some(existing.clone()));
-        }
-        let value = Value::VmFunction(Rc::new(VmFunctionVal {
-            name: Some(Rc::from(name.as_str())),
-            proto_id: identity.proto_id,
-            captures: Captures::Empty,
-            module_id: dest_module,
-            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
-            interpreter_id: self.dest_interpreter_id,
-        }));
-        self.canonical.borrow_mut().insert(key, value.clone());
-        Ok(Some(value))
-    }
-
-    fn resolve_vm_function(
-        &self,
-        identity: &VmFunctionIdentity,
-        captures: Vec<Option<Value>>,
-    ) -> Result<Value, HostError> {
-        let dest_module = self.module_map.get(&identity.module_id).copied().ok_or_else(|| {
-            HostError::host("transfer snapshot function refers to a module outside the transfer graph")
-        })?;
-        Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
-            proto_id: identity.proto_id,
-            captures: Captures::from(captures),
-            module_id: dest_module,
-            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
-            interpreter_id: self.dest_interpreter_id,
-        })))
-    }
-
-    fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
-        self.native_exports
-            .get(&identity.module)
-            .and_then(|exports| exports.get(&identity.name))
-            .cloned()
-            .ok_or_else(|| {
-                HostError::host(format!(
-                    "native module '{}' export '{}' is not available in the destination isolate",
-                    identity.module, identity.name
-                ))
-            })
-    }
-    // Builtins rebound by name (core default), record/enum types fresh
-    // per snapshot type node (core default, memoized by the
-    // materializer), host values rejected at build time (core default).
-}
-
-// ---- reachable-closure computation -------------------------------------------
-
-struct WalkState {
-    included: BTreeSet<usize>,
-    module_stack: Vec<usize>,
-    natives: BTreeSet<String>,
-    visited: HashSet<usize>,
-}
-
-fn queue_module(st: &mut WalkState, id: usize) {
-    if st.included.insert(id) {
-        st.module_stack.push(id);
-    }
-}
-
-fn is_native_module(interp: &Interpreter, id: usize) -> bool {
-    interp
-        .modules
-        .get(id)
-        .map(|env| env.identity.starts_with("native:"))
-        .unwrap_or(false)
-}
-
-fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value) -> Result<(), HostError> {
-    match value {
-        Value::VmFunction(func) => {
-            // A foreign function indexes another interpreter's proto
-            // and module tables; its ids are meaningless here (the
-            // same ownership rule as calling one, SPEC 10.6).
-            if func.interpreter_id != interp.id {
-                return Err(HostError::host("cannot transfer function from a different interpreter"));
-            }
-            let ptr = Rc::as_ptr(func) as usize;
-            if !st.visited.insert(ptr) {
-                return Ok(());
-            }
-            if func.module_id >= interp.modules.len() {
-                return Err(HostError::host(format!(
-                    "function refers to unknown module {}",
-                    func.module_id
-                )));
-            }
-            if is_native_module(interp, func.module_id) {
-                st.natives.insert(interp.modules[func.module_id].display.clone());
-            } else {
-                queue_module(st, func.module_id);
-            }
-            let captures: Vec<Option<Value>> = func.captures.iter().cloned().collect();
-            for capture in captures.iter().flatten() {
-                walk_value(interp, st, capture)?;
-            }
-            Ok(())
-        }
-        Value::NativeFunction(func) => {
-            st.natives.insert(func.module.clone());
-            Ok(())
-        }
-        Value::List(items) => {
-            if !st.visited.insert(Rc::as_ptr(items) as usize) {
-                return Ok(());
-            }
-            let items: Vec<Value> = items.iter().cloned().collect();
-            for item in &items {
-                walk_value(interp, st, item)?;
-            }
-            Ok(())
-        }
-        Value::Map(pairs) => {
-            if !st.visited.insert(Rc::as_ptr(pairs) as usize) {
-                return Ok(());
-            }
-            let pairs: Vec<(Value, Value)> = pairs.iter().cloned().collect();
-            for (key, val) in &pairs {
-                walk_value(interp, st, key)?;
-                walk_value(interp, st, val)?;
-            }
-            Ok(())
-        }
-        Value::Record(rec) => {
-            if !st.visited.insert(Rc::as_ptr(rec) as usize) {
-                return Ok(());
-            }
-            let fields: Vec<Value> = rec.fields.clone();
-            for field in &fields {
-                walk_value(interp, st, field)?;
-            }
-            Ok(())
-        }
-        Value::EnumValue(ev) => {
-            if !st.visited.insert(Rc::as_ptr(ev) as usize) {
-                return Ok(());
-            }
-            let fields: Vec<Value> = ev.iter_fields().map(|(_, v)| v.clone()).collect();
-            for field in &fields {
-                walk_value(interp, st, field)?;
-            }
-            Ok(())
-        }
-        Value::Cell(cell) => {
-            if !st.visited.insert(Rc::as_ptr(cell) as usize) {
-                return Ok(());
-            }
-            let interior = cell.get();
-            walk_value(interp, st, &interior)
-        }
-        // Module namespaces as data, tasks, host values, channels and
-        // scalars contribute no module to the closure. Non-transferable
-        // leaves are rejected later by the snapshot builder (exact SPEC
-        // messages); channels transfer as shared handles.
-        _ => Ok(()),
-    }
-}
-
-fn process_module(interp: &Interpreter, st: &mut WalkState, id: usize) -> Result<(), HostError> {
-    let env = interp.modules.get(id).ok_or_else(|| {
-        HostError::host(format!("transfer closure refers to unknown module {}", id))
-    })?;
-    if env.identity.starts_with("native:") {
-        st.natives.insert(env.display.clone());
-        return Ok(());
-    }
-    for slot in &env.global_slots {
-        if let Some(value) = slot {
-            walk_value(interp, st, value)?;
-        }
-    }
-    for value in env.exports.values() {
-        walk_value(interp, st, value)?;
-    }
-    for value in env.imports.values() {
-        walk_value(interp, st, value)?;
-    }
-    // Import closure: every user module this module imports is
-    // included, whether or not any reachable function uses it.
-    let sources: Vec<(usize, Option<String>)> =
-        env.import_sources.values().cloned().collect();
-    for (dep, _) in sources {
-        let dep_env = interp.modules.get(dep).ok_or_else(|| {
-            HostError::host(format!("module '{}' imports unknown module {}", env.display, dep))
-        })?;
-        if dep_env.identity.starts_with("native:") {
-            st.natives.insert(dep_env.display.clone());
-        } else {
-            queue_module(st, dep);
-        }
-    }
-    Ok(())
 }
 
 impl Interpreter {
@@ -711,7 +310,7 @@ impl Interpreter {
         let mut modules: Vec<ModuleEntry> = Vec::new();
         let mut env_bound: HashSet<(usize, String, usize)> = HashSet::new();
         for &source_id in &st.included {
-            let env = &self.modules[source_id];
+            let env = &self.loader.modules[source_id];
             for binding in env.imports.keys() {
                 if !env.import_sources.contains_key(binding) {
                     return Err(HostError::host(format!(
@@ -756,7 +355,7 @@ impl Interpreter {
             for binding in bindings {
                 let (dep, export) = env.import_sources[&binding].clone();
                 let native_name = if is_native_module(self, dep) {
-                    Some(self.modules[dep].display.clone())
+                    Some(self.loader.modules[dep].display.clone())
                 } else {
                     None
                 };
@@ -824,7 +423,7 @@ impl Interpreter {
         // that need a per-isolate Local constant should produce it
         // from an init hook rather than declaring it as a constant.
         for name in &natives {
-            let Some(module) = self.native_modules.get(name) else { continue };
+            let Some(module) = self.loader.native_modules.get(name) else { continue };
             if module.init_hook().is_some() {
                 continue;
             }
@@ -905,10 +504,10 @@ impl Interpreter {
     /// function value per export is created bound to this interpreter.
     pub(crate) fn ensure_native_module(&mut self, dotted: &str) -> Result<usize, HostError> {
         let identity = format!("native:{}", dotted);
-        if let Some(id) = self.module_cache.get(&identity) {
+        if let Some(id) = self.loader.module_cache.get(&identity) {
             return Ok(*id);
         }
-        let Some(module) = self.native_modules.get(dotted).cloned() else {
+        let Some(module) = self.loader.native_modules.get(dotted).cloned() else {
             return Err(HostError::host(format!(
                 "native module '{}' is not registered in the destination isolate",
                 dotted
@@ -956,15 +555,15 @@ impl Interpreter {
         for value in exports.values() {
             self.register_cells_deep(value);
         }
-        let id = self.modules.len();
+        let id = self.loader.modules.len();
         let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), None);
         env.exports = exports
             .into_iter()
             .filter(|(name, _)| !name.starts_with('_'))
             .collect();
         env.initialized = true;
-        self.modules.push(env);
-        self.module_cache.insert(identity, id);
+        self.loader.modules.push(env);
+        self.loader.module_cache.insert(identity, id);
         Ok(id)
     }
 }

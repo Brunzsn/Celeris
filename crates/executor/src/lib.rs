@@ -5,7 +5,7 @@ mod interpreter;
 pub use levitas_core::error::{IResult, RuntimeError};
 pub use interpreter::Interpreter;
 pub use interpreter::vm;
-pub use interpreter::module_transfer::{
+pub use interpreter::transfer::{
     FreshInterpreterTransfer, MaterializedModuleTransfer, PreparedModuleTransfer,
 };
 pub use interpreter::isolates::{

@@ -7,4 +7,3 @@ edition.workspace = true
 doctest = false
 
 [dependencies]
-levitas-syntax.workspace = true

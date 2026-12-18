@@ -310,9 +310,6 @@ dependencies = [
 [[package]]
 name = "levitas-core"
 version = "0.1.0"
-dependencies = [
- "levitas-syntax",
-]
 
 [[package]]
 name = "levitas-diagnostics"
@@ -446,6 +443,7 @@ dependencies = [
 name = "levitas-syntax"
 version = "0.1.0"
 dependencies = [
+ "levitas-core",
  "levitas-diagnostics",
 ]
 

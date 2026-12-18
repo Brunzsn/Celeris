@@ -1,14 +1,12 @@
-use levitas_analysis::bindings::collect_block_bindings;
 use levitas_syntax::ast::*;
 use levitas_core::error::{err_kind, IResult, RuntimeError};
 use levitas_core::ops::{compare_values, resolve_index, to_byte};
 use levitas_core::host::{
-    validate_exports, Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
-    NativeExport, NativeResult, NativeFnVal, NativeModule, ProcessStdio, ScriptStdio,
+    Callback, CallbackScope, HostAsyncDriver, HostContext, HostError,
+    NativeResult, NativeModule, ProcessStdio, ScriptStdio,
 };
-use levitas_core::value::{validate_map_key, write_repr, Captures, CellVal, ChannelShared, ChannelVal, EnumVal, MapVal, ModuleVal, RecordVal, TaskVal, Value, VmFunctionVal};
-use levitas_core::transfer::{EnumTypeKey, NativeFunctionIdentity, RecordTypeKey, TransferResolver, TransferSnapshot, VmFunctionIdentity};
-use levitas_core::value::{EnumTypeVal, RecordTypeVal};
+use levitas_core::value::{validate_map_key, write_repr, Captures, EnumVal, ModuleVal, Value};
+use levitas_core::transfer::TransferSnapshot;
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
 use levitas_stdlib::call_builtin_with_stdio;
 use std::cmp::Ordering;
@@ -16,15 +14,29 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
+mod collector;
+mod access;
+mod host;
+mod invoke;
+pub(crate) use access::{descend_mut, get_attribute, set_final, short};
+mod loader;
+use loader::{
+    absolutize_path, canonical_identity, extract_import_decls, find_project_root_from,
+    loaded_module_index, strip_verbatim_prefix, validate_import_decls,
+    ImportDeclInfo, LoadFrame, LoadStack, LoadedModule, ModuleEnv,
+};
 pub mod vm;
-pub mod module_transfer;
+pub mod transfer;
+pub(crate) use transfer::ChannelTransferResolver;
 pub mod isolates;
 
 
+#[cfg(test)]
+use collector::sweep_clear_task_runtime as clear_task_runtime;
 static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_interpreter_id() -> u64 {
@@ -117,9 +129,9 @@ fn host_err(line: usize, e: &HostError) -> RuntimeError {
 
 /// Arguments of a call after caller-side evaluation: positional values plus
 /// keyword values kept in source order (SPEC §6.3).
-struct EvaluatedArgs {
-    positional: Vec<Value>,
-    keywords: Vec<(String, Value)>,
+pub(crate) struct EvaluatedArgs {
+    pub(crate) positional: Vec<Value>,
+    pub(crate) keywords: Vec<(String, Value)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,157 +144,6 @@ enum RootKind {
     Imported,
     BuiltinOnly,
     Undefined,
-}
-
-struct ModuleEnv {
-    display: String,
-    /// Interned once per module environment so every closure defined
-    /// in this module clones an Rc bump for VmFunctionVal.module_identity
-    /// instead of a fresh String (#99). Module cache keys and transfer
-    /// snapshots still carry plain String copies.
-    identity: Rc<str>,
-    #[allow(dead_code)]
-    canonical: Option<PathBuf>,
-    /// Module-owned global storage (SPEC §13.4): each statically known global
-    /// has a fixed slot; None means declared but not yet assigned.
-    global_names: Vec<String>,
-    global_index: HashMap<String, usize>,
-    global_slots: Vec<Option<Value>>,
-    imports: HashMap<String, Value>,
-    /// Symbolic import wiring (SPEC 10.7 module-environment transfer):
-    /// binding name -> (dependency module id, exported name for
-    /// `from ... import` bindings, `None` for namespace imports). The
-    /// `imports` values alone cannot identify the dependency of a
-    /// plain-data `from` import, so transfer rebuilds bindings from
-    /// this map by module/export identity instead of copying values.
-    import_sources: HashMap<String, (usize, Option<String>)>,
-    exports: HashMap<String, Value>,
-    initialized: bool,
-}
-
-impl ModuleEnv {
-    fn new(display: String, identity: Rc<str>, canonical: Option<PathBuf>) -> Self {
-        ModuleEnv {
-            display,
-            identity,
-            canonical,
-            global_names: Vec::new(),
-            global_index: HashMap::new(),
-            global_slots: Vec::new(),
-            imports: HashMap::new(),
-            import_sources: HashMap::new(),
-            exports: HashMap::new(),
-            initialized: false,
-        }
-    }
-    fn ensure_global_slot(&mut self, name: &str) -> u16 {
-        if let Some(idx) = self.global_index.get(name) {
-            return *idx as u16;
-        }
-        let idx = self.global_names.len();
-        self.global_names.push(name.to_string());
-        self.global_index.insert(name.to_string(), idx);
-        self.global_slots.push(None);
-        idx as u16
-    }
-    fn global_get(&self, name: &str) -> Option<&Value> {
-        let idx = *self.global_index.get(name)?;
-        self.global_slots.get(idx).and_then(|v| v.as_ref())
-    }
-    fn global_contains(&self, name: &str) -> bool {
-        self.global_get(name).is_some()
-    }
-    fn globals_clear(&mut self) {
-        self.global_names.clear();
-        self.global_index.clear();
-        self.global_slots.clear();
-    }
-}
-
-#[derive(Clone)]
-enum ImportKind {
-    Import { binding: String },
-    From { items: Vec<(String, String)> },
-}
-
-#[derive(Clone)]
-pub(crate) struct ImportDeclInfo {
-    dotted: String,
-    kind: ImportKind,
-    dep_id: Option<usize>,
-}
-
-impl ImportDeclInfo {
-    fn bindings(&self) -> Vec<String> {
-        match &self.kind {
-            ImportKind::Import { binding } => vec![binding.clone()],
-            ImportKind::From { items } => items.iter().map(|(_, b)| b.clone()).collect(),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct LoadedModule {
-    id: usize,
-    stmts: Vec<Stmt>,
-    decls: Vec<ImportDeclInfo>,
-}
-
-/// Build the `id -> position` index for a loaded-module table once, so
-/// init planning/progress look modules up in O(1) instead of scanning
-/// the Vec per module. First entry wins for a duplicate id, matching
-/// the previous linear search for the first matching id; the Vec
-/// itself is retained for load-order iteration.
-pub(crate) fn loaded_module_index(loaded: &[LoadedModule]) -> HashMap<usize, usize> {
-    let mut by_id = HashMap::with_capacity(loaded.len());
-    for (pos, lm) in loaded.iter().enumerate() {
-        by_id.entry(lm.id).or_insert(pos);
-    }
-    by_id
-}
-
-#[allow(dead_code)]
-struct LoadFrame {
-    id: usize,
-    identity: String,
-    display: String,
-}
-
-/// In-progress module load chain (`load_module_graph` recursion) with an
-/// identity -> stack-position index for O(1) cycle checks. The Vec keeps
-/// load order for cycle messages; the map mirrors it (identities on the
-/// stack are unique: a repeat is reported as a cycle before it is pushed).
-struct LoadStack {
-    frames: Vec<LoadFrame>,
-    pos_by_identity: HashMap<String, usize>,
-}
-
-impl LoadStack {
-    fn new() -> Self {
-        Self { frames: Vec::new(), pos_by_identity: HashMap::new() }
-    }
-
-    fn with_root(frame: LoadFrame) -> Self {
-        let mut stack = Self::new();
-        stack.push(frame);
-        stack
-    }
-
-    fn push(&mut self, frame: LoadFrame) {
-        let pos = self.frames.len();
-        self.pos_by_identity.insert(frame.identity.clone(), pos);
-        self.frames.push(frame);
-    }
-
-    fn pop(&mut self) {
-        if let Some(frame) = self.frames.pop() {
-            self.pos_by_identity.remove(&frame.identity);
-        }
-    }
-
-    fn position(&self, identity: &str) -> Option<usize> {
-        self.pos_by_identity.get(identity).copied()
-    }
 }
 
 fn uninitialized_error(line: usize, name: &str) -> RuntimeError {
@@ -300,7 +161,7 @@ fn captured_mutation_error(line: usize, name: &str) -> RuntimeError {
 /// name. Index segments borrow the already-resolved key value. The
 /// borrowed key is never stored in the traversed value.
 #[derive(Clone, Copy)]
-enum SegRef<'a> {
+pub(crate) enum SegRef<'a> {
     Index(&'a Value),
     Key(&'a str),
 }
@@ -315,10 +176,6 @@ enum SegRef<'a> {
 /// core delivery conversion, or `adopt_channel_value`); it is
 /// released exactly once when the wrapper dies — plain drop (prune)
 /// or local-cycle sweep — never per alias or per occurrence.
-struct TrackedChannel {
-    shared: Arc<ChannelShared>,
-    wrappers: HashMap<usize, Weak<ChannelVal>>,
-}
 
 /// One isolate's interpreter state (SPEC 10.7).
 ///
@@ -331,12 +188,8 @@ struct TrackedChannel {
 /// the embedder after drop do not keep channels alive.
 pub struct Interpreter {
     id: u64,
-    modules: Vec<ModuleEnv>,
+    loader: loader::ModuleLoader,
     script_args: Vec<String>,
-    project_root: PathBuf,
-    project_root_override: Option<PathBuf>,
-    module_cache: HashMap<String, usize>,
-    native_modules: HashMap<String, NativeModule>,
     /// Configured host async-operation driver/reactor (SPEC 10.6
     /// embedding config): handed to pending `HostOp`s via
     /// `HostOpContext` by the executor bridge. `None` (the default)
@@ -361,92 +214,7 @@ pub struct Interpreter {
     external_root_key: Option<usize>,
     callback_scope: Rc<CallbackScope>,
     next_callback_id: u64,
-    // Live-cell registry for the scoped Cell-rooted cycle collector
-    // (SPEC 10.5): Weak handles only, keyed by cell allocation address.
-    // Empty (and never allocated beyond the map itself) for cell-free
-    // scripts, which therefore pay zero collector cost.
-    live_cells: HashMap<usize, Weak<CellVal>>,
-    // Creations (new handles) since the last sweep; mere uses/dispatches
-    // of already-known cells never increment this (SPEC 10.5 trigger).
-    cell_creations_since_sweep: usize,
-    // Set once any cell has ever been registered; gates deep scans of
-    // native/host results so cell-free scripts allocate/scan nothing.
-    cells_ever_existed: bool,
-    // Last thread-local cell creation epoch observed by a deep boundary
-    // scan; catches the first cell arriving nested inside a native/host
-    // container without making cell-free calls scan repeatedly.
-    cell_creation_epoch_seen: u64,
-    cell_sweep_count: u64,
-    // Task creations since the last scoped sweep (same bounded trigger
-    // policy as cells, SPEC 10.5/10.7): mere handle uses never count.
-    task_creations_since_sweep: usize,
-    // Non-internal task registrations ever performed by this isolate
-    // (#85): bumped only at the single registration chokepoint
-    // (`vm_register_task`) for `!internal` tasks, so internal
-    // root/wrapper tasks (the ModuleInit root, await wrappers, child
-    // roots, external-sync entry scopes) never count. The deep-scan
-    // gate consults this counter in place of `tasks.is_empty()`,
-    // which the ever-present internal ModuleInit root made
-    // permanently false during scripts.
-    user_task_registrations: u64,
-    // Channel handles adopted by this isolate (SPEC 10.7), keyed by
-    // shared-core allocation. Empty — and never scanned beyond the
-    // empty check — for channel-free scripts, which therefore pay
-    // zero channel-collector cost.
-    live_channels: HashMap<usize, TrackedChannel>,
-    channels_ever_existed: bool,
-    channel_creation_epoch_seen: u64,
-    channel_creations_since_sweep: usize,
-    // Single-bool collector gate (#152): set at the three creation
-    // chokepoints (cell/task/channel registration) the moment any one
-    // per-kind counter reaches the legacy threshold of 16, and cleared
-    // when the sweep resets those counters. The per-kind counters are
-    // retained so the trigger semantics are bit-for-bit the old
-    // `any counter >= 16` (a mixed 15+15+15 heap does not arm); the hot
-    // safepoint path now costs one bool load instead of three counter
-    // loads/compares on every statement/loop boundary.
-    scoped_sweep_armed: bool,
-    // Generational nursery (#51): handles created since the last
-    // FULL sweep. Nursery sweeps seed discovery only from these
-    // handles, so retained handles appended to a list cost O(young)
-    // per sweep instead of O(live heap) every 16 creations. Empty
-    // (never allocated beyond the sets) for handle-free scripts.
-    nursery_cells: HashSet<usize>,
-    nursery_tasks: HashSet<usize>,
-    nursery_channels: HashSet<(usize, usize)>,
-    creations_since_full_sweep: usize,
-    next_full_sweep_threshold: usize,
-    // Nodes proven live by a recent sweep. Nursery discovery stops
-    // at these (conservative old-generation boundary): edges out of
-    // them count as external references, never as garbage. Cleared
-    // and rebuilt by every full sweep; a stale entry (address
-    // reuse) can only delay collection to the next full sweep.
-    promoted_nodes: HashSet<usize>,
-    nursery_sweep_count: u64,
-    collector_nodes_visited: u64,
-    // Deep boundary-scan node visits (#61 scaling diagnostic): one
-    // per value popped by `register_values_deep_inner`'s scan loop.
-    // Roots-batch adoption shares one seen set, so aliased roots
-    // cost O(1) root pops instead of rescanning the shared graph.
-    deep_registration_nodes_visited: u64,
-    // Per-owner incomplete-child key sets (#51 F1): owner -> keys
-    // whose owned-child entry is still incomplete. Maintained at
-    // attach, completion, mark-observed, and bookkeeping pruning
-    // (#38: pruning removes dropped incomplete keys from the set
-    // instead of rebuilding it by rescanning) so the nursery
-    // evictable check is an O(1) lookup, never a scan of the owner
-    // children list (which grows with retained children).
-    incomplete_owned_children: HashMap<usize, HashSet<usize>>,
-    nursery_evictable_evaluations: u64,
-    nursery_evictable_owner_steps: u64,
-    // The thread-safe channel graph this isolate registers its
-    // channels in and sweeps at safepoints. One graph should be
-    // shared by every isolate of a program (see `set_channel_graph`);
-    // the default per-interpreter graph keeps single-isolate scripts
-    // correct without any setup. Lazily initialized on first channel
-    // adoption or explicit access, so channel-free scripts never
-    // initialize the channel collector (SPEC 10.7 zero-cost gate).
-    channel_graph: OnceLock<Arc<ChannelGraph>>,
+    collector: collector::Collector,
     // std.channel runtime (SPEC 10.7): opaque id labels for fresh
     // channels and the lazily initialized thread-safe wake sink for
     // channel-operation completions (initialized on first channel
@@ -530,40 +298,16 @@ impl Default for Interpreter { fn default() -> Self { Self::new() } }
 /// already settled before the sweep runs.
 impl Drop for Interpreter {
     fn drop(&mut self) {
-        if self.live_channels.is_empty() {
-            return;
-        }
-        let tracked = std::mem::take(&mut self.live_channels);
-        let mut any_zero = false;
-        for (_, entry) in tracked {
-            for _ in 0..entry.wrappers.len() {
-                if entry.shared.release_external_ref().reached_zero {
-                    any_zero = true;
-                }
-            }
-        }
-        if any_zero {
-            if let Some(graph) = self.channel_graph.get() {
-                let graph = graph.clone();
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    graph.sweep_unreachable();
-                }));
-            }
-        }
+        self.collector.teardown();
     }
 }
 
 impl Interpreter {
     pub fn new() -> Self {
-        let root = ModuleEnv::new("main".to_string(), Rc::from("repl:root"), None);
         Interpreter {
             id: next_interpreter_id(),
-            modules: vec![root],
+            loader: loader::ModuleLoader::new(),
             script_args: Vec::new(),
-            project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            project_root_override: None,
-            module_cache: HashMap::new(),
-            native_modules: HashMap::new(),
             host_async_driver: None,
             stdio: StdioHandle::process(),
             isolate_spawner: None,
@@ -573,31 +317,7 @@ impl Interpreter {
             external_root_key: None,
             callback_scope: Rc::new(RefCell::new(HashMap::new())),
             next_callback_id: 1,
-            live_cells: HashMap::new(),
-            cell_creations_since_sweep: 0,
-            cells_ever_existed: false,
-            cell_creation_epoch_seen: 0,
-            cell_sweep_count: 0,
-            task_creations_since_sweep: 0,
-            user_task_registrations: 0,
-            live_channels: HashMap::new(),
-            channels_ever_existed: false,
-            channel_creation_epoch_seen: 0,
-            channel_creations_since_sweep: 0,
-            scoped_sweep_armed: false,
-            nursery_cells: HashSet::new(),
-            nursery_tasks: HashSet::new(),
-            nursery_channels: HashSet::new(),
-            creations_since_full_sweep: 0,
-            next_full_sweep_threshold: 16,
-            promoted_nodes: HashSet::new(),
-            nursery_sweep_count: 0,
-            collector_nodes_visited: 0,
-            deep_registration_nodes_visited: 0,
-            incomplete_owned_children: HashMap::new(),
-            nursery_evictable_evaluations: 0,
-            nursery_evictable_owner_steps: 0,
-            channel_graph: OnceLock::new(),
+            collector: collector::Collector::new(),
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
             vm_protos: Vec::new(),
@@ -634,28 +354,8 @@ impl Interpreter {
     pub fn reset_vm_counters(&mut self) {
         self.exec_counters.reset();
     }
-    pub fn set_project_root(&mut self, root: PathBuf) {
-        let root = absolutize_path(&root);
-        self.project_root_override = Some(root.clone());
-        self.project_root = root;
-    }
 
-    pub fn set_project_root_override(&mut self, root: Option<PathBuf>) {
-        if let Some(root) = root { self.set_project_root(root); }
-    }
 
-    pub fn project_root(&self) -> &Path { &self.project_root }
-
-    /// This interpreter's unique identity. Values materialized for this
-    /// interpreter (native functions, callbacks) are bound to it.
-    pub fn interpreter_id(&self) -> u64 { self.id }
-
-    /// Replace the standard I/O handles used by 'print', 'input', and
-    /// standard-library I/O (SPEC 10.6). The default is the process
-    /// stdin/stdout.
-    pub fn set_stdio(&mut self, stdio: Box<dyn ScriptStdio>) {
-        self.stdio = StdioHandle::Local(stdio);
-    }
 
     /// Install thread-shareable stdio (SPEC 10.7): child isolates
     /// inherit these same handles, serialized per call.
@@ -701,324 +401,19 @@ impl Interpreter {
         self.isolate_spawner.is_some()
     }
 
-    /// Register a native module descriptor (SPEC 10.2/10.6). Registration
-    /// only records the descriptor: no namespace is allocated and no
-    /// module code runs until first import. Rejected for the reserved
-    /// `std` namespace, duplicate module names, and structurally invalid
-    /// descriptors (bad names, duplicate exports, bad arities).
-    pub fn register_native_module(&mut self, module: NativeModule) -> Result<(), String> {
-        let name = module.name().to_string();
-        if name == "std" || name.starts_with("std.") {
-            return Err(format!("cannot register native module '{}': 'std' is reserved", name));
-        }
-        module.validate()?;
-        if self.native_modules.contains_key(&name) {
-            return Err(format!("cannot register native module '{}': already registered", name));
-        }
-        self.native_modules.insert(name, module);
-        Ok(())
-    }
-    /// Track a cell handle in the live-cell registry (Weak only).
-    /// Called when std.cell creates a cell, when a native/host call
-    /// returns one, and when the interpreter dispatches a method on one
-    /// (covering handles constructed by embedder Rust code).
-    fn register_cell_value(&mut self, value: &Value) {
-        if let Value::Cell(cell) = value {
-            let ptr = Rc::as_ptr(cell) as usize;
-            // Already-known live handles are free: no re-insert and no
-            // trigger-counter increment on mere uses (method dispatch
-            // calls this on every cell method call).
-            if let Some(weak) = self.live_cells.get(&ptr) {
-                if weak.upgrade().is_some() {
-                    return;
-                }
-            }
-            self.live_cells.insert(ptr, Rc::downgrade(cell));
-            self.cells_ever_existed = true;
-            self.cell_creations_since_sweep += 1;
-            if self.cell_creations_since_sweep >= 16 {
-                self.scoped_sweep_armed = true;
-            }
-            self.creations_since_full_sweep += 1;
-            self.nursery_cells.insert(ptr);
-        }
-    }
 
-    /// Track a task handle in the task registry if absent (an
-    /// already-registered handle is an O(1) map lookup and never counts
-    /// toward the sweep trigger). Runtime state lives in the registry
-    /// entry; the handle allocation itself is the key.
-    fn register_task_value(&mut self, value: &Value) {
-        if let Value::Task(_) = value {
-            self.ensure_task_registered(value);
-        }
-    }
 
-    /// The channel graph this isolate registers adopted channels in
-    /// and sweeps at collection safepoints (SPEC 10.7). Isolates of
-    /// one program should share one graph: a parent handing channels
-    /// to a child isolate (or a channels runtime driving several
-    /// interpreters) calls `set_channel_graph` with the same `Arc`
-    /// on every isolate before channels are adopted, so cycles
-    /// spanning isolates mark and sweep against one registry.
-    pub fn channel_graph(&self) -> Arc<ChannelGraph> {
-        self.graph_handle()
-    }
 
-    /// The channel graph if this isolate has initialized one (by
-    /// adopting a channel, receiving one, sharing one with
-    /// `set_channel_graph`, or calling `channel_graph`), without
-    /// initializing it. `None` for an isolate that has never touched
-    /// a channel: channel-free scripts never initialize the channel
-    /// collector (SPEC 10.7 zero-cost gate), and embedders/tests can
-    /// observe that here.
-    pub fn channel_graph_if_initialized(&self) -> Option<Arc<ChannelGraph>> {
-        self.channel_graph.get().cloned()
-    }
 
-    fn graph_handle(&self) -> Arc<ChannelGraph> {
-        self.channel_graph
-            .get_or_init(|| Arc::new(ChannelGraph::new()))
-            .clone()
-    }
 
-    /// Share an existing channel graph with this isolate (SPEC 10.7
-    /// integration contract). Channels already adopted by this
-    /// isolate are registered in the new graph; adopt channels only
-    /// after this call where possible. The previous graph keeps only
-    /// weak registrations, pruned on its next use.
-    pub fn set_channel_graph(&mut self, graph: Arc<ChannelGraph>) {
-        for tracked in self.live_channels.values() {
-            graph.register(&tracked.shared);
-        }
-        match self.channel_graph.get_mut() {
-            Some(slot) => *slot = graph,
-            None => {
-                let _ = self.channel_graph.set(graph);
-            }
-        }
-    }
 
-    /// Record one local channel wrapper in this isolate's tracking
-    /// registry and in the channel graph WITHOUT charging an
-    /// external reference (SPEC 10.7 integration contract). Use when
-    /// the wrapper's external reference was already counted by its
-    /// producer — fresh channel creation (the creating handle is
-    /// the first external reference), an embedder wrapping a shared
-    /// core after `add_external_ref`, or a snapshot delivered
-    /// through the core channel operations (delivery converts its
-    /// internal edge to exactly this external reference). The
-    /// isolate releases that one reference exactly once, when the
-    /// wrapper dies (plain-drop prune or local-cycle sweep). A
-    /// wrapper first noted here keeps this accounting on later
-    /// calls (aliases and copies never double-count). Channel
-    /// values crossing native/host boundaries are noted
-    /// automatically; a channels runtime must note wrappers it
-    /// materializes from delivered snapshots.
-    pub fn note_channel_value(&mut self, value: &Value) {
-        self.track_channel_value(value, false);
-    }
 
-    /// Adopt one local channel wrapper into this isolate, charging
-    /// one external reference (SPEC 10.7 integration contract). Use
-    /// when the wrapper was materialized by a transfer that never
-    /// registered internal edges — isolate-spawn results/arguments
-    /// and module-environment materialization — so no producer
-    /// counted it. The isolate releases that reference exactly once
-    /// when the wrapper dies. First adoption wins: noting or
-    /// adopting the same wrapper afterwards never charges again.
-    /// A wrapper (one `Rc<ChannelVal>` allocation and its clones)
-    /// belongs to exactly one isolate heap; cross-isolate movement
-    /// goes through transfer snapshots, which materialize a fresh
-    /// wrapper in the destination.
-    pub fn adopt_channel_value(&mut self, value: &Value) {
-        self.track_channel_value(value, true);
-    }
 
-    fn track_channel_value(&mut self, value: &Value, charge: bool) {
-        let Value::Channel(rc) = value else { return };
-        let shared = rc.shared().clone();
-        let shared_key = Arc::as_ptr(&shared) as usize;
-        let wrap_key = Rc::as_ptr(rc) as usize;
-        let mut stale_zero = false;
-        if let Some(tracked) = self.live_channels.get_mut(&shared_key) {
-            if let Some(weak) = tracked.wrappers.get(&wrap_key) {
-                if weak.upgrade().is_some() {
-                    return; // already tracked: aliases never re-count
-                }
-                // Stale entry for a dead wrapper at a reused address:
-                // its counted reference is due now.
-                tracked.wrappers.remove(&wrap_key);
-                stale_zero = shared.release_external_ref().reached_zero;
-            }
-        }
-        let tracked = self.live_channels.entry(shared_key).or_insert_with(|| TrackedChannel {
-            shared: shared.clone(),
-            wrappers: HashMap::new(),
-        });
-        tracked.wrappers.insert(wrap_key, Rc::downgrade(rc));
-        self.channels_ever_existed = true;
-        self.channel_creations_since_sweep += 1;
-        if self.channel_creations_since_sweep >= 16 {
-            self.scoped_sweep_armed = true;
-        }
-        self.creations_since_full_sweep += 1;
-        self.nursery_channels.insert((shared_key, wrap_key));
-        if charge {
-            shared.add_external_ref();
-        }
-        self.graph_handle().register(&shared);
-        if stale_zero {
-            self.graph_handle().sweep_unreachable();
-        }
-    }
 
-    /// Release the counted external reference of every tracked
-    /// wrapper that has plainly died (no `Value` clone remains
-    /// anywhere), untracking it. Returns whether any channel
-    /// reached external zero and should be graph-swept. Wrapper
-    /// death is the plain (non-cycle) exit path; cycle-held wrappers
-    /// stay alive until the scoped sweep clears their holders and
-    /// are released there (`on_scoped_channel_leaf_swept`).
-    fn prune_dead_channel_wrappers(&mut self) -> bool {
-        if self.live_channels.is_empty() {
-            return false;
-        }
-        let mut dead_shared: Vec<Arc<ChannelShared>> = Vec::new();
-        let mut empty_keys: Vec<usize> = Vec::new();
-        for (key, tracked) in &mut self.live_channels {
-            let mut dead = 0usize;
-            tracked.wrappers.retain(|_, weak| {
-                let alive = weak.upgrade().is_some();
-                if !alive { dead += 1; }
-                alive
-            });
-            for _ in 0..dead {
-                dead_shared.push(tracked.shared.clone());
-            }
-            if tracked.wrappers.is_empty() {
-                empty_keys.push(*key);
-            }
-        }
-        for key in empty_keys {
-            self.live_channels.remove(&key);
-        }
-        let mut any_zero = false;
-        for shared in dead_shared {
-            if shared.release_external_ref().reached_zero {
-                any_zero = true;
-            }
-        }
-        any_zero
-    }
 
-    /// Nursery variant of the plain-death channel prune (#51): only
-    /// wrappers created since the last full sweep are inspected, so
-    /// retained channels cost O(young), not O(live channels), per
-    /// sweep. Older wrappers that die plainly are released by the
-    /// next full sweep (or an explicit collection), exactly once.
-    fn prune_dead_young_channel_wrappers(&mut self) -> bool {
-        if self.nursery_channels.is_empty() {
-            return false;
-        }
-        let young = std::mem::take(&mut self.nursery_channels);
-        let mut dead_shared: Vec<Arc<ChannelShared>> = Vec::new();
-        let mut empty_keys: Vec<usize> = Vec::new();
-        for (shared_key, wrap_key) in young {
-            let Some(tracked) = self.live_channels.get_mut(&shared_key) else { continue };
-            let alive = matches!(tracked.wrappers.get(&wrap_key), Some(w) if w.upgrade().is_some());
-            if alive {
-                continue;
-            }
-            if tracked.wrappers.remove(&wrap_key).is_some() {
-                dead_shared.push(tracked.shared.clone());
-            }
-            if tracked.wrappers.is_empty() {
-                empty_keys.push(shared_key);
-            }
-        }
-        for key in empty_keys {
-            self.live_channels.remove(&key);
-        }
-        let mut any_zero = false;
-        for shared in dead_shared {
-            if shared.release_external_ref().reached_zero {
-                any_zero = true;
-            }
-        }
-        any_zero
-    }
 
-    /// Release one wrapper's counted external reference because the
-    /// scoped sweep proved its last local holders are garbage
-    /// (see `on_scoped_channel_leaf_swept`), untracking it so the
-    /// plain-drop prune can never release it a second time. Returns
-    /// whether the channel reached external zero.
-    ///
-    /// Only a wrapper this isolate actually tracked is released:
-    /// an untracked wrapper (never noted/adopted here, so its
-    /// external charge was never counted for this isolate) must
-    /// never decrement the shared counter — doing so could steal
-    /// the creating/other isolate wrapper's reference and sweep a
-    /// channel that is still held. Legitimate wrappers reach here
-    /// only through tracked entries (boundary note/adopt scans,
-    /// including bare-cell interiors).
-    fn release_swept_channel_wrapper(&mut self, shared_key: usize, wrap_key: usize, shared: &Arc<ChannelShared>) -> bool {
-        let mut removed = false;
-        let mut remove_entry = false;
-        if let Some(tracked) = self.live_channels.get_mut(&shared_key) {
-            removed = tracked.wrappers.remove(&wrap_key).is_some();
-            remove_entry = removed && tracked.wrappers.is_empty();
-        }
-        if remove_entry {
-            self.live_channels.remove(&shared_key);
-        }
-        removed && shared.release_external_ref().reached_zero
-    }
 
-    /// Number of distinct channels with at least one live wrapper in
-    /// this isolate. Like `live_task_count`, this prunes dead
-    /// wrappers first (releasing their external references and
-    /// running a guarded graph sweep if one reached zero).
-    pub fn live_channel_count(&mut self) -> usize {
-        if self.prune_dead_channel_wrappers() {
-            self.graph_handle().sweep_unreachable();
-        }
-        self.live_channels.len()
-    }
 
-    /// Channel-graph safepoint (SPEC 10.7): prune plainly-dead local
-    /// wrappers (releasing their external references), then run the
-    /// guarded thread-safe graph sweep — mark from channels with a
-    /// positive external count through queued/waiting snapshot
-    /// edges, sweep the unmarked (dropping their snapshots and
-    /// cascading internal releases), repeat to a fixed point. Only
-    /// thread-safe channel state is observed; isolate-local values
-    /// are never traced here. Safe to call at any safepoint; a
-    /// channel-free isolate pays only the empty-registry check in
-    /// the prune plus one empty live-list scan in the sweep.
-    ///
-    /// # Drop precondition
-    /// Call this (or a due scoped collect) before dropping the
-    /// interpreter while it shares a channel graph with other
-    /// isolates, so releases and the sweep happen at a controlled
-    /// safepoint. The `Drop` impl is the backstop — it releases
-    /// every still-tracked wrapper exactly once and sweeps — but
-    /// explicit collection is preferred: it returns the sweep
-    /// report and keeps waker wakeups out of teardown. Values
-    /// retained by the embedder after drop do not keep channels
-    /// alive; charge a fresh external (`add_external_ref` +
-    /// `note_channel_value` in a live isolate) to retain one.
-    pub fn collect_channel_graph(&mut self) -> ChannelGraphSweepReport {
-        self.prune_dead_channel_wrappers();
-        // No graph was ever initialized and no channel is tracked
-        // (tracking initializes the graph), so a channel-free isolate
-        // sweeps nothing without paying to initialize the collector.
-        match self.channel_graph.get() {
-            Some(graph) => graph.clone().sweep_unreachable(),
-            None => ChannelGraphSweepReport::default(),
-        }
-    }
 
     /// Engine side of std.channel construction (SPEC 10.7): a fresh
     /// shared handle whose creating reference is the core's initial
@@ -1108,7 +503,7 @@ impl Interpreter {
         let mut native_exports: HashMap<String, HashMap<String, Value>> = HashMap::new();
         for name in &native_names {
             let id = self.ensure_native_module(name)?;
-            native_exports.insert(name.clone(), self.modules[id].exports.clone());
+            native_exports.insert(name.clone(), self.loader.modules[id].exports.clone());
         }
         let (record_types, enum_types) = self.parent_type_registry();
         Ok(ChannelTransferResolver {
@@ -1121,50 +516,7 @@ impl Interpreter {
         })
     }
 
-    /// Resolve a defining module's stable identity string to this
-    /// isolate's module id (SPEC 10.7 symbolic module rebinding). A
-    /// loaded/copied module's identity is preserved across the spawn
-    /// tree, so functions sent over channels rebind by module identity
-    /// without any per-spawn interpreter-id alias registry. The
-    /// module cache is consulted first (it points at the copied
-    /// module when the fresh child root shares the entry identity);
-    /// otherwise module 0 is preferred only when no non-root module
-    /// shares the identity.
-    fn resolve_module_identity(&self, identity: &str) -> Option<usize> {
-        if let Some(&id) = self.module_cache.get(identity) {
-            return Some(id);
-        }
-        let mut matches = self
-            .modules
-            .iter()
-            .enumerate()
-            .filter(|(_, env)| &*env.identity == identity)
-            .map(|(id, _)| id);
-        let first = matches.next()?;
-        if first == 0 {
-            if let Some(copied) = matches.next() {
-                return Some(copied);
-            }
-        }
-        Some(first)
-    }
 
-    /// The destination module-environment binding for a capture-free
-    /// named function: the value bound under `name` in `module_id`
-    /// (global slot, export, or import) when it is a VM function with
-    /// the same prototype. `None` when the destination environment
-    /// does not bind that proto under that name.
-    fn env_bound_function(&self, module_id: usize, name: &str, proto_id: usize) -> Option<Value> {
-        let env = self.modules.get(module_id)?;
-        for candidate in [env.global_get(name), env.exports.get(name), env.imports.get(name)] {
-            if let Some(Value::VmFunction(func)) = candidate {
-                if func.proto_id == proto_id {
-                    return candidate.cloned();
-                }
-            }
-        }
-        None
-    }
 
     /// The wake sink if initialized (scheduler drains must not
     /// initialize it for channel-free scripts).
@@ -1172,1187 +524,305 @@ impl Interpreter {
         self.channel_wakes.get().cloned()
     }
 
-    /// Deep variant used for values crossing the native boundary: track
-    /// every cell in the returned graph (cycle-safe via a visited set).
-    /// Channel handles in the graph are noted the same way (opaque
-    /// leaves: tracked in the isolate registry and channel graph,
-    /// never traced through).
-    /// Only native/host boundaries take this path; ordinary script values
-    /// and builtins never pay for the scan. Zero-cost gate (SPEC 13.3):
-    /// a top-level cell/channel registers in O(1) with no allocation, and
-    /// container scans run only once some cell/channel has ever existed
-    /// (cells_ever_existed/channels_ever_existed), a cell/channel was
-    /// constructed on this thread since the last scan (creation epochs),
-    /// or a user task has ever been registered here
-    /// (user_task_registrations, #85) - handle-free native/host results
-    /// allocate no Vec/HashSet and are not traversed.
-    fn register_cells_deep(&mut self, value: &Value) {
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<Value> = Vec::new();
-        self.register_values_deep_inner(value, false, false, &mut seen, &mut stack);
-    }
 
-    /// Charged deep adoption of every root of ONE materialization
-    /// (module globals/exports, callable, and args), sharing a
-    /// single seen set and stack across all roots (#61). Unlike
-    /// native-boundary registration, channel wrappers here were
-    /// never charged by a producer, so each new wrapper is charged
-    /// one external reference (see adopt_channel_value). The scan
-    /// is forced: a fresh destination isolate has no
-    /// creation-epoch history to gate on.
-    ///
-    /// Exactly-once charging argument: one materialization universe
-    /// (TransferSnapshot::materialize_roots) memoizes per snapshot
-    /// node, so aliased roots contain clones of the SAME Rc
-    /// allocations — a source channel node becomes one destination
-    /// wrapper object, shared by every alias. The shared seen set
-    /// (keyed by Rc allocation address) therefore skips
-    /// re-expansion only for allocations already fully expanded in
-    /// this batch; their children were pushed (and their
-    /// cells/tasks/channels registered or charged) on that first
-    /// expansion. A DISTINCT wrapper has a distinct allocation and
-    /// is reachable only through a distinct parent expansion or as
-    /// a bare root, so it cannot be skipped — and channel/task
-    /// leaves are still visited per encounter from distinct expanded
-    /// parents, where track_channel_value's already-tracked check
-    /// (keyed by wrapper allocation) makes the same wrapper charge
-    /// exactly once and register_task_value/register_cell_value
-    /// are insert-if-absent. Bare channel/cell/task roots keep the
-    /// same per-root pre-loop handling as the single-value path.
-    /// One empty HashSet/Vec serve the whole batch (no heap
-    /// allocation until the first trackable node is scanned).
-    pub(crate) fn adopt_values_deep_roots(&mut self, roots: &[&Value]) {
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<Value> = Vec::new();
-        for root in roots {
-            self.register_values_deep_inner(root, true, true, &mut seen, &mut stack);
-        }
-    }
 
-    /// Forced deep noting for values this interpreter just
-    /// materialized from a snapshot whose channel handles were
-    /// already external-charged by conversion
-    /// (`materialize_snapshot_internal_edges`, as on the isolate
-    /// result handoff): wrappers are tracked without charging, and
-    /// the scan is forced so bare-cell/container roots on this
-    /// thread cannot be epoch-gated away.
-    pub(crate) fn note_values_deep(&mut self, value: &Value) {
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<Value> = Vec::new();
-        self.register_values_deep_inner(value, false, true, &mut seen, &mut stack);
-    }
 
-    fn register_values_deep_inner(&mut self, value: &Value, charge_channels: bool, force: bool, seen: &mut HashSet<usize>, stack: &mut Vec<Value>) {
-        match value {
-            Value::Cell(_) => {
-                self.register_cell_value(value);
-                // Bare-cell roots fall through to the scan loop when
-                // an interior channel/task could be hidden inside:
-                // forced adoption (transfer destinations) always
-                // scans, and ordinary native/host returns scan when
-                // channels exist here or a channel was constructed/
-                // materialized on this thread since the last scan
-                // (epoch gate mirrors the container gate below; the
-                // seen-set in the loop handles self-cycles). Without
-                // this, `cell(ch)` roots would never be tracked or
-                // adopt-charged and their external reference would
-                // leak or be stolen by the source isolate's release.
-                let scan_interior = force
-                    || self.channels_ever_existed
-                    || levitas_core::value::channel_creation_epoch() != self.channel_creation_epoch_seen;
-                if !scan_interior {
-                    return;
-                }
-            }
-            Value::Task(_) => {
-                self.register_task_value(value);
-                return;
-            }
-            Value::Channel(_) => {
-                self.track_channel_value(value, charge_channels);
-                return;
-            }
-            Value::List(_) | Value::Map(_) | Value::Record(_) | Value::EnumValue(_) | Value::VmFunction(_) => {
-                // If no cell/channel has ever been registered, none has
-                // been constructed anywhere on this thread, and no user
-                // (non-internal) task has ever been registered here, a
-                // container cannot contain a handle needing registration:
-                // keep cell/channel/user-task-free native/host calls
-                // allocation-free. Internal root/wrapper tasks (the
-                // ModuleInit root present for every script, await
-                // wrappers, child roots) deliberately do not open this
-                // gate (#85); they are tracked by `user_task_registrations`,
-                // bumped only for `!internal` registrations at
-                // `vm_register_task`. (Bare task handles nested in a
-                // container are registered on await/spawn if this gate
-                // skips; once any cell/channel/user task exists here, or
-                // a cell/channel was constructed on this thread since
-                // the last scan, the scan tracks nested handles too.)
-                if !force {
-                    let epoch = levitas_core::value::cell_creation_epoch();
-                    let channel_epoch = levitas_core::value::channel_creation_epoch();
-                    if !self.cells_ever_existed && !self.channels_ever_existed && epoch == self.cell_creation_epoch_seen && channel_epoch == self.channel_creation_epoch_seen && self.user_task_registrations == 0 {
-                        return;
-                    }
-                }
-            }
-            _ => return,
-        }
-        let epoch = levitas_core::value::cell_creation_epoch();
-        let channel_epoch = levitas_core::value::channel_creation_epoch();
-        stack.push(value.clone());
-        while let Some(current) = stack.pop() {
-            self.deep_registration_nodes_visited += 1;
-            match &current {
-                Value::Cell(cell) => {
-                    self.register_cell_value(&current);
-                    if seen.insert(Rc::as_ptr(cell) as usize) {
-                        stack.push(cell.get());
-                    }
-                }
-                Value::List(items) => {
-                    if seen.insert(Rc::as_ptr(items) as usize) {
-                        stack.extend(items.iter().cloned());
-                    }
-                }
-                Value::Map(pairs) => {
-                    if seen.insert(Rc::as_ptr(pairs) as usize) {
-                        for (k, v) in pairs.iter() {
-                            stack.push(k.clone());
-                            stack.push(v.clone());
-                        }
-                    }
-                }
-                Value::Record(rec) => {
-                    if seen.insert(Rc::as_ptr(rec) as usize) {
-                        stack.extend(rec.fields.iter().cloned());
-                    }
-                }
-                Value::EnumValue(ev) => {
-                    if seen.insert(Rc::as_ptr(ev) as usize) {
-                        stack.extend(ev.iter_fields().map(|(_, v)| v.clone()));
-                    }
-                }
-                Value::VmFunction(func) => {
-                    if seen.insert(Rc::as_ptr(func) as usize) {
-                        stack.extend(func.captures.iter().flatten().cloned());
-                    }
-                }
-                Value::Task(_) => {
-                    // Register the runtime shell; the scoped collector
-                    // traverses the runtime frames/outcome itself.
-                    self.register_task_value(&current);
-                }
-                Value::Channel(_) => {
-                    // Opaque leaf (SPEC 10.7): never traced through,
-                    // but the wrapper is noted/adopted so its death
-                    // releases exactly one external reference.
-                    self.track_channel_value(&current, charge_channels);
-                }
-                _ => {}
-            }
-        }
-        self.cell_creation_epoch_seen = epoch;
-        self.channel_creation_epoch_seen = channel_epoch;
-    }
 
-    /// Number of still-live registered cells (prunes dead Weak entries).
-    pub fn live_cell_count(&mut self) -> usize {
-        self.live_cells.retain(|_, weak| weak.upgrade().is_some());
-        self.live_cells.len()
-    }
 
-    /// How many Cell-rooted collection sweeps have actually run.
-    /// Cell-free scripts never run a sweep, so this stays 0 for them.
-    pub fn cell_sweep_count(&self) -> u64 {
-        self.cell_sweep_count
-    }
 
-    /// How many nursery (young-generation) sweeps have run (#51).
-    /// Nursery sweeps only seed discovery from handles created
-    /// since the last full sweep; full sweeps are counted by
-    /// cell_sweep_count / scoped_sweep_count.
-    pub fn nursery_sweep_count(&self) -> u64 {
-        self.nursery_sweep_count
-    }
 
-    /// Deterministic total of graph nodes ever inserted into the
-    /// scoped collector's working map, across nursery and full
-    /// sweeps (#51 scaling diagnostic; the old every-16-creations
-    /// full sweep made this quadratic for retained handles).
-    pub fn scoped_collector_nodes_visited(&self) -> u64 {
-        self.collector_nodes_visited
-    }
 
-    /// Deterministic total of values popped by deep boundary scans
-    /// (register_values_deep_inner, #61 scaling diagnostic). Batch
-    /// adoption via adopt_values_deep_roots shares one seen set
-    /// across all roots of a materialization, so R aliased roots over
-    /// an N-node shared graph visit O(N + R) nodes, not O(R x N).
-    pub fn deep_registration_nodes_visited(&self) -> u64 {
-        self.deep_registration_nodes_visited
-    }
 
-    /// How many garbage-task evictable checks nursery sweeps ran (#51 F1).
-    pub fn nursery_evictable_evaluations(&self) -> u64 {
-        self.nursery_evictable_evaluations
-    }
 
-    /// Deterministic work units spent inside nursery_task_evictable
-    /// owner/waiter checks (#51 F1): waiter entries examined plus one
-    /// per O(1) incomplete-set lookup. Must stay O(1) per evaluation;
-    /// the pre-fix owner-children list scan made it O(owner children).
-    pub fn nursery_evictable_owner_steps(&self) -> u64 {
-        self.nursery_evictable_owner_steps
-    }
 
-    /// Number of tasks whose runtime is still registered. Completed
-    /// tasks whose handle is no longer referenced by any value (the
-    /// registry runtime's own handle is the only remaining strong
-    /// reference to the handle allocation) are evicted first, so this
-    /// also serves as the Weak-style eviction point for the registry:
-    /// evicting drops the runtime, its frames and its cached outcome.
-    /// A still-reachable handle (any alias anywhere) keeps the entry.
-    pub fn live_task_count(&mut self) -> usize {
-        self.prune_unreferenced_completed_tasks();
-        self.tasks.values().filter(|r| !r.try_borrow().map(|t| t.internal).unwrap_or(false)).count()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    fn register_cell_value(&mut self, value: &Value) {
+        self.collector.register_cell_value(value);
     }
 
     /// Whether any non-internal (script-visible) task is registered.
-    /// Internal root/wrapper tasks never trigger or count as scoped
-    /// collector work, preserving the zero-cost gate for scripts that
-    /// create no cell/task/channel of their own.
-    pub(crate) fn has_user_tasks(&self) -> bool {
+    #[allow(dead_code)]
+    fn has_user_tasks(&self) -> bool {
         self.tasks.values().any(|r| !r.try_borrow().map(|t| t.internal).unwrap_or(false))
     }
 
-    /// Evict completed task runtimes no handle value references any
-    /// more (SPEC 6.7: completed results live only as long as a handle
-    /// is reachable). Queued/current tasks are never evicted here.
-    fn prune_unreferenced_completed_tasks(&mut self) {
-        let mut evict: Vec<usize> = Vec::new();
-        for (key, runtime) in &self.tasks {
-            if self.current_task == Some(*key) {
-                continue;
-            }
-            let Ok(t) = runtime.try_borrow() else { continue };
-            // Ready-queue membership is the runtime's own flag (#157):
-            // a queued task is never evicted, exactly as the former
-            // parallel queued set guaranteed. (A borrow failure above
-            // likewise skips, as before.)
-            if t.queued || !matches!(t.state, vm::TaskState::Completed) {
-                continue;
-            }
-            let handle_refs = match &t.handle {
-                Value::Task(rc) => Rc::strong_count(rc),
-                _ => 1,
-            };
-            // 1 == only the runtime's own handle field remains.
-            if handle_refs <= 1 {
-                evict.push(*key);
-            }
-        }
-        if evict.is_empty() {
-            return;
-        }
-        let driver = self.host_async_driver.clone();
-        for key in &evict {
-            if let Some(runtime) = self.tasks.remove(key) {
-                clear_task_runtime(&runtime, &driver);
-            }
-        }
-        self.prune_task_bookkeeping(&evict);
+    /// The channel graph this isolate registers adopted channels in and
+    /// sweeps at collection safepoints (SPEC 10.7).
+    pub fn channel_graph(&self) -> Arc<ChannelGraph> {
+        self.collector.channel_graph()
     }
 
-    /// Drop owner/waiter bookkeeping that references evicted tasks and
-    /// completed-child entries that have been observed (or succeeded):
-    /// an unobserved child error stays recorded until the owner closes
-    /// (SPEC 6.7 owner bookkeeping pruning). Crucially, an entry with
-    /// an unobserved error is retained even after its child runtime
-    /// has been evicted: the entry carries the plain kind/message
-    /// RuntimeError, so the owner still fails with the earliest such
-    /// error at scope close when no child handle remains anywhere.
-    /// Runs only at full sweeps (#51): nursery sweeps never evict a
-    /// task with a registered incomplete owner or waiter, and any
-    /// stale key entries left by nursery evictions are removed
-    /// here at the next (geometrically spaced) full sweep.
-    fn prune_task_bookkeeping(&mut self, _evicted: &[usize]) {
-        let tasks_keys: HashSet<usize> = self.tasks.keys().copied().collect();
-        for (key, runtime) in self.tasks.iter() {
-            if let Ok(mut t) = runtime.try_borrow_mut() {
-                // Indexed prune (#38): walks only the owner's present
-                // entries (incomplete children plus retained
-                // unobserved errors — successful/cancelled entries
-                // were released at completion), drops stale ones in
-                // O(1) each, and reports dropped incomplete keys.
-                // This runs only at full sweeps, whose collector
-                // traversal is already O(registered nodes + edges)
-                // and which #51 spaces geometrically, so visiting
-                // present bookkeeping here adds no asymptotic work
-                // beyond the sweep itself.
-                let dropped_incomplete = t.children.prune_bookkeeping(&tasks_keys);
-                t.waiters.retain_alive(&tasks_keys);
-                // Keep this owner's incomplete-child set (#51 F1) in
-                // step incrementally: kept incomplete entries are
-                // already in the set (maintained at attach /
-                // completion / mark-observed), so only dropped
-                // incomplete keys leave it — no rebuild rescan and
-                // no fresh HashSet allocation per owner per sweep.
-                if let Some(set) = self.incomplete_owned_children.get_mut(key) {
-                    for dropped in &dropped_incomplete {
-                        set.remove(dropped);
-                    }
-                    if set.is_empty() {
-                        self.incomplete_owned_children.remove(key);
-                    }
-                }
-            }
+    /// The channel graph if this isolate has initialized one, without
+    /// initializing it.
+    pub fn channel_graph_if_initialized(&self) -> Option<Arc<ChannelGraph>> {
+        self.collector.channel_graph_if_initialized()
+    }
+
+    /// Share an existing channel graph with this isolate (SPEC 10.7).
+    pub fn set_channel_graph(&mut self, graph: Arc<ChannelGraph>) {
+        self.collector.set_channel_graph(graph)
+    }
+
+    /// Record one local channel wrapper without charging an external reference.
+    pub fn note_channel_value(&mut self, value: &Value) {
+        self.collector.note_channel_value(value)
+    }
+
+    /// Adopt one local channel wrapper into this isolate, charging one external reference.
+    pub fn adopt_channel_value(&mut self, value: &Value) {
+        self.collector.adopt_channel_value(value)
+    }
+
+    /// Number of distinct channels with at least one live wrapper in this isolate.
+    pub fn live_channel_count(&mut self) -> usize {
+        self.collector.live_channel_count()
+    }
+
+    /// Channel-graph safepoint (SPEC 10.7): prune plainly-dead wrappers and sweep.
+    pub fn collect_channel_graph(&mut self) -> ChannelGraphSweepReport {
+        self.collector.collect_channel_graph()
+    }
+
+    /// Deep variant used for values crossing the native boundary.
+    fn register_cells_deep(&mut self, value: &Value) {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<Value> = Vec::new();
+        let mut found_tasks: Vec<Value> = Vec::new();
+        self.collector.register_values_deep_inner(value, false, false, &mut seen, &mut stack, &mut found_tasks);
+        for task in &found_tasks {
+            self.ensure_task_registered(task);
         }
-        self.incomplete_owned_children.retain(|owner, _| tasks_keys.contains(owner));
-        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-        for key in self.ready_queue.drain(..) {
-            if self.tasks.contains_key(&key) {
-                queue.push_back(key);
-            }
+    }
+
+    /// Charged deep adoption of every root of one materialization.
+    pub(crate) fn adopt_values_deep_roots(&mut self, roots: &[&Value]) {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<Value> = Vec::new();
+        let mut found_tasks: Vec<Value> = Vec::new();
+        for root in roots {
+            self.collector.register_values_deep_inner(root, true, true, &mut seen, &mut stack, &mut found_tasks);
         }
-        self.ready_queue = queue;
-        // No parallel queued set to retain (#157): surviving queue
-        // entries belong to runtimes still in `tasks`, whose `queued`
-        // flag is already true; dropped entries' runtimes are gone
-        // with them, so flag and queue stay in step by construction.
+        for task in &found_tasks {
+            self.ensure_task_registered(task);
+        }
+    }
+
+    /// Forced deep noting for values materialized from a snapshot.
+    pub(crate) fn note_values_deep(&mut self, value: &Value) {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<Value> = Vec::new();
+        let mut found_tasks: Vec<Value> = Vec::new();
+        self.collector.register_values_deep_inner(value, false, true, &mut seen, &mut stack, &mut found_tasks);
+        for task in &found_tasks {
+            self.ensure_task_registered(task);
+        }
+    }
+
+    /// Number of still-live registered cells.
+    pub fn live_cell_count(&mut self) -> usize {
+        self.collector.live_cell_count()
+    }
+
+    /// How many Cell-rooted collection sweeps have actually run.
+    pub fn cell_sweep_count(&self) -> u64 {
+        self.collector.cell_sweep_count()
+    }
+
+    /// How many nursery sweeps have run (#51).
+    pub fn nursery_sweep_count(&self) -> u64 {
+        self.collector.nursery_sweep_count()
+    }
+
+    /// Deterministic total of graph nodes ever inserted into the scoped collector.
+    pub fn scoped_collector_nodes_visited(&self) -> u64 {
+        self.collector.scoped_collector_nodes_visited()
+    }
+
+    /// Deterministic total of values popped by deep boundary scans.
+    pub fn deep_registration_nodes_visited(&self) -> u64 {
+        self.collector.deep_registration_nodes_visited()
+    }
+
+    /// How many garbage-task evictable checks nursery sweeps ran.
+    pub fn nursery_evictable_evaluations(&self) -> u64 {
+        self.collector.nursery_evictable_evaluations()
+    }
+
+    /// Deterministic work units spent inside nursery_task_evictable checks.
+    pub fn nursery_evictable_owner_steps(&self) -> u64 {
+        self.collector.nursery_evictable_owner_steps()
+    }
+
+    /// Number of tasks whose runtime is still registered.
+    pub fn live_task_count(&mut self) -> usize {
+        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
+        let mut world = collector::SweepWorld {
+            tasks,
+            ready_queue,
+            current_task: *current_task,
+            host_async_driver,
+        };
+        collector.live_task_count(&mut world)
     }
 
     /// Alias naming the unified scoped sweep counter (cells + tasks).
-    /// Counts full sweeps only; nursery sweeps are counted
-    /// separately by nursery_sweep_count (#51).
     pub fn scoped_sweep_count(&self) -> u64 {
-        self.cell_sweep_count
+        self.collector.scoped_sweep_count()
     }
 
-    /// Reset the full-sweep pacer after a full sweep (#51): the next
-    /// full sweep is due after at least as many new creations as
-    /// there are registered handles (minimum 16), so full-heap work
-    /// is geometrically spaced and amortizes to O(1) per creation.
-    /// Nursery membership resets here; discovery in the next nursery
-    /// sweeps starts from handles created after this point.
-    fn finish_full_sweep_pacing(&mut self) {
-        self.creations_since_full_sweep = 0;
-        let registered = self
-            .live_cells
-            .len()
-            .saturating_add(self.tasks.len())
-            .saturating_add(self.live_channels.len());
-        self.next_full_sweep_threshold = registered.max(16);
-        self.nursery_cells.clear();
-        self.nursery_tasks.clear();
-        self.nursery_channels.clear();
-    }
-
-    /// Whether a garbage task found by a nursery sweep may be
-    /// evicted without stranding a key-edge dependent the nursery
-    /// did not discover (#51): not current/queued/running, no
-    /// registered waiter still awaits it, and its registered owner
-    /// (if any) no longer tracks it as an incomplete child (a
-    /// completed entry keeps only its standalone error value, which
-    /// the owner retains independently of this runtime).
-    ///
-    /// Cost is O(1) in the owner children count (#51 F1): completed
-    /// tasks skip the owner check entirely (vm_complete_task made
-    /// the owner entry completed-or-removed before any safepoint),
-    /// and incomplete tasks consult the maintained per-owner
-    /// incomplete-child set instead of scanning the children list.
-    fn nursery_task_evictable(&mut self, key: usize, runtime: &Rc<RefCell<vm::TaskRuntime>>) -> bool {
-        self.nursery_evictable_evaluations += 1;
-        if self.current_task == Some(key) {
-            return false;
-        }
-        let Ok(t) = runtime.try_borrow() else { return false };
-        // Queued (ready-queue member, #157 flag) or running tasks are
-        // never nursery-evictable; a borrow failure above also
-        // refuses, exactly as the former queued-set check did.
-        if t.queued || matches!(t.state, vm::TaskState::Running) {
-            return false;
-        }
-        let mut steps = 0;
-        let mut live_waiter = false;
-        t.waiters.any(&mut |waiter| {
-            steps += 1;
-            if self.tasks.contains_key(&waiter) {
-                live_waiter = true;
-                true
-            } else {
-                false
-            }
-        });
-        self.nursery_evictable_owner_steps += steps;
-        if live_waiter {
-            return false;
-        }
-        if matches!(t.state, vm::TaskState::Completed) {
-            return true;
-        }
-        if let Some(owner) = t.owner {
-            self.nursery_evictable_owner_steps += 1;
-            if self
-                .incomplete_owned_children
-                .get(&owner)
-                .map(|set| set.contains(&key))
-                .unwrap_or(false)
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[inline]
     fn maybe_collect_scoped_cycles(&mut self) {
-        // Fast path (#152): one bool. `scoped_sweep_armed` is set only
-        // when a single per-kind creation counter reaches 16 (see the
-        // three registration chokepoints) and cleared with the counters
-        // at sweep entry, so this is exactly the former
-        // `cell < 16 && task < 16 && channel < 16` early return.
-        if !self.scoped_sweep_armed {
-            return;
-        }
-        // Two-tier pacing (#51): small heaps keep the exact legacy
-        // full-sweep timing (a full sweep costs O(registered), a
-        // bounded constant there). Large heaps run nursery sweeps
-        // seeded only from handles created since the last full
-        // sweep, with full sweeps geometrically respaced by
-        // finish_full_sweep_pacing, so retained handles appended
-        // to a list no longer cost a full-heap sweep every 16
-        // creations. Forced collection always runs the full sweep.
-        let registered = self.live_cells.len() + self.tasks.len() + self.live_channels.len();
-        if registered <= 128 || self.creations_since_full_sweep >= self.next_full_sweep_threshold {
-            self.collect_scoped_cycles();
-        } else {
-            let (cells, tasks) = self.collect_scoped_cycles_inner_impl(false);
-            let _ = (cells, tasks);
-        }
+        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
+        let mut world = collector::SweepWorld {
+            tasks,
+            ready_queue,
+            current_task: *current_task,
+            host_async_driver,
+        };
+        collector.maybe_collect_scoped_cycles(&mut world);
     }
 
-    /// Collection safepoint (SPEC 10.7): statement boundaries (the VM's
-    /// clear-temps step), await suspension/resumption, task completion,
-    /// and host-operation returns call this. It is a no-op unless at
-    /// least 16 new cell/task/channel creations accumulated since
-    /// the last sweep, and always a no-op for scripts with no
-    /// shared handles. A due sweep also prunes plainly-dead channel
-    /// wrappers and runs the guarded channel-graph sweep when a
-    /// release reaches external zero (SPEC 10.7 safepoints).
-    #[inline]
+    /// Collection safepoint (SPEC 10.7).
     pub(crate) fn scoped_cycle_safepoint(&mut self) {
-        self.maybe_collect_scoped_cycles();
+        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
+        let mut world = collector::SweepWorld {
+            tasks,
+            ready_queue,
+            current_task: *current_task,
+            host_async_driver,
+        };
+        collector.scoped_cycle_safepoint(&mut world);
     }
 
-    /// Safepoint hook for the future async host bridge: call after a
-    /// host/native operation returns so abandoned cycles are reclaimed
-    /// promptly without waiting for the next statement boundary.
+    /// Safepoint hook after host/native operation returns.
     pub(crate) fn host_return_safepoint(&mut self) {
-        self.maybe_collect_scoped_cycles();
+        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
+        let mut world = collector::SweepWorld {
+            tasks,
+            ready_queue,
+            current_task: *current_task,
+            host_async_driver,
+        };
+        collector.host_return_safepoint(&mut world);
     }
 
-    /// Run the scoped cycle collector now (SPEC 10.5/10.7) and return
-    /// how many unreachable shared handles (cells + tasks) were
-    /// reclaimed. Kept under its historical name; the sweep is unified.
+    /// Run the scoped cycle collector now and return unreachable cells reclaimed.
     pub fn collect_cell_cycles(&mut self) -> usize {
-        self.collect_scoped_cycles_inner_impl(true).0
+        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
+        let mut world = collector::SweepWorld {
+            tasks,
+            ready_queue,
+            current_task: *current_task,
+            host_async_driver,
+        };
+        collector.collect_cell_cycles(&mut world)
     }
 
     /// Unified scoped sweep: returns cells + user tasks reclaimed.
-    /// Internal root/wrapper tasks are evicted silently and never
-    /// counted, so historical cell-only counts are preserved.
     pub fn collect_scoped_cycles(&mut self) -> usize {
-        let (cells, tasks) = self.collect_scoped_cycles_inner_impl(true);
-        cells + tasks
-    }
-
-    /// Run the isolate-local scoped cycle collector now (SPEC
-    /// 10.5/10.7) and return how many unreachable shared handles
-    /// (cells + tasks) were reclaimed.
-    ///
-    /// Trigger timing: automatically at safepoints (statement
-    /// boundaries, await suspension/resumption, task completion, host
-    /// returns) once at least 16 new cell/task/channel creations accumulated
-    /// since the last sweep (uses of already-known handles never
-    /// count), forcibly at the end of run/entry and by-name module
-    /// initialization and on REPL error, and on
-    /// demand via this method. Sweeps never run when no cell/task
-    /// exists, so shared-handle-free scripts pay zero collector cost
-    /// (no sweep, no registry work, no GC headers on ordinary values).
-    ///
-    /// Pacing (#51): this method always runs the full sweep below.
-    /// Automatic safepoints run full sweeps for small heaps and, for
-    /// large heaps, nursery sweeps seeded only from handles created
-    /// since the last full sweep (stopping at previously-live
-    /// promoted nodes), with full sweeps geometrically respaced.
-    /// Nursery sweeps are conservative: holders outside the
-    /// discovered graph count as external references, and garbage
-    /// tasks with a registered incomplete owner or waiter act as
-    /// liveness barriers, so a nursery sweep can only delay a
-    /// collection the next full sweep completes - never drop a
-    /// reachable node.
-    ///
-    /// Algorithm (trial deletion over a temporary external-count map,
-    /// no GC headers on ordinary values): discover every node
-    /// reachable from live registered cells and from every registered
-    /// task runtime (Cell/List/Map/Record/Enum/Function/Task; host and
-    /// channel values are opaque leaves). A task node's value edges
-    /// are its handle, frame registers/captures/try values, unstarted
-    /// frame, cached outcome/body outcome, pending delivery and init
-    /// result; its key edges (pending-await target, waiters,
-    /// incomplete children) are traversal-only and never counted as
-    /// handle references. For each node, external references are
-    /// Rc::strong_count minus internal incoming *value* edges minus
-    /// the one holder reference this sweep keeps in its map (for a
-    /// task, strong_count of the handle allocation; the runtime's own
-    /// handle field is the self-edge). Running tasks (executing,
-    /// suspended at await, or ready-queued) and the current task are
-    /// forced live roots, as are nodes with external references
-    /// (globals, module envs/imports, captures, callback scope, active
-    /// frame registers, host values). Everything forward-reachable
-    /// from live roots is live. Garbage cells are cleared and garbage
-    /// task runtimes are emptied and evicted from the registry,
-    /// breaking every isolate-local cycle (every such cycle passes
-    /// through a cell and/or a task handle); dropping the sweep's
-    /// holders then frees the rest. Channel handles (opaque leaves,
-    /// never nodes) are tallied across garbage holders before
-    /// clearing: a wrapper with no holder outside the garbage
-    /// releases its one counted external reference exactly once
-    /// (`on_scoped_channel_leaf_swept`), and any channel reaching
-    /// external zero runs the guarded channel-graph sweep, so
-    /// local cycles keep their channels alive until swept and
-    /// cross-isolate channel cycles cascade from there.
-    fn collect_scoped_cycles_inner_impl(&mut self, full: bool) -> (usize, usize) {
-        self.cell_creations_since_sweep = 0;
-        self.task_creations_since_sweep = 0;
-        self.channel_creations_since_sweep = 0;
-        self.scoped_sweep_armed = false;
-        // Plainly-dead channel wrappers exit here (SPEC 10.7): their
-        // counted external references are released exactly once;
-        // a channel reaching zero is graph-swept below/after. Nursery
-        // sweeps (#51) inspect only wrappers created since the last
-        // full sweep; the full prune remains at full sweeps.
-        let nursery_had_channels = !full && !self.nursery_channels.is_empty();
-        let mut channel_zero = if full {
-            self.prune_dead_channel_wrappers()
-        } else {
-            self.prune_dead_young_channel_wrappers()
+        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
+        let mut world = collector::SweepWorld {
+            tasks,
+            ready_queue,
+            current_task: *current_task,
+            host_async_driver,
         };
-        if full {
-            if self.live_cells.is_empty() && self.tasks.is_empty() {
-                if channel_zero {
-                    self.graph_handle().sweep_unreachable();
-                }
-                self.promoted_nodes.clear();
-                self.finish_full_sweep_pacing();
-                return (0, 0);
-            }
-            self.live_cells.retain(|_, weak| weak.upgrade().is_some());
-            if self.live_cells.is_empty() && !self.has_user_tasks() {
-                // Only internal root/wrapper tasks remain: evict completed
-                // ones silently without counting a sweep (zero-cost gate).
-                self.prune_unreferenced_completed_tasks();
-                if channel_zero {
-                    self.graph_handle().sweep_unreachable();
-                }
-                self.promoted_nodes.clear();
-                self.finish_full_sweep_pacing();
-                return (0, 0);
-            }
-            self.cell_sweep_count += 1;
-        } else {
-            // Nursery sweep (#51): nothing to discover when no handle
-            // was created since the last full sweep. Channel-only
-            // nursery work was already pruned above.
-            if self.nursery_cells.is_empty() && self.nursery_tasks.is_empty() && !nursery_had_channels {
-                if channel_zero {
-                    self.graph_handle().sweep_unreachable();
-                }
-                return (0, 0);
-            }
-            self.nursery_sweep_count += 1;
-        }
-        let mut forced: HashSet<usize> = HashSet::new();
-        if full {
-            for (key, runtime) in &self.tasks {
-                if matches!(runtime.try_borrow().map(|t| t.state), Ok(vm::TaskState::Running)) {
-                    forced.insert(*key);
-                }
-            }
-            forced.extend(self.ready_queue.iter().copied());
-            if let Some(current) = self.current_task {
-                forced.insert(current);
-            }
-        }
-        // Nursery sweeps check current/queued/running per discovered
-        // node instead of scanning every task for running ones (#51).
-        let mut nodes: HashMap<usize, CycleNode> = HashMap::new();
-        let mut work: Vec<usize> = Vec::new();
-        {
-            let mut seeds: Vec<(usize, CycleNode)> = Vec::new();
-            if full {
-                seeds = self.live_cells.iter()
-                    .filter_map(|(ptr, weak)| weak.upgrade().map(|cell| (*ptr, CycleNode::Cell(cell))))
-                    .collect();
-                for (key, runtime) in &self.tasks {
-                    if let Ok(t) = runtime.try_borrow() {
-                        if let Value::Task(rc) = &t.handle {
-                            seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
-                        }
-                    }
-                }
-            } else {
-                // Nursery seeds (#51): only handles created since the
-                // last full sweep. Membership is consumed here, so
-                // surviving young handles promote out of the nursery;
-                // plainly-dead young cells leave the registry now.
-                let young_cells = std::mem::take(&mut self.nursery_cells);
-                let mut dead_young: Vec<usize> = Vec::new();
-                for ptr in &young_cells {
-                    match self.live_cells.get(ptr) {
-                        Some(weak) => match weak.upgrade() {
-                            Some(cell) => seeds.push((*ptr, CycleNode::Cell(cell))),
-                            None => dead_young.push(*ptr),
-                        },
-                        None => {}
-                    }
-                }
-                for ptr in dead_young {
-                    self.live_cells.remove(&ptr);
-                }
-                let young_tasks = std::mem::take(&mut self.nursery_tasks);
-                for key in &young_tasks {
-                    if let Some(runtime) = self.tasks.get(key) {
-                        if let Ok(t) = runtime.try_borrow() {
-                            if let Value::Task(rc) = &t.handle {
-                                seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
-                            }
-                        }
-                    }
-                }
-            }
-            for (ptr, node) in seeds {
-                if nodes.insert(ptr, node).is_none() {
-                    self.collector_nodes_visited += 1;
-                    work.push(ptr);
-                }
-            }
-        }
-        while let Some(ptr) = work.pop() {
-            let (children, child_keys): (Vec<CycleNode>, Vec<usize>) = {
-                let Some(node) = nodes.get(&ptr) else { continue };
-                let mut found = Vec::new();
-                let mut keys = Vec::new();
-                node.for_each_child(&mut |value| {
-                    if let Some(child) = self.cycle_node_for(value) {
-                        found.push(child);
-                    }
-                });
-                node.for_each_task_child_key(&mut |key| keys.push(key));
-                (found, keys)
-            };
-            for child in children {
-                let child_ptr = child.ptr();
-                // Nursery boundary (#51): promoted (previously live)
-                // nodes are not expanded. Holders outside the
-                // discovered graph still count in strong counts, so
-                // stopping here is conservative: it can only delay
-                // collection of a cycle through a promoted node to
-                // the next full sweep, never drop a reachable node.
-                if !nodes.contains_key(&child_ptr) && (full || !self.promoted_nodes.contains(&child_ptr)) {
-                    nodes.insert(child_ptr, child);
-                    self.collector_nodes_visited += 1;
-                    work.push(child_ptr);
-                }
-            }
-            for key in child_keys {
-                if nodes.contains_key(&key) {
-                    continue;
-                }
-                if !full && self.promoted_nodes.contains(&key) {
-                    continue;
-                }
-                if let Some(runtime) = self.tasks.get(&key).cloned() {
-                    let handle = {
-                        let Ok(t) = runtime.try_borrow() else { continue };
-                        match &t.handle {
-                            Value::Task(rc) => Some(rc.clone()),
-                            _ => None,
-                        }
-                    };
-                    if let Some(handle) = handle {
-                        nodes.insert(key, CycleNode::Task { handle, runtime });
-                        self.collector_nodes_visited += 1;
-                        work.push(key);
-                    }
-                }
-            }
-        }
-        let mut incoming: HashMap<usize, usize> = HashMap::new();
-        for node in nodes.values() {
-            node.for_each_child(&mut |value| {
-                if let Some(child_ptr) = CycleNode::ptr_of(value) {
-                    if nodes.contains_key(&child_ptr) {
-                        *incoming.entry(child_ptr).or_insert(0) += 1;
-                    }
-                }
-            });
-        }
-        // External reference counts: strong count minus internal
-        // incoming value edges minus this sweep's holder reference.
-        // Key edges (owner/children/waiters/await target) hold no Rc,
-        // so they are deliberately excluded here.
-        let mut live: HashSet<usize> = HashSet::new();
-        for (ptr, node) in &nodes {
-            let internal = incoming.get(ptr).copied().unwrap_or(0);
-            let external = node.strong_count().saturating_sub(internal + 1);
-            let forced_live = if full {
-                forced.contains(ptr)
-            } else {
-                // Current, queued (#157 runtime flag), or running:
-                // a task node whose runtime cannot be borrowed right
-                // now is treated as forced live (conservative: it
-                // can only delay collection to a later sweep).
-                self.current_task == Some(*ptr)
-                    || matches!(node, CycleNode::Task { runtime, .. } if match runtime.try_borrow() {
-                        Ok(t) => t.queued || matches!(t.state, vm::TaskState::Running),
-                        Err(_) => true,
-                    })
-            };
-            if external > 0 || forced_live {
-                live.insert(*ptr);
-            }
-        }
-        let mut stack: Vec<usize> = live.iter().copied().collect();
-        while let Some(ptr) = stack.pop() {
-            let child_ptrs: Vec<usize> = {
-                let Some(node) = nodes.get(&ptr) else { continue };
-                let mut found = Vec::new();
-                node.for_each_child(&mut |value| {
-                    if let Some(child_ptr) = CycleNode::ptr_of(value) {
-                        if nodes.contains_key(&child_ptr) {
-                            found.push(child_ptr);
-                        }
-                    }
-                });
-                node.for_each_task_child_key(&mut |key| {
-                    if nodes.contains_key(&key) {
-                        found.push(key);
-                    }
-                });
-                found
-            };
-            for child_ptr in child_ptrs {
-                if live.insert(child_ptr) {
-                    stack.push(child_ptr);
-                }
-            }
-        }
-        // Nursery barrier (#51): a garbage task that is not safely
-        // evictable (a registered owner still tracks it as an
-        // incomplete child, or a registered waiter still awaits it)
-        // may be reachable through key edges from roots this nursery
-        // sweep did not discover. Treat such tasks as live roots
-        // and propagate liveness through them, so their reachable
-        // cells are never cleared out from under a suspended frame.
-        // Evictable garbage tasks keep the trial-deletion verdict.
-        let mut nursery_evictable: HashSet<usize> = HashSet::new();
-        if !full {
-            let mut barrier: Vec<usize> = Vec::new();
-            for (ptr, node) in &nodes {
-                if live.contains(ptr) {
-                    continue;
-                }
-                if let CycleNode::Task { runtime, .. } = node {
-                    if self.nursery_task_evictable(*ptr, runtime) {
-                        nursery_evictable.insert(*ptr);
-                    } else {
-                        barrier.push(*ptr);
-                    }
-                }
-            }
-            while let Some(ptr) = barrier.pop() {
-                let child_ptrs: Vec<usize> = {
-                    let Some(node) = nodes.get(&ptr) else { continue };
-                    let mut found = Vec::new();
-                    node.for_each_child(&mut |value| {
-                        if let Some(child_ptr) = CycleNode::ptr_of(value) {
-                            if nodes.contains_key(&child_ptr) {
-                                found.push(child_ptr);
-                            }
-                        }
-                    });
-                    node.for_each_task_child_key(&mut |key| {
-                        if nodes.contains_key(&key) {
-                            found.push(key);
-                        }
-                    });
-                    found
-                };
-                for child_ptr in child_ptrs {
-                    if live.insert(child_ptr) {
-                        barrier.push(child_ptr);
-                    }
-                }
-            }
-        }
-        // Channel leaves in garbage (SPEC 10.7 hook): tally every
-        // wrapper occurrence reachable from garbage nodes BEFORE
-        // clearing anything (strong counts still include the garbage
-        // slots). A wrapper is dead after this sweep iff
-        // strong_count - garbage occurrences - tally holder == 0:
-        // live nodes, globals, frames, host values, and embedder
-        // clones all keep it counted and therefore externally alive.
-        // Aliases/duplicates in the garbage tally exactly, so each
-        // dead wrapper is released once — never per occurrence.
-        struct ChannelLeafTally {
-            occurrences: usize,
-            shared: Arc<ChannelShared>,
-            wrapper: Rc<ChannelVal>,
-        }
-        let mut channel_tally: HashMap<usize, ChannelLeafTally> = HashMap::new();
-        for (ptr, node) in &nodes {
-            if live.contains(ptr) {
-                continue;
-            }
-            // Nursery tally (#51): only holders this sweep actually
-            // clears (cells, plus evictable tasks) may release a
-            // channel wrapper; a retained task still holding the
-            // wrapper keeps its strong count above the release bar.
-            if !full {
-                if let CycleNode::Task { .. } = node {
-                    if !nursery_evictable.contains(ptr) {
-                        continue;
-                    }
-                }
-            }
-            self.on_scoped_channel_leaf_swept(node, &mut |wrap_key, shared, wrapper| {
-                let entry = channel_tally.entry(wrap_key).or_insert_with(|| ChannelLeafTally {
-                    occurrences: 0,
-                    shared: shared.clone(),
-                    wrapper: wrapper.clone(),
-                });
-                entry.occurrences += 1;
-            });
-        }
-        let mut dead_channel_wrappers: Vec<(usize, usize, Arc<ChannelShared>)> = Vec::new();
-        for (wrap_key, tally) in &channel_tally {
-            let remaining = Rc::strong_count(&tally.wrapper)
-                .saturating_sub(tally.occurrences + 1); // +1: tally holder
-            if remaining == 0 {
-                dead_channel_wrappers.push((Arc::as_ptr(&tally.shared) as usize, *wrap_key, tally.shared.clone()));
-            }
-        }
-        let mut cells_reclaimed = 0;
-        let mut tasks_reclaimed = 0;
-        let mut evicted_tasks: Vec<usize> = Vec::new();
-        for (ptr, node) in &nodes {
-            if live.contains(ptr) {
-                continue;
-            }
-            match node {
-                CycleNode::Cell(cell) => {
-                    cell.clear();
-                    cells_reclaimed += 1;
-                }
-                CycleNode::Task { runtime, .. } => {
-                    if !full && !nursery_evictable.contains(ptr) {
-                        continue;
-                    }
-                    let internal = runtime.try_borrow().map(|t| t.internal).unwrap_or(false);
-                    clear_task_runtime(runtime, &self.host_async_driver);
-                    evicted_tasks.push(*ptr);
-                    if !internal {
-                        tasks_reclaimed += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if full {
-            self.live_cells.retain(|ptr, _| nodes.contains_key(ptr) && live.contains(ptr));
-        } else {
-            // Nursery post-processing (#51): touch only discovered
-            // garbage (registry entries for cleared cells, runtimes
-            // for evicted tasks); never scan the full registries.
-            // Stale owner/waiter key entries for evicted tasks are
-            // removed by prune_task_bookkeeping at the next full
-            // sweep; lookups already tolerate missing runtimes.
-            for (ptr, node) in &nodes {
-                if !live.contains(ptr) {
-                    if matches!(node, CycleNode::Cell(_)) {
-                        self.live_cells.remove(ptr);
-                        self.promoted_nodes.remove(ptr);
-                    }
-                }
-            }
-            for key in &evicted_tasks {
-                self.tasks.remove(key);
-                self.incomplete_owned_children.remove(key);
-            }
-        }
-        for (ptr, node) in &nodes {
-            if live.contains(ptr) {
-                if let CycleNode::Cell(cell) = node {
-                    if !self.live_cells.contains_key(ptr) {
-                        self.live_cells.insert(*ptr, Rc::downgrade(cell));
-                        self.cells_ever_existed = true;
-                    }
-                }
-            }
-        }
-        if full {
-            self.tasks.retain(|key, _| live.contains(key));
-            self.prune_task_bookkeeping(&evicted_tasks);
-            self.promoted_nodes.clear();
-        }
-        // Promotion (#51): every node proven live by this sweep is
-        // an old-generation boundary for later nursery sweeps.
-        // Full sweeps rebuilt the set above; a reused address can
-        // only delay collection to the next full sweep.
-        for ptr in &live {
-            if nodes.contains_key(ptr) {
-                self.promoted_nodes.insert(*ptr);
-            }
-        }
-        // Release each dead wrapper's one counted external reference
-        // (untracking it) and graph-sweep any channel that reached
-        // zero, cascading through channel-only cycles (SPEC 10.7).
-        for (shared_key, wrap_key, shared) in &dead_channel_wrappers {
-            if self.release_swept_channel_wrapper(*shared_key, *wrap_key, shared) {
-                channel_zero = true;
-            }
-        }
-        if channel_zero {
-            self.graph_handle().sweep_unreachable();
-        }
-        if full {
-            self.finish_full_sweep_pacing();
-        }
-        (cells_reclaimed, tasks_reclaimed)
+        collector.collect_scoped_cycles(&mut world)
     }
 
-    /// SPEC 10.7 hook for channel leaves in the isolate-local
-    /// collector: channels are opaque shared leaves — never traced
-    /// through, never nodes — so this reports each channel wrapper
-    /// occurrence among a node's direct children once per holder
-    /// slot (containers, records, enums, captures, task frames, and
-    /// cell interiors all route through the same child edges the
-    /// trial-deletion walk uses, including map keys). The sweep
-    /// tallies occurrences across all garbage nodes and releases a
-    /// wrapper's external reference only when no holder outside the
-    /// garbage remains, so local cycles keep their channels
-    /// externally referenced until swept, then release exactly once.
-    fn on_scoped_channel_leaf_swept<F>(&self, node: &CycleNode, f: &mut F)
-    where
-        F: FnMut(usize, &Arc<ChannelShared>, &Rc<ChannelVal>),
-    {
-        node.for_each_child(&mut |value| {
-            if let Value::Channel(ch) = value {
-                f(Rc::as_ptr(ch) as usize, ch.shared(), ch);
-            }
-        });
+
+
+
+
+
+
+
+
+
+
+
+
+
+    pub fn set_project_root(&mut self, root: PathBuf) {
+        self.loader.set_project_root(root)
     }
 
-    /// Node for a value edge, resolving task handles through the
-    /// registry (unregistered host-made tasks are opaque leaves: they
-    /// carry no frames/outcome a cycle could pass through).
-    fn cycle_node_for(&self, value: &Value) -> Option<CycleNode> {
-        match value {
-            Value::Task(rc) => {
-                let ptr = Rc::as_ptr(rc) as usize;
-                self.tasks.get(&ptr).map(|runtime| CycleNode::Task {
-                    handle: rc.clone(),
-                    runtime: runtime.clone(),
-                })
-            }
-            _ => CycleNode::of(value),
-        }
+    pub fn set_project_root_override(&mut self, root: Option<PathBuf>) {
+        self.loader.set_project_root_override(root)
     }
 
-    /// Register a bundled native module descriptor (SPEC 10.5/10.6). This is
-    /// the internal counterpart of register_native_module for the
-    /// reserved std.* namespace: embedder-registered modules are rejected
-    /// there, bundled ones are accepted here. Registration only records
-    /// the descriptor; the module materializes lazily, once, on first
-    /// import (see load_module_graph).
+    pub fn project_root(&self) -> &Path {
+        self.loader.project_root()
+    }
+
+    /// This interpreter's unique identity. Values materialized for this
+    /// interpreter (native functions, callbacks) are bound to it.
+    pub fn interpreter_id(&self) -> u64 { self.id }
+
+    /// Replace the standard I/O handles used by 'print', 'input', and
+    /// standard-library I/O (SPEC 10.6). The default is the process
+    /// stdin/stdout.
+    pub fn set_stdio(&mut self, stdio: Box<dyn ScriptStdio>) {
+        self.stdio = StdioHandle::Local(stdio);
+    }
+
+    /// Register a native module descriptor (SPEC 10.2/10.6).
+    pub fn register_native_module(&mut self, module: NativeModule) -> Result<(), String> {
+        self.loader.register_native_module(module)
+    }
+
+    fn resolve_module_identity(&self, identity: &str) -> Option<usize> {
+        self.loader.resolve_module_identity(identity)
+    }
+
+    fn env_bound_function(&self, module_id: usize, name: &str, proto_id: usize) -> Option<Value> {
+        self.loader.env_bound_function(module_id, name, proto_id)
+    }
+
+    /// Register a bundled native-module descriptor under the reserved std namespace.
     pub fn register_bundled_module(&mut self, module: NativeModule) -> Result<(), String> {
-        let name = module.name().to_string();
-        if !name.starts_with("std.") {
-            return Err(format!("cannot register bundled module '{}': bundled modules live under 'std.'", name));
-        }
-        module.validate()?;
-        if self.native_modules.contains_key(&name) {
-            return Err(format!("cannot register native module '{}': already registered", name));
-        }
-        self.native_modules.insert(name, module);
-        Ok(())
+        self.loader.register_bundled_module(module)
     }
 
-    /// Enable every bundled standard-library module (std.math, std.json, std.cell, std.task, std.isolate, std.time, std.channel, std.fs, std.env, std.process)
-    /// by registering their descriptors (SPEC 10.5/10.6). The CLI enables
-    /// all bundled modules this way; an embedder may instead register a
-    /// subset via register_bundled_module. An interpreter created with
-    /// Interpreter::new() has no bundled modules enabled, so importing
-    /// std.* is a module-not-found load error until this is called
-    /// (capability scoping, SPEC 10.2/10.6).
+    /// Register every bundled native module descriptor.
     pub fn register_bundled_modules(&mut self) -> Result<(), String> {
-        for module in levitas_stdlib::bundled_modules() {
-            self.register_bundled_module(module)?;
-        }
-        Ok(())
-    }
-
-    fn make_callback(&mut self, callee: &Value) -> Callback {
-        self.register_cells_deep(callee);
-        let id = self.next_callback_id;
-        self.next_callback_id += 1;
-        self.callback_scope.borrow_mut().insert(id, callee.clone());
-        Callback::scope_owned(Rc::downgrade(&self.callback_scope), self.id, id)
-    }
-
-    fn invoke_callback(&mut self, callback: &Callback, args: &[Value], line: usize) -> IResult<Value> {
-        if callback.interpreter_id() != self.id {
-            return Err(err_kind(line, "host", "callback belongs to a different interpreter"));
-        }
-        if let Err(e) = callback.check_origin_thread() {
-            return Err(host_err(line, &e));
-        }
-        for arg in args {
-            self.register_cells_deep(arg);
-        }
-        let callee = callback.resolve().map_err(|e| host_err(line, &e))?;
-        self.call_value_slice(&callee, args, line)
-    }
-
-    fn host_context(&mut self, line: usize) -> EngineHostContext<'_> {
-        EngineHostContext { interp: self, line }
-    }
-
-    fn dispatch_host_method(&mut self, receiver: &Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
-        let host = match receiver {
-            Value::Host(h) => h.clone(),
-            other => return Err(err_kind(line, "type", format!("{} has no method '{}'", other.type_name(), method))),
-        };
-        if let Value::Host(h) = receiver {
-            if h.check_async_method_call_if_async(method, args.len()).map_err(|e| host_err(line, &e))? {
-                // Async host method (SPEC 10.6): arity/closed checks run
-                // at the call site now; the producer runs only when the
-                // returned lazy task starts. Keywords were rejected by
-                // the caller paths before dispatch (positional-only).
-                for arg in args { self.register_cells_deep(arg); }
-                // Owned copy required (#98 audit): the lazy task outlives
-                // this call and runs the producer only when started, so
-                // the argument slice cannot be borrowed into it.
-                return Ok(self.engine_make_async_host_method_task(receiver.clone(), method.to_string(), args.to_vec(), line));
-            }
-        }
-        let mut ctx = self.host_context(line);
-        let result = host.call_method(&mut ctx, method, args).map_err(|e| host_err(line, &e));
-        if let Ok(value) = &result {
-            self.register_cells_deep(value);
-            self.host_return_safepoint();
-            // The iterator protocol wraps each stepped value in a
-            // [true, value] pair list (core host bridge), so also
-            // register the payload element directly (O(1) for a cell).
-            if method == "next" {
-                if let Value::List(items) = value {
-                    if let Some(payload) = items.get(1) {
-                        self.register_cells_deep(payload);
-                    }
-                }
-            }
-        }
-        result
-    }
-
-    fn host_property(&mut self, receiver: &Value, name: &str, line: usize) -> IResult<Value> {
-        let host = match receiver {
-            Value::Host(h) => h.clone(),
-            other => return Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
-        };
-        let mut ctx = self.host_context(line);
-        let result = host.property(&mut ctx, name).map_err(|e| host_err(line, &e));
-        if let Ok(value) = &result {
-            self.register_cells_deep(value);
-            self.host_return_safepoint();
-        }
-        result
-    }
-
-    fn get_attribute_ctx(&mut self, base: &Value, name: &str, line: usize) -> IResult<Value> {
-        match base {
-            Value::Host(_) => self.host_property(base, name, line),
-            _ => get_attribute(base, name, line),
-        }
-    }
-
-    fn host_iterator_step(&mut self, receiver: &Value, line: usize) -> IResult<Option<Value>> {
-        let host = match receiver {
-            Value::Host(h) => h.clone(),
-            _ => return Err(err_kind(line, "type", "cannot iterate over host")),
-        };
-        let result = host.step().map_err(|e| host_err(line, &e));
-        if let Ok(Some(value)) = &result {
-            self.register_cells_deep(value);
-        }
-        result
+        self.loader.register_bundled_modules()
     }
 
     fn module_export_value(&self, mv: &ModuleVal, name: &str, line: usize) -> IResult<Value> {
-        if mv.interpreter_id != self.id {
-            return Err(err_kind(line, "host", "module belongs to a different interpreter"));
-        }
-        if let Some(env) = self.modules.get(mv.id) {
-            if &*env.identity != mv.identity.as_str() {
-                return Err(err_kind(line, "host", "module belongs to a different interpreter"));
-            }
-            if let Some(v) = env.exports.get(name) { return Ok(v.clone()); }
-        } else if !mv.identity.is_empty() {
-            return Err(err_kind(line, "host", "module belongs to a different interpreter"));
-        }
-        if name.starts_with('_') {
-            Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
-        } else {
-            Err(err_kind(line, "key", format!("module '{}' has no exported name '{}'", mv.display, name)))
-        }
+        self.loader.module_export_value(mv, name, line, self.id)
     }
 
     fn namespace_value(&self, module_id: usize) -> Value {
-        let env = &self.modules[module_id];
-        Value::Module(Rc::new(ModuleVal {
-            id: module_id,
-            display: env.display.clone(),
-            identity: env.identity.to_string(),
-            interpreter_id: self.id,
-        }))
+        self.loader.namespace_value(module_id, self.id)
+    }
+
+    fn freeze_exports(&mut self, module_id: usize) {
+        self.loader.freeze_exports(module_id)
+    }
+
+    fn bind_import_decl(&mut self, importer_id: usize, decl: &ImportDeclInfo) -> IResult<()> {
+        self.loader.bind_import_decl(importer_id, decl, self.id)
+    }
+
+    fn evict_uninitialized_from_module_cache(&mut self, candidate_ids: &[usize]) {
+        self.loader.evict_uninitialized_from_module_cache(candidate_ids)
     }
 
 
-    pub fn run(&mut self, stmts: &[Stmt]) -> IResult<()> {
-        let result = self.vm_run_stmts(stmts);
-        self.collect_cell_cycles();
-        result
-    }
-
-    /// REPL execution: returns the value of a trailing expression statement, if any.
-    /// Success runs the paced safepoint; an error runs the forced
-    /// full sweep before returning (#51 F2), mirroring run(), so
-    /// cycles abandoned by a failing REPL batch are not left for
-    /// the next batch to discover.
-    pub fn run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
-        match self.vm_run_repl(stmts) {
-            Ok(value) => {
-                self.maybe_collect_scoped_cycles();
-                Ok(value)
-            }
-            Err(e) => {
-                self.collect_cell_cycles();
-                Err(e)
-            }
-        }
-    }
 
     // Mutating-method classification lives on the interned MethodId
     // (core ops, #144): id.is_receiver_mutating(receiver) is the
@@ -2360,821 +830,34 @@ impl Interpreter {
     // receiver-independent MUTATING_NAME set, so the VM never
     // re-matches method name strings per call.
 
-    fn call_module_export_value(&mut self, receiver: &Value, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
-        let mv = match receiver {
-            Value::Module(mv) => mv.clone(),
-            _ => unreachable!("call_module_export_value on non-module"),
-        };
-        if let Some(env) = self.modules.get(mv.id) {
-            if let Some(v) = env.exports.get(name) {
-                let v = v.clone();
-                return self.call_value_with_args(&v, args, line);
-            }
-        }
-        if name.starts_with('_') {
-            Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
-        } else {
-            Err(err_kind(line, "key", format!("module '{}' has no exported name '{}': module has no method '{}'", mv.display, name, name)))
-        }
-    }
 
-    /// Keywords-free module-export call on a borrowed positional slice
-    /// (#98): the common dispatch shape (no keyword arguments) avoids
-    /// materializing an `EvaluatedArgs` Vec at the module boundary. The
-    /// slice is caller-owned storage external to the interpreter, so
-    /// callee execution (`&mut self`) cannot mutate it; VM callees clone
-    /// the headers into frame registers, native/builtin callees consume
-    /// the slice directly, and lazy async native callees still copy into
-    /// owned task args inside `call_native_function_slice`.
-    fn call_module_export_value_slice(&mut self, receiver: &Value, name: &str, args: &[Value], line: usize) -> IResult<Value> {
-        let mv = match receiver {
-            Value::Module(mv) => mv.clone(),
-            _ => unreachable!("call_module_export_value_slice on non-module"),
-        };
-        if let Some(env) = self.modules.get(mv.id) {
-            if let Some(v) = env.exports.get(name) {
-                let v = v.clone();
-                return self.call_value_slice(&v, args, line);
-            }
-        }
-        if name.starts_with('_') {
-            Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
-        } else {
-            Err(err_kind(line, "key", format!("module '{}' has no exported name '{}': module has no method '{}'", mv.display, name, name)))
-        }
-    }
 
-    fn sorted_items(&mut self, items: &[Value], args: &[Value], line: usize) -> IResult<Vec<Value>> {
-        let mut keys: Vec<Value> = Vec::with_capacity(items.len());
-        if args.is_empty() {
-            keys.extend(items.iter().cloned());
-        } else {
-            for item in items {
-                // Stack temp (#98): the comparator clones the header
-                // into its frame registers; no argument Vec materializes.
-                let arg = [item.clone()];
-                keys.push(self.call_value_slice(&args[0], &arg, line)?);
-            }
-        }
-        // Keys must be mutually comparable in our ordering (all numbers, all
-        // strings, or all bytes); checking up front lets the sort comparator
-        // stay infallible.
-        if !keys.is_empty()
-            && !keys.iter().all(|k| matches!(k, Value::Number(_)))
-            && !keys.iter().all(|k| matches!(k, Value::Str(_)))
-            && !keys.iter().all(|k| matches!(k, Value::Bytes(_)))
-        {
-            return Err(err_kind(line, "type", "sort() keys must be all numbers, all strings, or all bytes"));
-        }
-        if keys.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
-            return Err(err_kind(line, "value", "cannot compare NaN"));
-        }
-        let mut order: Vec<usize> = (0..items.len()).collect();
-        order.sort_by(|a, b| {
-            let ord = compare_values(&keys[*a], &keys[*b], 0).unwrap_or(Ordering::Equal);
-            ord.then_with(|| a.cmp(b))
-        });
-        Ok(order.iter().map(|i| items[*i].clone()).collect())
-    }
 
-    fn freeze_exports(&mut self, module_id: usize) {
-        let env = &mut self.modules[module_id];
-        let mut exports: HashMap<String, Value> = HashMap::new();
-        for (idx, name) in env.global_names.iter().enumerate() {
-            if name.starts_with('_') {
-                continue;
-            }
-            if let Some(Some(value)) = env.global_slots.get(idx) {
-                exports.insert(name.clone(), value.clone());
-            }
-        }
-        env.exports = exports;
-        env.initialized = true;
-    }
 
-    fn bind_import_decl(&mut self, importer_id: usize, decl: &ImportDeclInfo) -> IResult<()> {
-        let dep_id = decl.dep_id.ok_or_else(|| err_kind(0, "value", "internal error: unresolved import"))?;
-        match &decl.kind {
-            ImportKind::Import { binding } => {
-                let value = self.namespace_value(dep_id);
-                self.modules[importer_id].imports.insert(binding.clone(), value);
-                self.modules[importer_id].import_sources.insert(binding.clone(), (dep_id, None));
-                Ok(())
-            }
-            ImportKind::From { items } => {
-                let dep_display = self.modules[dep_id].display.clone();
-                for (export_name, binding) in items {
-                    let value = match self.modules[dep_id].exports.get(export_name) {
-                        Some(v) => v.clone(),
-                        None => {
-                            if export_name.starts_with('_') {
-                                return Err(err_kind(0, "value", format!("name '{}' in module '{}' is private", export_name, dep_display)));
-                            }
-                            return Err(err_kind(0, "key", format!("module '{}' has no exported name '{}'", dep_display, export_name)));
-                        }
-                    };
-                    self.modules[importer_id].imports.insert(binding.clone(), value);
-                    self.modules[importer_id].import_sources.insert(binding.clone(), (dep_id, Some(export_name.clone())));
-                }
-                Ok(())
-            }
-        }
-    }
 
-    fn load_module_graph(&mut self, loaded: &mut Vec<LoadedModule>, stack: &mut LoadStack, dotted: &str, root: &Path) -> IResult<usize> {
-        let segments: Vec<&str> = dotted.split('.').collect();
-        let is_native_name = segments.first() == Some(&"std") || self.native_modules.contains_key(dotted);
-        if is_native_name {
-            let identity = format!("native:{}", dotted);
-            if let Some(pos) = stack.position(&identity) {
-                let mut names: Vec<String> = stack.frames[pos..].iter().map(|f| f.display.clone()).collect();
-                names.push(stack.frames[pos].display.clone());
-                return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
-            }
-            if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
-            let mapped = mapped_module_path(root, &segments);
-            let Some(module) = self.native_modules.get(dotted).cloned() else {
-                return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
-            };
-            // Lazy materialization (SPEC 10.6): registration recorded
-            // only the descriptor; the init hook (if any) runs now, once
-            // per interpreter, and its failure aborts loading before the
-            // importing module's body runs.
-            let declared: Vec<NativeExport> = match module.init_hook() {
-                Some(hook) => {
-                    let mut ctx = self.host_context(0);
-                    let produced = hook(&mut ctx).map_err(|e| host_err(0, &e))?;
-                    validate_exports(dotted, &produced).map_err(|m| err_kind(0, "host", m))?;
-                    produced
-                }
-                None => module.exports().to_vec(),
-            };
-            let mut exports: HashMap<String, Value> = HashMap::new();
-            for export in declared {
-                match export {
-                    NativeExport::Function { name, arity, func } => {
-                        let value = Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
-                            dotted.to_string(),
-                            name.clone(),
-                            arity,
-                            func,
-                            self.id,
-                        )));
-                        exports.insert(name, value);
-                    }
-                    // Async native values materialize as ordinary
-                    // native function values (SPEC 10.6); calling them
-                    // returns a lazy task via the executor bridge.
-                    NativeExport::AsyncFunction { name, arity, func } => {
-                        let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async(
-                            dotted.to_string(),
-                            name.clone(),
-                            arity,
-                            func,
-                            self.id,
-                        )));
-                        exports.insert(name, value);
-                    }
-                    NativeExport::Constant { name, value } => {
-                        exports.insert(name, value);
-                    }
-                }
-            }
-            let export_values: Vec<Value> = exports.values().cloned().collect();
-            for value in &export_values {
-                self.register_cells_deep(value);
-            }
-            let id = self.modules.len();
-            let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), None);
-            env.imports = HashMap::new();
-            env.exports = exports.into_iter().filter(|(name, _)| !name.starts_with('_')).collect();
-            env.initialized = true;
-            self.modules.push(env);
-            loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
-            self.module_cache.insert(identity, id);
-            return Ok(id);
-        }
-        let mapped = mapped_module_path(root, &segments);
-        let canonical = match std::fs::canonicalize(&mapped) {
-            Ok(p) => p,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::NotFound || !mapped.exists() {
-                    return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
-                }
-                return Err(err_kind(0, "io", format!("cannot read module '{}' ({}): {}", dotted, mapped.display(), e)));
-            }
-        };
-        let identity = canonical_identity(&canonical);
-        if let Some(pos) = stack.position(&identity) {
-            let mut names: Vec<String> = stack.frames[pos..].iter().map(|f| f.display.clone()).collect();
-            names.push(stack.frames[pos].display.clone());
-            return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
-        }
-        if let Some(id) = self.module_cache.get(&identity) { return Ok(*id); }
-        let source = match std::fs::read_to_string(&mapped) {
-            Ok(s) => s,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
-                }
-                return Err(err_kind(0, "io", format!("cannot read module '{}' ({}): {}", dotted, mapped.display(), e)));
-            }
-        };
-        let stmts = levitas_syntax::parse_source(&source)
-            .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.message)))?;
-        let id = self.modules.len();
-        self.modules.push(ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), Some(canonical.clone())));
-        let pos = loaded.len();
-        loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
-        let decls = extract_import_decls(&loaded[pos].stmts);
-        loaded[pos].decls = decls;
-        stack.push(LoadFrame { id, identity: identity.clone(), display: dotted.to_string() });
-        for i in 0..loaded[pos].decls.len() {
-            let dep_dotted = loaded[pos].decls[i].dotted.clone();
-            let dep_id = self.load_module_graph(loaded, stack, &dep_dotted, root)?;
-            loaded[pos].decls[i].dep_id = Some(dep_id);
-        }
-        stack.pop();
-        self.module_cache.insert(identity, id);
-        Ok(id)
-    }
 
-    /// Drop cache entries for modules among `candidate_ids` that never
-    /// finished initializing, in one pass over the cache: build the
-    /// failed-id set once instead of scanning the whole cache per
-    /// failed module. Root module 0 is never evicted (the VM REPL
-    /// guards already skip it; load-path callers never pass it).
-    /// Final cache contents are identical to the per-id scans.
-    fn evict_uninitialized_from_module_cache(&mut self, candidate_ids: &[usize]) {
-        let targets: HashSet<usize> = candidate_ids
-            .iter()
-            .copied()
-            .filter(|id| *id != 0 && !self.modules[*id].initialized)
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        let stale: Vec<String> = self.module_cache.iter()
-            .filter(|(_, v)| targets.contains(v))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in stale {
-            self.module_cache.remove(&key);
-        }
-    }
 
-    fn prepare_repl_imports(&mut self, stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<(Vec<LoadedModule>, Vec<ImportDeclInfo>)> {
-        validate_import_decls(stmts, decls)?;
-        let mut loaded: Vec<LoadedModule> = Vec::new();
-        let mut resolved: Vec<ImportDeclInfo> = decls.to_vec();
-        let result = self.prepare_repl_imports_inner(decls, &mut loaded, &mut resolved);
-        if result.is_err() {
-            // Do not leave failed (never-initialized) modules in the session
-            // cache: their statements live only in this call's `loaded` vec,
-            // so a retry must reload them rather than find a cached id with
-            // no program to initialize. Modules that did finish initializing
-            // stay cached (initialized at most once, \u00a79.7).
-            let candidate_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
-            self.evict_uninitialized_from_module_cache(&candidate_ids);
-        }
-        result.map(|()| (loaded, resolved))
-    }
 
-    fn prepare_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>, resolved: &mut Vec<ImportDeclInfo>) -> IResult<()> {
-        let root = self.project_root.clone();
-        let mut stack = LoadStack::with_root(LoadFrame { id: 0, identity: "repl:root".to_string(), display: "main".to_string() });
-        for decl in resolved.iter_mut() {
-            let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root)?;
-            decl.dep_id = Some(dep_id);
-        }
-        for lm in loaded.iter() {
-            validate_import_decls(&lm.stmts, &lm.decls)?;
-        }
-        // The REPL root is one persistent module: an import binding that
-        // already exists there (from an earlier input) cannot be rebound,
-        // whether by the same or a different module (\u00a79.7).
-        for binding in decls.iter().flat_map(|d| d.bindings()) {
-            if self.modules[0].imports.contains_key(&binding) {
-                return Err(err_kind(0, "value", format!("duplicate import binding '{}'", binding)));
-            }
-            if self.modules[0].global_contains(&binding) {
-                return Err(err_kind(0, "value", format!("cannot bind import name '{}': already defined in this module", binding)));
-            }
-        }
-        // Initialization itself runs as root-task steps in vm_run_repl,
-        // so a dependency top-level await suspends the root task
-        // instead of recursing through Rust module loading (SPEC 6.7).
-        Ok(())
-    }
 
-    pub fn run_entry_file(&mut self, path: &Path) -> IResult<()> {
-        let source = std::fs::read_to_string(path)
-            .map_err(|e| err_kind(0, "io", format!("cannot read '{}': {}", path.display(), e)))?;
-        let stmts = levitas_syntax::parse_source(&source)
-            .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", path.display(), e.line, e.col, e.message)))?;
-        self.run_parsed_entry(path, &stmts)
-    }
 
-    pub fn run_parsed_entry(&mut self, entry_path: &Path, stmts: &[Stmt]) -> IResult<()> {
-        let entry_abs = absolutize_path(entry_path);
-        let canonical = std::fs::canonicalize(&entry_abs).unwrap_or_else(|_| entry_abs.clone());
-        let entry_dir = canonical.parent().map(|p| strip_verbatim_prefix(p)).unwrap_or_else(|| PathBuf::from("."));
-        let stem = canonical.file_stem().and_then(|s| s.to_str()).unwrap_or("main").to_string();
-        let decls = extract_import_decls(stmts);
-        let root = if let Some(ov) = self.project_root_override.clone() {
-            ov
-        } else if decls.is_empty() {
-            // Lazy (§9.2): no levitas.toml probes for single-file programs.
-            entry_dir.clone()
-        } else {
-            find_project_root_from(&entry_dir)
-        };
-        let identity = canonical_identity(&canonical);
-        self.run_entry_inner(stmts, stem, identity, Some(canonical), root)
-    }
 
-    /// Run already-parsed source text as the entry module in the current
-    /// project-root environment (SPEC 10.6 embedding entry point). The
-    /// project root is the override set on this interpreter, or the
-    /// interpreter's current project root; 'display_name' names the
-    /// source in diagnostics and module identity.
-    pub fn run_parsed_source(&mut self, stmts: &[Stmt], display_name: &str) -> IResult<()> {
-        let root = self.project_root_override.clone().unwrap_or_else(|| self.project_root.clone());
-        let identity = format!("source:{}", display_name);
-        self.run_entry_inner(stmts, display_name.to_string(), identity, None, root)
-    }
 
-    fn run_entry_inner(&mut self, stmts: &[Stmt], stem: String, identity: String, canonical: Option<PathBuf>, root: PathBuf) -> IResult<()> {
-        let decls = extract_import_decls(stmts);
-        self.project_root = root.clone();
-        {
-            let env = &mut self.modules[0];
-            env.display = stem.clone();
-            env.identity = Rc::from(identity.as_str());
-            env.canonical = canonical;
-            env.globals_clear();
-            env.imports.clear();
-            env.import_sources.clear();
-            env.exports.clear();
-            env.initialized = false;
-        }
-        self.module_cache.insert(identity.clone(), 0);
-        let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls }];
-        let mut stack = LoadStack::with_root(LoadFrame { id: 0, identity: identity.clone(), display: stem.clone() });
-        for i in 0..loaded[0].decls.len() {
-            let dotted = loaded[0].decls[i].dotted.clone();
-            let dep_id = self.load_module_graph(&mut loaded, &mut stack, &dotted, &root)?;
-            loaded[0].decls[i].dep_id = Some(dep_id);
-        }
-        for lm in loaded.iter() {
-            validate_import_decls(&lm.stmts, &lm.decls)?;
-        }
-        let steps = self.module_init_steps(&mut loaded, 0);
-        let result = self.vm_drive_module_init(loaded, steps).map(|_| ());
-        self.collect_cell_cycles();
-        result
-    }
 
-    /// Load a module by dotted name in this interpreter's project-root
-    /// environment (SPEC 10.6/9.2): resolve through the native registry
-    /// first, then the project-root file mapping, initialize it (and its
-    /// dependencies) once, and return its namespace value.
-    pub fn load_module_by_name(&mut self, dotted: &str) -> IResult<Value> {
-        if dotted.is_empty() || dotted.split('.').any(|seg| seg.is_empty() || !seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') || !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
-            return Err(err_kind(0, "value", format!("invalid module name '{}'", dotted)));
-        }
-        let root = self.project_root.clone();
-        let mut loaded: Vec<LoadedModule> = Vec::new();
-        let mut stack = LoadStack::new();
-        // Snapshot ids right after loading, before `loaded` moves
-        // into the init drive: a drive failure evicts by snapshot,
-        // an earlier load/validate failure by the still-owned table.
-        let mut loaded_ids: Vec<usize> = Vec::new();
-        let result = (|| -> IResult<usize> {
-            let id = self.load_module_graph(&mut loaded, &mut stack, dotted, &root)?;
-            loaded_ids = loaded.iter().map(|m| m.id).collect();
-            if self.modules[id].initialized {
-                return Ok(id);
-            }
-            for lm in loaded.iter() {
-                validate_import_decls(&lm.stmts, &lm.decls)?;
-            }
-            let steps = self.module_init_steps(&mut loaded, id);
-            let to_drive = std::mem::take(&mut loaded);
-            self.vm_drive_module_init(to_drive, steps)?;
-            Ok(id)
-        })();
-        // Forced full sweep on both arms (#51 F2), mirroring
-        // run_entry_inner: module initialization may have created
-        // and abandoned cycles whether it succeeded or failed.
-        self.collect_cell_cycles();
-        match result {
-            Ok(id) => Ok(self.namespace_value(id)),
-            Err(e) => {
-                if loaded_ids.is_empty() {
-                    loaded_ids = loaded.iter().map(|m| m.id).collect();
-                }
-                self.evict_uninitialized_from_module_cache(&loaded_ids);
-                Err(e)
-            }
-        }
-    }
 
-    /// The entry/root module's binding for 'name' (its own globals first,
-    /// then its imported bindings), if any. Used by embedders to retrieve
-    /// function values defined by a run entry point.
-    pub fn get_global(&self, name: &str) -> Option<Value> {
-        let env = self.modules.get(0)?;
-        env.global_get(name).or_else(|| env.imports.get(name)).cloned()
-    }
 
-    /// Read exported binding 'name' from a module namespace value owned
-    /// by this interpreter. A namespace belonging to another interpreter
-    /// is a catchable 'host' error (SPEC 10.6 identity rule).
-    pub fn module_export(&self, module: &Value, name: &str) -> IResult<Value> {
-        match module {
-            Value::Module(mv) => self.module_export_value(mv, name, 0),
-            other => Err(err_kind(0, "type", format!("{} is not a module", other.repr()))),
-        }
-    }
 
-    /// Call a function value from Rust with positional arguments only
-    /// (SPEC 10.6 'call_function'): omitted optional user-function
-    /// parameters take their defaults, and script errors cross the
-    /// boundary as 'HostError' with their original kind and message.
-    /// A function defined by a different interpreter (including one that
-    /// has been dropped) is a catchable 'host' error.
-    pub fn call_function(&mut self, func: &Value, args: &[Value]) -> NativeResult {
-        // Values handed in from Rust are a native boundary too: register any
-        // nested cells so Cell-rooted cycles they participate in are tracked
-        // (SPEC 10.5/10.6).
-        self.register_cells_deep(func);
-        for arg in args {
-            self.register_cells_deep(arg);
-        }
-        let result = self.call_value_slice(func, args, 0).map_err(HostError::from);
-        if let Ok(value) = &result {
-            self.register_cells_deep(value);
-        }
-        result
-    }
 
-    /// Await and drive a task value from Rust (SPEC 10.6 embedding API):
-    /// starts an unstarted task, drives the isolate's cooperative
-    /// scheduler until the task and its owned scope complete, and
-    /// returns its result or error crossed as a catchable HostError.
-    /// Awaiting an already-completed task returns its cached outcome
-    /// without re-running it. The target task is adopted by an internal
-    /// root scope so any children it owns drain before completion.
-    pub fn await_task(&mut self, task: &Value) -> NativeResult {
-        let Value::Task(_) = task else {
-            return Err(HostError::type_error(format!(
-                "await expects a task, got {}",
-                task.type_name()
-            )));
-        };
-        if self.driving {
-            return Err(HostError::host("cannot await a task while the scheduler is already driving"));
-        }
-        self.register_cells_deep(task);
-        let handle = self.vm_make_task(vm::TaskKind::AwaitTask(task.clone()), true);
-        let key = Self::vm_task_key_of(&handle);
-        self.vm_enqueue_task(key);
-        let result = self.vm_drive_scheduler(key).map_err(HostError::from);
-        if let Ok(value) = &result {
-            self.register_cells_deep(value);
-        }
-        result
-    }
 
-    /// Positional-only internal call on a borrowed argument slice
-    /// (host callbacks, `call_function`, `sort` keys; #98): omitted
-    /// optional parameters take their call-time defaults normally (§6.3).
-    ///
-    /// Borrow safety: `args` is caller-owned storage external to this
-    /// interpreter (a frame-local stack array or Vec, a host-owned slice
-    /// passed to `HostContext::call`/`invoke`, or a Rust caller's slice),
-    /// so executing the callee with `&mut self` cannot mutate or
-    /// reallocate it — no reference to that storage escapes into
-    /// interpreter state. VM callees clone each header into frame
-    /// registers (async VM callees build their task frame eagerly, so
-    /// the task never borrows the slice); native callees consume the
-    /// slice synchronously, except lazy async natives, which copy into
-    /// owned task args inside `call_native_function_slice` (required,
-    /// since that task outlives this call).
-    fn call_value_slice(&mut self, func: &Value, args: &[Value], line: usize) -> IResult<Value> {
-        match func {
-            Value::VmFunction(f) => {
-                let f = f.clone();
-                self.call_vm_function_with_args(f, args, &[], line)
-            }
-            Value::NativeFunction(nf) => self.call_native_function_slice(nf, args, line),
-            Value::Builtin(name) => {
-                call_builtin_on_stdio(&mut self.stdio, name.as_str(), args, line, &self.script_args)
-            }
-            Value::BuiltinRef(name) => {
-                call_builtin_on_stdio(&mut self.stdio, name, args, line, &self.script_args)
-            }
-            other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
-        }
-    }
 
-    fn call_builtin_value(&mut self, name: &str, positional: &[Value], keywords: &[(String, Value)], line: usize) -> IResult<Value> {
-        // Builtins are positional-only; keywords are rejected before the
-        // arity check (SPEC §6.3, §8; kind "arity", §11.4).
-        if !keywords.is_empty() {
-            return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
-        }
-        call_builtin_on_stdio(&mut self.stdio, name, positional, line, &self.script_args)
-    }
 
-    fn call_value_with_args(&mut self, func: &Value, args: EvaluatedArgs, line: usize) -> IResult<Value> {
-        match func {
-            Value::VmFunction(f) => {
-                let f = f.clone();
-                self.call_vm_function_with_args(f, &args.positional, &args.keywords, line)
-            }
-            Value::NativeFunction(nf) => {
-                if !args.keywords.is_empty() {
-                    return Err(err_kind(line, "arity", format!("native function {}() does not accept keyword arguments", nf.qualified_name())));
-                }
-                self.call_native_function_slice(nf, &args.positional, line)
-            }
-            Value::Builtin(name) => self.call_builtin_value(name.as_str(), &args.positional, &args.keywords, line),
-            Value::BuiltinRef(name) => self.call_builtin_value(name, &args.positional, &args.keywords, line),
-            other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
-        }
-    }
 
-    /// Positional-only native call path used by OP_CALL's small-argument
-    /// fast path so ordinary native calls do not materialize a Vec first.
-    fn call_native_function_slice(
-        &mut self,
-        nf: &Rc<levitas_core::host::NativeFnVal>,
-        args: &[Value],
-        line: usize,
-    ) -> IResult<Value> {
-        let nf = nf.clone();
-        if nf.interpreter_id != 0 && nf.interpreter_id != self.id {
-            return Err(err_kind(line, "host", format!("cannot call native function {} from a different interpreter", nf.qualified_name())));
-        }
-        nf.arity.check(&nf.name, args.len()).map_err(|e| host_err(line, &e))?;
-        if nf.is_async() {
-            // Lazy async native call (SPEC 10.6): callee/args were
-            // already evaluated in ordinary order and arity/keyword
-            // checks ran above at the call site; the producer runs
-            // only when the returned task starts.
-            return Ok(self.engine_make_async_native_task(nf.clone(), args.to_vec(), line));
-        }
-        let mut ctx = self.host_context(line);
-        let result = (nf.func)(&mut ctx, args).map_err(|e| host_err(line, &e));
-        if let Ok(value) = &result {
-            self.register_cells_deep(value);
-            self.host_return_safepoint();
-        }
-        result
-    }
 }
 
-struct EngineHostContext<'a> {
-    interp: &'a mut Interpreter,
-    line: usize,
-}
 
-impl HostContext for EngineHostContext<'_> {
-    fn call(&mut self, callee: &Value, args: &[Value]) -> NativeResult {
-        self.interp.register_cells_deep(callee);
-        for arg in args {
-            self.interp.register_cells_deep(arg);
-        }
-        let result = self.interp.call_value_slice(callee, args, self.line).map_err(|e| HostError::from(e));
-        if let Ok(value) = &result {
-            self.interp.register_cells_deep(value);
-            self.interp.host_return_safepoint();
-        }
-        result
-    }
-    fn callback(&mut self, callee: &Value) -> Callback {
-        self.interp.make_callback(callee)
-    }
-    fn invoke(&mut self, callback: &Callback, args: &[Value]) -> NativeResult {
-        let result = self.interp.invoke_callback(callback, args, self.line).map_err(|e| HostError::from(e));
-        if let Ok(value) = &result {
-            self.interp.register_cells_deep(value);
-            self.interp.host_return_safepoint();
-        }
-        result
-    }
-    fn register_cell(&mut self, cell: &Value) {
-        self.interp.register_cell_value(cell);
-    }
-    fn task_spawn(&mut self, task: &Value) -> NativeResult {
-        self.interp.engine_task_spawn(task)
-    }
-    fn task_yield_now(&mut self) -> NativeResult {
-        Ok(self.interp.engine_task_yield_now())
-    }
-    fn check_cancelled(&mut self) -> Result<(), HostError> {
-        self.interp.engine_check_cancelled()
-    }
-    fn task_cancel(&mut self, task: &Value) -> NativeResult {
-        self.interp.engine_task_cancel(task)
-    }
-    fn task_scope(&mut self, callable: &Value, args: &[Value], shielded: bool) -> NativeResult {
-        self.interp.engine_task_scope(callable, args, shielded)
-    }
-    fn isolate_spawn(&mut self, callable: &Value, args: &[Value]) -> NativeResult {
-        self.interp.engine_isolate_spawn(callable, args)
-    }
-    fn channel_new(&mut self, capacity: usize) -> NativeResult {
-        Ok(self.interp.engine_channel_new(capacity))
-    }
-    fn interpreter_id(&self) -> u64 {
-        self.interp.id
-    }
-    fn write_stdout(&mut self, text: &str) -> Result<(), HostError> {
-        self.interp.stdio.write(text).map_err(|e| HostError::io(e.to_string()))
-    }
-    fn flush_stdout(&mut self) -> Result<(), HostError> {
-        self.interp.stdio.flush().map_err(|e| HostError::io(e.to_string()))
-    }
-    fn write_stderr(&mut self, text: &str) -> Result<(), HostError> {
-        self.interp.stdio.write_stderr(text).map_err(|e| HostError::io(e.to_string()))
-    }
-    fn flush_stderr(&mut self) -> Result<(), HostError> {
-        self.interp.stdio.flush_stderr().map_err(|e| HostError::io(e.to_string()))
-    }
-    fn read_line(&mut self, buf: &mut String) -> Result<usize, HostError> {
-        self.interp.stdio.read_line(buf).map_err(|e| HostError::io(e.to_string()))
-    }
-}
 
-/// One node of the Cell-reachable candidate graph traversed by the
-/// scoped collector (SPEC 10.5). Host values are deliberately absent:
-/// they are opaque leaves the collector never traces through.
-enum CycleNode {
-    Cell(Rc<CellVal>),
-    List(Rc<Vec<Value>>),
-    Map(Rc<MapVal>),
-    Record(Rc<RecordVal>),
-    Enum(Rc<EnumVal>),
-    VmFunction(Rc<VmFunctionVal>),
-    /// A registered task: `handle` is the shared-handle allocation
-    /// (identity/key, strong-counted for trial deletion) and `runtime`
-    /// is the scheduler state (frames/outcome/waiters) it points to.
-    Task {
-        handle: Rc<TaskVal>,
-        runtime: Rc<RefCell<vm::TaskRuntime>>,
-    },
-}
 
-/// Executor transfer resolver for channel messages (SPEC 10.7):
-/// every send -- even within one isolate -- builds a core
-/// TransferSnapshot through the build-side hooks and the receiver
-/// materializes through this resolver, so cells copy independently
-/// and cycles/aliasing are preserved by snapshot node identity.
-/// Build-side identity is the core default (function code identity,
-/// native module/export, record/enum descriptors, host policies:
-/// Local rejected, Shared/Transfer via descriptor); each user
-/// function also carries its defining module's stable identity
-/// string (VmFunctionVal::module_identity). Materialize rebinds
-/// through THIS isolate's environments: user functions resolve
-/// their defining module identity to this isolate's copied module
-/// environment, native functions to this isolate's freshly
-/// initialized exports by module/export identity, and record/enum
-/// types to this isolate's existing declarations where they match
-/// nominally.
-pub(crate) struct ChannelTransferResolver {
-    dest_interpreter_id: u64,
-    /// Defining-module identity string -> this isolate's module id,
-    /// resolved for snapshot functions sent by another isolate.
-    identity_modules: HashMap<String, usize>,
-    /// Destination module-environment bindings for capture-free named
-    /// functions, keyed by (destination module id, name, proto id):
-    /// materializing such a function returns this very value, so the
-    /// received handle is identical to the destination's own binding.
-    env_bound: HashMap<(usize, String, usize), Value>,
-    native_exports: HashMap<String, HashMap<String, Value>>,
-    record_types: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
-    enum_types: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
-}
 
-impl ChannelTransferResolver {
-    fn for_build(interpreter_id: u64) -> Self {
-        ChannelTransferResolver {
-            dest_interpreter_id: interpreter_id,
-            identity_modules: HashMap::new(),
-            env_bound: HashMap::new(),
-            native_exports: HashMap::new(),
-            record_types: HashMap::new(),
-            enum_types: HashMap::new(),
-        }
-    }
-}
 
-impl TransferResolver for ChannelTransferResolver {
-    fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
-        Ok(self
-            .record_types
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_type()))
-    }
-
-    fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
-        // EnumTypeKey equality is the canonical nominal match
-        // (name + variant names and field-name lists, in order).
-        Ok(self
-            .enum_types
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_type()))
-    }
-
-    fn resolve_named_module_function(
-        &self,
-        identity: &VmFunctionIdentity,
-        captures: &[Option<Value>],
-    ) -> Result<Option<Value>, HostError> {
-        if !captures.is_empty() {
-            return Ok(None);
-        }
-        let Some(name) = &identity.name else {
-            return Ok(None);
-        };
-        let dest_module = if identity.source_interpreter_id == self.dest_interpreter_id {
-            identity.module_id
-        } else if let Some(module_identity) = &identity.module_identity {
-            match self.identity_modules.get(module_identity) {
-                Some(dest) => *dest,
-                None => return Ok(None),
-            }
-        } else {
-            return Ok(None);
-        };
-        Ok(self
-            .env_bound
-            .get(&(dest_module, name.clone(), identity.proto_id))
-            .cloned())
-    }
-
-    fn resolve_vm_function(
-        &self,
-        identity: &VmFunctionIdentity,
-        captures: Vec<Option<Value>>,
-    ) -> Result<Value, HostError> {
-        let module_id = if identity.source_interpreter_id == self.dest_interpreter_id {
-            identity.module_id
-        } else if let Some(module_identity) = &identity.module_identity {
-            *self.identity_modules.get(module_identity).ok_or_else(|| {
-                HostError::host("channel message function refers to a module outside the transfer graph")
-            })?
-        } else {
-            return Err(HostError::host("channel message function refers to a module outside the transfer graph"));
-        };
-        Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
-            proto_id: identity.proto_id,
-            captures: Captures::from(captures),
-            module_id,
-            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
-            interpreter_id: self.dest_interpreter_id,
-        })))
-    }
-
-    fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
-        // Destination-fresh rebinding when this resolver was built
-        // with this isolate's native exports (materialize path);
-        // otherwise fall back to the stored producer pointer bound
-        // to this isolate (same-process native functions).
-        if let Some(value) = self
-            .native_exports
-            .get(&identity.module)
-            .and_then(|exports| exports.get(&identity.name))
-        {
-            return Ok(value.clone());
-        }
-        let val = match identity.async_func {
-            Some(f) => NativeFnVal::new_async(
-                identity.module.clone(),
-                identity.name.clone(),
-                identity.arity,
-                f,
-                self.dest_interpreter_id,
-            ),
-            None => NativeFnVal::new_sync(
-                identity.module.clone(),
-                identity.name.clone(),
-                identity.arity,
-                identity.func,
-                self.dest_interpreter_id,
-            ),
-        };
-        Ok(Value::NativeFunction(Rc::new(val)))
-    }
-    // Builtins rebound by name, host values per descriptor policy
-    // (core defaults).
-}
 
 /// Empty a garbage task runtime: drop suspended/unstarted frames, the
 /// unstarted frame in `kind`, cached outcomes and module-init state,
@@ -3182,473 +865,30 @@ impl TransferResolver for ChannelTransferResolver {
 /// caller, releasing the runtime (and its handle reference) entirely.
 /// A runtime borrowed elsewhere (a running slice) is left alone; such
 /// a task is a forced root and never reaches this path in practice.
-fn clear_task_runtime(
-    runtime: &Rc<RefCell<vm::TaskRuntime>>,
-    driver: &Option<Arc<dyn HostAsyncDriver>>,
-) {
-    if let Ok(mut t) = runtime.try_borrow_mut() {
-        t.frames.clear();
-        t.kind = vm::TaskKind::Orphan;
-        t.outcome = None;
-        t.body_outcome = None;
-        t.pending_await = None;
-        if let Some(mut pending) = t.host_op.take() {
-            // Deterministic release (SPEC 10.6), matching the normal
-            // completion/cancellation paths: cancel the operation
-            // exactly once, detach its waker from the configured
-            // driver so no scheduled wakeup leaks against a dead
-            // task, then drop it.
-            pending.op.cancel();
-            if let Some(driver) = driver {
-                driver.unregister_waker(&pending.waker);
-            }
-            drop(pending);
-        }
-        // Dropping a suspended channel wait token cancels its core
-        // waiter entry (removing it without consuming a message).
-        t.channel_wait = None;
-        t.channel_delivery = None;
-        t.init = None;
-        t.waiters.clear();
-        t.children.clear();
-        t.external = None;
-        // The runtime is being evicted (or cleared in tests): no
-        // ready-queue entry may claim it afterwards (#157). Any
-        // stale key still sitting in the queue is filtered by the
-        // scheduler's missing-runtime pop and by
-        // prune_task_bookkeeping, exactly as before.
-        t.queued = false;
-        t.state = vm::TaskState::Completed;
-    }
-}
 
-impl CycleNode {
-    fn of(value: &Value) -> Option<CycleNode> {
-        match value {
-            Value::Cell(rc) => Some(CycleNode::Cell(rc.clone())),
-            Value::List(rc) => Some(CycleNode::List(rc.clone())),
-            Value::Map(rc) => Some(CycleNode::Map(rc.clone())),
-            Value::Record(rc) => Some(CycleNode::Record(rc.clone())),
-            Value::EnumValue(rc) => Some(CycleNode::Enum(rc.clone())),
-            Value::VmFunction(rc) => Some(CycleNode::VmFunction(rc.clone())),
-            // Tasks resolve through the registry in ``cycle_node_for``;
-            // channels and host values are opaque leaves.
-            _ => None,
-        }
-    }
-    fn ptr_of(value: &Value) -> Option<usize> {
-        match value {
-            Value::Cell(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::List(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::Map(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::VmFunction(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::Task(rc) => Some(Rc::as_ptr(rc) as usize),
-            _ => None,
-        }
-    }
-    fn ptr(&self) -> usize {
-        match self {
-            CycleNode::Cell(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::List(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::Map(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::Record(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::Enum(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::VmFunction(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::Task { handle, .. } => Rc::as_ptr(handle) as usize,
-        }
-    }
-    fn strong_count(&self) -> usize {
-        match self {
-            CycleNode::Cell(rc) => Rc::strong_count(rc),
-            CycleNode::List(rc) => Rc::strong_count(rc),
-            CycleNode::Map(rc) => Rc::strong_count(rc),
-            CycleNode::Record(rc) => Rc::strong_count(rc),
-            CycleNode::Enum(rc) => Rc::strong_count(rc),
-            CycleNode::VmFunction(rc) => Rc::strong_count(rc),
-            CycleNode::Task { handle, .. } => Rc::strong_count(handle),
-        }
-    }
-    fn for_each_child(&self, f: &mut dyn FnMut(&Value)) {
-        match self {
-            CycleNode::Cell(cell) => cell.with_interior(|interior| {
-                if let Some(value) = interior {
-                    f(value);
-                }
-            }),
-            CycleNode::List(items) => {
-                for item in items.iter() { f(item); }
-            }
-            CycleNode::Map(pairs) => {
-                for (key, value) in pairs.iter() { f(key); f(value); }
-            }
-            CycleNode::Record(rec) => {
-                for field in rec.fields.iter() { f(field); }
-            }
-            CycleNode::Enum(ev) => {
-                for (_, field) in ev.iter_fields() { f(field); }
-            }
-            CycleNode::VmFunction(func) => {
-                for value in func.captures.iter().flatten() { f(value); }
-            }
-            CycleNode::Task { runtime, .. } => {
-                let Ok(t) = runtime.try_borrow() else { return };
-                f(&t.handle);
-                for frame in &t.frames {
-                    for_each_frame_child(frame, f);
-                }
-                if let vm::TaskKind::VmFrame(frame) = &t.kind {
-                    for_each_frame_child(frame, f);
-                }
-                // Unstarted std.task.scope/shield tasks hold their
-                // callable and arguments in TaskKind::Invoke; traverse
-                // them as value edges so cycles through these handles
-                // are reclaimable (SPEC 6.7/10.7 collector).
-                if let vm::TaskKind::Invoke { callable, args } = &t.kind {
-                    f(callable);
-                    for arg in args {
-                        f(arg);
-                    }
-                }
-                if let vm::TaskKind::AwaitTask(target) = &t.kind {
-                    f(target);
-                }
-                if let vm::TaskKind::ChannelSend { value, .. } = &t.kind {
-                    f(value);
-                }
-                if let vm::TaskKind::HostOp(start) = &t.kind {
-                    match start {
-                        vm::HostOpStart::Native { args, .. } => { for a in args { f(a); } }
-                        vm::HostOpStart::HostMethod { receiver, args, .. } => { f(receiver); for a in args { f(a); } }
-                    }
-                }
-                if let Some(Ok(value)) = &t.outcome {
-                    f(value);
-                }
-                if let Some(Ok(value)) = &t.body_outcome {
-                    f(value);
-                }
-                if let Some(p) = &t.pending_await {
-                    if let Some(Ok(value)) = &p.delivery {
-                        f(value);
-                    }
-                }
-                if let Some(init) = &t.init {
-                    f(&init.result);
-                }
-            }
-        }
-    }
-    /// Traversal-only task key edges: the await target, current
-    /// waiters, and incomplete owned children. These hold no Rc (the
-    /// registry owns runtimes), so they extend liveness propagation
-    /// but never count as handle references. The owner edge is
-    /// deliberately absent: a live child must not retain its owner's
-    /// cached outcome, and completed children are pruned from the
-    /// owner's bookkeeping so they are not retained through it either.
-    fn for_each_task_child_key(&self, f: &mut dyn FnMut(usize)) {
-        if let CycleNode::Task { runtime, .. } = self {
-            let Ok(t) = runtime.try_borrow() else { return };
-            if let Some(p) = &t.pending_await {
-                f(p.target);
-            }
-            t.waiters.for_each(f);
-            t.children.for_each_incomplete(f);
-        }
-    }
-}
 
 /// Values held by one VM frame: registers (locals + temporaries), the
 /// bound capture snapshot, pending try values, and the caught error.
-fn for_each_frame_child(frame: &vm::Frame, f: &mut dyn FnMut(&Value)) {
-    for value in frame.registers.iter().flatten() {
-        f(value);
-    }
-    for value in frame.captures.iter().flatten() {
-        f(value);
-    }
-    for state in &frame.try_states {
-        if let Some(value) = &state.value {
-            f(value);
-        }
-    }
-    if let Some(value) = &frame.caught_error {
-        f(value);
-    }
-}
-
-fn canonical_identity(p: &Path) -> String {
-    let text = p.to_string_lossy().into_owned();
-    if cfg!(windows) {
-        text.to_lowercase()
-    } else {
-        text
-    }
-}
-
-fn strip_verbatim_prefix(p: &Path) -> PathBuf {
-    let text = p.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest),
-        None => p.to_path_buf(),
-    }
-}
-
-fn absolutize_path(p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
-    }
-}
-
-fn find_project_root_from(start_dir: &Path) -> PathBuf {
-    let mut dir = Some(start_dir);
-    while let Some(d) = dir {
-        if d.join("levitas.toml").is_file() {
-            return d.to_path_buf();
-        }
-        dir = d.parent();
-    }
-    start_dir.to_path_buf()
-}
-
-fn mapped_module_path(root: &Path, segments: &[&str]) -> PathBuf {
-    let mut out = root.to_path_buf();
-    for seg in &segments[..segments.len().saturating_sub(1)] {
-        out.push(seg);
-    }
-    if let Some(last) = segments.last() {
-        out.push(format!("{}.lv", last));
-    }
-    out
-}
-
-fn extract_import_decls(stmts: &[Stmt]) -> Vec<ImportDeclInfo> {
-    let mut out = Vec::new();
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::Import { module, alias } => {
-                let dotted = module.join(".");
-                let binding = alias.clone().unwrap_or_else(|| module.last().cloned().unwrap_or_default());
-                out.push(ImportDeclInfo { dotted, kind: ImportKind::Import { binding }, dep_id: None });
-            }
-            StmtKind::FromImport { module, items } => {
-                let dotted = module.join(".");
-                let items = items.iter().map(|(name, alias)| (name.clone(), alias.clone().unwrap_or_else(|| name.clone()))).collect();
-                out.push(ImportDeclInfo { dotted, kind: ImportKind::From { items }, dep_id: None });
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn validate_import_decls(stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<()> {
-    let mut seen: HashSet<String> = HashSet::new();
-    for decl in decls {
-        for binding in decl.bindings() {
-            if !seen.insert(binding.clone()) {
-                return Err(err_kind(0, "value", format!("duplicate import binding '{}'", binding)));
-            }
-        }
-    }
-    let mut own: HashSet<String> = HashSet::new();
-    collect_block_bindings(stmts, &mut own);
-    for decl in decls {
-        for binding in decl.bindings() {
-            if own.contains(&binding) {
-                return Err(err_kind(0, "value", format!("cannot bind import name '{}': already defined in this module", binding)));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn enum_cannot_access(field: &str, enum_name: &str, line: usize) -> levitas_core::RuntimeError {
-    err_kind(line, "immutable", format!("cannot access '.{}' on enum {} (match the value to extract its fields)", field, enum_name))
-}
-
-/// Attribute read (`obj.name`, spec 5.5): map key, error `.message`/`.kind`,
-/// a nullary variant on an enum type value, or an error.
-fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
-    match base {
-        Value::Map(_) => match base.map_get_str(name) {
-            Some(v) => Ok(v.clone()),
-            None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
-        },
-        Value::Record(rec) => match rec.typ.field_position(name) {
-            Some(pos) => Ok(rec.fields[pos].clone()),
-            None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))),
-        },
-        Value::Error(payload) if name == "message" => Ok(Value::str(&payload.message)),
-        Value::Error(payload) if name == "kind" => Ok(Value::str(&payload.kind)),
-        Value::EnumType(decl) => match decl.variant_position(name) {
-            // #100: index-based storage — no variant name String is
-            // allocated for a nullary variant evaluation.
-            Some(variant_index) if decl.variants()[variant_index].fields().is_empty() => {
-                Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl.clone(), variant_index, Vec::new()))))
-            }
-            Some(_) => Err(err_kind(line, "type", format!("variant {}.{} has fields; construct it with {}.{} {{ ... }}", decl.name(), name, decl.name(), name))),
-            None => Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), name))),
-        },
-        Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
-        other => Err(err_kind(line, "type", format!("{} has no attribute '{}' (methods must be called)", other.type_name(), name))),
-    }
-}
-
-/// A sink retaining at most `limit` chars: once the limit is reached
-/// the next char fails the write, so a `write_repr` walk aborts
-/// instead of streaming a whole (possibly huge or deeply nested)
-/// repr just to keep a bounded prefix.
-struct CappedReprSink<'a> {
-    out: &'a mut String,
-    chars: usize,
-    limit: usize,
-}
-
-impl fmt::Write for CappedReprSink<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for ch in s.chars() {
-            if self.chars >= self.limit {
-                return Err(fmt::Error);
-            }
-            self.out.push(ch);
-            self.chars += 1;
-        }
-        Ok(())
-    }
-}
-
-/// If `expr` is a pure dotted name path (`a.b.c`, parens transparent),
-/// return its segments in order; otherwise None.
-fn short(v: &Value) -> String {
-    // Identical truncation semantics to building the full repr and
-    // cutting it: if the repr has more than 40 chars, keep the first
-    // 40 chars (Unicode scalars, never splitting one) plus "...";
-    // otherwise keep it whole. The capped sink retains the first 41
-    // chars -- enough to decide -- and aborts the walk beyond them,
-    // so the cost is bounded by the prefix, not the full repr (#64).
-    let mut out = String::new();
-    let truncated = {
-        let mut sink = CappedReprSink { out: &mut out, chars: 0, limit: 41 };
-        let _ = write_repr(v, &mut sink);
-        sink.chars > 40
-    };
-    if truncated {
-        // Exactly 41 chars were retained; dropping the last char
-        // (String::pop removes one Unicode scalar) leaves the first 40.
-        out.pop();
-        out.push_str("...");
-    }
-    out
-}
 
 
-/// Descend one segment into a uniquely-owned container, path-copying
-/// through the COW `make_*_mut` helpers (#96).
-fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) -> IResult<&'a mut Value> {
-    match seg {
-        SegRef::Index(key) => match cur {
-            Value::List(_) => {
-                let items = cur.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
-                let pos = resolve_index(key, items.len(), line)?;
-                items.get_mut(pos).ok_or_else(|| err_kind(line, "index", "index out of bounds"))
-            }
-            Value::Map(_) => {
-                validate_map_key(key, line)?;
-                // Resolve the position through the side-index before
-                // COW (#148); the clone preserves pair order, so the
-                // position is valid in the uniquely-owned copy.
-                let pos = cur.map_position_for_mutation(key).ok_or_else(|| err_kind(line, "key", format!("key not found: {}", key.repr())))?;
-                let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
-                Ok(&mut pairs[pos].1)
-            }
-            Value::Str(_) => Err(err_kind(line, "immutable", "cannot mutate through a string index (strings are immutable)")),
-            Value::Bytes(_) => Err(err_kind(line, "immutable", "cannot mutate through a bytes index (bytes elements are numbers)")),
-            Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot index {} (type {})", cur.repr(), cur.type_name()))),
-            other => Err(err_kind(line, "type", format!("cannot index {} (type {})", other.repr(), other.type_name()))),
-        },
-        SegRef::Key(name) => match cur {
-            Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot mutate '.{}'", mv.display, name))),
-            Value::Map(_) => {
-                let pos = cur.map_position_str_for_mutation(name).ok_or_else(|| err_kind(line, "key", format!("key not found: {:?}", name)))?;
-                let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
-                Ok(&mut pairs[pos].1)
-            }
-            Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
-            Value::Record(_) => {
-                let pos = match cur.record_field_position(name) {
-                    Some(pos) => pos,
-                    None => {
-                        let typ_name = match &*cur { Value::Record(rec) => rec.typ.name(), _ => unreachable!() };
-                        return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name)));
-                    }
-                };
-                let rec = cur.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
-                Ok(&mut rec.fields[pos])
-            }
-            Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot access '.{}' on {}", name, cur.type_name()))),
-            other => Err(err_kind(line, "type", format!("cannot access '.{}' on {}", name, other.type_name()))),
-        },
-    }
-}
 
-fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line: usize) -> IResult<()> {
-    match seg {
-        SegRef::Index(key) => match parent {
-            Value::List(_) => {
-                let items = parent.make_list_mut().map_err(|e| err_kind(line, "type", e))?;
-                let pos = resolve_index(key, items.len(), line)?;
-                items[pos] = value;
-                Ok(())
-            }
-            Value::Map(_) => {
-                validate_map_key(key, line)?;
-                parent.map_insert(key.clone(), value).map_err(|e| err_kind(line, "type", e))?;
-                Ok(())
-            }
-            Value::Str(_) => Err(err_kind(line, "immutable", "strings are immutable: cannot assign to a string index")),
-            Value::Bytes(data) => {
-                let len = data.len();
-                let pos = resolve_index(key, len, line)?;
-                let byte = to_byte(&value, line)?;
-                let data = parent.make_bytes_mut().map_err(|e| err_kind(line, "type", e))?;
-                data[pos] = byte;
-                Ok(())
-            }
-            Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot assign index on {} (type {})", parent.repr(), parent.type_name()))),
-            other => Err(err_kind(line, "type", format!("cannot assign index on {} (type {})", other.repr(), other.type_name()))),
-        },
-        SegRef::Key(name) => match parent {
-            Value::Module(mv) => Err(err_kind(line, "immutable", format!("module '{}' is read-only: cannot assign '.{}'", mv.display, name))),
-            Value::Map(_) => {
-                parent.map_insert_str(name, value).map_err(|e| err_kind(line, "type", e))?;
-                Ok(())
-            }
-            Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type().name()))),
-            Value::Record(_) => {
-                let pos = match parent.record_field_position(name) {
-                    Some(pos) => pos,
-                    None => {
-                        let typ_name = match &*parent { Value::Record(rec) => rec.typ.name(), _ => unreachable!() };
-                        return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name)));
-                    }
-                };
-                let rec = parent.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
-                rec.fields[pos] = value;
-                Ok(())
-            }
-            Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {}", name, parent.type_name()))),
-            other => Err(err_kind(line, "type", format!("cannot assign '.{}' on {}", name, other.type_name()))),
-        },
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::loader::ImportKind;
     use levitas_core::value::Number;
     use levitas_core::RuntimeError;
     use levitas_syntax::{lexer, parser};
@@ -6101,7 +3341,7 @@ p
         // graph nodes stay linear in N (the old full sweep every
         // 16 creations visited ~N^2/32 nodes).
         assert!(interp.scoped_sweep_count() <= 20, "full sweeps: {}", interp.scoped_sweep_count());
-        assert!(interp.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
+        assert!(interp.collector.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
         let visited = interp.scoped_collector_nodes_visited();
         assert!(visited <= 8 * 4000, "nodes visited {visited} must stay linear for 4000 retained cells");
     }
@@ -6137,7 +3377,7 @@ p
         }
         let mut interp = Interpreter::new();
         for i in 1..=BASE {
-            interp.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str()), None));
+            interp.loader.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str()), None));
         }
         let mut loaded: Vec<LoadedModule> = Vec::with_capacity(COUNT + 2);
         for dep in (1..=COUNT).rev() {
@@ -6190,18 +3430,18 @@ p
     fn evict_uninitialized_from_module_cache_keeps_initialized_and_root() {
         let mut interp = Interpreter::new();
         for i in 1..=3 {
-            interp.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str()), None));
+            interp.loader.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str()), None));
         }
-        interp.modules[2].initialized = true;
-        interp.module_cache.insert("repl:root".to_string(), 0);
-        interp.module_cache.insert("test:1".to_string(), 1);
-        interp.module_cache.insert("test:1-alias".to_string(), 1);
-        interp.module_cache.insert("test:2".to_string(), 2);
-        interp.module_cache.insert("test:3".to_string(), 3);
+        interp.loader.modules[2].initialized = true;
+        interp.loader.module_cache.insert("repl:root".to_string(), 0);
+        interp.loader.module_cache.insert("test:1".to_string(), 1);
+        interp.loader.module_cache.insert("test:1-alias".to_string(), 1);
+        interp.loader.module_cache.insert("test:2".to_string(), 2);
+        interp.loader.module_cache.insert("test:3".to_string(), 3);
         interp.evict_uninitialized_from_module_cache(&[0, 1, 2, 3]);
-        assert_eq!(interp.module_cache.len(), 2, "only root and the initialized module stay cached");
-        assert_eq!(interp.module_cache.get("repl:root"), Some(&0));
-        assert_eq!(interp.module_cache.get("test:2"), Some(&2));
+        assert_eq!(interp.loader.module_cache.len(), 2, "only root and the initialized module stay cached");
+        assert_eq!(interp.loader.module_cache.get("repl:root"), Some(&0));
+        assert_eq!(interp.loader.module_cache.get("test:2"), Some(&2));
     }
 
     #[test]
@@ -6231,10 +3471,10 @@ p
         let stmts = parser::parse(tokens).expect("parse");
         let value = interp.run_repl(&stmts).expect("run").expect("trailing value");
         assert_eq!(value, Value::int(4));
-        assert_eq!(interp.cell_sweep_count(), 0);
-        assert_eq!(interp.nursery_sweep_count(), 0);
+        assert_eq!(interp.collector.cell_sweep_count(), 0);
+        assert_eq!(interp.collector.nursery_sweep_count(), 0);
         assert_eq!(interp.scoped_collector_nodes_visited(), 0);
-        assert!(interp.nursery_cells.is_empty() && interp.nursery_tasks.is_empty() && interp.nursery_channels.is_empty());
+        assert!(interp.collector.nursery_cells.is_empty() && interp.collector.nursery_tasks.is_empty() && interp.collector.nursery_channels.is_empty());
     }
 
     #[test]
@@ -6245,21 +3485,21 @@ p
         interp.register_cells_deep(&Value::int(1));
         interp.register_cells_deep(&Value::list(vec![Value::int(1), Value::list(vec![Value::int(2)])]));
         interp.register_cells_deep(&Value::str("x"));
-        assert!(interp.live_cells.is_empty());
-        assert_eq!(interp.cell_creations_since_sweep, 0);
-        assert!(!interp.cells_ever_existed);
+        assert!(interp.collector.live_cells.is_empty());
+        assert_eq!(interp.collector.cell_creations_since_sweep, 0);
+        assert!(!interp.collector.cells_ever_existed);
         // A top-level cell still registers O(1) and flips the gate.
         let top = Value::cell(Value::int(1));
         interp.register_cells_deep(&top);
-        assert!(interp.cells_ever_existed);
+        assert!(interp.collector.cells_ever_existed);
         assert_eq!(interp.live_cell_count(), 1);
         // Re-registering a known handle is a no-op for the trigger.
         let known = Value::cell(Value::int(2));
         interp.register_cell_value(&known);
-        let creations = interp.cell_creations_since_sweep;
+        let creations = interp.collector.cell_creations_since_sweep;
         interp.register_cell_value(&known);
         interp.register_cell_value(&known);
-        assert_eq!(interp.cell_creations_since_sweep, creations);
+        assert_eq!(interp.collector.cell_creations_since_sweep, creations);
     }
 
     #[test]
@@ -6279,30 +3519,30 @@ p
         for _ in 0..15 {
             tasks.push(interp.vm_make_task(vm::TaskKind::ModuleInit, false));
         }
-        assert_eq!(interp.cell_creations_since_sweep, 15);
-        assert_eq!(interp.task_creations_since_sweep, 15);
-        assert!(!interp.scoped_sweep_armed, "15 cells + 15 tasks must not arm");
+        assert_eq!(interp.collector.cell_creations_since_sweep, 15);
+        assert_eq!(interp.collector.task_creations_since_sweep, 15);
+        assert!(!interp.collector.scoped_sweep_armed, "15 cells + 15 tasks must not arm");
         interp.maybe_collect_scoped_cycles();
-        assert_eq!(interp.cell_sweep_count(), 0);
-        assert_eq!(interp.nursery_sweep_count(), 0);
-        assert!(!interp.scoped_sweep_armed);
+        assert_eq!(interp.collector.cell_sweep_count(), 0);
+        assert_eq!(interp.collector.nursery_sweep_count(), 0);
+        assert!(!interp.collector.scoped_sweep_armed);
         // The 16th cell arms; the safepoint sweep disarms and resets
         // every per-kind counter together.
         let c = Value::cell(Value::None);
         interp.register_cell_value(&c);
         cells.push(c);
-        assert!(interp.scoped_sweep_armed);
+        assert!(interp.collector.scoped_sweep_armed);
         interp.scoped_cycle_safepoint();
-        assert!(!interp.scoped_sweep_armed);
-        assert_eq!(interp.cell_creations_since_sweep, 0);
-        assert_eq!(interp.task_creations_since_sweep, 0);
-        assert_eq!(interp.channel_creations_since_sweep, 0);
+        assert!(!interp.collector.scoped_sweep_armed);
+        assert_eq!(interp.collector.cell_creations_since_sweep, 0);
+        assert_eq!(interp.collector.task_creations_since_sweep, 0);
+        assert_eq!(interp.collector.channel_creations_since_sweep, 0);
         // Tasks arm independently on their own 16th registration
         // (already-registered handles from before the reset do not
         // recount).
         for n in 1..=16 {
             tasks.push(interp.vm_make_task(vm::TaskKind::ModuleInit, false));
-            assert_eq!(interp.scoped_sweep_armed, n == 16, "after {n} new tasks");
+            assert_eq!(interp.collector.scoped_sweep_armed, n == 16, "after {n} new tasks");
         }
         drop(cells);
         drop(tasks);
@@ -6314,9 +3554,9 @@ p
             let ch = Value::channel_with_capacity(987_000 + id, 1);
             interp2.note_channel_value(&ch);
             channels.push(ch);
-            assert_eq!(interp2.scoped_sweep_armed, id == 15, "after {} channels", id + 1);
+            assert_eq!(interp2.collector.scoped_sweep_armed, id == 15, "after {} channels", id + 1);
         }
-        assert_eq!(interp2.channel_creations_since_sweep, 16);
+        assert_eq!(interp2.collector.channel_creations_since_sweep, 16);
         drop(channels);
     }
 
@@ -6333,11 +3573,11 @@ p
         let _root = interp.vm_make_task(vm::TaskKind::ModuleInit, true);
         assert!(!interp.tasks.is_empty(), "internal root task is registered");
         assert!(!interp.has_user_tasks(), "internal tasks never count as user tasks");
-        assert_eq!(interp.user_task_registrations, 0);
+        assert_eq!(interp.collector.user_task_registrations, 0);
         interp.register_cells_deep(&Value::list(vec![Value::int(1), Value::list(vec![Value::int(2)])]));
         interp.register_cells_deep(&Value::str("x"));
-        assert_eq!(interp.deep_registration_nodes_visited(), 0, "no scan ran for a handle-free container");
-        assert!(interp.live_cells.is_empty());
+        assert_eq!(interp.collector.deep_registration_nodes_visited(), 0, "no scan ran for a handle-free container");
+        assert!(interp.collector.live_cells.is_empty());
     }
 
     #[test]
@@ -6347,14 +3587,14 @@ p
         // the boundary exactly as before the gate fix.
         let mut interp = Interpreter::new();
         let _user = interp.vm_make_task(vm::TaskKind::YieldNow, false);
-        assert_eq!(interp.user_task_registrations, 1);
+        assert_eq!(interp.collector.user_task_registrations, 1);
         assert!(interp.has_user_tasks());
         assert_eq!(interp.live_task_count(), 1);
         let bare = Value::task(987_654_321);
         let nested = Value::list(vec![Value::int(1), bare]);
-        let before = interp.deep_registration_nodes_visited();
+        let before = interp.collector.deep_registration_nodes_visited();
         interp.register_cells_deep(&nested);
-        assert!(interp.deep_registration_nodes_visited() > before, "scan ran once a user task exists");
+        assert!(interp.collector.deep_registration_nodes_visited() > before, "scan ran once a user task exists");
         assert_eq!(interp.live_task_count(), 2, "nested bare task registered as an orphan shell");
         // A native-returned cell nested in a container registers too.
         let cell = Value::cell(Value::int(7));
@@ -6371,20 +3611,20 @@ p
         // registered here, no user tasks) still registers, because
         // construction on this thread bumped the creation epoch.
         let mut interp = Interpreter::new();
-        assert_eq!(interp.user_task_registrations, 0);
+        assert_eq!(interp.collector.user_task_registrations, 0);
         let cell = Value::cell(Value::int(3));
         let with_cell = Value::list(vec![Value::list(vec![cell])]);
         interp.register_cells_deep(&with_cell);
         assert_eq!(interp.live_cell_count(), 1);
-        assert!(interp.cells_ever_existed);
+        assert!(interp.collector.cells_ever_existed);
         drop(with_cell);
         let ch = Value::channel_with_capacity(987_660, 1);
         let shared = ch.as_channel_shared().expect("channel shared core");
         assert_eq!(shared.external_ref_count(), 1, "creation charge only");
         let with_ch = Value::list(vec![ch]);
         interp.register_cells_deep(&with_ch);
-        assert!(interp.channels_ever_existed);
-        assert_eq!(interp.live_channels.len(), 1);
+        assert!(interp.collector.channels_ever_existed);
+        assert_eq!(interp.collector.live_channels.len(), 1);
         assert_eq!(shared.external_ref_count(), 1, "native-boundary noting never charges an external reference");
     }
 
@@ -6401,12 +3641,12 @@ p
             interp.run_repl(&stmts).expect("run")
         };
         let _ = run(&mut interp, "from std.math import divmod\ns = 0\nfor i in range(3) { pair = divmod(i + 1, 3); s += pair[0] + pair[1] }\ns");
-        let before = interp.deep_registration_nodes_visited();
+        let before = interp.collector.deep_registration_nodes_visited();
         let value = run(&mut interp, "s = 0\nfor i in range(10000) { pair = divmod(i + 1, 3); s += pair[0] + pair[1] }\ns").expect("trailing value");
         let expected: i64 = (1..=10_000).map(|i: i64| i / 3 + i % 3).sum();
         assert_eq!(value, Value::int(expected));
-        assert_eq!(interp.user_task_registrations, 0);
-        assert_eq!(interp.deep_registration_nodes_visited(), before, "divmod results were not deep-scanned");
+        assert_eq!(interp.collector.user_task_registrations, 0);
+        assert_eq!(interp.collector.deep_registration_nodes_visited(), before, "divmod results were not deep-scanned");
     }
 
     #[test]
@@ -6457,8 +3697,8 @@ p
         // root pops nothing; cell_b pops itself + interior (2).
         // Total 68 + 32 + 1 + 0 + 2 = 103. Per-root adoption would
         // have rescanned the 68-node graph for every aliased root.
-        assert_eq!(interp.deep_registration_nodes_visited(), 103);
-        assert!(interp.deep_registration_nodes_visited() < 68 * 32 / 4);
+        assert_eq!(interp.collector.deep_registration_nodes_visited(), 103);
+        assert!(interp.collector.deep_registration_nodes_visited() < 68 * 32 / 4);
 
         // Interpreter drop releases each charge exactly once; the
         // creation charges held by these test values remain.

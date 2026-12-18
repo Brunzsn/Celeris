@@ -3,6 +3,7 @@
 pub mod channel;
 pub mod error;
 pub mod host;
+pub mod number;
 pub mod ops;
 pub mod transfer;
 pub mod value;

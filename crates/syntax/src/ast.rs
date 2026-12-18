@@ -1,4 +1,5 @@
-use crate::number::Number;
+use levitas_core::number::Number;
+pub use levitas_core::ops::{BinaryOp, UnaryOp};
 
 #[derive(Debug, Clone)]
 pub enum FormattedPart {
@@ -80,17 +81,6 @@ pub enum Pattern {
     // Head.Variant with optional field subpatterns; a bare field name is
     // shorthand binding for the same-named field.
     Variant { head: Vec<String>, variant: String, fields: Vec<(String, Pattern)> },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp { Neg, Not, BitNot, Await }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinaryOp {
-    Add, Sub, Mul, Div, Rem, Pow,
-    BitAnd, BitOr, BitXor, Shl, Shr,
-    Eq, NotEq, Lt, LtEq, Gt, GtEq, In,
-    And, Or,
 }
 
 #[derive(Debug, Clone)]
