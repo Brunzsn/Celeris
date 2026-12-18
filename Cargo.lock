@@ -405,6 +405,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-std-process"
+version = "0.1.0"
+dependencies = [
+ "levitas-core",
+]
+
+[[package]]
 name = "levitas-std-task"
 version = "0.1.0"
 dependencies = [
@@ -430,6 +437,7 @@ dependencies = [
  "levitas-std-isolate",
  "levitas-std-json",
  "levitas-std-math",
+ "levitas-std-process",
  "levitas-std-task",
  "levitas-std-time",
 ]

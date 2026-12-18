@@ -15,5 +15,6 @@ levitas-std-fs.workspace = true
 levitas-std-isolate.workspace = true
 levitas-std-json.workspace = true
 levitas-std-math.workspace = true
+levitas-std-process.workspace = true
 levitas-std-task.workspace = true
 levitas-std-time.workspace = true

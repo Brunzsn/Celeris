@@ -1810,8 +1810,9 @@ lie in `0..255`; values outside that range raise
   message, `e.message` and `e.kind` are read-only string properties. Error
   kinds are stable categories (for example `"type"`, `"index"`, `"key"`,
   `"zero_division"`, `"undefined"`, `"arity"`, `"immutable"`, `"io"`, `"host"`,
-  `"parse"`, `"value"`, `"user"`, `"task"`, `"channel"`, `"cancelled"`);
-  new kinds may be added, but existing kind meanings do not change.
+  `"parse"`, `"value"`, `"user"`, `"task"`, `"channel"`, `"cancelled"`,
+  `"process"`); new kinds may be added, but existing kind meanings do not
+  change.
 - **Catchable:** any runtime error raised while executing a `try` body or
   function called from it — type errors, division by zero, missing key/index,
   undefined variable, use-before-assignment, arity errors, integer overflow,
@@ -3214,9 +3215,10 @@ values, cells, the concurrency runtime and modules, and the embedding API. The
 0.1.0 reference interpreter implements the host-value, native-module, and
 embedding APIs (§§10.3, 10.4, 10.6), the bundled `std.cell`, `std.math`,
 `std.json`, `std.task`, `std.channel`, `std.isolate`, `std.time`, `std.fs`,
-and `std.env` modules (§10.5), and the concurrency runtime including its
-async host-operation ABI (§10.7). `std.test` and the remaining planned
-modules at the end of §10.5 are specified design not yet implemented (§14.4).
+`std.env`, and `std.process` modules (§10.5), and the concurrency runtime
+including its async host-operation ABI (§10.7). `std.test` and the remaining
+planned modules at the end of §10.5 are specified design not yet implemented
+(§14.4).
 
 ### 10.1 Principles
 
@@ -3482,6 +3484,12 @@ and cost nothing when unused.
 - **`std.env`** — process-environment access: `get(name[, default])`,
   `has(name)`, `set(name, value)`, `remove(name)`, and `vars()`; see the
   detailed section below.
+- **`std.process`** — running other programs as separate OS processes:
+  `run(program[, args][, options])` and `shell(command[, options])` capture
+  stdout/stderr as `bytes` and return a `ProcessResult` record;
+  `spawn(program[, args][, options])` returns a local streaming `process`
+  host handle; `which(program)` locates executables and `pid()` returns the
+  current process id; see the detailed section below.
 
 **`std.fs`**
 
@@ -3724,6 +3732,178 @@ print(remove("APP_MODE"))       // false (idempotent)
 print(vars().has("HOME") == has("HOME")) // snapshot map; sorted keys
 ```
 
+**`std.process`**
+
+Process-spawning capability. Programs are started with a **direct argv and no
+shell by default**; shell interpretation happens only through the explicit
+`shell` function. All functions are synchronous and block the calling isolate
+thread (there are no async process operations). Process and stream handles are
+local host values (local transfer policy; not transferable across isolates or
+channels, §10.6, §10.7). Argument validation uses kinds `"type"`, `"value"`,
+and `"arity"`; operating-system failures raise `"io"`; using a closed stream
+handle raises `"host"`; a failed `check` option raises `"process"`.
+
+**Invocation and options.** `run(program[, args][, options])` and
+`spawn(program[, args][, options])` take a non-empty `program` string without
+NUL and an optional list of string arguments (each without NUL). When the
+second argument is a map it is the options map instead of positional `args`
+(and the map may contain an `args` key); otherwise the second argument is the
+argument list and the optional third is the options map. Supplying `args`
+both positionally and in options is a `"value"` error. `shell(command[,
+options])` takes a non-empty command string without NUL and an optional options
+map (no `args` option). Options are a map with string keys; unknown options are
+`"value"` errors. Supported options:
+
+| Option | Functions | Meaning |
+|---|---|---|
+| `args` | `run`, `spawn` | List of string arguments (alternative to the positional list). |
+| `cwd` | all | Working-directory string (non-empty, no NUL). Relative paths resolve against the process current directory. |
+| `env` | all | Map of string names to string values overlaid on the inherited environment. Names are non-empty and contain neither `=` nor NUL; values must not contain NUL. |
+| `clear_env` | all | Bool (default `false`). When true, the child starts with an empty environment before `env` is applied. |
+| `stdin` | `run`, `shell` | String or `bytes` data written to the child's stdin, which is then closed; `none` or omission gives the child a closed (null) stdin. Child output capture is always concurrent with stdin writing. |
+| `stdin`, `stdout`, `stderr` | `spawn` | Stream mode: `"pipe"` (default), `"inherit"` (the parent OS process's standard stream), or `"null"`. Any other string is a `"value"` error. |
+| `timeout_ms` | `run`, `shell` | Non-negative integer (integer rule, §5.7) in milliseconds. If it expires, the child process tree is killed and reaped and the result has `timed_out: true`, `exit_code: none`, and `success: false`; already-captured output is retained. |
+| `check` | `run`, `shell` | Bool (default `false`). When true and the result is not successful (non-zero exit, signal termination, or timeout), raises a catchable error of kind `"process"` describing the failure. |
+
+Without `clear_env`, the child inherits the current process environment,
+including mutations made through `std.env` before the call. Side-effect-free
+option validation precedes spawning; a pending unmasked cancellation request
+at the call prevents spawning and raises `"cancelled"`.
+
+**`shell(command[, options]) -> ProcessResult`.** Runs the command string
+through the system shell: `/bin/sh -c COMMAND` on Unix-like systems, and
+`%COMSPEC% /C COMMAND` (falling back to `cmd.exe`) on Windows. It accepts the
+same options as `run` except `args`, and has the same capture, stdin,
+timeout, and `check` behavior. No other function ever uses a shell.
+
+**`ProcessResult` record.** `run` and `shell` (and `wait_with_output`) return
+a record whose type name is `ProcessResult` with fields, in order:
+
+- `exit_code`: exact integer exit code for a normal exit, or `none` when
+  terminated by a signal or when `timed_out` is true.
+- `signal`: the terminating Unix signal number (exact integer), or `none`
+  otherwise (always `none` on Windows).
+- `success`: bool, true only for a normal exit with code 0 and not timed out.
+- `timed_out`: bool, true when a timeout expired and killed the child.
+- `stdout`: `bytes` captured from the child's standard output.
+- `stderr`: `bytes` captured from the child's standard error.
+
+Output is always captured as `bytes`, never implicitly decoded or required to
+be UTF-8; scripts call `.decode()` when it is text. Capturing uses concurrent
+readers for both output streams and an optional stdin writer, so a child that
+writes more than an OS pipe buffer to either stream (or reads stdin) does not
+deadlock `run`. A broken pipe when writing stdin (for example because the
+child exited without reading all input) is ignored. Non-zero exits and
+signals are ordinary result values unless `check: true` is set.
+
+**`spawn(program[, args][, options]) -> process`.** Starts the program and
+returns a local host value of type name `"process"` (display
+`<process PROGRAM>`). It accepts `args`, `cwd`, `env`, `clear_env`, and the
+three stream-mode options. Aliases of a process handle compare equal and share
+the same child state. Properties:
+
+- `pid`: exact integer child process id.
+- `stdin`: a `process_input` host stream when stdin mode is `"pipe"`, else
+  `none`. Display `<process stdin>`.
+- `stdout` / `stderr`: a `process_output` host stream when the mode is
+  `"pipe"`, else `none`. Display `<process stdout>` / `<process stderr>`.
+
+Methods:
+
+- `wait([timeout_ms]) -> ProcessStatus`: waits for the child and returns a
+  `ProcessStatus` record with fields `exit_code`, `signal`, `success`, and
+  `timed_out` (same meanings as in `ProcessResult`). The first wait stores
+  the status; later calls return the cached status immediately. If an optional
+  non-negative integer `timeout_ms` expires first, the child's process tree is
+  killed and reaped and the status has `timed_out: true`, `exit_code: none`,
+  `success: false`. Waiting does not close or drain the stream handles.
+- `kill() -> none`: kills the child's process tree and reaps the child if it
+  is still running; idempotent. A subsequent `wait()` returns the resulting
+  status. On Unix the child is killed by signal (typically `signal: 9`,
+  `exit_code: none`); on Windows the OS termination exit code is reported.
+- `wait_with_output([timeout_ms]) -> ProcessResult`: closes stdin, drains any
+  remaining piped stdout and stderr concurrently (streams not configured as
+  pipes or already closed contribute `b""`), waits with the optional timeout,
+  and returns a `ProcessResult`. Bytes already consumed through stream
+  methods are not included again; unread buffered bytes are included.
+
+**Stream handles.** A process's stdin/stdout/stderr pipes are shared handles
+(aliases compare equal and observe the same position and closed state). Closing
+a stream through any alias closes it for all aliases; close is idempotent.
+After close, stream operations raise kind `"host"`.
+
+- `process_input`: `write_text(text) -> none` (string), `write_bytes(data) ->
+  none` (`bytes`), `flush() -> none`, and `close() -> none`. Writing after
+  the child closes its end is a catchable `"io"` error.
+- `process_output`: `read([count]) -> bytes` reads at most `count` bytes
+  (omitted reads all remaining bytes; `count` follows the integer rule and
+  must be non-negative), `read_bytes() -> bytes` reads to EOF,
+  `read_text() -> string` reads to EOF and rejects invalid UTF-8 with
+  `"io"`, `read_line() -> string | none` returns one line without its `\n`
+  or `\r\n` terminator (or `none` at EOF; invalid UTF-8 is `"io"`),
+  `lines()` yields string lines and `chunks(size)` yields `bytes` chunks of at
+  most `size` bytes (`size` is a positive integer), and `close() -> none`.
+  `lines()` and `chunks(size)` return local host iterators with the `next()`
+  / `close()` protocol of §10.3, like `std.fs` iterators; they share the
+  output handle's position, closing them closes the underlying output stream,
+  and exhaustion is sticky. For large captured output prefer `run` or
+  `wait_with_output` (which drain both pipes concurrently) over sequentially
+  reading two spawn pipes.
+
+**Lifecycle and cancellation.** Dropping the last `process` handle kills and
+reaps a still-running child and its process tree, so a forgotten `spawn` does
+not leak a running process or a zombie; dropping stream handles closes their
+pipe ends. On Unix a spawned child starts in its own process group and on
+Windows the descendant tree is terminated, so `kill`, `timeout_ms`,
+cancellation, and drop also stop grandchildren that could otherwise keep the
+captured pipes open. Waits poll the child, so a pending unmasked cooperative
+cancellation request kills/reaps the process tree and raises the standard
+`"cancelled"` error (`task cancelled`). Process calls create OS reader/writer
+threads only when invoked; module registration starts no threads or children.
+
+**`which(program) -> string | none`.** Locates an executable without running
+it. `program` must be a non-empty string without NUL. A program containing a
+path separator (or a Windows drive/root) is checked directly; otherwise each
+`PATH` directory is searched in order. On Windows a name without an extension
+is tried with the extensions in `PATHEXT` (default `.COM;.EXE;.BAT;.CMD`); on
+Unix-like systems the candidate must be a regular file with an execute bit.
+Returns the first matching path string, or `none`. A matching non-Unicode path
+raises `"io"`.
+
+**`pid() -> number`.** Returns the current process id as an exact integer.
+
+Examples:
+
+```levitas
+from std.process import run, shell, spawn, which, pid
+
+r = run("git", ["status", "--short"], {"cwd": "/repo"})
+if r.success {
+  print(r.stdout.decode())
+} else {
+  print(r.exit_code, r.stderr.decode())
+}
+
+binary = run("cat", ["image.bin"])
+data = binary.stdout                 // bytes; child output need not be UTF-8
+
+count = shell("printf 'a\\nb\\n' | wc -l")
+r = run("worker", ["--once"], {
+  "stdin": "request text\n",
+  "env": {"APP_MODE": "fast"},
+  "timeout_ms": 5000,
+  "check": true,
+})
+
+p = spawn("filter")
+p.stdin.write_text("hello\n")
+p.stdin.close()
+lines = []
+for line in p.stdout.lines() { lines.append(line) }
+status = p.wait()
+print(lines, status.exit_code, status.success)
+```
+
 **Planned bundled modules (not yet implemented; scope decided, APIs designed when implemented)**
 
 Each module is one capability, so embedders can enable or disable it
@@ -3731,11 +3911,6 @@ independently (§10.6). All are bundled into the `lv` binary and lazily
 materialized on first import (§10.6); their exact exports are decided module
 by module in later passes and added here as normative sections.
 
-- `std.process` — running other programs as a separate, stronger capability:
-  direct argv with no shell by default, returning a record of exit status,
-  stdout, and stderr, with stdout and stderr captured as `bytes` (child
-  output need not be valid UTF-8; scripts call `.decode()` when it is text);
-  streaming child handles can be added later.
 - `std.random` — random numbers from a per-interpreter RNG created by the
   module init hook (§10.6) (for example `random()`, `integer(lo, hi)`,
   `choice(list)`, `shuffle`).
@@ -5366,14 +5541,14 @@ tasks, bounded channels with atomic multi-wait registration, isolates with
 transfer snapshots and reachable module-environment transfer, the channel-graph
 cycle collector, the async host-operation ABI, and `std.time.sleep`), and the
 bundled `std.cell`, `std.math`, `std.json`, `std.task`, `std.channel`,
-`std.isolate`, `std.time`, `std.fs`, and `std.env` modules. Features listed
-under Under consideration (§14.2) or as non-goals (§14.3) are not
-implementation gaps.
+`std.isolate`, `std.time`, `std.fs`, `std.env`, and `std.process` modules.
+Features listed under Under consideration (§14.2) or as non-goals (§14.3) are
+not implementation gaps.
 
 The following gaps remain in 0.1.0; the specification is authoritative.
 
 - **Standard library:** `std.test` and the remaining planned bundled modules
-  (`std.process`, `std.random`, `std.regex`) are not yet implemented.
+  (`std.random`, `std.regex`) are not yet implemented.
   (Specified in §10.5, §12.5.)
 - **Tooling:** the runner and REPL are complete. `lint` implements syntax,
   control-flow, and undefined-variable errors plus an initial style warning
@@ -5450,9 +5625,9 @@ contract:
   and feedback/specialization thresholds are internal format details; they may
   evolve as long as the locked design and guarantees of §13.4 hold.
 - **Remaining standard-library APIs:** exact exports and signatures of the
-  planned modules `std.process`, `std.random`, and `std.regex`, and the
-  remaining assertion helper set in `std.test` (§10.5). `std.fs`, `std.math`,
-  `std.json`, `std.time`, `std.env`, and the concurrency module APIs
+  planned modules `std.random` and `std.regex`, and the remaining assertion
+  helper set in `std.test` (§10.5). `std.fs`, `std.math`, `std.json`,
+  `std.time`, `std.env`, `std.process`, and the concurrency module APIs
   `std.task`, `std.channel`, and `std.isolate` (including their settled
   functions/methods of §§6.7, 10.5, 10.7) are settled; exact Rust
   trait/type names for host async operations and isolate factory hooks remain

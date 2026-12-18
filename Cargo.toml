@@ -35,6 +35,7 @@ levitas-std-fs = { path = "crates/levitas-std/fs" }
 levitas-std-time = { path = "crates/levitas-std/time" }
 levitas-std-cell = { path = "crates/levitas-std/cell" }
 levitas-std-env = { path = "crates/levitas-std/env" }
+levitas-std-process = { path = "crates/levitas-std/process" }
 levitas-std-channel = { path = "crates/levitas-std/channel" }
 levitas-std-isolate = { path = "crates/levitas-std/isolate" }
 levitas-std-task = { path = "crates/levitas-std/task" }
