@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/abi",
     "crates/analysis",
     "crates/bench",
     "crates/cli",
@@ -10,6 +11,9 @@ members = [
     "crates/fmt",
     "crates/levitas",
     "crates/lint",
+    "crates/plugin",
+    "crates/plugin-fixture",
+    "crates/plugin-loader",
     "crates/repl",
     "crates/stdlib",
     "crates/syntax",
@@ -25,6 +29,9 @@ edition = "2024"
 
 [workspace.dependencies]
 levitas = { path = "crates/levitas" }
+levitas-abi = { path = "crates/abi" }
+levitas-plugin = { path = "crates/plugin" }
+levitas-plugin-loader = { path = "crates/plugin-loader" }
 levitas-core = { path = "crates/core" }
 levitas-diagnostics = { path = "crates/diagnostics" }
 levitas-syntax = { path = "crates/syntax" }

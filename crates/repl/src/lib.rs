@@ -11,6 +11,13 @@ pub fn run(version: &str) -> i32 {
 /// Run the REPL with an explicit project root override (`--root`); without
 /// one the project root is the process working directory at startup (§9.7).
 pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
+    run_with_root_plugins(version, root, true)
+}
+
+/// Run the REPL with an explicit project root and dynamic native plugin policy
+/// (SPEC 10.8: the official CLI enables plugins by default; `--no-plugins`
+/// disables resolution against `<project-root>/src/`).
+pub fn run_with_root_plugins(version: &str, root: Option<std::path::PathBuf>, plugins_enabled: bool) -> i32 {
     println!("lv {} - type 'exit' to quit, multi-line blocks are joined automatically", version);
     let mut interp = Interpreter::new();
     // The CLI enables all bundled modules (SPEC 10.6), including in the REPL.
@@ -28,6 +35,10 @@ pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
                 interp.set_project_root(cwd);
             }
         }
+    }
+    if plugins_enabled {
+        interp.set_dynamic_plugin_loading(true);
+        interp.add_plugin_search_dir(std::path::PathBuf::from("src"));
     }
     let stdin = std::io::stdin();
     let mut buffer = String::new();

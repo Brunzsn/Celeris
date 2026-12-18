@@ -508,6 +508,13 @@ impl Interpreter {
             return Ok(*id);
         }
         let Some(module) = self.loader.native_modules.get(dotted).cloned() else {
+            // Dynamic plugin modules are not pre-registered: resolve them in
+            // the destination isolate under its inherited plugin policy and
+            // project root, materializing fresh per-isolate exports (SPEC 10.8).
+            let root = self.loader.project_root.clone();
+            if let Some(path) = self.loader.resolve_plugin_path(dotted, &root) {
+                return self.materialize_dynamic_plugin(dotted, &path);
+            }
             return Err(HostError::host(format!(
                 "native module '{}' is not registered in the destination isolate",
                 dotted

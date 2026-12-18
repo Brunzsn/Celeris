@@ -768,6 +768,30 @@ impl Interpreter {
         self.loader.project_root()
     }
 
+    /// Enable or disable dynamic native plugin loading (SPEC 10.8).
+    /// Disabled by default for embedded interpreters.
+    pub fn set_dynamic_plugin_loading(&mut self, enabled: bool) {
+        self.loader.set_dynamic_plugin_loading(enabled);
+    }
+
+    pub fn dynamic_plugin_loading(&self) -> bool {
+        self.loader.dynamic_plugins
+    }
+
+    /// Replace the ordered plugin search directories. Relative entries
+    /// resolve against the interpreter's project root.
+    pub fn set_plugin_search_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.loader.set_plugin_search_dirs(dirs);
+    }
+
+    pub fn add_plugin_search_dir(&mut self, dir: PathBuf) {
+        self.loader.add_plugin_search_dir(dir);
+    }
+
+    pub fn plugin_search_dirs(&self) -> &[PathBuf] {
+        &self.loader.plugin_search_dirs
+    }
+
     /// This interpreter's unique identity. Values materialized for this
     /// interpreter (native functions, callbacks) are bound to it.
     pub fn interpreter_id(&self) -> u64 { self.id }

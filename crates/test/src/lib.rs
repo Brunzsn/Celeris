@@ -40,6 +40,18 @@ pub fn run_files(files: &[PathBuf], filter: Option<&str>) -> TestReport {
 /// Run each test file with an explicit project root for imports
 /// (SPEC 12.5: imports resolve from the project root).
 pub fn run_files_with_root(files: &[PathBuf], filter: Option<&str>, root: Option<&Path>) -> TestReport {
+    run_files_with_root_plugins(files, filter, root, true)
+}
+
+/// Run each test file with an explicit project root and dynamic native plugin
+/// policy (SPEC 10.8: the official CLI enables plugins by default for `test`;
+/// `--no-plugins` disables resolution against `<project-root>/src/`).
+pub fn run_files_with_root_plugins(
+    files: &[PathBuf],
+    filter: Option<&str>,
+    root: Option<&Path>,
+    plugins_enabled: bool,
+) -> TestReport {
     let mut outcomes = Vec::new();
     for path in files {
         let name = path
@@ -52,7 +64,7 @@ pub fn run_files_with_root(files: &[PathBuf], filter: Option<&str>, root: Option
                 continue;
             }
         }
-        outcomes.push(run_file_with_root(path, name, root));
+        outcomes.push(run_file_with_root_plugins(path, name, root, plugins_enabled));
     }
     TestReport { outcomes }
 }
@@ -62,6 +74,15 @@ pub fn run_file(path: &Path, name: String) -> TestOutcome {
 }
 
 pub fn run_file_with_root(path: &Path, name: String, root: Option<&Path>) -> TestOutcome {
+    run_file_with_root_plugins(path, name, root, true)
+}
+
+pub fn run_file_with_root_plugins(
+    path: &Path,
+    name: String,
+    root: Option<&Path>,
+    plugins_enabled: bool,
+) -> TestOutcome {
     let result = (|| -> Result<(), String> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
@@ -72,6 +93,10 @@ pub fn run_file_with_root(path: &Path, name: String, root: Option<&Path>) -> Tes
         }
         interp.set_host_async_driver(Some(std::sync::Arc::new(levitas_core::LazyTimerDriver::new())));
         interp.register_bundled_modules().map_err(|e| e)?;
+        if plugins_enabled {
+            interp.set_dynamic_plugin_loading(true);
+            interp.add_plugin_search_dir(PathBuf::from("src"));
+        }
         interp.run(&stmts).map_err(|e| e.to_string())?;
         Ok(())
     })();

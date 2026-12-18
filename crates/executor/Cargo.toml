@@ -17,3 +17,4 @@ levitas-core.workspace = true
 levitas-syntax.workspace = true
 levitas-analysis.workspace = true
 levitas-stdlib.workspace = true
+levitas-plugin-loader.workspace = true

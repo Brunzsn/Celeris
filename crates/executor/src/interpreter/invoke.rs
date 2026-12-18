@@ -234,7 +234,7 @@ impl Interpreter {
             return Ok(self.engine_make_async_native_task(nf.clone(), args.to_vec(), line));
         }
         let mut ctx = self.host_context(line);
-        let result = (nf.func)(&mut ctx, args).map_err(|e| host_err(line, &e));
+        let result = nf.call(&mut ctx, args).map_err(|e| host_err(line, &e));
         if let Ok(value) = &result {
             self.register_cells_deep(value);
             self.host_return_safepoint();

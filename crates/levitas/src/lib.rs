@@ -19,6 +19,12 @@
 //! runs synchronous scripts exactly as before (SPEC 13.3). The
 //! std-only 'LazyTimerDriver' backs 'std.time.sleep' and creates its
 //! thread only when a sleep is first scheduled.
+//!
+//! Dynamic native plugins (SPEC 10.8) are disabled by default for embedded
+//! interpreters: 'InterpreterBuilder::plugin_search_dir' / 'plugin_search_dirs'
+//! append ordered search directories and opt in, while 'dynamic_plugins(bool)'
+//! controls the policy explicitly. The official CLI opts in with the
+//! project-root-relative 'src' directory.
 
 use levitas_core::error::RuntimeError;
 use levitas_syntax::ast::Stmt;
@@ -244,6 +250,8 @@ pub struct InterpreterBuilder {
     native_modules: Vec<NativeModule>,
     script_args: Vec<String>,
     project_root: Option<PathBuf>,
+    dynamic_plugins: bool,
+    plugin_search_dirs: Vec<PathBuf>,
     input: Option<Box<dyn Read>>,
     output: Option<Box<dyn Write>>,
     error_output: Option<Box<dyn Write>>,
@@ -267,6 +275,8 @@ impl InterpreterBuilder {
             native_modules: Vec::new(),
             script_args: Vec::new(),
             project_root: None,
+            dynamic_plugins: false,
+            plugin_search_dirs: Vec::new(),
             input: None,
             output: None,
             error_output: None,
@@ -348,6 +358,53 @@ impl InterpreterBuilder {
     /// Set the project root for module imports (SPEC 9.2).
     pub fn project_root(mut self, root: impl AsRef<Path>) -> Self {
         self.project_root = Some(root.as_ref().to_path_buf());
+        self
+    }
+
+    /// Enable or disable dynamic native plugin loading (SPEC 10.8).
+    /// Embedded interpreters disable it by default; import resolution falls
+    /// back to plugin search directories only when enabled and a matching
+    /// library file is supplied.
+    pub fn dynamic_plugins(mut self, enabled: bool) -> Self {
+        self.dynamic_plugins = enabled;
+        self
+    }
+
+    /// Opt in to dynamic native plugin loading (disabled by default).
+    pub fn enable_dynamic_plugins(self) -> Self {
+        self.dynamic_plugins(true)
+    }
+
+    /// Opt out of dynamic native plugin loading.
+    pub fn disable_dynamic_plugins(self) -> Self {
+        self.dynamic_plugins(false)
+    }
+
+    /// Append one ordered plugin search directory and opt in to dynamic
+    /// plugin loading. Relative directories resolve against the interpreter's
+    /// project root; absolute directories are used as supplied (SPEC 10.8).
+    pub fn plugin_search_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.plugin_search_dirs.push(dir.as_ref().to_path_buf());
+        self.dynamic_plugins = true;
+        self
+    }
+
+    /// Append ordered plugin search directories and opt in to dynamic plugin
+    /// loading. Relative entries resolve against the project root.
+    pub fn plugin_search_dirs<I, P>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        self.plugin_search_dirs.extend(dirs.into_iter().map(|d| d.as_ref().to_path_buf()));
+        self.dynamic_plugins = true;
+        self
+    }
+
+    /// Clear configured plugin search directories (dynamic loading policy is
+    /// unchanged).
+    pub fn clear_plugin_search_dirs(mut self) -> Self {
+        self.plugin_search_dirs.clear();
         self
     }
 
@@ -475,6 +532,8 @@ impl InterpreterBuilder {
         }
         engine.set_host_async_driver(self.host_async_driver.clone());
         engine.set_isolate_spawner(self.isolate_spawner.clone());
+        engine.set_dynamic_plugin_loading(self.dynamic_plugins);
+        engine.set_plugin_search_dirs(self.plugin_search_dirs);
 
         let enabled: Vec<String> = match &self.bundled {
             BundledModules::None => Vec::new(),

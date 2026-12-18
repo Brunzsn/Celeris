@@ -1,0 +1,7 @@
+[package]
+name = "levitas-abi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+doctest = false

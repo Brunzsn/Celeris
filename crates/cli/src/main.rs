@@ -57,11 +57,19 @@ fn run() -> i32 {
         "test" => cmd_test(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "disasm" => cmd_disasm(&args[1..]),
+        "--no-plugins" => {
+            if args.len() < 2 {
+                usage_error();
+                2
+            } else {
+                run_file(Path::new(&args[1]), args[2..].to_vec(), None, false)
+            }
+        }
         first if first.starts_with('-') && first != "-" => {
             usage_error();
             2
         }
-        first => run_file(Path::new(first), args[1..].to_vec(), None),
+        first => run_file(Path::new(first), args[1..].to_vec(), None, true),
     }
 }
 
@@ -69,11 +77,11 @@ fn print_help() {
     println!("lv {} - a small interpreted language (value semantics, copy-on-write)\n", VERSION);
     println!("Usage:");
     println!("  lv                                   start the interactive REPL");
-    println!("  lv <file.lv> [args...]               run a Levitas program");
-    println!("  lv run [--root DIR] [--] <file.lv> [args...]");
-    println!("  lv repl [--root DIR]");
+    println!("  lv [--no-plugins] <file.lv> [args...] run a Levitas program");
+    println!("  lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]");
+    println!("  lv repl [--root DIR] [--no-plugins]");
     println!("  lv lint [--root DIR] [paths...]");
-    println!("  lv test [--root DIR] [paths...] [--filter PATTERN]");
+    println!("  lv test [--root DIR] [--no-plugins] [paths...] [--filter PATTERN]");
     println!("  lv fmt [--root DIR] [--check] [paths...]");
     println!("  lv disasm [--root DIR] [paths...] (diagnostic bytecode dump)");
     println!("  lv --help | -h");
@@ -82,7 +90,7 @@ fn print_help() {
 
 fn usage_error() {
     eprintln!(
-        "usage: lv [run|repl|lint|test|fmt|disasm] ... | lv <file.lv> [args...] | --help | --version"
+        "usage: lv [--no-plugins] <file.lv> [args...] | lv [run|repl|lint|test|fmt|disasm] ... | --help | --version"
     );
 }
 
@@ -98,7 +106,7 @@ fn unknown_option(option: &str) -> i32 {
     2
 }
 
-fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf>) -> i32 {
+fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf>, plugins_enabled: bool) -> i32 {
     // The CLI is an embedder of the public 'levitas' crate: it enables
     // every bundled module (via the stdlib bundled registry), passes
     // script arguments and the project root through
@@ -110,6 +118,13 @@ fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf
         // when a std.time.sleep (or other timer wakeup) is scheduled.
         .host_async_driver(std::sync::Arc::new(levitas::LazyTimerDriver::new()))
         .args(script_args);
+    if plugins_enabled {
+        // Official CLI default (SPEC 10.8): dynamic plugins resolve from
+        // <project-root>/src/ (relative search dir resolved at lookup time).
+        builder = builder.plugin_search_dir("src");
+    } else {
+        builder = builder.disable_dynamic_plugins();
+    }
     if let Some(root) = root_override {
         builder = builder.project_root(root);
     }
@@ -133,6 +148,7 @@ fn cmd_run(rest: &[String]) -> i32 {
     let mut file: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut root: Option<PathBuf> = None;
+    let mut plugins_enabled = true;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -143,6 +159,7 @@ fn cmd_run(rest: &[String]) -> i32 {
                 }
                 root = Some(PathBuf::from(&rest[i]));
             }
+            "--no-plugins" => plugins_enabled = false,
             "--" => {
                 i += 1;
                 if i >= rest.len() {
@@ -166,11 +183,12 @@ fn cmd_run(rest: &[String]) -> i32 {
         usage_error();
         return 2;
     };
-    run_file(Path::new(&file), script_args, root)
+    run_file(Path::new(&file), script_args, root, plugins_enabled)
 }
 
 fn cmd_repl(rest: &[String]) -> i32 {
     let mut root: Option<PathBuf> = None;
+    let mut plugins_enabled = true;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -181,11 +199,12 @@ fn cmd_repl(rest: &[String]) -> i32 {
                 }
                 root = Some(PathBuf::from(&rest[i]));
             }
+            "--no-plugins" => plugins_enabled = false,
             arg => return unknown_option(arg),
         }
         i += 1;
     }
-    levitas_repl::run_with_root(VERSION, root)
+    levitas_repl::run_with_root_plugins(VERSION, root, plugins_enabled)
 }
 
 fn resolve_root(explicit: Option<PathBuf>) -> PathBuf {
@@ -418,6 +437,7 @@ fn cmd_test(rest: &[String]) -> i32 {
     let mut root: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
+    let mut plugins_enabled = true;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -428,6 +448,7 @@ fn cmd_test(rest: &[String]) -> i32 {
                 }
                 root = Some(PathBuf::from(&rest[i]));
             }
+            "--no-plugins" => plugins_enabled = false,
             "--filter" => {
                 i += 1;
                 if i >= rest.len() {
@@ -456,7 +477,7 @@ fn cmd_test(rest: &[String]) -> i32 {
         eprintln!("error: no tests found");
         return 1;
     }
-    let report = levitas_test::run_files_with_root(&files, filter.as_deref(), Some(&root));
+    let report = levitas_test::run_files_with_root_plugins(&files, filter.as_deref(), Some(&root), plugins_enabled);
     for outcome in &report.outcomes {
         if outcome.passed {
             println!("ok   {}", outcome.name);

@@ -4,6 +4,7 @@
 
 mod loading;
 mod paths;
+mod plugins;
 mod registry;
 
 pub(in crate::interpreter) use loading::{
@@ -29,6 +30,12 @@ pub(in crate::interpreter) struct ModuleLoader {
     pub(in crate::interpreter) native_modules: HashMap<String, NativeModule>,
     pub(in crate::interpreter) project_root: PathBuf,
     pub(in crate::interpreter) project_root_override: Option<PathBuf>,
+    /// Whether dynamic native plugin resolution is enabled (SPEC 10.8).
+    /// Disabled by default for embedded interpreters; the CLI opts in.
+    pub(in crate::interpreter) dynamic_plugins: bool,
+    /// Ordered plugin search directories. Relative entries resolve against
+    /// the active project root; absolute entries are used as supplied.
+    pub(in crate::interpreter) plugin_search_dirs: Vec<PathBuf>,
 }
 
 impl ModuleLoader {
@@ -40,7 +47,21 @@ impl ModuleLoader {
             native_modules: HashMap::new(),
             project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             project_root_override: None,
+            dynamic_plugins: false,
+            plugin_search_dirs: Vec::new(),
         }
+    }
+
+    pub(in crate::interpreter) fn set_dynamic_plugin_loading(&mut self, enabled: bool) {
+        self.dynamic_plugins = enabled;
+    }
+
+    pub(in crate::interpreter) fn set_plugin_search_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.plugin_search_dirs = dirs;
+    }
+
+    pub(in crate::interpreter) fn add_plugin_search_dir(&mut self, dir: PathBuf) {
+        self.plugin_search_dirs.push(dir);
     }
 
     pub(in crate::interpreter) fn set_project_root(&mut self, root: PathBuf) {

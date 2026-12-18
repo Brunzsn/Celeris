@@ -221,6 +221,20 @@ impl Interpreter {
             Ok(p) => p,
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound || !mapped.exists() {
+                    // Dynamic plugin fallback (SPEC 10.8): single-identifier
+                    // non-std module names probe enabled plugin search dirs
+                    // only after the source mapping finds no file.
+                    if segments.len() == 1 && dotted != "std" {
+                        let plugin_identity = format!("native:{}", dotted);
+                        if let Some(id) = self.loader.module_cache.get(&plugin_identity) {
+                            return Ok(*id);
+                        }
+                        if let Some(path) = self.loader.resolve_plugin_path(dotted, root) {
+                            let id = self.materialize_dynamic_plugin(dotted, &path).map_err(|e| host_err(0, &e))?;
+                            loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
+                            return Ok(id);
+                        }
+                    }
                     return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
                 }
                 return Err(err_kind(0, "io", format!("cannot read module '{}' ({}): {}", dotted, mapped.display(), e)));

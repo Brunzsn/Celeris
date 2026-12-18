@@ -98,6 +98,8 @@ pub(crate) struct IsolateChildConfig {
     project_root: PathBuf,
     project_root_override: Option<PathBuf>,
     native_modules: Vec<SharedNativeDescriptor>,
+    dynamic_plugins: bool,
+    plugin_search_dirs: Vec<PathBuf>,
     host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
     stdio: Option<Arc<std::sync::Mutex<Box<dyn levitas_core::host::ScriptStdio + Send>>>>,
     isolate_spawner: Option<Arc<dyn IsolateSpawner>>,
@@ -120,6 +122,8 @@ impl Interpreter {
                 .values()
                 .map(SharedNativeDescriptor::from_native)
                 .collect(),
+            dynamic_plugins: self.loader.dynamic_plugins,
+            plugin_search_dirs: self.loader.plugin_search_dirs.clone(),
             host_async_driver: self.host_async_driver.clone(),
             stdio: self.stdio.shared_arc(),
             isolate_spawner: self.isolate_spawner.clone(),
@@ -141,6 +145,8 @@ impl Interpreter {
             // normal spawns and only guards custom in-process configuration.
             None => dest.stdio = StdioHandle::process(),
         }
+        dest.set_dynamic_plugin_loading(config.dynamic_plugins);
+        dest.set_plugin_search_dirs(config.plugin_search_dirs);
         dest.set_host_async_driver(config.host_async_driver);
         dest.set_isolate_spawner(config.isolate_spawner);
         dest.set_channel_graph(config.channel_graph);

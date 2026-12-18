@@ -1,0 +1,10 @@
+[package]
+name = "levitas-plugin"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+levitas-abi.workspace = true

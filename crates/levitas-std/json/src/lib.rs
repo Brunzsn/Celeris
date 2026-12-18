@@ -1499,6 +1499,7 @@ mod tests {
             name: "parse".to_string(),
             arity: Arity::exact(1),
             func: dummy_native,
+            closure: None,
             async_func: None,
             interpreter_id: 0,
         }));

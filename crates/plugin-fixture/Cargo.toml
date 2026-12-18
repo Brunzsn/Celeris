@@ -1,0 +1,13 @@
+[package]
+name = "levitas-plugin-fixture"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "lvtestplugin"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+levitas-plugin.workspace = true

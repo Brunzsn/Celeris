@@ -272,6 +272,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-abi"
+version = "0.1.0"
+
+[[package]]
 name = "levitas-analysis"
 version = "0.1.0"
 dependencies = [
@@ -321,6 +325,7 @@ version = "0.1.0"
 dependencies = [
  "levitas-analysis",
  "levitas-core",
+ "levitas-plugin-loader",
  "levitas-stdlib",
  "levitas-syntax",
 ]
@@ -341,6 +346,28 @@ dependencies = [
  "levitas-diagnostics",
  "levitas-stdlib",
  "levitas-syntax",
+]
+
+[[package]]
+name = "levitas-plugin"
+version = "0.1.0"
+dependencies = [
+ "levitas-abi",
+]
+
+[[package]]
+name = "levitas-plugin-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
+name = "levitas-plugin-loader"
+version = "0.1.0"
+dependencies = [
+ "levitas-abi",
+ "levitas-core",
 ]
 
 [[package]]

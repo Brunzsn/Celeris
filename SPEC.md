@@ -5041,10 +5041,9 @@ lv version                             same as --version
   this interface.
 - *0.1.0 reference detail:* the current binary implements the invocation forms
   above, including `run`, `repl`, `lint`, `test`, `fmt`, `help`,
-  `version`, and `--root`; the tool subcommands provide the initial subsets
-  listed in §14.4, and arguments after the script path become `args()`.
-  Dynamic native plugin loading and `--no-plugins` (§10.8) are specified but
-  not yet implemented in 0.1.0 (§14.4).
+  `version`, `--root`, `--no-plugins`, and dynamic native plugin loading
+  (§10.8); the tool subcommands provide the initial subsets listed in §14.4,
+  and arguments after the script path become `args()`.
 
 ### 12.2 Running files
 
@@ -5679,7 +5678,8 @@ captured/imported bindings and place semantics, exact integer/float numbers and
 bitwise operators, NaN-key rejection, bytes, formatted strings, `elif`,
 defaults and keyword arguments, records, enums, pattern matching, catchable
 errors with `try`/`catch`/`finally`/`throw`, modules and imports with
-project-root resolution, host values and native modules, the embedding API, the
+project-root resolution, host values and native modules (including dynamically
+loaded plugins through the versioned C ABI, §10.8), the embedding API, the
 scoped cycle collector for `std.cell`/`task`/`channel` shared-handle cycles,
 the concurrency runtime of §§6.7 and 10.7 (async/await syntax and VM frames,
 per-isolate FIFO task executors and structured scope closing, persistent
@@ -5697,12 +5697,6 @@ The following gaps remain in 0.1.0; the specification is authoritative.
 - **Standard library:** `std.test` and the remaining planned bundled modules
   (`std.random`, `std.regex`) are not yet implemented.
   (Specified in §10.5, §12.5.)
-- **Dynamic native plugins:** runtime loading of shared libraries
-  (`.dll`/`.so`/`.dylib`) through the versioned C ABI, automatic resolution
-  from `<project-root>/src/` on import, the `levitas-abi` reference and Rust
-  plugin SDK, and the CLI `--no-plugins` option (§10.8) are specified but not
-  yet implemented in 0.1.0. The reference implementation loads only bundled
-  and embedder-registered native modules.
 - **Tooling:** the runner and REPL are complete. `lint` implements syntax,
   control-flow, and undefined-variable errors plus an initial style warning
   set (`shadowed-builtin`, `empty-block`, `float-equality`) and
