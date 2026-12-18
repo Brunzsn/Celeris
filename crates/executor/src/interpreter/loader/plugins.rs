@@ -71,6 +71,16 @@ impl Interpreter {
                     )));
                     exports.insert(name, value);
                 }
+                PluginExport::AsyncFunction { name, arity, closure } => {
+                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async_closure(
+                        dotted.to_string(),
+                        name.clone(),
+                        arity,
+                        closure,
+                        self.id,
+                    )));
+                    exports.insert(name, value);
+                }
                 PluginExport::Constant { name, value } => {
                     exports.insert(name, value);
                 }

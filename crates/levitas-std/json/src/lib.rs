@@ -1501,6 +1501,7 @@ mod tests {
             func: dummy_native,
             closure: None,
             async_func: None,
+            async_closure: None,
             interpreter_id: 0,
         }));
         assert_stringify_err(&native, "cannot serialize function as JSON");

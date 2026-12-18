@@ -273,3 +273,146 @@ fn embedder_plugin_functions_and_imports_transfer_to_child_isolates() {
     assert_eq!(r1.repr(), "[42, \"1.2.3\"]");
     assert_eq!(r2.repr(), "42");
 }
+
+#[test]
+fn embedder_plugin_async_host_types_and_context_bridge() {
+    let project = TempProject::new("full");
+    project.install_fixture("lvtestplugin");
+    let out = CaptureWriter::default();
+    let mut interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("src")
+        .output(out.clone())
+        .build()
+        .expect("build interpreter");
+    interp
+        .run_source(
+            "import lvtestplugin\n\
+             print(await lvtestplugin.async_double(21))\n\
+             print(await lvtestplugin.async_later(41))\n\
+             c = lvtestplugin.new_counter(5)\n\
+             print(type(c), c, c.get(), c.value)\n\
+             print(c.add(3), c.get(), c.value, await c.later())\n\
+             print(lvtestplugin.host_ref_counter(c))\n\
+             try { lvtestplugin.host_ref_counter(lvtestplugin.make_tag(\"x\")) } catch e { print(e.kind + \"|\" + e.message) }\n\
+             seq = lvtestplugin.make_seq([1, 2, 3])\n\
+             vals = []\n\
+             for x in seq { vals.append(x) }\n\
+             print(vals)\n\
+             seq.close()\n\
+             try { seq.next() } catch e { print(e.kind + \"|\" + e.message) }\n\
+             s = lvtestplugin.make_shared_counter(10)\n\
+             print(s, s.add(5), s.get())\n\
+             t = lvtestplugin.make_tag(\"abc\")\n\
+             print(t, t.text())\n\
+             p1 = lvtestplugin.make_point(1, 2)\n\
+             p2 = lvtestplugin.make_point(1, 2)\n\
+             m = {}\n\
+             m[p1] = \"point\"\n\
+             print(p1 == p2, p1 != p2, m[p2])\n\
+             h = lvtestplugin.make_callback_holder(function(x) { return x + 1 })\n\
+             print(h.invoke(41))\n\
+             cell = lvtestplugin.make_cell(10)\n\
+             print(lvtestplugin.cell_add(cell, 5), cell)\n\
+             print(await lvtestplugin.yield_now())\n\
+             async function worker(x) { await lvtestplugin.yield_now(); return x + 1 }\n\
+             print(await lvtestplugin.spawn_worker(worker, 41))\n\
+             async function scoped(x) { return x * 2 }\n\
+             print(await lvtestplugin.make_scope(scoped, 21))\n\
+             print(await lvtestplugin.make_shield(scoped, 21))\n\
+             ch = lvtestplugin.make_channel(1)\n\
+             await ch.send(9)\n\
+             print(await ch.receive())\n\
+             print(await lvtestplugin.yield_now())\n\
+             async function worker(x) { await lvtestplugin.yield_now(); return x + 1 }\n\
+             print(await lvtestplugin.spawn_worker(worker, 41))\n\
+             async function scoped(x) { return x * 2 }\n\
+             print(await lvtestplugin.make_scope(scoped, 21))\n\
+             print(await lvtestplugin.make_shield(scoped, 21))\n",
+        )
+        .expect("run full plugin feature script");
+    assert_eq!(
+        out.text(),
+        "42\n\
+         42\n\
+         host counter(5) 5 5\n\
+         8 8 8 9\n\
+         8\n\
+         type|expected host value of type 'counter', got host\n\
+         [1, 2, 3]\n\
+         host|host value of type 'seq' is closed\n\
+         shared_counter(15) 15 15\n\
+         tag(abc) abc\n\
+         true false point\n\
+         42\n\
+         15 <cell>\n\
+         none\n\
+         42\n\
+         42\n\
+         42\n\
+         [true, 9]\n\
+         none\n\
+         42\n\
+         42\n\
+         42\n"
+    );
+}
+
+#[test]
+fn embedder_plugin_read_line_bridge() {
+    let project = TempProject::new("readline");
+    project.install_fixture("lvtestplugin");
+    let out = CaptureWriter::default();
+    let mut interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("src")
+        .output(out.clone())
+        .input(std::io::Cursor::new(b"hello line\n"))
+        .build()
+        .expect("build interpreter");
+    interp
+        .run_source("import lvtestplugin\nprint(lvtestplugin.read_input())\n")
+        .expect("run read_line script");
+    assert_eq!(out.text(), "hello line\n\n");
+}
+
+#[test]
+fn embedder_plugin_isolate_shared_and_transfer_values() {
+    let project = TempProject::new("isolate-values");
+    project.install_fixture("lvtestplugin");
+    let mut interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("src")
+        .enable_bundled_module("std.isolate")
+        .thread_safe_stdio(Box::new(levitas::ProcessStdio::new()))
+        .build()
+        .expect("build isolate interpreter");
+    interp
+        .run_source(
+            "import lvtestplugin\n\
+             from std.isolate import spawn\n\
+             s = lvtestplugin.make_shared_counter(10)\n\
+             async function child_shared(v) { v.add(5); return v.get() }\n\
+             shared_result = await spawn(child_shared, s)\n\
+             shared_after = s.get()\n\
+             t = lvtestplugin.make_tag(\"payload\")\n\
+             async function child_tag(v) { return v.text() }\n\
+             transferred_result = await spawn(child_tag, t)\n\
+             async function child_async(x) { return await lvtestplugin.async_later(x) }\n\
+             async_result = await spawn(child_async, 41)\n\
+             async function local_child(v) { return v.get() }\n\
+             local_kind = \"none\"\n\
+             try { await spawn(local_child, lvtestplugin.new_counter(1)) } catch e { local_kind = e.kind + \"|\" + e.message }\n\
+             async function iso_worker(x) { return x + 2 }\n\
+             iso_task = lvtestplugin.make_isolate(iso_worker, 40)\n\
+             iso_result = await iso_task\n",
+        )
+        .expect("run isolate plugin script");
+    assert_eq!(interp.get_global("shared_result").expect("shared_result").repr(), "15");
+    assert_eq!(interp.get_global("shared_after").expect("shared_after").repr(), "15");
+    assert_eq!(interp.get_global("transferred_result").expect("transferred_result").repr(), "\"payload\"");
+    assert_eq!(interp.get_global("async_result").expect("async_result").repr(), "42");
+    assert_eq!(interp.get_global("iso_result").expect("iso_result").repr(), "42");
+    let local_err = interp.get_global("local_kind").expect("local_kind").repr();
+    assert!(local_err.contains("cannot transfer host value"), "{}", local_err);
+}

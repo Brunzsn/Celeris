@@ -18,10 +18,12 @@
 //!   and fills the descriptor. All strings are UTF-8 byte slices with
 //!   explicit length (not NUL-terminated) and point to plugin-static or
 //!   host-owned memory that outlives the object being described.
-//! - A [`LvModuleDesc`] lists a static array of [`LvExportDesc`] entries.
-//!   Function exports point at an [`LvNativeFn`]; constant exports point at
-//!   an [`LvConstFn`] called once per interpreter (or per isolate) to create
-//!   the constant value through host API constructors.
+//! - A [`LvModuleDesc`] lists a static array of [`LvExportDesc`] entries
+//!   (synchronous functions, async producers, constants), plus optional
+//!   [`LvHostTypeDesc`] plugin-defined host types with method/property/
+//!   iterator/close/display/equality/transfer metadata and one generic
+//!   [`LvHostTypeDispatchFn`] dispatcher. Constant factories run once per
+//!   interpreter (or isolate) through host API constructors.
 //! - Values cross the boundary as owned reference-counted opaque handles
 //!   ([`LvHandle`]) allocated by the host. Every handle returned by a host
 //!   constructor or getter carries one reference; [`LvHostApi::value_retain`]
@@ -165,6 +167,8 @@ pub struct LvExportDesc {
     pub arity: LvArity,
     /// Present when `kind == LV_EXPORT_FUNCTION`.
     pub func: Option<LvNativeFn>,
+    /// Present when `kind == LV_EXPORT_ASYNC_FUNCTION`.
+    pub async_func: Option<LvAsyncNativeFn>,
     /// Present when `kind == LV_EXPORT_CONSTANT`.
     pub make_constant: Option<LvConstFn>,
 }
@@ -179,6 +183,8 @@ pub struct LvModuleDesc {
     pub name_len: usize,
     pub exports_ptr: *const LvExportDesc,
     pub exports_len: usize,
+    pub host_types_ptr: *const LvHostTypeDesc,
+    pub host_types_len: usize,
 }
 
 /// Plugin entry point type. The host calls this once when loading the
@@ -187,6 +193,194 @@ pub type LvEntryFn = extern "C" fn(
     host: *const LvHostApi,
     out: *mut LvModuleDesc,
 ) -> LvStatus;
+
+/// Dynamic plugin export kind: async native callable. Calling the value
+/// returns a lazy task; the producer runs at task start.
+pub const LV_EXPORT_ASYNC_FUNCTION: u32 = 2;
+
+/// Result of polling a plugin host operation.
+pub const LV_POLL_PENDING: u32 = 0;
+pub const LV_POLL_READY: u32 = 1;
+
+/// Async start kinds.
+pub const LV_ASYNC_READY: u32 = 0;
+pub const LV_ASYNC_PENDING: u32 = 1;
+
+/// Host type transfer policies.
+pub const LV_HOST_POLICY_LOCAL: u32 = 0;
+pub const LV_HOST_POLICY_TRANSFER: u32 = 1;
+pub const LV_HOST_POLICY_SHARED: u32 = 2;
+
+/// Host method classifications.
+pub const LV_HOST_METHOD_READ_ONLY: u32 = 0;
+pub const LV_HOST_METHOD_MUTATING: u32 = 1;
+pub const LV_HOST_METHOD_ASYNC: u32 = 2;
+
+/// Host type dispatch operation kinds.
+pub const LV_HOST_OP_METHOD: u32 = 0;
+pub const LV_HOST_OP_ASYNC_METHOD: u32 = 1;
+pub const LV_HOST_OP_PROPERTY: u32 = 2;
+pub const LV_HOST_OP_DISPLAY: u32 = 3;
+pub const LV_HOST_OP_EQ: u32 = 4;
+pub const LV_HOST_OP_HASH: u32 = 5;
+pub const LV_HOST_OP_STEP: u32 = 6;
+pub const LV_HOST_OP_CLOSE: u32 = 7;
+pub const LV_HOST_OP_TRANSFER: u32 = 8;
+pub const LV_HOST_OP_RESTORE: u32 = 9;
+
+/// Sentinel op id meaning "this capability is not declared".
+pub const LV_OP_NONE: u64 = u64::MAX;
+
+/// Owned byte buffer returned by the plugin or host. When `free` is
+/// non-null the receiver copies the bytes and then calls `free(ptr, len)`.
+#[repr(C)]
+pub struct LvBuffer {
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub free: Option<extern "C" fn(*mut u8, usize)>,
+}
+
+/// Opaque pointer plus its owner-side drop callback (transfer payload or
+/// plugin type state).
+#[repr(C)]
+pub struct LvOpaqueOut {
+    pub ptr: *mut core::ffi::c_void,
+    pub drop: Option<extern "C" fn(*mut core::ffi::c_void)>,
+}
+
+/// Newly created opaque plugin state pointer.
+#[repr(C)]
+pub struct LvStateOut {
+    pub ptr: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+pub struct LvBoolOut {
+    pub value: u8,
+}
+
+#[repr(C)]
+pub struct LvU64Out {
+    pub value: u64,
+}
+
+/// Optional value output (iterator step result).
+#[repr(C)]
+pub struct LvOptValueOut {
+    pub kind: u32,
+    pub _reserved: u32,
+    pub value: LvHandle,
+}
+
+pub const LV_OPT_NONE: u32 = 0;
+pub const LV_OPT_VALUE: u32 = 1;
+
+/// Output of an async producer (export or host method).
+#[repr(C)]
+pub struct LvAsyncStartOut {
+    pub kind: u32,
+    pub _reserved: u32,
+    /// Ready value handle when `kind == LV_ASYNC_READY`.
+    pub value: LvHandle,
+    /// Pending host operation when `kind == LV_ASYNC_PENDING`.
+    pub op: *mut LvHostOp,
+}
+
+/// Output of one host-operation poll.
+#[repr(C)]
+pub struct LvHostOpPollOut {
+    pub kind: u32,
+    pub _reserved: u32,
+    /// Ready value handle when `kind == LV_POLL_READY`.
+    pub value: LvHandle,
+}
+
+/// Opaque plugin-owned host operation. The host calls vtable methods on the
+/// isolate thread and takes ownership of the pointer until `drop` is called.
+#[repr(C)]
+pub struct LvHostOp {
+    pub state: *mut core::ffi::c_void,
+    pub vtable: *const LvHostOpVtable,
+}
+
+#[repr(C)]
+pub struct LvHostOpVtable {
+    pub poll: extern "C" fn(
+        op: *mut LvHostOp,
+        ctx: *mut LvContext,
+        out: *mut LvHostOpPollOut,
+    ) -> LvStatus,
+    pub cancel: extern "C" fn(op: *mut LvHostOp),
+    pub drop: extern "C" fn(op: *mut LvHostOp),
+}
+
+/// Async plugin export producer.
+pub type LvAsyncNativeFn = extern "C" fn(
+    ctx: *mut LvContext,
+    args: *const LvHandle,
+    argc: usize,
+    out: *mut LvAsyncStartOut,
+) -> LvStatus;
+
+/// Drop callback for plugin-owned host-type state or transfer payload.
+pub type LvStateDropFn = extern "C" fn(*mut core::ffi::c_void);
+
+/// Single per-plugin-module dispatcher for all host-type operations. The
+/// plugin SDK registry maps `(type_id, op_id)` to the Rust operation; the
+/// loader passes `out` pointing to the operation-specific output struct
+/// (handle, LvBoolOut, LvU64Out, LvBuffer, LvOpaqueOut, LvStateOut,
+/// LvOptValueOut, or LvAsyncStartOut).
+pub type LvHostTypeDispatchFn = extern "C" fn(
+    ctx: *mut LvContext,
+    kind: u32,
+    type_id: u64,
+    op_id: u64,
+    state: *mut core::ffi::c_void,
+    state2: *mut core::ffi::c_void,
+    args: *const LvHandle,
+    argc: usize,
+    out: *mut core::ffi::c_void,
+) -> LvStatus;
+
+#[repr(C)]
+pub struct LvHostMethodDesc {
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+    pub kind: u32,
+    pub _reserved: u32,
+    pub arity: LvArity,
+    pub op_id: u64,
+}
+
+#[repr(C)]
+pub struct LvHostPropertyDesc {
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+    pub op_id: u64,
+}
+
+/// Host type descriptor declared by a plugin module.
+#[repr(C)]
+pub struct LvHostTypeDesc {
+    pub type_id: u64,
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+    pub policy: u32,
+    pub _reserved: u32,
+    pub state_drop: LvStateDropFn,
+    pub dispatch: LvHostTypeDispatchFn,
+    pub methods_ptr: *const LvHostMethodDesc,
+    pub methods_len: usize,
+    pub properties_ptr: *const LvHostPropertyDesc,
+    pub properties_len: usize,
+    pub display_op: u64,
+    pub eq_op: u64,
+    pub hash_op: u64,
+    pub step_op: u64,
+    pub close_op: u64,
+    pub transfer_op: u64,
+    pub restore_op: u64,
+}
 
 /// Versioned host API function table passed to the plugin entry point.
 ///
@@ -307,4 +501,100 @@ pub struct LvHostApi {
         message_ptr: *mut *const u8,
         message_len: *mut usize,
     ) -> LvStatus,
+
+    // Host values, cells, callbacks, HostContext bridge, async op context.
+    /// Wrap an opaque plugin state pointer as a host value of the declared
+    /// host type. Host takes ownership of `state_ptr` on every return once
+    /// `ctx` is valid (dropping it via the type's drop callback on failure).
+    pub host_value_new: extern "C" fn(
+        ctx: *mut LvContext,
+        type_id: u64,
+        state_ptr: *mut core::ffi::c_void,
+        state_drop: LvStateDropFn,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    /// Borrow the state pointer of a host value of `type_id` belonging to
+    /// the active plugin module; LV_ERR_TYPE when the value is not a host
+    /// value of that type (or belongs to another plugin module).
+    pub value_host_state: extern "C" fn(
+        ctx: *mut LvContext,
+        handle: LvHandle,
+        type_id: u64,
+        out_state: *mut *mut core::ffi::c_void,
+    ) -> LvStatus,
+    pub ctx_new_cell: extern "C" fn(
+        ctx: *mut LvContext,
+        initial: LvHandle,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    pub cell_get: extern "C" fn(handle: LvHandle, out: *mut LvHandle) -> LvStatus,
+    pub cell_set: extern "C" fn(handle: LvHandle, value: LvHandle) -> LvStatus,
+    pub ctx_callback: extern "C" fn(
+        ctx: *mut LvContext,
+        callee: LvHandle,
+        out: *mut *mut core::ffi::c_void,
+    ) -> LvStatus,
+    pub callback_retain: extern "C" fn(cb: *mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    pub callback_release: extern "C" fn(cb: *mut core::ffi::c_void),
+    pub ctx_invoke: extern "C" fn(
+        ctx: *mut LvContext,
+        cb: *mut core::ffi::c_void,
+        args: *const LvHandle,
+        argc: usize,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    pub ctx_task_spawn: extern "C" fn(
+        ctx: *mut LvContext,
+        task: LvHandle,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    pub ctx_task_yield_now: extern "C" fn(
+        ctx: *mut LvContext,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    pub ctx_task_cancel: extern "C" fn(
+        ctx: *mut LvContext,
+        task: LvHandle,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    pub ctx_task_scope: extern "C" fn(
+        ctx: *mut LvContext,
+        callable: LvHandle,
+        args: *const LvHandle,
+        argc: usize,
+        shielded: u8,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    pub ctx_channel_new: extern "C" fn(
+        ctx: *mut LvContext,
+        capacity: usize,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    pub ctx_isolate_spawn: extern "C" fn(
+        ctx: *mut LvContext,
+        callable: LvHandle,
+        args: *const LvHandle,
+        argc: usize,
+        out: *mut LvHandle,
+    ) -> LvStatus,
+    pub ctx_read_line: extern "C" fn(
+        ctx: *mut LvContext,
+        out: *mut LvBuffer,
+    ) -> LvStatus,
+    pub op_ctx_waker: extern "C" fn(ctx: *mut LvContext) -> *mut core::ffi::c_void,
+    pub waker_retain: extern "C" fn(waker: *mut core::ffi::c_void) -> *mut core::ffi::c_void,
+    pub waker_release: extern "C" fn(waker: *mut core::ffi::c_void),
+    pub waker_wake: extern "C" fn(waker: *mut core::ffi::c_void),
+    pub waker_same: extern "C" fn(
+        a: *mut core::ffi::c_void,
+        b: *mut core::ffi::c_void,
+    ) -> u8,
+    pub op_ctx_register_pending: extern "C" fn(ctx: *mut LvContext) -> LvStatus,
+    pub op_ctx_schedule_wake_after: extern "C" fn(
+        ctx: *mut LvContext,
+        delay_secs: u64,
+        delay_nanos: u32,
+    ) -> LvStatus,
+    pub op_ctx_unregister_pending: extern "C" fn(ctx: *mut LvContext),
+    pub op_ctx_wake: extern "C" fn(ctx: *mut LvContext),
 }

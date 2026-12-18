@@ -260,3 +260,30 @@ fn repl_imports_plugins_by_default_and_honors_no_plugins() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert!(stderr(&out).contains("module 'lvtestplugin' not found"), "{}", stderr(&out));
 }
+
+#[test]
+fn cli_plugin_async_exports_and_host_types_work_end_to_end() {
+    let project = TempProject::new("async-host");
+    project.install_fixture("lvtestplugin");
+    project.write(
+        "main.lv",
+        "import lvtestplugin\n\
+         print(await lvtestplugin.async_double(21))\n\
+         print(await lvtestplugin.async_later(41))\n\
+         c = lvtestplugin.new_counter(5)\n\
+         print(c, c.add(3), c.value, await c.later())\n\
+         print(lvtestplugin.make_tag(\"x\").text())\n\
+         print(await lvtestplugin.make_scope(function() { return 7 }))\n",
+    );
+    let mut out = run_cli(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "42\n42\ncounter(8) 8 8 9\nx\n7\n"
+    );
+
+    // Opting out still blocks plugins even when they provide async/host types.
+    out = run_cli(&["run", "--no-plugins", "main.lv"], &project.dir, None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("module 'lvtestplugin' not found"), "{}", stderr(&out));
+}

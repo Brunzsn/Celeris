@@ -32,6 +32,36 @@ impl std::fmt::Debug for NativeClosure {
     }
 }
 
+/// Owned async producer for a dynamically loaded native export or host
+/// type method (SPEC 10.8): runs at lazy-task start and returns either an
+/// immediate result or a pending host operation.
+#[derive(Clone)]
+pub struct NativeAsyncClosure(
+    Rc<dyn Fn(&mut dyn HostContext, &[Value]) -> Result<AsyncNativeStart, HostError>>,
+);
+
+impl NativeAsyncClosure {
+    pub fn new<F>(func: F) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &[Value]) -> Result<AsyncNativeStart, HostError> + 'static,
+    {
+        NativeAsyncClosure(Rc::new(func))
+    }
+    pub fn call(
+        &self,
+        ctx: &mut dyn HostContext,
+        args: &[Value],
+    ) -> Result<AsyncNativeStart, HostError> {
+        (self.0)(ctx, args)
+    }
+}
+
+impl std::fmt::Debug for NativeAsyncClosure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeAsyncClosure(..)")
+    }
+}
+
 fn closure_not_available(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     Err(HostError::host(
         "dynamic native closure was materialized without its defining module",
@@ -50,8 +80,12 @@ pub struct NativeFnVal {
     /// (SPEC 10.8). `None` for ordinary static native functions.
     pub closure: Option<NativeClosure>,
     /// Async producer, present exactly for async native values
-    /// (SPEC 10.6). `None` for ordinary synchronous functions.
+    /// (SPEC 10.6). `None` for ordinary synchronous functions or
+    /// closure-backed async exports.
     pub async_func: Option<AsyncNativeFn>,
+    /// Closure-backed async producer for dynamically loaded plugin exports
+    /// (SPEC 10.8). `None` for static native functions.
+    pub async_closure: Option<NativeAsyncClosure>,
     pub interpreter_id: u64,
 }
 
@@ -70,6 +104,7 @@ impl NativeFnVal {
             func,
             closure: None,
             async_func: None,
+            async_closure: None,
             interpreter_id,
         }
     }
@@ -89,6 +124,7 @@ impl NativeFnVal {
             func: closure_not_available,
             closure: Some(closure),
             async_func: None,
+            async_closure: None,
             interpreter_id,
         }
     }
@@ -114,6 +150,27 @@ impl NativeFnVal {
             func: async_native_not_wired,
             closure: None,
             async_func: Some(func),
+            async_closure: None,
+            interpreter_id,
+        }
+    }
+    /// Async native function backed by an owned closure (SPEC 10.8
+    /// dynamic plugin exports).
+    pub fn new_async_closure(
+        module: impl Into<String>,
+        name: impl Into<String>,
+        arity: Arity,
+        async_closure: NativeAsyncClosure,
+        interpreter_id: u64,
+    ) -> Self {
+        NativeFnVal {
+            module: module.into(),
+            name: name.into(),
+            arity,
+            func: async_native_not_wired,
+            closure: None,
+            async_func: None,
+            async_closure: Some(async_closure),
             interpreter_id,
         }
     }
@@ -127,6 +184,9 @@ impl NativeFnVal {
         args: &[Value],
     ) -> Result<AsyncNativeStart, HostError> {
         self.arity.check(&self.name, args.len())?;
+        if let Some(closure) = &self.async_closure {
+            return closure.call(ctx, args);
+        }
         match self.async_func {
             Some(f) => f(ctx, args),
             None => Err(HostError::host(format!(
@@ -136,10 +196,10 @@ impl NativeFnVal {
         }
     }
     pub fn is_async(&self) -> bool {
-        self.async_func.is_some()
+        self.async_func.is_some() || self.async_closure.is_some()
     }
     pub fn is_sync(&self) -> bool {
-        self.async_func.is_none()
+        !self.is_async()
     }
     pub fn qualified_name(&self) -> String { format!("{}.{}", self.module, self.name) }
     pub fn display(&self) -> String { format!("<native {}>", self.qualified_name()) }

@@ -96,6 +96,7 @@ fn native_function(module: &str, name: &str, interpreter_id: u64) -> Value {
         func: dummy_native_a,
         closure: None,
         async_func: None,
+        async_closure: None,
         interpreter_id,
     }))
 }
@@ -541,6 +542,7 @@ fn builtin_and_native_functions_rebind_by_identity() {
         func: dummy_native_b,
         closure: None,
         async_func: None,
+        async_closure: None,
         interpreter_id: 999,
     }));
     let resolver = RecordingNativeResolver { dest: dest_value.clone(), seen: RefCell::new(Vec::new()) };

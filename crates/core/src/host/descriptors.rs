@@ -592,19 +592,34 @@ impl HostValue {
     }
 }
 
+type DisplayClosure<T> = Arc<dyn Fn(&T) -> String + Send + Sync>;
+type MethodClosure<T> =
+    Arc<dyn Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync>;
+type AsyncMethodClosure<T> =
+    Arc<dyn Fn(&mut dyn HostContext, &T, &[Value]) -> Result<AsyncNativeStart, HostError> + Send + Sync>;
+type PropertyClosure<T> =
+    Arc<dyn Fn(&mut dyn HostContext, &T) -> NativeResult + Send + Sync>;
+type EqClosure<T> = Arc<dyn Fn(&T, &T) -> bool + Send + Sync>;
+type HashClosure<T> = Arc<dyn Fn(&T) -> u64 + Send + Sync>;
+type StepClosure<T> = Arc<dyn Fn(&T) -> Result<Option<Value>, HostError> + Send + Sync>;
+type CloseClosure<T> = Arc<dyn Fn(&T) -> Result<(), HostError> + Send + Sync>;
+type TransferClosure<T> =
+    Arc<dyn Fn(&T) -> Result<Arc<dyn Any + Send + Sync>, HostError> + Send + Sync>;
+type RestoreClosure<T> = Arc<dyn Fn(&dyn Any) -> Result<T, HostError> + Send + Sync>;
+
 pub struct HostType<T> {
     name: String,
-    display: Option<HostDisplayFn<T>>,
-    methods: Vec<(String, Arity, MethodKind, HostMethodFn<T>)>,
-    async_methods: Vec<(String, Arity, AsyncHostMethodFn<T>)>,
-    properties: Vec<(String, HostPropertyFn<T>)>,
-    eq: Option<HostEqFn<T>>,
-    hash: Option<HostHashFn<T>>,
-    step: Option<HostStepFn<T>>,
-    close: Option<HostCloseFn<T>>,
+    display: Option<DisplayClosure<T>>,
+    methods: Vec<(String, Arity, MethodKind, MethodClosure<T>)>,
+    async_methods: Vec<(String, Arity, AsyncMethodClosure<T>)>,
+    properties: Vec<(String, PropertyClosure<T>)>,
+    eq: Option<EqClosure<T>>,
+    hash: Option<HashClosure<T>>,
+    step: Option<StepClosure<T>>,
+    close: Option<CloseClosure<T>>,
     transfer_policy_field: TransferPolicy,
-    transfer: Option<HostTransferFn<T>>,
-    restore: Option<HostRestoreFn<T>>,
+    transfer: Option<TransferClosure<T>>,
+    restore: Option<RestoreClosure<T>>,
     shared_declared: bool,
 }
 
@@ -626,52 +641,116 @@ impl<T: 'static> HostType<T> {
             shared_declared: false,
         }
     }
-    pub fn display(mut self, f: HostDisplayFn<T>) -> Self { self.display = Some(f); self }
-    pub fn method(mut self, name: impl Into<String>, arity: Arity, kind: MethodKind, f: HostMethodFn<T>) -> Self {
-        self.methods.push((name.into(), arity, kind, f));
+    pub fn display<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&T) -> String + Send + Sync + 'static,
+    {
+        self.display = Some(Arc::new(f));
         self
     }
-    pub fn read_only_method(self, name: impl Into<String>, arity: Arity, f: HostMethodFn<T>) -> Self {
+    pub fn method<F>(mut self, name: impl Into<String>, arity: Arity, kind: MethodKind, f: F) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync + 'static,
+    {
+        self.methods.push((name.into(), arity, kind, Arc::new(f)));
+        self
+    }
+    pub fn read_only_method<F>(self, name: impl Into<String>, arity: Arity, f: F) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync + 'static,
+    {
         self.method(name, arity, MethodKind::ReadOnly, f)
     }
-    pub fn mutating_method(self, name: impl Into<String>, arity: Arity, f: HostMethodFn<T>) -> Self {
+    pub fn mutating_method<F>(self, name: impl Into<String>, arity: Arity, f: F) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync + 'static,
+    {
         self.method(name, arity, MethodKind::Mutating, f)
     }
-    /// Declare an async method (SPEC 10.6): `f` is the producer run
-    /// at task start; it must extract owned arguments and return an
-    /// immediate result or a pending `HostOp` (see `HostOp`).
-    /// Classified `MethodKind::Async` in the built descriptor.
-    pub fn async_method(mut self, name: impl Into<String>, arity: Arity, f: AsyncHostMethodFn<T>) -> Self {
-        self.async_methods.push((name.into(), arity, f));
+    pub fn async_method<F>(mut self, name: impl Into<String>, arity: Arity, f: F) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T, &[Value]) -> Result<AsyncNativeStart, HostError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.async_methods.push((name.into(), arity, Arc::new(f)));
         self
     }
-    pub fn property(mut self, name: impl Into<String>, f: HostPropertyFn<T>) -> Self {
-        self.properties.push((name.into(), f));
+    pub fn property<F>(mut self, name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T) -> NativeResult + Send + Sync + 'static,
+    {
+        self.properties.push((name.into(), Arc::new(f)));
         self
     }
-    pub fn value_equality(mut self, eq: HostEqFn<T>, hash: HostHashFn<T>) -> Self {
-        self.eq = Some(eq);
-        self.hash = Some(hash);
+    pub fn value_equality<F, G>(mut self, eq: F, hash: G) -> Self
+    where
+        F: Fn(&T, &T) -> bool + Send + Sync + 'static,
+        G: Fn(&T) -> u64 + Send + Sync + 'static,
+    {
+        self.eq = Some(Arc::new(eq));
+        self.hash = Some(Arc::new(hash));
         self
     }
-    pub fn equality(mut self, eq: HostEqFn<T>) -> Self { self.eq = Some(eq); self }
-    pub fn hash(mut self, hash: HostHashFn<T>) -> Self { self.hash = Some(hash); self }
-    pub fn identity_equality(mut self) -> Self { self.eq = None; self.hash = None; self }
-    pub fn iterator(mut self, step: HostStepFn<T>) -> Self { self.step = Some(step); self }
-    pub fn close(mut self, f: HostCloseFn<T>) -> Self { self.close = Some(f); self }
+    pub fn equality<F>(mut self, eq: F) -> Self
+    where
+        F: Fn(&T, &T) -> bool + Send + Sync + 'static,
+    {
+        self.eq = Some(Arc::new(eq));
+        self
+    }
+    pub fn hash<F>(mut self, hash: F) -> Self
+    where
+        F: Fn(&T) -> u64 + Send + Sync + 'static,
+    {
+        self.hash = Some(Arc::new(hash));
+        self
+    }
+    pub fn identity_equality(mut self) -> Self {
+        self.eq = None;
+        self.hash = None;
+        self
+    }
+    pub fn iterator<F>(mut self, step: F) -> Self
+    where
+        F: Fn(&T) -> Result<Option<Value>, HostError> + Send + Sync + 'static,
+    {
+        self.step = Some(Arc::new(step));
+        self
+    }
+    pub fn close<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&T) -> Result<(), HostError> + Send + Sync + 'static,
+    {
+        self.close = Some(Arc::new(f));
+        self
+    }
     pub fn local(mut self) -> Self {
         self.transfer_policy_field = TransferPolicy::Local;
-        self.transfer = None; self.restore = None; self.shared_declared = false;
+        self.transfer = None;
+        self.restore = None;
+        self.shared_declared = false;
         self
     }
     pub fn transfer_policy(mut self, policy: TransferPolicy) -> Self {
         self.transfer_policy_field = policy;
-        if policy == TransferPolicy::Local { self.transfer = None; self.restore = None; self.shared_declared = false; }
+        if policy == TransferPolicy::Local {
+            self.transfer = None;
+            self.restore = None;
+            self.shared_declared = false;
+        }
         self
     }
-    pub fn transfer(mut self, transfer: HostTransferFn<T>, restore: HostRestoreFn<T>) -> Self {
+    pub fn transfer<F, G>(mut self, transfer: F, restore: G) -> Self
+    where
+        F: Fn(&T) -> Result<Arc<dyn Any + Send + Sync>, HostError> + Send + Sync + 'static,
+        G: Fn(&dyn Any) -> Result<T, HostError> + Send + Sync + 'static,
+    {
         self.transfer_policy_field = TransferPolicy::Transfer;
-        self.transfer = Some(transfer); self.restore = Some(restore); self.shared_declared = false;
+        self.transfer = Some(Arc::new(transfer));
+        self.restore = Some(Arc::new(restore));
+        self.shared_declared = false;
         self
     }
     pub fn build(self) -> Result<Rc<HostDescriptor>, HostError> {
@@ -687,7 +766,10 @@ impl<T: 'static> HostType<T> {
             .collect();
         for (name, arity) in declared {
             if !is_valid_export_name(name) {
-                return Err(HostError::host(format!("invalid method name '{}' in host type '{}'", name, self.name)));
+                return Err(HostError::host(format!(
+                    "invalid method name '{}' in host type '{}'",
+                    name, self.name
+                )));
             }
             if name == "copy" {
                 return Err(HostError::host(format!(
@@ -696,17 +778,33 @@ impl<T: 'static> HostType<T> {
                 )));
             }
             if !seen.insert(name.as_str()) {
-                return Err(HostError::host(format!("host type '{}' declares duplicate method '{}'", self.name, name)));
+                return Err(HostError::host(format!(
+                    "host type '{}' declares duplicate method '{}'",
+                    self.name, name
+                )));
             }
-            arity.validate().map_err(|e| HostError::host(format!("invalid arity for method '{}' in host type '{}': {}", name, self.name, e.message())))?;
+            arity.validate().map_err(|e| {
+                HostError::host(format!(
+                    "invalid arity for method '{}' in host type '{}': {}",
+                    name,
+                    self.name,
+                    e.message()
+                ))
+            })?;
         }
         let mut seen_props: HashSet<&str> = HashSet::new();
         for (name, _) in &self.properties {
             if !is_valid_export_name(name) {
-                return Err(HostError::host(format!("invalid property name '{}' in host type '{}'", name, self.name)));
+                return Err(HostError::host(format!(
+                    "invalid property name '{}' in host type '{}'",
+                    name, self.name
+                )));
             }
             if !seen_props.insert(name.as_str()) {
-                return Err(HostError::host(format!("host type '{}' declares duplicate property '{}'", self.name, name)));
+                return Err(HostError::host(format!(
+                    "host type '{}' declares duplicate property '{}'",
+                    self.name, name
+                )));
             }
         }
         if self.eq.is_some() != self.hash.is_some() {
@@ -715,14 +813,27 @@ impl<T: 'static> HostType<T> {
                 self.name
             )));
         }
-        if self.transfer_policy_field == TransferPolicy::Transfer && (self.transfer.is_none() || self.restore.is_none()) {
-            return Err(HostError::host(format!("host type '{}' declares Transfer policy without transfer and restore functions", self.name)));
+        if self.transfer_policy_field == TransferPolicy::Transfer
+            && (self.transfer.is_none() || self.restore.is_none())
+        {
+            return Err(HostError::host(format!(
+                "host type '{}' declares Transfer policy without transfer and restore functions",
+                self.name
+            )));
         }
         if self.transfer_policy_field == TransferPolicy::Shared && !self.shared_declared {
-            return Err(HostError::host(format!("host type '{}' cannot declare Shared policy without Send + Sync state; use shared() on a HostType<T> where T: Send + Sync", self.name)));
+            return Err(HostError::host(format!(
+                "host type '{}' cannot declare Shared policy without Send + Sync state; use shared() on a HostType<T> where T: Send + Sync",
+                self.name
+            )));
         }
-        if self.transfer_policy_field != TransferPolicy::Transfer && (self.transfer.is_some() || self.restore.is_some()) {
-            return Err(HostError::host(format!("host type '{}' declares transfer functions without Transfer policy", self.name)));
+        if self.transfer_policy_field != TransferPolicy::Transfer
+            && (self.transfer.is_some() || self.restore.is_some())
+        {
+            return Err(HostError::host(format!(
+                "host type '{}' declares transfer functions without Transfer policy",
+                self.name
+            )));
         }
         let display = self.display.map(|f| {
             Arc::new(move |state: &dyn Any| match state.downcast_ref::<T>() {
@@ -730,43 +841,57 @@ impl<T: 'static> HostType<T> {
                 None => "<host>".to_string(),
             }) as ErasedDisplayFn
         });
-        let mut methods: Vec<ErasedMethod> = self.methods.into_iter().map(|(name, arity, kind, f)| ErasedMethod {
-            name,
-            arity,
-            kind,
-            func: Some(Arc::new(move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
-                match state.downcast_ref::<T>() {
-                    Some(t) => f(ctx, t, args),
-                    None => Err(HostError::host("host value has unexpected type")),
-                }
-            })),
-            async_func: None,
-        }).collect();
+        let mut methods: Vec<ErasedMethod> = self
+            .methods
+            .into_iter()
+            .map(|(name, arity, kind, f)| ErasedMethod {
+                name,
+                arity,
+                kind,
+                func: Some(Arc::new(
+                    move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
+                        match state.downcast_ref::<T>() {
+                            Some(t) => f(ctx, t, args),
+                            None => Err(HostError::host("host value has unexpected type")),
+                        }
+                    },
+                )),
+                async_func: None,
+            })
+            .collect();
         methods.extend(self.async_methods.into_iter().map(|(name, arity, f)| ErasedMethod {
             name,
             arity,
             kind: MethodKind::Async,
             func: None,
-            async_func: Some(Arc::new(move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
-                match state.downcast_ref::<T>() {
-                    Some(t) => f(ctx, t, args),
-                    None => Err(HostError::host("host value has unexpected type")),
-                }
-            })),
+            async_func: Some(Arc::new(
+                move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
+                    match state.downcast_ref::<T>() {
+                        Some(t) => f(ctx, t, args),
+                        None => Err(HostError::host("host value has unexpected type")),
+                    }
+                },
+            )),
         }));
-        let properties: Vec<ErasedProperty> = self.properties.into_iter().map(|(name, f)| ErasedProperty {
-            name,
-            func: Arc::new(move |ctx: &mut dyn HostContext, state: &dyn Any| {
-                match state.downcast_ref::<T>() {
-                    Some(t) => f(ctx, t),
-                    None => Err(HostError::host("host value has unexpected type")),
-                }
-            }),
-        }).collect();
+        let properties: Vec<ErasedProperty> = self
+            .properties
+            .into_iter()
+            .map(|(name, f)| ErasedProperty {
+                name,
+                func: Arc::new(
+                    move |ctx: &mut dyn HostContext, state: &dyn Any| match state.downcast_ref::<T>() {
+                        Some(t) => f(ctx, t),
+                        None => Err(HostError::host("host value has unexpected type")),
+                    },
+                ),
+            })
+            .collect();
         let eq = self.eq.map(|f| {
-            Arc::new(move |a: &dyn Any, b: &dyn Any| match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
-                (Some(x), Some(y)) => f(x, y),
-                _ => false,
+            Arc::new(move |a: &dyn Any, b: &dyn Any| {
+                match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+                    (Some(x), Some(y)) => f(x, y),
+                    _ => false,
+                }
             }) as ErasedEqFn
         });
         let hash = self.hash.map(|f| {
@@ -794,16 +919,23 @@ impl<T: 'static> HostType<T> {
             }) as ErasedTransferFn
         });
         let restore = self.restore.map(|f| {
-            Arc::new(move |payload: &dyn Any| f(payload).map(|t| Box::new(t) as Box<dyn Any>)) as ErasedRestoreFn
+            Arc::new(move |payload: &dyn Any| {
+                f(payload).map(|t| Box::new(t) as Box<dyn Any>)
+            }) as ErasedRestoreFn
         });
-        // Indexes are built once here; duplicate names were rejected
-        // above, so each name maps to exactly its vector position.
-        // The vectors above stay in declaration order for introspection.
         let method_index: Arc<HashMap<String, usize>> = Arc::new(
-            methods.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect(),
+            methods
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.name.clone(), i))
+                .collect(),
         );
         let property_index: Arc<HashMap<String, usize>> = Arc::new(
-            properties.iter().enumerate().map(|(i, p)| (p.name.clone(), i)).collect(),
+            properties
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.name.clone(), i))
+                .collect(),
         );
         Ok(Rc::new(HostDescriptor {
             name: self.name,
